@@ -1,0 +1,284 @@
+// A message's blocks beyond GFM's against the Electron client: `:::name` containers, a table without its `---` row, a web
+// address over `---`. Each expectation is what clients/packages/core/src/markdown `parseMarkdown` makes of the source,
+// written out by a script over it: P a paragraph, H1.. a heading, T a table (`/` between rows), L a list of i items, Q a
+// quote, C code, HR a rule, BOX an admonition and box any other container by its title; `*bold*`, `[link]`.
+
+import "comma_protocol"
+import "markdown"
+
+fn cmb_words(xs : Array[markdown::Inline]) -> String {
+  let sb = StringBuilder::new()
+  for x in xs {
+    match x {
+      markdown::Inline::Text(s) => sb.write_string(s)
+      markdown::Inline::Code(s) => sb.write_string("`" + s + "`")
+      markdown::Inline::SoftBreak | markdown::Inline::HardBreak => sb.write_string("/")
+      markdown::Inline::Strong(c) => sb.write_string("*" + cmb_words(c) + "*")
+      markdown::Inline::Link(_, _, c) => sb.write_string("[" + cmb_words(c) + "]")
+      _ => sb.write_string("?")
+    }
+  }
+  sb.to_string()
+}
+
+fn cmb_row(cells : Array[markdown::TableCell]) -> String {
+  let out : Array[String] = []
+  for c in cells { out.push(cmb_words(c.inlines)) }
+  out.join("|")
+}
+
+fn cmb_blocks(bs : Array[markdown::Block]) -> String {
+  let out : Array[String] = []
+  for b in bs {
+    out.push(match b {
+      markdown::Block::Paragraph(xs) => "P(" + cmb_words(xs) + ")"
+      markdown::Block::Heading(n, xs) => "H\{n}(" + cmb_words(xs) + ")"
+      markdown::Block::CodeBlock(_, _, code) => "C(" + code.trim("\n").to_string().replace("\n", "/") + ")"
+      markdown::Block::BlockQuote(x) => "Q(" + cmb_blocks(x) + ")"
+      markdown::Block::List(_, _, items) => {
+        let its : Array[String] = []
+        for it in items { its.push("i(" + cmb_blocks(it.blocks) + ")") }
+        "L(" + its.join(" ") + ")"
+      }
+      markdown::Block::Table(_, head, rows) => {
+        let rs = [cmb_row(head)]
+        for r in rows { rs.push(cmb_row(r)) }
+        "T(" + rs.join("/") + ")"
+      }
+      markdown::Block::ThematicBreak => "HR"
+      markdown::Block::HtmlBlock(_) => "HTML"
+      _ => "?"
+    })
+  }
+  out.join(" ")
+}
+
+fn cmb_said(bs : Array[comma_protocol::ChatBlock]) -> String {
+  let out : Array[String] = []
+  for b in bs {
+    out.push(match b {
+      comma_protocol::ChatBlock::Plain(x) => cmb_blocks([x])
+      comma_protocol::ChatBlock::Boxed(c) => (if c.admonition { "BOX<" } else { "box<" }) + c.title + ">(" + cmb_said(c.blocks) + ")"
+    })
+  }
+  out.join(" ")
+}
+
+fn cmb_hold(cases : Array[(String, String)]) -> Unit {
+  let wrong : Array[String] = []
+  for c in cases {
+    let got = cmb_said(parse_chat_markdown(c.0))
+    if got != c.1 { wrong.push(c.0 + "\n  Electron: " + c.1 + "\n  Pion:     " + got) }
+  }
+  debug_assert(wrong.length() == 0, wrong.join("\n"))
+}
+
+let cmb_containers : Array[(String, String)] = [
+  (":::warning\nx\n:::", "BOX<Warning>(P(x))"),
+  (":::info\nx\n:::", "BOX<Info>(P(x))"),
+  (":::note\nx\n:::", "BOX<Note>(P(x))"),
+  (":::tip\nx\n:::", "BOX<Tip>(P(x))"),
+  (":::danger\nx\n:::", "BOX<Danger>(P(x))"),
+  (":::caution\nx\n:::", "BOX<Caution>(P(x))"),
+  (":::note My title\nx\n:::", "BOX<My title>(P(x))"),
+  (":::note[Label here]\nx\n:::", "BOX<Label here>(P(x))"),
+  (":::note{title=\"x y\" z}\nx\n:::", "BOX<title z>(P(x))"),
+  (":::note{.d #e k=v}\nx\n:::", "BOX<d e k>(P(x))"),
+  (":::tip 小提示\nx\n:::", "BOX<Tip>(P(x))"),
+  (":::note 2 b 1 b\nx\n:::", "BOX<1 2 b>(P(x))"),
+  (":::Warning\nx\n:::", "box<Warning>(P(x))"),
+  (":::details Title\nx\n:::", "box<details>(P(x))"),
+  (":::warning-box\nx\n:::", "box<warning-box>(P(x))"),
+  ("::: warning\nx\n:::", "BOX<Warning>(P(x))"),
+  (":::　note\nx\n:::", "BOX<Note>(P(x))"),
+  (":::note\nabc", "P(:::note/abc)"),
+  (":::note\n\nabc\n\ndef", "P(:::note) P(abc) P(def)"),
+  ("::::note\nx\n::::", "P(::::note/x/::::)"),
+  (" :::note\nx\n:::", "P(:::note/x/:::)"),
+  (":::\nnote\n:::", "P(:::/note/:::)"),
+  (":::note\nx\n  :::  ", "BOX<Note>(P(x))"),
+  (":::note\n:::", "BOX<Note>()"),
+  ("text\n:::note\nx\n:::", "P(text/:::note/x/:::)"),
+  ("- a\n:::note\nx\n:::", "L(i(P(a/:::note/x/:::)))"),
+  ("- item\n  :::note\n  x\n  :::", "L(i(P(item/:::note/x/:::)))"),
+  ("> :::note\n> x\n> :::", "Q(P(:::note/x/:::))"),
+  ("# h\n:::note\nx\n:::", "H1(h) BOX<Note>(P(x))"),
+  ("```\n:::note\nx\n:::\n```", "C(:::note/x/:::)"),
+  (":::note\r\nx\r\n:::\r\n", "BOX<Note>(P(x))"),
+  ("::: warning\n\npara one\n\n:::tip\ninner\n:::\n\nafter inner\n:::\n\nend", "BOX<Warning>(P(para one) BOX<Tip>(P(inner)) P(after inner)) P(end)"),
+  (":::note\n```\n:::\n```\nz\n:::\n\nw", "BOX<Note>(C()) C() P(z/:::) P(w)"),
+  (":::note\n<div>\n:::\n</div>", "BOX<Note>(HTML) HTML"),
+  (":::note\nx\n:::\ntail\n---", "H2(:::note/x/:::/tail)"),
+  (":::note\nx\n\n:::tip\ny", "P(:::note/x) P(:::tip/y)"),
+  (":::a\n:::b\nx\n:::\n\ny", "P(:::a/:::b/x/:::) P(y)"),
+  ("x\n\n:::\n\n:::note\ny\n:::", "P(x) P(:::) BOX<Note>(P(y))"),
+  (":::note\nx\n:::\n:::tip\ny\n:::\n\n:::info\nz\n:::", "BOX<Note>(P(x)) BOX<Tip>(P(y)) BOX<Info>(P(z))"),
+  (":::note\nx\n:::\n:::tip\n\ny\n:::", "BOX<Note>(P(x)) P(:::tip) P(y/:::)"),
+  (":::note\nx\n:::\ntail\n:::tip\ny\n:::", "BOX<Note>(P(x)) P(tail/:::tip/y/:::)"),
+  (":::note\nx\n:::\n**标签：**正文\n\n**标签：**正文", "BOX<Note>(P(x)) P(**标签：**正文) P(*标签：*正文)"),
+  (":::note\n**标签：**正文\n:::", "BOX<Note>(P(**标签：**正文))"),
+  (":::note\nx\n:::\n| a | b |\n| c | d |", "BOX<Note>(P(x)) T(a|b/c|d)"),
+  (":::note\nx\n:::\nhttps://a.com\n---", "BOX<Note>(P(x)) P([https://a.com]) HR"),
+  (":::note\n| a | b |\n| c | d |\n:::\nz", "BOX<Note>(P(| a | b |/| c | d |)) P(z)"),
+  (":::note\nhttps://a.com\n---\n:::\nq", "BOX<Note>(H2([https://a.com])) P(q)"),
+  (":::note\n| a | b |\n| --- | --- |\n| c | d |\n\n- one\n- two\n\n> q\n:::", "BOX<Note>(T(a|b/c|d) L(i(P(one)) i(P(two))) Q(P(q)))"),
+  (":::note\n[x][r]\n:::\n\n[r]: /u", "BOX<Note>(P([x][r]))"),
+  (":::note\n\n[r]: /u\n\n:::\n\n[y][r]", "BOX<Note>() P([y][r])"),
+  ("[y][r]\n\n:::note\n[x][r]\n\n[r]: /u\n:::\n", "P([y][r]) BOX<Note>(P([x]))"),
+  (":::note\nx\n:::\n\n    code", "BOX<Note>(P(x)) C(code)"),
+  ("| a | b |\n|---|---|\n| c | d |\n:::note\nx\n:::", "T(a|b/c|d/:::note|/x|/:::|)"),
+  ("[r]: /u\n:::note\nx\n:::", "BOX<Note>(P(x))"),
+  ("[r]: /u\n[s]: /v\n:::note\n[x][r]\n:::\ny", "BOX<Note>(P([x][r])) P(y)"),
+  (":::note\n[r]: /u\n:::tip\nx\n:::\n:::", "BOX<Note>(BOX<Tip>(P(x)))"),
+  ("[r]: /u\ntext\n:::note\nx\n:::", "P(text/:::note/x/:::)"),
+  ("a\n\n[r]: /u\nb\n:::note\n\nx\n:::\n\n[r]: /u\n:::tip\ny\n:::", "P(a) P(b/:::note) P(x/:::) BOX<Tip>(P(y))"),
+  ("<div>\nhttp://c.d\n:::custom\n\n[r]: /u\ncode\n:::caution\n\n***\n**bold** text\n:::\n:::", "HTML P(code/:::caution) HR P(*bold* text/:::/:::)"),
+  ("===\n:::caution\n\n[r]: /u\n|:--|--:|\n- - -\n:::", "P(===/:::caution) P(|:--|--:|) HR P(:::)"),
+  ("<div>\n|:--|--:|\n:::note:::\n\n[r]: /u\n:::", "HTML P(:::)"),
+  ("x\n:::note\n\n[r]: /u\ny\n:::", "P(x/:::note) P(y/:::)"),
+  (":::note 12 3 100 a 3\nx\n:::", "BOX<3 12 100 a>(P(x))"),
+  ("[r]: /u\n:::note\nx\n:::\n| a | b |\n|---|---|\n| c | d |", "BOX<Note>(P(x)) T(a|b/c|d)"),
+  (":::note\nx\n:::\n[r]: /u\n:::tip\ny\n:::", "BOX<Note>(P(x)) BOX<Tip>(P(y))"),
+  ("[a] and [b]\n\n:::note\n\n[a]: /in\n\n:::\n\n[b]: /out\n\nend", "P([a] and [b]) BOX<Note>() P(end)"),
+  (":::note\nx\n:::\n\n[r]: /u\n\n[y][r]", "BOX<Note>(P(x)) P([y])"),
+  (":::note\nx\n:::\n\n[r]: /u\n[y][r] **标签：**正文", "BOX<Note>(P(x)) P([y] *标签：*正文)"),
+]
+
+let cmb_tables : Array[(String, String)] = [
+  ("| a | b |\n| c | d |", "T(a|b/c|d)"),
+  ("| a | b |\n| c | d |\n| e | f |\n\nq", "T(a|b/c|d/e|f) P(q)"),
+  ("|a|b|\n|c|d|", "T(a|b/c|d)"),
+  ("| a | b |\n| --- | --- |\n| c | d |", "T(a|b/c|d)"),
+  ("| a | b |\n| c | d |\n|---|---|\n| e | f |", "T(a|b/c|d/---|---/e|f)"),
+  ("x\n| a | b |\n| c | d |", "P(x) T(a|b/c|d)"),
+  ("你好\n| 甲 | 乙 |\n| 丙 | 丁 |", "P(你好) T(甲|乙/丙|丁)"),
+  ("# x\n| a | b |\n| c | d |", "H1(x) T(a|b/c|d)"),
+  ("| **a** | `b` |\n| [c](https://x.com) | d |", "T(*a*|`b`/[c]|d)"),
+  ("| a |\n| b |", "P(| a |/| b |)"),
+  ("| a | b |\n| c |", "P(| a | b |/| c |)"),
+  ("| a | b |\n| c |\n| c | d |\n| e | f |", "P(| a | b |/| c |) T(c|d/e|f)"),
+  ("| x |\n| a | b |\n| c | d |", "P(| x |) T(a|b/c|d)"),
+  ("| a | b\n| c | d |", "P(| a | b/| c | d |)"),
+  ("a | b\nc | d", "P(a | b/c | d)"),
+  ("| a | b |\ntext", "P(| a | b |/text)"),
+  ("| a | b |", "P(| a | b |)"),
+  ("| a \\| b |\n| c | d |", "P(| a | b |/| c | d |)"),
+  ("| a | b \\|\n| c | d |", "P(| a | b |/| c | d |)"),
+  ("| a \\| x | b |\n| c | d |", "T(a | x|b/c|d)"),
+  ("| --- | --- |\n| a | b |\n| c | d |", "P(| --- | --- |) T(a|b/c|d)"),
+  ("| a | b |\n| :-: | --- |", "T(a|b)"),
+  ("|||\n|||", "T(|/|)"),
+  ("| `c|d` | e |\n| f | g |", "P(| `c|d` | e |/| f | g |)"),
+  ("```\n| a | b |\n| c | d |\n```", "C(| a | b |/| c | d |)"),
+  ("    | a | b |\n    | c | d |", "C(| a | b |/| c | d |)"),
+  ("a\n     | a | b |\n     | c | d |", "P(a/| a | b |/| c | d |)"),
+  ("x\n| a | b |\n     | c | d |", "P(x/| a | b |/| c | d |)"),
+  ("   | a | b |\n   | c | d |", "T(a|b/c|d)"),
+  ("> | a | b |\n> | c | d |", "Q(T(a|b/c|d))"),
+  (">| a | b |\n>| c | d |", "Q(T(a|b/c|d))"),
+  ("> | a | b |\n| c | d |", "Q(P(| a | b |/| c | d |))"),
+  ("> x\n> | a | b |\n> | c | d |\n> y", "Q(P(x) T(a|b/c|d/y|))"),
+  ("> > | a | b |\n> > | c | d |", "Q(Q(T(a|b/c|d)))"),
+  ("- | a | b |\n  | c | d |", "L(i(T(a|b/c|d)))"),
+  ("- t\n  | a | b |\n  | c | d |\n- u", "L(i(P(t) T(a|b/c|d)) i(P(u)))"),
+  ("-   t\n    | a | b |\n    | c | d |", "L(i(P(t) T(a|b/c|d)))"),
+  ("1. item\n| a | b |\n| c | d |", "L(i(P(item) T(a|b/c|d)))"),
+  ("- | a | b |\n| c | d |", "L(i(T(a|b/c|d)))"),
+  ("- a\n  - | a | b |\n    | c | d |", "L(i(P(a) L(i(T(a|b/c|d)))))"),
+  ("> - | a | b |\n>   | c | d |", "Q(L(i(T(a|b/c|d))))"),
+  ("- > | a | b |\n  > | c | d |", "L(i(Q(T(a|b/c|d))))"),
+  ("| a | b |\n| c | d |\n---\nz", "T(a|b/c|d) HR P(z)"),
+  ("| a | b |\n| c | d |\n===\nz", "T(a|b/c|d/===|/z|)"),
+  ("x\n| a | b |\n| c | d |\n---\nz", "H2(x/| a | b |/| c | d |) P(z)"),
+  ("| a | b |\n| c | d |\nplain\n\nq", "T(a|b/c|d/plain|) P(q)"),
+  ("| a | b |\n| c | d |\n| e |\n| f | g | h |", "T(a|b/c|d/e|/f|g)"),
+  ("| a | b |\n| c | d |\n- z", "T(a|b/c|d) L(i(P(z)))"),
+  ("| a | b |\n| c | d |\n# z", "T(a|b/c|d) H1(z)"),
+  ("| a | b |\n| c | d |\n```\nz\n```", "T(a|b/c|d) C(z)"),
+  ("[r]: /u\n| a | b |\n| c | d |", "T(a|b/c|d)"),
+  ("| a | b |  \n| c | d |  ", "T(a|b/c|d)"),
+  ("| a | b |\r\n| c | d |\r\n", "T(a|b/c|d)"),
+  ("[r]: /u\n| a | b |\n|---|---|\n| c | d |", "T(a|b/c|d)"),
+  ("[r]: /u\nx\n| a | b |\n|---|---|\n| c | d |", "P(x) T(a|b/c|d)"),
+  ("[r]: /u\nx\n| a | b |\n| c | d |", "P(x) T(a|b/c|d)"),
+]
+
+let cmb_addresses : Array[(String, String)] = [
+  ("https://a.com/x\n---", "P([https://a.com/x]) HR"),
+  ("https://a.com/x\n---\nafter", "P([https://a.com/x]) HR P(after)"),
+  ("one\nhttps://a.com/x\n---", "P(one/[https://a.com/x]) HR"),
+  ("https://a.com/x\n---\nhttps://b.com/y\n---\nend", "P([https://a.com/x]) HR P([https://b.com/y]) HR P(end)"),
+  ("<https://a.com>\n---", "P([https://a.com]) HR"),
+  ("https://a.com\n---   ", "P([https://a.com]) HR"),
+  ("https://a.com  \n---", "P([https://a.com]) HR"),
+  ("  https://a.com\n---", "P([https://a.com]) HR"),
+  ("https://a.com\n-----", "P([https://a.com]) HR"),
+  ("https://a.com\n--", "P([https://a.com]) P(--)"),
+  ("https://a.com\n--\nx", "P([https://a.com]) P(--/x)"),
+  ("https://a.com\n-", "P([https://a.com]) L(i())"),
+  ("http://a.com\n---", "P([http://a.com]) HR"),
+  ("https://a.com\n===", "H1([https://a.com])"),
+  ("title\n---", "H2(title)"),
+  ("see https://a.com\n---", "H2(see [https://a.com])"),
+  ("https://a.com 说明\n---", "H2([https://a.com] 说明)"),
+  ("https://a.com\ntitle\n---", "H2([https://a.com]/title)"),
+  ("[x](https://a.com)\n---", "H2([x])"),
+  ("ftp://a.com\n---", "H2([ftp://a.com])"),
+  ("www.a.com\n---", "H2([www.a.com])"),
+  ("https://\n---", "H2(https://)"),
+  ("## https://a.com\n---", "H2([https://a.com]) HR"),
+  ("https://a.com\n\n---", "P([https://a.com]) HR"),
+  ("https://a.com\n***", "P([https://a.com]) HR"),
+  ("---\nhttps://a.com\n---", "HR P([https://a.com]) HR"),
+  ("> https://a.com/x\n> ---\n> b", "Q(P([https://a.com/x]) HR P(b))"),
+  ("- https://a.com/x\n  ---\n  b", "L(i(P([https://a.com/x]) HR P(b)))"),
+  ("1. one\n   https://a.com/x\n   ---", "L(i(P(one/[https://a.com/x]) HR))"),
+  ("- x\nhttps://a.com\n---\ny", "L(i(P(x/[https://a.com]))) HR P(y)"),
+  ("```\nhttps://a.com\n---\n```", "C(https://a.com/---)"),
+  ("| a | b |\n| c | d |\nhttps://a.com\n---", "P(| a | b |/| c | d |/[https://a.com]) HR"),
+  ("https://a.com/x\n---\n| a | b |\n| c | d |", "P([https://a.com/x]) HR T(a|b/c|d)"),
+  ("[r]: /u\nhttps://a.com\n---", "P([https://a.com]) HR"),
+]
+
+test "P-690 a message's containers are the ones the Electron client reads" {
+  cmb_hold(cmb_containers)
+}
+
+test "P-691 a table without its --- row is the one the Electron client reads, other pipes stay words" {
+  cmb_hold(cmb_tables)
+}
+
+test "P-692 a web address over --- is a paragraph and a rule, any other line there a heading" {
+  cmb_hold(cmb_addresses)
+}
+
+test "P-690 containers a thousand deep, and thousands never closed or one after the other, are read in bounded work" {
+  let deep = StringBuilder::new()
+  for _ in 0..<1000 { deep.write_string(":::note\n") }
+  deep.write_string("x\n")
+  for _ in 0..<1000 { deep.write_string(":::\n") }
+  let mut at = parse_chat_markdown(deep.to_string())
+  let mut levels = 0
+  while at.length() == 1 {
+    match at[0] {
+      comma_protocol::ChatBlock::Boxed(c) => { levels += 1; at = c.blocks }
+      _ => break
+    }
+  }
+  debug_assert(levels == 64, "levels \{levels}")
+  let open = StringBuilder::new()
+  for _ in 0..<4000 { open.write_string(":::note\n\n") }
+  debug_assert(parse_chat_markdown(open.to_string()).length() == 4000, "each never closed is a line of words")
+  let row = StringBuilder::new()
+  for _ in 0..<4000 { row.write_string(":::note\nx\n:::\n") }
+  debug_assert(parse_chat_markdown(row.to_string()).length() == 4000, "each its own")
+}
+
+test "chat blocks: the kept difference from the Electron client" {
+  // (in a quote or a list's item, a definition with no blank line after it takes the places of its paragraph's lines from
+  // the parser: both rules pass the lines under it by there, and Electron reads a table and an address over a rule)
+  cmb_hold([
+    ("> [r]: /u\n> | a | b |\n> | c | d |", "Q(P(| a | b |/| c | d |))"),
+    ("- [r]: /u\n  https://a.com\n  ---", "L(i(H2([https://a.com])))"),
+  ])
+}

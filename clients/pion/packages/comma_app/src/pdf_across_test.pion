@@ -1,0 +1,318 @@
+// Pages of a PDF wider than the reader's view (PdfFilePreview.tsx's ScrollArea, `orientation="both"`): they start at
+// their left, go sideways by the wheel, the keys and the bar, and stand in the middle again once they fit; an area is
+// chosen where the pointer is, wherever they are gone to.
+
+import "comma_tokens"
+import "comma_ui"
+import "ui"
+import "view"
+
+// (a narrow panel: 420 px, its page at 150% 1224 px wide)
+let pda_wide : Double = 420.0
+
+fn pda_open(pages : Int, zoom : PdfZoom, asked~ : Array[PdfRegionEdit] = [], rail~ : Bool = false, w~ : Double = 420.0) -> (ui::Tester, PdfReader) {
+  let out : Array[PdfReader] = []
+  let t = pdfp_tree(pdfp_doc(pages), out, asked, rail~, w~, h=700.0)
+  t.run_for(400.0)
+  out[0].zoom_to(zoom)
+  t.run_for(400.0)
+  (t, out[0])
+}
+
+fn pda_view(t : ui::Tester) -> (Double, Double, Double, Double) {
+  t.get(view::Role::ScrollArea, label="pdf-pages").rect
+}
+
+// (where page `n` is from the view's left and top)
+fn pda_at(t : ui::Tester, n : Int) -> (Double, Double) {
+  let (p, v) = (pdfp_page_rect(t, n), pda_view(t))
+  (p.0 - v.0, p.1 - v.1)
+}
+
+fn pda_wheel(t : ui::Tester, dx : Double, dy : Double) -> Unit {
+  let v = pda_view(t)
+  t.wheel_with(v.0 + v.2 / 2.0, v.1 + v.3 / 2.0, dx, dy, 0)
+  t.run_for(400.0)
+}
+
+fn pda_near(a : Double, b : Double) -> Bool { (a - b).abs() <= 1.0 }
+
+test "P-628 pdf: pages that fit stand in the middle and go nowhere sideways" {
+  let (t, r) = pda_open(3, PdfZoom::ZoomFit, w=500.0)
+  pda_wheel(t, 300.0, 0.0)
+  debug_assert(pda_near(pda_at(t, 1).0, comma_tokens::space_xl), "fit: \{pda_at(t, 1).0}")
+  r.zoom_to(PdfZoom::ZoomStep(0.5))
+  t.run_for(400.0)
+  let middle = (pda_view(t).2 - 408.0) / 2.0
+  pda_wheel(t, 300.0, 0.0)
+  debug_assert(pda_near(pda_at(t, 1).0, middle), "50% (408 px): \{pda_at(t, 1).0} of \{middle}")
+  t.dispose()
+}
+
+test "P-628 pdf: at 150% and 200% the pages start at their left and go to their right, no further, up and down as before" {
+  for step in [1.5, 2.0] {
+    let (t, _) = pda_open(3, PdfZoom::ZoomStep(step))
+    let v = pda_view(t)
+    let wide = 816.0 * step
+    let g = comma_tokens::space_xl
+    debug_assert(pda_near(v.2, pda_wide) && pda_near(pda_at(t, 1).0, g), "\{step}: its left shows: \{pda_at(t, 1).0}")
+    pda_wheel(t, 120.0, 0.0)
+    debug_assert(pda_near(pda_at(t, 1).0, g - 120.0) && pda_near(pda_at(t, 1).1, g), "\{step}: sideways: \{pda_at(t, 1).0}, \{pda_at(t, 1).1}")
+    pda_wheel(t, 0.0, 200.0)
+    debug_assert(pda_near(pda_at(t, 1).0, g - 120.0) && pda_near(pda_at(t, 1).1, g - 200.0), "\{step}: down: \{pda_at(t, 1).0}, \{pda_at(t, 1).1}")
+    pda_wheel(t, 9000.0, 0.0)
+    debug_assert(pda_near(pda_at(t, 1).0 + wide, v.2 - g), "\{step}: its right shows: \{pda_at(t, 1).0 + wide} of \{v.2 - g}")
+    pda_wheel(t, -9000.0, 0.0)
+    debug_assert(pda_near(pda_at(t, 1).0, g) && pda_near(pda_at(t, 1).1, g - 200.0), "\{step}: back: \{pda_at(t, 1).0}")
+    t.dispose()
+  }
+}
+
+test "P-628 pdf: a wheel turned both ways goes both; one turned mostly one way goes that way alone" {
+  debug_assert(pdf_wheel_ways((10.0, 10.0)) == (true, true) && pdf_wheel_ways((10.0, 19.0)) == (true, true), "both")
+  debug_assert(pdf_wheel_ways((10.0, 20.0)) == (false, true) && pdf_wheel_ways((20.0, 10.0)) == (true, false), "one")
+  let g = comma_tokens::space_xl
+  for turn in [(60.0, 50.0, 60.0, 50.0), (50.0, 60.0, 50.0, 60.0), (60.0, 10.0, 60.0, 0.0), (10.0, 60.0, 0.0, 60.0)] {
+    let (t, _) = pda_open(3, PdfZoom::ZoomStep(1.5))
+    pda_wheel(t, turn.0, turn.1)
+    let at = pda_at(t, 1)
+    debug_assert(pda_near(at.0, g - turn.2) && pda_near(at.1, g - turn.3), "\{turn.0}, \{turn.1}: gone \{g - at.0}, \{g - at.1}")
+    t.dispose()
+  }
+  // (what it had turned before still counts: a stray turn sideways in a run down goes nowhere sideways)
+  let (t, _) = pda_open(3, PdfZoom::ZoomStep(1.5))
+  pda_wheel(t, 0.0, 60.0)
+  pda_wheel(t, 10.0, 8.0)
+  let at = pda_at(t, 1)
+  debug_assert(pda_near(at.0, g) && pda_near(at.1, g - 68.0), "a run down: gone \{g - at.0}, \{g - at.1}")
+  t.dispose()
+}
+
+// (turns of a trackpad one after another, each (dx, dy, its phase: 5 set down, 1 moving, 2 lifted, 3 momentum), from the
+// pages' start: how far they went across and down)
+fn pda_turned(turns : Array[(Double, Double, Int)]) -> (Double, Double) {
+  let (t, _) = pda_open(3, PdfZoom::ZoomStep(1.5))
+  let v = pda_view(t)
+  for x in turns {
+    t.wheel_phase(v.0 + v.2 / 2.0, v.1 + v.3 / 2.0, x.1, x.2, dx=x.0)
+    t.run_for(400.0)
+  }
+  let at = pda_at(t, 1)
+  t.dispose()
+  (comma_tokens::space_xl - at.0, comma_tokens::space_xl - at.1)
+}
+
+test "P-628 pdf: what was turned before counts for four fifths a turn, and for nothing once the fingers are set down anew" {
+  let went = fn(turns : Array[(Double, Double, Int)], across : Double, down : Double, what : String) {
+    let at = pda_turned(turns)
+    debug_assert(pda_near(at.0, across) && pda_near(at.1, down), "\{what}: went \{at.0}, \{at.1} of \{across}, \{down}")
+  }
+  // (60 down counts for 48 a turn later: with 8 more, 56 down holds 27 across back, and lets 29 go)
+  went([(0.0, 60.0, 5), (27.0, 8.0, 1)], 0.0, 68.0, "27 across")
+  went([(0.0, 60.0, 5), (29.0, 8.0, 1)], 29.0, 68.0, "29 across")
+  // (fingers lifted turn nothing: the momentum after them goes on as they did)
+  went([(0.0, 60.0, 5), (0.0, 0.0, 2), (27.0, 8.0, 3)], 0.0, 68.0, "momentum")
+  // (set down anew, moving at once or resting first)
+  went([(0.0, 60.0, 5), (0.0, 0.0, 2), (10.0, 8.0, 5)], 10.0, 68.0, "anew")
+  went([(0.0, 60.0, 5), (0.0, 0.0, 2), (0.0, 0.0, 5), (10.0, 8.0, 1)], 10.0, 68.0, "rested, then moved")
+  went([(60.0, 0.0, 5), (0.0, 0.0, 2), (8.0, 10.0, 5)], 68.0, 10.0, "anew, across before")
+}
+
+test "P-628 pdf: a pinch moves the pages neither way, and does not count as a turn of the wheel" {
+  let g = comma_tokens::space_xl
+  let (t, _) = pda_open(3, PdfZoom::ZoomStep(1.5))
+  let v = pda_view(t)
+  let (x, y) = (v.0 + v.2 / 2.0, v.1 + v.3 / 2.0)
+  t.wheel_with(x, y, 30.0, 60.0, ui::wheel_mod_pinch)
+  t.wheel_with(x, y, 0.0, 200.0, ui::wheel_mod_pinch)
+  t.run_for(400.0)
+  debug_assert(pda_near(pda_at(t, 1).0, g) && pda_near(pda_at(t, 1).1, g), "pinched: \{pda_at(t, 1).0}, \{pda_at(t, 1).1}")
+  pda_wheel(t, 10.0, 8.0)
+  debug_assert(pda_near(pda_at(t, 1).0, g - 10.0) && pda_near(pda_at(t, 1).1, g - 8.0), "then both ways: \{pda_at(t, 1).0}, \{pda_at(t, 1).1}")
+  t.dispose()
+}
+
+test "P-628 pdf: the pages are whole up to the view's edges, gone on past all four" {
+  let (t, _) = pda_open(3, PdfZoom::ZoomStep(2.0))
+  pda_wheel(t, 300.0, 0.0)
+  pda_wheel(t, 0.0, 500.0)
+  for f in t.drawn_fades() {
+    debug_assert(f.4 == 0.0 && f.6 == 0.0, "fades at its top by \{f.4}, at its foot by \{f.6}")
+  }
+  for f in t.drawn_fades_across() {
+    debug_assert(f.3 == 0.0 && f.5 == 0.0, "fades at its left by \{f.3}, at its right by \{f.5}")
+  }
+  t.dispose()
+}
+
+test "P-628 pdf: the rail open, Right goes sideways while the keys are in the pages; closed with the keys in it, it does so again" {
+  let (t, r) = pda_open(3, PdfZoom::ZoomStep(1.5), rail=true, w=600.0)
+  // (open, the keys in the pages, not in it)
+  let _ = r.view.ask_focus()
+  t.run_for(50.0)
+  t.key(ui::key_code_right)
+  t.run_for(600.0)
+  debug_assert(pda_near(pda_at(t, 1).0, comma_tokens::space_xl - view::scroll_key_line) && r.current.get() == 0, "rail open: \{pda_at(t, 1).0} on page \{r.current.get() + 1}")
+  t.key(ui::key_code_left)
+  t.run_for(600.0)
+  t.click(view::Role::Button, label=msg("file_preview_pdf_thumbnail", args=[("page", "1")]))
+  t.run_for(200.0)
+  t.click(view::Role::Button, label=msg("file_preview_pdf_hide_pages"))
+  t.run_for(400.0)
+  let _ = r.view.ask_focus()
+  t.run_for(50.0)
+  t.key(ui::key_code_right)
+  t.run_for(600.0)
+  debug_assert(pda_near(pda_at(t, 1).0, comma_tokens::space_xl - view::scroll_key_line) && r.current.get() == 0, "Right: \{pda_at(t, 1).0} on page \{r.current.get() + 1}")
+  t.dispose()
+}
+
+test "P-628 pdf: Left and Right go sideways where pages are wider than the view, a page at a time where not, and in the rail" {
+  let g = comma_tokens::space_xl
+  let (t, r) = pda_open(3, PdfZoom::ZoomStep(1.5))
+  let _ = r.view.ask_focus()
+  t.run_for(50.0)
+  t.key(ui::key_code_right)
+  t.run_for(600.0)
+  debug_assert(pda_near(pda_at(t, 1).0, g - view::scroll_key_line) && r.current.get() == 0, "Right: \{pda_at(t, 1).0} on page \{r.current.get() + 1}")
+  // (one after the other, the first not there yet)
+  t.key(ui::key_code_right)
+  t.key(ui::key_code_right)
+  t.run_for(600.0)
+  debug_assert(pda_near(pda_at(t, 1).0, g - 3.0 * view::scroll_key_line), "twice more: \{pda_at(t, 1).0}")
+  // (past its start by two: no further, and the next Right goes from there)
+  for _ in 0..<5 { t.key(ui::key_code_left) }
+  t.key(ui::key_code_right)
+  t.run_for(600.0)
+  debug_assert(pda_near(pda_at(t, 1).0, g - view::scroll_key_line) && r.current.get() == 0, "Left to its start, then Right: \{pda_at(t, 1).0}")
+  t.key(ui::key_code_left)
+  t.run_for(600.0)
+  // (a page gone to: where the view is sideways stays)
+  pda_wheel(t, 120.0, 0.0)
+  t.key(ui::key_code_page_down)
+  t.run_for(400.0)
+  debug_assert(r.current.get() == 1 && pda_near(pda_at(t, 2).0, g - 120.0) && pda_near(pda_at(t, 2).1, g), "PageDown: page \{r.current.get() + 1} at \{pda_at(t, 2).0}, \{pda_at(t, 2).1}")
+  r.zoom_to(PdfZoom::ZoomFit)
+  t.run_for(400.0)
+  t.key(ui::key_code_right)
+  t.run_for(400.0)
+  debug_assert(r.current.get() == 2, "fit: Right is the next page: \{r.current.get() + 1}")
+  t.dispose()
+  let (t, r) = pda_open(3, PdfZoom::ZoomStep(1.5), rail=true, w=600.0)
+  t.click(view::Role::Button, label=msg("file_preview_pdf_thumbnail", args=[("page", "1")]))
+  t.run_for(200.0)
+  t.key(ui::key_code_right)
+  t.run_for(400.0)
+  debug_assert(r.current.get() == 1 && pda_near(pda_at(t, 2).0, g), "in the rail: page \{r.current.get() + 1} at \{pda_at(t, 2).0}")
+  t.dispose()
+}
+
+test "P-628 pdf: made narrower than the view the pages stand in the middle again, from a glide under way too, and stay there" {
+  for gliding in [false, true] {
+    let (t, r) = pda_open(3, PdfZoom::ZoomStep(2.0), w=900.0)
+    pda_wheel(t, 500.0, 0.0)
+    if gliding {
+      let _ = r.view.ask_focus()
+      t.key(ui::key_code_right)
+      t.frame(ms=16.0)
+    }
+    r.zoom_to(PdfZoom::ZoomStep(1.0))
+    t.run_for(16.0)
+    let middle = (900.0 - 816.0) / 2.0
+    debug_assert(pda_near(pda_at(t, 1).0, middle), "gliding \{gliding}: at once: \{pda_at(t, 1).0}")
+    t.run_for(800.0)
+    debug_assert(pda_near(pda_at(t, 1).0, middle), "gliding \{gliding}: and stays: \{pda_at(t, 1).0}")
+    // (narrower, still wider than the view: no further than their right)
+    r.zoom_to(PdfZoom::ZoomStep(2.0))
+    t.run_for(200.0)
+    pda_wheel(t, 9000.0, 0.0)
+    r.zoom_to(PdfZoom::ZoomStep(1.25))
+    t.run_for(200.0)
+    debug_assert(pda_near(pda_at(t, 1).0 + 1020.0, 900.0 - comma_tokens::space_xl), "125%: its right at the view's: \{pda_at(t, 1).0 + 1020.0}")
+    t.dispose()
+  }
+}
+
+test "P-628 pdf: each bar stays along the view's edge, the pages gone sideways, and moves them its own way" {
+  let (t, _) = pda_open(3, PdfZoom::ZoomStep(1.5))
+  pda_wheel(t, 300.0, 0.0)
+  let v = pda_view(t)
+  let edge = comma_ui::scroll_bar().inset + comma_ui::scroll_bar().size / 2.0
+  let x = v.0 + v.2 - edge
+  t.move_to(x, v.1 + 20.0)
+  t.run_for(300.0)
+  t.drag(x, v.1 + 20.0, x, v.1 + 120.0, steps=5)
+  t.run_for(300.0)
+  let down = pda_at(t, 1)
+  debug_assert(pda_near(down.0, comma_tokens::space_xl - 300.0) && down.1 < -300.0, "the right one: \{down.0}, \{down.1}")
+  let y = v.1 + v.3 - edge
+  let from = v.0 + v.2 * 300.0 / 1256.0 + 30.0
+  t.move_to(from, y)
+  t.run_for(300.0)
+  t.drag(from, y, from + 60.0, y, steps=5)
+  t.run_for(300.0)
+  let aside = pda_at(t, 1)
+  debug_assert(aside.0 < down.0 - 100.0 && pda_near(aside.1, down.1), "the foot's: \{aside.0}, \{aside.1}")
+  t.dispose()
+}
+
+test "P-628 pdf: a page wider than the view and not as tall: its bar at the view's foot, the wheel anywhere in the view" {
+  let out : Array[PdfReader] = []
+  let t = pdfp_tree(PdfDoc::new(1, [(1200.0, 200.0)], fn(_i : Int) { "mem:pdf-test/wide" }), out, [], w=420.0, h=700.0)
+  t.run_for(400.0)
+  out[0].zoom_to(PdfZoom::ZoomStep(1.0))
+  t.run_for(400.0)
+  let v = pda_view(t)
+  let g = comma_tokens::space_xl
+  // (under the page: the view is 667 px tall, the page 267)
+  t.wheel_with(v.0 + 200.0, v.1 + 600.0, 100.0, 0.0, 0)
+  t.run_for(400.0)
+  debug_assert(pda_near(pda_at(t, 1).0, g - 100.0) && pda_near(pda_at(t, 1).1, g), "the wheel under it: \{pda_at(t, 1).0}, \{pda_at(t, 1).1}")
+  pda_wheel(t, 0.0, 300.0)
+  debug_assert(pda_near(pda_at(t, 1).1, g), "nowhere down: \{pda_at(t, 1).1}")
+  // (long after the wheel its bar is gone: the pointer along the foot brings it out)
+  t.run_for(5000.0)
+  let y = v.1 + v.3 - comma_ui::scroll_bar().inset - comma_ui::scroll_bar().size / 2.0
+  t.move_to(v.0 + 70.0, y)
+  t.run_for(300.0)
+  t.drag(v.0 + 70.0, y, v.0 + 130.0, y, steps=5)
+  t.run_for(300.0)
+  debug_assert(pda_at(t, 1).0 < g - 200.0, "its bar at the foot: \{pda_at(t, 1).0}")
+  t.dispose()
+}
+
+test "P-628 pdf: an area drawn with the pages gone both ways is where it was drawn, goes with its page, and is asked about in the page's points" {
+  let asked : Array[PdfRegionEdit] = []
+  let (t, r) = pda_open(3, PdfZoom::ZoomStep(1.5), asked~)
+  t.click(view::Role::Button, label=msg("file_preview_pdf_request_edits"))
+  pda_wheel(t, 400.0, 0.0)
+  pda_wheel(t, 0.0, 300.0)
+  let v = pda_view(t)
+  let p = pdfp_page_rect(t, 1)
+  // (mostly sideways, then: the drag is the area's, never the scroller's)
+  let (x, y) = (v.0 + 60.0, v.1 + 200.0)
+  t.drag(x, y, x + 200.0, y + 40.0, steps=8)
+  t.run_for(300.0)
+  debug_assert(pda_near(pdfp_page_rect(t, 1).0, p.0) && pda_near(pdfp_page_rect(t, 1).1, p.1), "the pages stayed: \{pdfp_page_rect(t, 1).0} of \{p.0}")
+  match (pdfp_box(t, "pdf-area:1"), pdfp_box(t, "pdf-edit-composer")) {
+    (Some(a), Some(c)) => {
+      debug_assert(pda_near(a.0, x) && pda_near(a.1, y) && pda_near(a.2, 200.0) && pda_near(a.3, 40.0), "drawn: \{a.0 - x}, \{a.1 - y}, \{a.2} x \{a.3}")
+      debug_assert(pda_near(c.0, a.0) && pda_near(c.1 + c.3, a.1 - comma_tokens::space_md), "its composer over it: \{c.0 - a.0}, \{a.1 - c.1 - c.3}")
+      pda_wheel(t, -50.0, 0.0)
+      match pdfp_box(t, "pdf-area:1") {
+        Some(b) => debug_assert(pda_near(b.0, a.0 + 50.0) && pda_near(b.1, a.1), "gone with its page: \{b.0 - a.0}")
+        None => debug_assert(false, "the area went")
+      }
+    }
+    _ => debug_assert(false, "an area and its composer")
+  }
+  t.type_text("Make this bold")
+  t.key(ui::key_code_enter)
+  t.run_for(200.0)
+  pdfp_told(t, "Q3")
+  debug_assert(asked.length() == 1 && !r.editing.get(), "sent")
+  let (rx, ry, rw, rh) = asked[0].region
+  // (at 150%: 2 px a point; the page's corner 384 px left of the view's and 284 above it)
+  debug_assert(pda_near(rx, (60.0 + 400.0 - 16.0) / 2.0) && pda_near(ry, (200.0 + 300.0 - 16.0) / 2.0) && pda_near(rw, 100.0) && pda_near(rh, 20.0), "in points: \{rx}, \{ry}, \{rw} x \{rh}")
+  t.dispose()
+}

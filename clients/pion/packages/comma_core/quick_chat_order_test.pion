@@ -1,0 +1,202 @@
+// Quick Chat's messages go one at a time, in the order Return was pressed (quick-chat.ts `#drain`): what the server is
+// sent, and when, as a person sends the next before the last is through.
+
+import "comma_protocol"
+
+let QO_HOME : String = "/v1/comma/groups/g_1/conversations/c_home_1/messages"
+
+fn qo_home() -> FakeHost {
+  let h = qc_host()
+  h.cmd(CoreCmd::OpenHomeChat)
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, "{\"id\":\"c_home_1\",\"group_id\":\"g_1\",\"title\":\"Home\",\"status\":\"active\",\"kind\":\"user_chat\",\"messages\":[]}"), "Home ready")
+  h
+}
+
+// The messages asked of the server so far, oldest first, each by its request.
+fn qo_asked(h : FakeHost) -> String {
+  let out : Array[String] = []
+  for s in h.sent {
+    if s.req.method == "POST" && s.req.path.contains("/conversations/") && s.req.path.contains("/messages") {
+      out.push(match json::parse(s.req.body.unwrap_or("")) { Ok(v) => v.get_str("client_request_id").unwrap_or("?"); Err(_) => "?" })
+    }
+  }
+  out.join(" ")
+}
+
+fn qo_send(h : FakeHost, id : String) -> Unit {
+  h.cmd(CoreCmd::QuickChatSend("ws_1", id, "words of " + id))
+}
+
+fn qo_taken(h : FakeHost, message : String) -> Unit {
+  debug_assert(h.respond("POST", QO_HOME, 200, "{\"id\":\"c_home_1\",\"group_id\":\"g_1\",\"title\":\"Home\",\"status\":\"active\",\"kind\":\"user_chat\",\"accepted_message_id\":\"\{message}\"}"), "a message waits for its answer: \{message}")
+}
+
+fn qo_state(h : FakeHost, id : String) -> String {
+  match h.core.quick_chat_send_status(id) {
+    Some(QuickChatSendStatus::QuickChatPreparing(_, _)) => "preparing"
+    Some(QuickChatSendStatus::QuickChatSending(_, _)) => "sending"
+    Some(QuickChatSendStatus::QuickChatSent(_, _, _, m)) => m
+    Some(QuickChatSendStatus::QuickChatFailed(_, code, _)) => "failed " + code
+    None => "none"
+  }
+}
+
+test "P-727: a Quick Chat waits for the one before it, tried again or failed, and one sent again joins after those waiting" {
+  let h = qo_home()
+  qo_send(h, "a")
+  qo_send(h, "b")
+  debug_assert(qo_asked(h) == "a", "one at a time: " + qo_asked(h))
+  // (both are in Home at once, being sent)
+  debug_assert(c409_send_status(h, "c_home_1", "b") is Some(SendStatus::Sending) && qo_state(h, "b") == "sending", "the one waiting is shown as being sent")
+  // The first is not answered: it is tried again, the second still waiting; unanswered again it fails, and the second goes.
+  debug_assert(h.respond("POST", QO_HOME, 503, "{}"), "unanswered")
+  debug_assert(qo_asked(h) == "a", "its second try comes first: " + qo_asked(h))
+  h.advance(1000L)
+  debug_assert(qo_asked(h) == "a a", qo_asked(h))
+  debug_assert(h.respond("POST", QO_HOME, 503, "{}"), "unanswered again")
+  debug_assert(qo_asked(h) == "a a b" && qo_state(h, "a").starts_with("failed"), "the next goes: " + qo_asked(h) + ", " + qo_state(h, "a"))
+  // One more, then the failed one again: it goes last.
+  qo_send(h, "c")
+  h.core.forget_quick_chat_send("a")
+  qo_send(h, "a")
+  debug_assert(qo_asked(h) == "a a b", qo_asked(h))
+  qo_taken(h, "m_b")
+  debug_assert(qo_asked(h) == "a a b c", qo_asked(h))
+  qo_taken(h, "m_c")
+  debug_assert(qo_asked(h) == "a a b c a", qo_asked(h))
+  qo_taken(h, "m_a")
+  debug_assert(qo_state(h, "a") == "m_a" && qo_state(h, "b") == "m_b" && qo_state(h, "c") == "m_c", "each its own message")
+  // Nothing before it: at once.
+  qo_send(h, "d")
+  debug_assert(qo_asked(h) == "a a b c a d", qo_asked(h))
+}
+
+test "P-727: a Quick Chat still being prepared, or waiting for its file, holds back those after it till it is sent or given up" {
+  let h = qo_home()
+  h.cmd(CoreCmd::QuickChatPrepare("ws_1", "a", "first words"))
+  qo_send(h, "b")
+  debug_assert(qo_asked(h) == "", "the words said first are not ready: " + qo_asked(h))
+  qo_send(h, "a")
+  debug_assert(qo_asked(h) == "a", qo_asked(h))
+  qo_taken(h, "m_a")
+  debug_assert(qo_asked(h) == "a b", qo_asked(h))
+  // Given up as it is prepared, the next goes once those before both are through.
+  h.cmd(CoreCmd::QuickChatPrepare("ws_1", "c", "never mind"))
+  qo_send(h, "d")
+  qo_taken(h, "m_b")
+  debug_assert(qo_asked(h) == "a b", "still being prepared: " + qo_asked(h))
+  h.cmd(CoreCmd::QuickChatFailPreparation("ws_1", "c"))
+  debug_assert(qo_asked(h) == "a b d", qo_asked(h))
+  qo_taken(h, "m_d")
+  // A file on its way holds the next back too; a file that fails lets it go.
+  h.cmd(CoreCmd::QuickChatSendAfterUploads("ws_1", "e", "with a file", [("e.txt", "k-e", "")].to_imm()))
+  h.cmd(CoreCmd::QuickChatSendAfterUploads("ws_1", "f", "with another", [("f.txt", "k-f", "")].to_imm()))
+  qo_send(h, "g")
+  h.core.live.drive.uploads.set("k-f", GroupUpload::Uploaded("files/f.txt"))
+  h.cmd(CoreCmd::UploadGroupFilePath("k-other", "ws_1", "other.txt", "", 1L))
+  debug_assert(qo_asked(h) == "a b d", "a later file there first: " + qo_asked(h))
+  // (no such file on this computer)
+  h.cmd(CoreCmd::UploadGroupFilePath("k-e", "ws_1", "e.txt", "", 1L))
+  debug_assert(qo_asked(h) == "a b d f" && qo_state(h, "e") == "failed chat_upload_failed", qo_asked(h) + ", " + qo_state(h, "e"))
+  qo_taken(h, "m_f")
+  debug_assert(qo_asked(h) == "a b d f g", qo_asked(h))
+}
+
+test "P-727: the order holds across workspaces, refusals pass, and the next account's Quick Chat waits for none of the last's" {
+  let h = qo_home()
+  h.cmd(CoreCmd::QuickChatSend("ws_2", "a", "for the team"))
+  qo_send(h, "b")
+  debug_assert(qo_asked(h) == "", "the team's Home first: " + qo_asked(h))
+  // (one to a workspace not there is refused at once, waiting for nobody; the team's Home refused, the next goes)
+  h.cmd(CoreCmd::QuickChatSend("ws_gone", "x", "to nowhere"))
+  debug_assert(qo_state(h, "x") == "failed not_found", "refused at once: " + qo_state(h, "x"))
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_2/assistant-chat?message_limit=1", 403, "{\"error\":\"forbidden\"}"), "the team's Home refused")
+  debug_assert(qo_asked(h) == "b" && qo_state(h, "a") == "failed refused", qo_asked(h) + ", " + qo_state(h, "a"))
+  qo_send(h, "c")
+  h.cmd(CoreCmd::SignOut)
+  debug_assert(qo_asked(h) == "b" && h.core.live.qc_order.length() == 0, "signed out: nothing more goes: " + qo_asked(h))
+  debug_assert(qo_state(h, "c") == "none" && h.core.live.held.length() == 0, "nor is kept for the next account: " + qo_state(h, "c"))
+}
+
+test "P-727: the session renewed as one goes, the ones waiting go after it, in order" {
+  let h = qo_home()
+  qo_send(h, "a")
+  qo_send(h, "b")
+  h.cmd(CoreCmd::QuickChatSendAfterUploads("ws_1", "c", "with a file", [("c.txt", "k-c", "files/c.txt")].to_imm()))
+  c409_change(h, "u_1", "s_2")
+  debug_assert(qo_state(h, "a") == "failed session_changed", qo_state(h, "a"))
+  debug_assert(qo_asked(h) == "a b", qo_asked(h))
+  qo_taken(h, "m_b")
+  debug_assert(qo_asked(h) == "a b c", qo_asked(h))
+}
+
+test "P-727: one that failed or was given up before its turn, sent again, goes after those waiting" {
+  for how in ["its file", "its preparation"] {
+    let h = qo_home()
+    qo_send(h, "a")
+    if how == "its file" {
+      h.cmd(CoreCmd::QuickChatSendAfterUploads("ws_1", "b", "with a file", [("b.txt", "k-b", "")].to_imm()))
+      h.cmd(CoreCmd::UploadGroupFilePath("k-b", "ws_1", "b.txt", "", 1L))
+      debug_assert(qo_state(h, "b") == "failed chat_upload_failed", qo_state(h, "b"))
+    } else {
+      h.cmd(CoreCmd::QuickChatPrepare("ws_1", "b", "said"))
+      h.cmd(CoreCmd::QuickChatFailPreparation("ws_1", "b"))
+    }
+    qo_send(h, "c")
+    h.core.forget_quick_chat_send("b")
+    qo_send(h, "b")
+    for id in ["a", "c", "b"] { qo_taken(h, "m_" + id) }
+    debug_assert(qo_asked(h) == "a c b", how + ": " + qo_asked(h))
+    debug_assert(qo_state(h, "c") == "m_c" && qo_state(h, "b") == "m_b", how + ": each its own message")
+  }
+}
+
+test "P-727: the workspace changed while Quick Chats wait: each still goes, in order, to the one it was said to" {
+  let h = qo_home()
+  qo_send(h, "a")
+  qo_send(h, "b")
+  h.cmd(CoreCmd::QuickChatSendAfterUploads("ws_1", "c", "with a file", [("c.txt", "k-c", "files/c.txt")].to_imm()))
+  h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  debug_assert(qo_asked(h) == "a" && qo_state(h, "b") == "sending" && qo_state(h, "c") == "sending", "still waiting: " + qo_state(h, "b") + ", " + qo_state(h, "c"))
+  qo_taken(h, "m_a")
+  for id in ["b", "c"] {
+    // (its Home, no more shown, may be asked for first)
+    let _ = h.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, "{\"id\":\"c_home_1\",\"group_id\":\"g_1\",\"title\":\"Home\",\"status\":\"active\",\"kind\":\"user_chat\",\"messages\":[]}")
+    qo_taken(h, "m_" + id)
+    debug_assert(qo_state(h, id) == "m_" + id, id + ": " + qo_state(h, id))
+  }
+  debug_assert(qo_asked(h) == "a b c", qo_asked(h))
+}
+
+test "P-727: a question by Point to Ask goes at once, a Quick Chat still on its way" {
+  let h = qc_host()
+  let _ = w30_setup_home(h, "ws_1", "g_1", "c_home_1", "")
+  match json::parse("{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Mine\",\"kind\":\"standard\",\"status\":\"ready\",\"point_to_ask_enabled\":true}]}") {
+    Ok(v) => h.core.on_workspaces(v, request=h.core.fresh_id())
+    Err(_) => panic("bad workspace json")
+  }
+  qo_send(h, "a")
+  debug_assert(h.core.point_ask_bind(h.core.account_key(), "ws_1", "c_home_1", "point-ask-1", "why", w30_sample_sc(), None), "bound")
+  h.cmd(CoreCmd::QuickChatSend("ws_1", "point-ask-1", "why"))
+  debug_assert(qo_asked(h) == "a point-ask-1", qo_asked(h))
+  qo_send(h, "b")
+  debug_assert(qo_asked(h) == "a point-ask-1", qo_asked(h))
+  qo_taken(h, "m_a")
+  debug_assert(qo_asked(h) == "a point-ask-1 b", "the Quick Chat after it waits for the first alone: " + qo_asked(h))
+}
+
+test "P-727: the workspace changed while a Quick Chat's file is on its way: that one fails, and those around it still go, in order" {
+  let h = qo_home()
+  qo_send(h, "a")
+  h.cmd(CoreCmd::UploadGroupFilePath("k-b", "ws_1", "b.txt", "/files/b.txt", 1L))
+  h.cmd(CoreCmd::QuickChatSendAfterUploads("ws_1", "b", "with a file", [("b.txt", "k-b", "")].to_imm()))
+  qo_send(h, "c")
+  debug_assert(h.core.group_upload("k-b") == Some(GroupUpload::Uploading) && qo_state(h, "b") == "sending", "its file on its way: " + qo_state(h, "b"))
+  h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  debug_assert(qo_state(h, "b") == "failed chat_upload_failed" && qo_state(h, "c") == "sending" && qo_asked(h) == "a", qo_state(h, "b") + ", " + qo_state(h, "c") + ", " + qo_asked(h))
+  qo_taken(h, "m_a")
+  // (its Home, no more shown, may be asked for first)
+  let _ = h.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, "{\"id\":\"c_home_1\",\"group_id\":\"g_1\",\"title\":\"Home\",\"status\":\"active\",\"kind\":\"user_chat\",\"messages\":[]}")
+  qo_taken(h, "m_c")
+  debug_assert(qo_asked(h) == "a c" && qo_state(h, "c") == "m_c" && qo_state(h, "b") == "failed chat_upload_failed", qo_asked(h) + ", " + qo_state(h, "c") + ", " + qo_state(h, "b"))
+}

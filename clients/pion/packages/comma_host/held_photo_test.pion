@@ -1,0 +1,240 @@
+// The camera photos a message holds itself while the files worker makes them JPEGs (`FilesHost::make_held`): a question
+// card's from the first, a composer's once it could not be made one and is tried again. Each wait ends: made, failed, the
+// worker silent for 30 s (image-transcoder.ts `SIPS_TIMEOUT_MS`), taken away, sent, signed out, the window closed.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_bridge"
+import "comma_core"
+import "signals"
+import "ui"
+
+let hph_card : String = "q-1"
+
+fn hph_put(b : comma_bridge::Bridge, files : Array[(String, Bytes)]) -> Unit {
+  let xs : Array[(String, String, Bytes)] = []
+  for i, f in files { xs.push(("p" + (i + 1).to_string(), f.0, f.1)) }
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::Attach(comma_app_state::card_thread(hph_card), xs, true))))
+}
+
+fn hph_do(b : comma_bridge::Bridge, c : comma_app_state::MoreCmd) -> Unit {
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(c)))
+}
+
+// (each file of `thread`: its name, and "…" on its way, "!" failed)
+fn hph_shown(b : comma_bridge::Bridge, thread : String) -> String {
+  let out : Array[String] = []
+  for d in b.attachments().of(thread).items {
+    out.push(d.name + (match d.status { comma_app_state::AttachmentStatus::Uploading => "…"; comma_app_state::AttachmentStatus::AttachFailed(_) => "!"; _ => "" }))
+  }
+  out.join(",")
+}
+
+fn hph_on_card(b : comma_bridge::Bridge) -> String { hph_shown(b, comma_app_state::card_thread(hph_card)) }
+
+fn hph_new() -> (comma_bridge::Bridge, ui::Tester, HeldWorker, FilesHost) {
+  let b = signed_in()
+  let t = blank()
+  let w = held_worker()
+  (b, t, w, install_files(b, w.worker, makes_jpegs=true))
+}
+
+// (the demo's core, which uploads what it is given)
+fn hph_demo() -> (comma_bridge::DemoApp, comma_bridge::Bridge) {
+  let app = comma_bridge::DemoApp::new(test_info(), fn(_s : comma_core::Settings) { () })
+  let b = comma_bridge::Bridge::new(app.ports(fn(_u : String) { () }, comma_app_state::Platform::MacOS, false))
+  app.on_step(fn() { b.sync() })
+  app.start()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  (app, b)
+}
+
+test "P-720: camera photos on a question's card stand there from the first, in their places, and are made one at a time" {
+  let (b, t, w, h) = hph_new()
+  hph_put(b, [("one.HEIC", cph_photo()), ("a.png", png()), ("two.heif", cph_photo())])
+  frames(t, 3)
+  debug_assert(hph_on_card(b) == "one.HEIC…,a.png,two.heif…", "at once: " + hph_on_card(b))
+  debug_assert(w.held.length() == 1 && files_host_pending_count(comma_app_state::card_thread(hph_card)) == 0, "one at a time, none counted twice")
+  w.run_photos(t)
+  debug_assert(hph_on_card(b) == "one.jpg,a.png,two.jpg" && cph_said(b).length() == 0, "made in their places: " + hph_on_card(b))
+  h.close()
+  t.dispose()
+}
+
+test "P-720: one that cannot be made a JPEG fails on the card, with no notice, and Retry makes it anew" {
+  let (b, t, w, h) = hph_new()
+  hph_put(b, [("one.heic", "bad".to_bytes()), ("two.heic", cph_photo())])
+  w.run_photos(t)
+  debug_assert(hph_on_card(b) == "one.heic!,two.jpg" && cph_said(b).length() == 0, hph_on_card(b))
+  hph_do(b, comma_app_state::MoreCmd::RetryAttachment("p1"))
+  frames(t, 2)
+  debug_assert(hph_on_card(b) == "one.heic…,two.jpg" && w.held.length() == 3, "under way again: " + hph_on_card(b))
+  let (_, emit) = w.held[2]
+  match w.held[2].0 {
+    FilesCmd::PhotoJpeg(id, "one.heic", "", "bad", 3L, _) => emit(FilesEv::HeldRead(id, "one.jpg", Ok("jpeg")))
+    _ => debug_assert(false, "the photo as it was given")
+  }
+  frames(t, 3)
+  debug_assert(hph_on_card(b) == "one.jpg,two.jpg", "made: " + hph_on_card(b))
+  h.close()
+  t.dispose()
+}
+
+test "P-720: the worker silent for 30 s, every photo waiting fails, whatever keeps it; a late answer is not taken, and Retry waits anew" {
+  for ahead in ["photo", "picture"] {
+    let (b, t, w, h) = hph_new()
+    if ahead == "picture" { take_files(b, [("wide.png", wide_png())], fn(_a : Bool, _r : Array[Refusal]) { () }) }
+    hph_put(b, [("one.heic", cph_photo()), ("two.heic", cph_photo())])
+    t.run_for(29000.0)
+    debug_assert(hph_on_card(b) == "one.heic…,two.heic…", ahead + ": still waited for")
+    // (the app asks for that frame itself: a host draws none otherwise)
+    t.run_as_host(1500.0, skip_unasked=true)
+    debug_assert(hph_on_card(b) == "one.heic!,two.heic!", ahead + ": given up: " + hph_on_card(b))
+    // (what it had comes after all)
+    let (c, emit) = w.held[0]
+    files_step_with(cph_read, c, emit, jpeg=made_here)
+    frames(t, 3)
+    debug_assert(hph_on_card(b) == "one.heic!,two.heic!", ahead + ": too late: " + hph_on_card(b))
+    let n = w.held.length()
+    hph_do(b, comma_app_state::MoreCmd::RetryAttachment("p1"))
+    t.run_for(1000.0)
+    debug_assert(hph_on_card(b) == "one.heic…,two.heic!", ahead + ": again: " + hph_on_card(b))
+    w.run_photos(t, from=n)
+    debug_assert(hph_on_card(b) == "one.jpg,two.heic!", ahead + ": made: " + hph_on_card(b))
+    h.close()
+    t.dispose()
+  }
+}
+
+test "P-720: a photo given up and tried again goes to the worker at once; the late answer to its first try is not taken for it" {
+  let (b, t, w, h) = hph_new()
+  hph_put(b, [("one.heic", cph_photo())])
+  t.run_for(30500.0)
+  hph_do(b, comma_app_state::MoreCmd::RetryAttachment("p1"))
+  frames(t, 2)
+  debug_assert(w.held.length() == 2, "sent again, the first still unanswered")
+  match w.held[0] {
+    (FilesCmd::PhotoJpeg(id, _, _, _, _, _), emit) => emit(FilesEv::HeldRead(id, "late.jpg", Ok("late")))
+    _ => debug_assert(false, "a photo")
+  }
+  frames(t, 3)
+  debug_assert(hph_on_card(b) == "one.heic…", "still waited for: " + hph_on_card(b))
+  w.run_photos(t, from=1)
+  debug_assert(hph_on_card(b) == "one.jpg", hph_on_card(b))
+  h.close()
+  t.dispose()
+}
+
+test "P-720: a worker that answers one photo after another is waited for as long as it does" {
+  let (b, t, w, h) = hph_new()
+  hph_put(b, [("one.heic", cph_photo()), ("two.heic", cph_photo())])
+  t.run_for(20000.0)
+  let (c, emit) = w.held[0]
+  files_step_with(cph_read, c, emit, jpeg=made_here)
+  t.run_for(20000.0)
+  debug_assert(hph_on_card(b) == "one.jpg,two.heic…", "20 s for each: " + hph_on_card(b))
+  w.run_photos(t, from=1)
+  debug_assert(hph_on_card(b) == "one.jpg,two.jpg", hph_on_card(b))
+  h.close()
+  t.dispose()
+}
+
+test "P-720: a held photo taken away, its messages let go or the person signed out leaves the line; the window closed fails it" {
+  for way in ["remove", "clear", "sign out", "close"] {
+    let (b, t, w, h) = hph_new()
+    hph_put(b, [("one.heic", cph_photo()), ("two.heic", cph_photo())])
+    match way {
+      "remove" => {
+        for k in ["p1", "p2"] { hph_do(b, comma_app_state::MoreCmd::RemoveAttachment(k)) }
+      }
+      "clear" => b.clear_attachments()
+      "sign out" => b.sign_out()
+      _ => h.close()
+    }
+    frames(t, 3)
+    debug_assert(h.batches.length() == 0, way + ": nothing left in the line")
+    match w.held[0].0 {
+      FilesCmd::PhotoJpeg(_, _, _, _, _, gone) => debug_assert(gone.load() == 1, way + ": the worker told")
+      _ => debug_assert(false, "a photo")
+    }
+    debug_assert(hph_on_card(b) == (if way == "close" { "one.heic!,two.heic!" } else { "" }), way + ": " + hph_on_card(b))
+    if way == "close" {
+      hph_do(b, comma_app_state::MoreCmd::RetryAttachment("p1"))
+      debug_assert(hph_on_card(b) == "one.heic!,two.heic!", "none makes it by now: failed at once")
+    } else {
+      w.run_photos(t)
+      debug_assert(w.held.length() == 1 && hph_on_card(b) == "", way + ": the second never sent, the first not taken")
+      h.close()
+    }
+    t.dispose()
+  }
+}
+
+test "P-720: a composer's photo that cannot be made a JPEG keeps its place, and Retry makes it anew from the file" {
+  let (b, t, w, h) = hph_new()
+  cph_drops(b).take_paths_for("home", [lph_drop("bad.heic", 5.0), lph_drop("a.txt", 3.0)])
+  w.run_photos(t)
+  debug_assert(cph_names(b, "home") == ["bad.heic!", "a.txt"], cph_names(b, "home").join(","))
+  debug_assert(cph_said(b).length() == 1, "said once, by its name")
+  let key = b.attachments().of("home").items[0].key
+  let n = w.held.length()
+  hph_do(b, comma_app_state::MoreCmd::RetryAttachment(key))
+  frames(t, 2)
+  debug_assert(w.held.length() == n + 1 && hph_shown(b, "home").contains("bad.heic…"), "under way: " + hph_shown(b, "home"))
+  match w.held[n] {
+    (FilesCmd::PhotoJpeg(id, "bad.heic", "/fixture/bad.heic", "", 5L, _), emit) => emit(FilesEv::HeldRead(id, "bad.jpg", Ok("jpeg")))
+    _ => debug_assert(false, "read again from where it is")
+  }
+  frames(t, 3)
+  debug_assert(cph_names(b, "home") == ["bad.jpg", "a.txt"] && cph_said(b).length() == 1, "made in its place: " + cph_names(b, "home").join(","))
+  h.close()
+  t.dispose()
+}
+
+test "P-720: a composer's photo tried again and sent meanwhile goes with its message once it is made, or fails it" {
+  for ends in ["made", "failed", "silent"] {
+    let (app, b) = hph_demo()
+    let t = blank()
+    let w = held_worker()
+    let h = install_files(b, w.worker, makes_jpegs=true)
+    cph_drops(b).take_paths_for("home", [lph_drop("bad.heic", 5.0)])
+    w.run_photos(t)
+    let key = b.attachments().of("home").items[0].key
+    let n = w.held.length()
+    hph_do(b, comma_app_state::MoreCmd::RetryAttachment(key))
+    b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::QueueSend("home", "my photo", [("bad.heic", key)])))
+    hph_do(b, comma_app_state::MoreCmd::RemoveAttachment(key))
+    frames(t, 3)
+    debug_assert(b.has_queued_upload(key) && h.batches.length() == 1, ends + ": the message waits for it")
+    match (ends, w.held[n]) {
+      ("made", (FilesCmd::PhotoJpeg(id, _, _, _, _, _), emit)) => emit(FilesEv::HeldRead(id, "bad.jpg", Ok("jpeg")))
+      ("failed", (_, _)) => w.run_photos(t, from=n)
+      _ => t.run_for(30500.0)
+    }
+    frames(t, 3)
+    let up = app.host.core.group_upload(key)
+    debug_assert(h.batches.length() == 0 && (if ends == "made" { up is Some(comma_core::GroupUpload::Uploaded(_)) } else { up is Some(comma_core::GroupUpload::UploadFailed(_)) }), ends + ": it waits no more")
+    h.close()
+    t.dispose()
+  }
+}
+
+test "P-720: a composer's photo sent while it is first made fails its message, and does not come back to the composer" {
+  let (app, b) = hph_demo()
+  let t = blank()
+  let w = held_worker()
+  let h = install_files(b, w.worker, makes_jpegs=true)
+  cph_drops(b).take_paths_for("home", [lph_drop("bad.heic", 5.0)])
+  frames(t, 2)
+  let key = preparing_key(h.batches[0].files[0].id)
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::QueueSend("home", "my photo", [("bad.heic", key)])))
+  // (as the composer says of what it sends)
+  h.mark_submitted([key])
+  w.run_photos(t)
+  debug_assert(app.host.core.group_upload(key) is Some(comma_core::GroupUpload::UploadFailed(_)), "its message fails")
+  debug_assert(b.attachments().of("home").items.length() == 0, "none on the composer: " + hph_shown(b, "home"))
+  h.close()
+  t.dispose()
+}

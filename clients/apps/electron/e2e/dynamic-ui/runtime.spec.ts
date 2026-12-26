@@ -4,14 +4,16 @@ import { createElement } from "react";
 import { closeElectronTestApp } from "../close-electron-test-app";
 import { waitForImageDimensions } from "../e2e-wait-helpers";
 import { renderToStaticMarkup } from "react-dom/server";
-import { IconCircleInfo } from "@central-icons-react/round-outlined-radius-2-stroke-2/IconCircleInfo";
-import { IconSun } from "@central-icons-react/round-outlined-radius-2-stroke-2/IconSun";
-import { IconMoon } from "@central-icons-react/round-outlined-radius-2-stroke-2/IconMoon";
-import { IconCloud } from "@central-icons-react/round-outlined-radius-2-stroke-2/IconCloud";
-import { IconCloudySun } from "@central-icons-react/round-outlined-radius-2-stroke-2/IconCloudySun";
-import { IconRainy } from "@central-icons-react/round-outlined-radius-2-stroke-2/IconRainy";
-import { IconSnowFlakes } from "@central-icons-react/round-outlined-radius-2-stroke-2/IconSnowFlakes";
-import { IconTrainFrontView } from "@central-icons-react/round-outlined-radius-2-stroke-2/IconTrainFrontView";
+import {
+  CircleInfoIcon,
+  CloudIcon,
+  CloudySunIcon,
+  MoonIcon,
+  RainIcon,
+  SnowIcon,
+  SunIcon,
+  TrainIcon,
+} from "../../../../packages/ui/src/components/icons";
 import { type ElectronApplication, type Page } from "@playwright/test";
 import { test, expect, electron, type ElectronMainSetup } from "../electron-test";
 import { setElectronCookie } from "../electron-operations";
@@ -33,14 +35,14 @@ import { MAIN_SHUTDOWN_COMPLETE_LINE } from "../../src/main/e2e-shutdown-report"
 import { sharedBuildDir } from "../../../../e2e/helpers/shared-build";
 
 const widgetIcons = {
-  info: renderToStaticMarkup(createElement(IconCircleInfo)),
-  sun: renderToStaticMarkup(createElement(IconSun)),
-  moon: renderToStaticMarkup(createElement(IconMoon)),
-  cloud: renderToStaticMarkup(createElement(IconCloud)),
-  "partly-cloudy": renderToStaticMarkup(createElement(IconCloudySun)),
-  rain: renderToStaticMarkup(createElement(IconRainy)),
-  snow: renderToStaticMarkup(createElement(IconSnowFlakes)),
-  train: renderToStaticMarkup(createElement(IconTrainFrontView)),
+  info: renderToStaticMarkup(createElement(CircleInfoIcon)),
+  sun: renderToStaticMarkup(createElement(SunIcon)),
+  moon: renderToStaticMarkup(createElement(MoonIcon)),
+  cloud: renderToStaticMarkup(createElement(CloudIcon)),
+  "partly-cloudy": renderToStaticMarkup(createElement(CloudySunIcon)),
+  rain: renderToStaticMarkup(createElement(RainIcon)),
+  snow: renderToStaticMarkup(createElement(SnowIcon)),
+  train: renderToStaticMarkup(createElement(TrainIcon)),
 };
 
 let app: ElectronApplication;

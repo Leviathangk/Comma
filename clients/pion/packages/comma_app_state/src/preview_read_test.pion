@@ -1,0 +1,108 @@
+// What a chat file's preview reads of it (preview_read.pion): each kind's own limit, told by its name before its type,
+// and whether what was read is the whole file. The file open in the sidebar is kept while others are read.
+
+fn prd_read(name : String, mime~ : String = "", size~ : Int64 = 20000000L) -> PreviewRead {
+  preview_read(name, mime, size)
+}
+
+test "each kind of file is read up to its own limit" {
+  let mb = 1048576
+  for x in [("a.docx", 64), ("a.PPTX", 64), ("a.pdf", 64), ("a.xlsx", 32), ("a.xlsm", 32), ("a.xls", 32), ("scan.tif", 32), ("scan.tiff", 32), ("a.ipynb", 16), ("a.html", 10)] {
+    debug_assert(prd_read(x.0) == PreviewRead::WholeUpTo(x.1 * mb), "\{x.0} whole up to \{x.1} MB")
+  }
+  for n in ["a.csv", "a.tsv", "a.json", "a.jsonl", "a.ndjson"] {
+    debug_assert(prd_read(n) == PreviewRead::HeadOf(2 * mb + 1), "\{n}: its first 2 MB, and whether it goes on")
+  }
+  for n in ["a.txt", "a.log", "main.rs", "main.mbt", "a.md"] {
+    debug_assert(prd_read(n) == PreviewRead::HeadOf(256 * 1024 + 1), "\{n}: its first 256 KB, and whether it goes on")
+  }
+  for n in ["a.zip", "a.tar", "a.tar.gz", "a.tgz", "a.gz"] {
+    debug_assert(prd_read(n) == PreviewRead::ArchiveListing, "\{n}: its listing")
+  }
+  for n in ["a.png", "a.mp4", "a.bin"] {
+    debug_assert(prd_read(n) == PreviewRead::OneRead, "\{n}: as before")
+  }
+}
+
+test "a file's name goes before its type, its type where its name says nothing" {
+  debug_assert(prd_read("a.csv", mime="application/vnd.ms-excel") == PreviewRead::HeadOf(preview_data_max + 1), "a table a Windows typed as a workbook")
+  debug_assert(prd_read("a.ipynb", mime="application/json") == PreviewRead::WholeUpTo(preview_notebook_max), "a notebook typed as JSON")
+  debug_assert(prd_read("scan", mime="image/tiff") == PreviewRead::WholeUpTo(preview_tiff_max), "a TIFF")
+  debug_assert(prd_read("deck", mime="application/vnd.openxmlformats-officedocument.presentationml.presentation") == PreviewRead::WholeUpTo(preview_office_max), "a deck")
+  debug_assert(prd_read("book", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet") == PreviewRead::WholeUpTo(preview_sheet_max), "a workbook")
+  debug_assert(prd_read("notes", mime="text/plain; charset=utf-8") == PreviewRead::HeadOf(preview_text_max + 1), "a text")
+  debug_assert(prd_read("paper", mime="application/pdf") == PreviewRead::WholeUpTo(preview_pdf_max), "a PDF")
+  debug_assert(prd_read("photo", mime="image/jpeg") == PreviewRead::OneRead, "a picture")
+}
+
+test "a Markdown document one read holds is read whole, a longer one or one of no known size by its start" {
+  debug_assert(prd_read("a.md", size=10000000L) == PreviewRead::OneRead, "10 MB: whole")
+  debug_assert(prd_read("a.md", size=10000001L) == PreviewRead::HeadOf(preview_text_max + 1), "past it: its start")
+  debug_assert(prd_read("a.md", size=0L) == PreviewRead::HeadOf(preview_text_max + 1), "not known: its start")
+}
+
+test "a start that may go on and a ZIP's listing are not the whole file" {
+  let whole = fn(name : String, bytes : Bytes) -> Bool { preview_holds_whole(name, "", 0L, bytes) }
+  debug_assert(whole("a.csv", Bytes::new(preview_data_max)) && !whole("a.csv", Bytes::new(preview_data_max + 1)), "a table")
+  debug_assert(!whole("a.zip", "PK\u{1}\u{2}".to_bytes()) && whole("a.tar", "notes.txt".to_bytes()), "an archive")
+  debug_assert(whole("a.docx", "PK".to_bytes()), "a document read whole")
+}
+
+test "the file open in the sidebar is kept past what others are read, and leaves them their room" {
+  let m = AppModel::new(tasks=[])
+  let here = fn(key : String, n : Int) { let _ = m.dispatch(AppAction::More(MoreAct::Fed(MoreFeed::Media(key, MediaState::MediaHere(Bytes::new(n), ""))))) }
+  let _ = m.dispatch(AppAction::More(MoreAct::PreviewOpen("att:m:0")))
+  here("att:small:0", 1000)
+  here("att:m:0", media_kept_bytes + 1)
+  here("att:small:1", 1000)
+  for i in 2..<60 {
+    here("att:small:\{i}", 1000)
+  }
+  debug_assert(m.media_of("att:m:0") is Some(MediaState::MediaHere(_, _)), "the open file kept")
+  debug_assert(m.media_of("att:small:30") is Some(_) && m.media_of("att:small:59") is Some(_), "the others beside it")
+  debug_assert(m.media_of("att:small:0") is None, "the oldest of the others let go")
+  // (another file open: the first one is among the rest again)
+  let _ = m.dispatch(AppAction::More(MoreAct::PreviewOpen("att:m:1")))
+  here("att:small:60", 1000)
+  debug_assert(m.media_of("att:m:0") is None, "let go once another is open")
+}
+
+test "the read a preview leaves behind ends where it is not here: one in parts or from a station" {
+  let m = AppModel::new(tasks=[])
+  let feed = fn(key : String, st : MediaState) { let _ = m.dispatch(AppAction::More(MoreAct::Fed(MoreFeed::Media(key, st)))) }
+  let file = fn(name : String) -> ChatFile { ChatFile::{ message: "m", index: 0, name, mime: "", kind: "file", path: "", size: 20000000L, local: false, hosted: false } }
+  debug_assert(!m.preview_ends("att:m:0", file("a.pdf")), "never asked")
+  feed("att:m:0", MediaState::MediaAsked)
+  feed("att:station:lab:7:1:0", MediaState::MediaAsked)
+  debug_assert(m.preview_ends("att:m:0", file("a.pdf")) && !m.preview_ends("att:m:0", file("a.png")), "in parts, not in one read others share")
+  debug_assert(m.preview_ends("att:station:lab:7:1:0", file("a.png")), "a station's")
+  m.more.arrivals.waiting = [DocArrival::{ key: "att:m:0", from: "att:m:1", agent: false, shown: true, seen: false }]
+  debug_assert(!m.preview_ends("att:m:0", file("a.md")), "a version its document's tab waits for")
+  m.more.arrivals.waiting = []
+  feed("att:m:0", MediaState::MediaHere(Bytes::new(1), ""))
+  debug_assert(!m.preview_ends("att:m:0", file("a.pdf")), "here")
+  let _ = m.dispatch(AppAction::More(MoreAct::Do(MoreCmd::CancelPreview("att:m:0"))))
+  debug_assert(m.media_of("att:m:0") is Some(_), "what is here is kept")
+  for st in [MediaState::MediaAsked, MediaState::MediaRefused("network")] {
+    feed("att:m:0", st)
+    let _ = m.dispatch(AppAction::More(MoreAct::Do(MoreCmd::CancelPreview("att:m:0"))))
+    debug_assert(m.media_of("att:m:0") is None, "read anew once opened again")
+  }
+}
+
+test "every file a preview shows is kept past what others are read, one shown twice until both are gone" {
+  let m = AppModel::new(tasks=[])
+  let here = fn(key : String, n : Int) { let _ = m.dispatch(AppAction::More(MoreAct::Fed(MoreFeed::Media(key, MediaState::MediaHere(Bytes::new(n), ""))))) }
+  for k in ["att:w:0", "att:w:1", "att:w:0"] { m.preview_shows(k) }
+  here("att:w:0", media_kept_bytes + 1)
+  here("att:w:1", media_kept_bytes + 1)
+  for i in 0..<60 { here("att:small:\{i}", 1000) }
+  let kept = fn(key : String) -> Bool { m.media_of(key) is Some(MediaState::MediaHere(_, _)) }
+  debug_assert(kept("att:w:0") && kept("att:w:1") && kept("att:small:59"), "both, and the others beside them")
+  m.preview_goes("att:w:0")
+  here("att:small:60", 1000)
+  debug_assert(kept("att:w:0"), "still shown once")
+  m.preview_goes("att:w:0")
+  here("att:small:61", 1000)
+  debug_assert(!kept("att:w:0") && kept("att:w:1"), "let go once no preview shows it")
+}

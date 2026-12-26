@@ -1,0 +1,138 @@
+// The person's words in Home a Task was delegated for, over the Task's first message (ConversationThreadView.tsx
+// `chat-task-origin-message`; TaskOriginAndQuestionReply.test.tsx).
+
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn tot_msg(id : String, from : String, at : Int64, text : String) -> comma_app_state::Message {
+  comma_app_state::Message::{ id, from, at_ms: comma_app_state::fixture_now_ms + at, parts: [if from == "" { comma_app_state::Part::Said(text) } else { comma_app_state::Part::Markdown(text) }] }
+}
+
+fn tot_model(origin : Array[comma_app_state::Message]) -> comma_app_state::AppModel {
+  let msgs = [tot_msg("m1", "Comma", 5000L, "Look into the alerts."), tot_msg("m2", "Worker", 20000L, "Found the cause.")]
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-smoke")), threads=[("t-smoke", msgs)])
+  tot_tell(m, origin)
+  m
+}
+
+fn tot_tell(m : comma_app_state::AppModel, origin : Array[comma_app_state::Message]) -> Unit {
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskOrigins(if origin.length() == 0 { [] } else { [("t-smoke", origin)] }))))
+}
+
+let tot_first : String = "Check the timeout alerts"
+let tot_second : String = "Mostly the last day"
+
+fn tot_two() -> Array[comma_app_state::Message] {
+  [tot_msg("o1", "", 0L, tot_first), tot_msg("o2", "", 3000L, tot_second)]
+}
+
+// (where `words` are drawn first, top and foot; (-1, -1) nowhere)
+fn tot_at(t : ui::Tester, words : String) -> (Double, Double) {
+  for d in t.drawn() { if d.words == words && d.alpha > 0.5 { return (d.y, d.y + d.h) } }
+  (-1.0, -1.0)
+}
+
+fn tot_stamps(t : ui::Tester) -> Array[Double] {
+  let stamp = comma_app_state::message_stamp(comma_app_state::fixture_now_ms, comma_app_state::fixture_now_ms, false)
+  let out : Array[Double] = []
+  for d in t.drawn() { if d.words == stamp && d.alpha > 0.5 { out.push(d.y) } }
+  out
+}
+
+test "task origin P-520: each message over the Task's first, in order, under the one timestamp" {
+  let m = tot_model(tot_two())
+  let t = page(m)
+  t.run_for(400.0)
+  let (a, b, c) = (tot_at(t, tot_first), tot_at(t, tot_second), tot_at(t, "Look into the alerts."))
+  debug_assert(a.0 > 0.0 && a.0 < b.0 && b.0 < c.0, "in order: \{a.0} \{b.0} \{c.0}")
+  let stamps = tot_stamps(t)
+  debug_assert(stamps.length() == 1 && stamps[0] < a.0, "one timestamp, over them: \{stamps.length()}")
+  // (one person's bubbles `sm` apart, each `8px` over and under its words)
+  debug_assert(b.0 - a.1 == 2.0 * user_bubble_pad_y + 6.0, "one person's bubbles 6 apart: \{b.0 - a.1}")
+  // (the Task's own first message, `2xl` under the last bubble: its sender's label, then its bubble)
+  let label = tot_at(t, "Comma")
+  debug_assert(label.0 - b.1 >= user_bubble_pad_y + comma_tokens::space_2xl, "a turn apart: \{label.0 - b.1}")
+  t.dispose()
+}
+
+test "task origin P-520: Copy and Send to collaboration on each, never Reply: no message of the Task's" {
+  let m = tot_model(tot_two())
+  let t = page(m)
+  t.run_for(400.0)
+  debug_assert(crp_buttons(t, msg("chat_copy_message")).length() == 2, "Copy beside each")
+  let menu = cmn_right(t, tot_first)
+  debug_assert(menu == msg("common_copy") + " | " + msg("chat_forward_collaboration"), "its menu: \{menu}")
+  cmn_shut(t)
+  debug_assert(cmn_right(t, "Look into the alerts.").contains(msg("chat_reply")), "the Task's own message has it")
+  t.dispose()
+}
+
+test "task origin P-520: none told, the Task's first message keeps its timestamp; told later or let go, the thread follows" {
+  let m = tot_model([])
+  let t = page(m)
+  t.run_for(400.0)
+  let alone = tot_at(t, "Look into the alerts.").0
+  debug_assert(tot_stamps(t).length() == 1 && tot_stamps(t)[0] < alone && tot_at(t, tot_first).0 < 0.0, "as before")
+  tot_tell(m, tot_two())
+  t.run_for(400.0)
+  debug_assert(tot_at(t, tot_first).0 > 0.0 && tot_stamps(t).length() == 1 && tot_stamps(t)[0] < tot_at(t, tot_first).0, "told: \{tot_at(t, tot_first).0} \{tot_at(t, tot_second).0} \{tot_at(t, "Look into the alerts.").0} \{tot_stamps(t).length()}")
+  tot_tell(m, [])
+  t.run_for(400.0)
+  debug_assert(tot_at(t, tot_first).0 < 0.0 && tot_stamps(t).length() == 1 && tot_at(t, "Look into the alerts.").0 == alone, "let go")
+  t.dispose()
+}
+
+test "task origin P-520: a Task with nothing said yet shows it alone" {
+  let m = tot_model(tot_two())
+  m.act(comma_app_state::AppAction::ChatLoaded("t-smoke", []))
+  let t = page(m)
+  t.run_for(400.0)
+  debug_assert(tot_at(t, tot_first).0 > 0.0 && tot_at(t, tot_second).0 > 0.0 && tot_stamps(t).length() == 1, "there")
+  t.dispose()
+}
+
+test "task origin P-520: its file, told after it, is over its words and opens in the Chat Sidebar" {
+  let m = tot_model(tot_two())
+  let t = page(m)
+  t.run_for(400.0)
+  let file = comma_app_state::ChatFile::{ message: "o1", index: 1, kind: "file", name: "alerts.csv", mime: "text/csv", size: 40L, local: false, path: "", hosted: false }
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatFiles([file]))))
+  t.run_for(400.0)
+  let at = tot_at(t, "alerts.csv")
+  debug_assert(at.0 > 0.0 && at.1 < tot_at(t, tot_first).0, "over the words it came with: \{at.0}")
+  for d in t.drawn() { if d.words == "alerts.csv" { t.tap(d.x + d.w / 2.0, d.y + d.h / 2.0); break } }
+  t.run_for(400.0)
+  debug_assert(signals::untracked(fn() { m.more.preview_tabs.get().tabs }).contains("att:o1:1"), "opened")
+  t.dispose()
+}
+
+// (whether the bubble whose words are `words` has `bubble_tail_node`'s 16 by 10 over its foot)
+fn tot_tailed(t : ui::Tester, words : String) -> Bool {
+  let foot = tot_at(t, words).1 + user_bubble_pad_y
+  debug_assert(foot > user_bubble_pad_y, "drawn: " + words)
+  for s in t.shape_boxes() {
+    if s.3 == 16.0 && s.4 == 10.0 && s.2 < foot && s.2 + s.4 > foot { return true }
+  }
+  false
+}
+
+test "task origin P-520: its bubbles have no tail, as none of a Task's has" {
+  let t = page(tot_model(tot_two()))
+  t.run_for(400.0)
+  debug_assert(!tot_tailed(t, tot_first) && !tot_tailed(t, tot_second), "neither")
+  t.dispose()
+  // (a bubble with one, for what is looked for)
+  let one = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.box(fn(b : view::View) {
+      let _ = b.width(view::Live::Is(Some(400.0)))
+      let _ = user_bubble(b, tot_first)
+    })
+  }, w=500.0, h=200.0, theme=comma_ui::ui_theme)
+  one.run_for(100.0)
+  debug_assert(tot_tailed(one, tot_first), "a tail is found where there is one")
+  one.dispose()
+}

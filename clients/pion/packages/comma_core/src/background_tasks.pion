@@ -1,0 +1,474 @@
+// The Task lists of the account's other workspaces, on the desktop: with several workspaces the Notch lists the running
+// Tasks of them all (NotchTaskSync.tsx `BackgroundWorkspaceTasks`, one `tasks` topic each: tasks.ts `#refresh`,
+// `#stream`). A list is shown at once as kept on the device (`tasks:<workspace>`, the document the workspace opens on),
+// read again, and then kept current by its group's event stream.
+//
+// Bounds: for each other workspace of the account, only while the desktop has a lease and a workspace is worked in, one
+// list read in flight (its first page of 50, given up after 5 s) and one event stream. Nothing is polled: a list is read
+// again when its stream says it changed or resynced. A read that fails waits 1, 2, 4, 8 then 15 s, from 1 s again once
+// one is answered; one its stream asked for restarts the stream instead. A stream that ends waits the same, from 1 s
+// again after one that stayed up 30 s. A workspace still being set up is read again after the server's wait (1 to 10 s).
+
+import "comma_protocol"
+import "json"
+
+let BACKGROUND_LIST_TIMEOUT_MS : Int64 = 5000L
+
+struct BackgroundTasks {
+  workspace : String
+  group : String
+  // (this entry's own number: answers and timers of one let go find none)
+  gen : Int
+  mut items : Array[comma_protocol::TaskConversation]
+  // (a read in flight, whether the stream waits on it, and whether the list moved on meanwhile)
+  mut reading : Bool
+  mut streamed : Bool
+  mut again : Bool
+  mut retry : Int
+  mut timer : Option[Int]
+  mut version : String
+  mut stream_id : Option[Int]
+  mut swarm : Bool
+  mut team : Bool
+  mut opened_at : Option[Int64]
+  mut reader : comma_protocol::SseReader
+  mut stream_retry : Int
+  mut stream_timer : Option[Int]
+}
+
+struct BackgroundTasksState {
+  mut lists : Array[BackgroundTasks]
+  mut next_gen : Int
+  mut ver : Int
+}
+
+fn new_background_tasks() -> BackgroundTasksState {
+  BackgroundTasksState::{ lists: [], next_gen: 0, ver: 0 }
+}
+
+///|
+/// Moves when a Task of another workspace the desktop follows does (`background_tasks`).
+pub fn Core::version_background_tasks(self : Core) -> Int {
+  self.background.ver
+}
+
+///|
+/// The Tasks of the account's other workspaces the desktop follows, each with its workspace (none elsewhere, or with
+/// one workspace alone).
+pub fn Core::background_tasks(self : Core) -> Array[(String, comma_protocol::TaskConversation)] {
+  let out : Array[(String, comma_protocol::TaskConversation)] = []
+  for b in self.background.lists {
+    for t in b.items {
+      out.push((b.workspace, t))
+    }
+  }
+  out
+}
+
+///|
+/// The running one-shot Tasks of the other workspaces, each workspace's newest `MAX_NOTCH_TASKS`
+/// (NotchTaskSync.tsx `runningListItems`).
+pub fn Core::background_notch_tasks(self : Core) -> Array[NotchTaskItem] {
+  let out : Array[NotchTaskItem] = []
+  for b in self.background.lists {
+    out.extend(to_notch_task_items(b.items, b.workspace))
+  }
+  out
+}
+
+fn Core::background_of(self : Core, gen : Int) -> Option[BackgroundTasks] {
+  for b in self.background.lists {
+    if b.gen == gen {
+      return Some(b)
+    }
+  }
+  None
+}
+
+// The workspaces followed made those the account has now beside the one worked in (`backgroundWorkspaces`): one gone, or
+// now worked in, let go; a new one shown as kept and read; one the lease before closed read again.
+fn Core::background_follow(self : Core) -> Unit {
+  if !self.follows_workers_unwatched() {
+    return
+  }
+  let wanted : Array[(String, String)] = []
+  match self.current_workspace {
+    Some(ws) if self.workspaces.length() > 1 => {
+      for w in self.workspaces {
+        if w.id != ws && w.group_id != "" {
+          wanted.push((w.id, w.group_id))
+        }
+      }
+    }
+    _ => ()
+  }
+  let kept : Array[BackgroundTasks] = []
+  let mut moved = false
+  for b in self.background.lists {
+    if wanted.contains((b.workspace, b.group)) {
+      kept.push(b)
+    } else {
+      self.background_close(b)
+      moved = true
+    }
+  }
+  self.background.lists = kept
+  if self.lease().is_some() {
+    for x in wanted {
+      let mut found = false
+      for b in kept {
+        if b.workspace == x.0 {
+          found = true
+        }
+      }
+      if !found {
+        self.background.next_gen = self.background.next_gen + 1
+        kept.push(BackgroundTasks::{
+          workspace: x.0,
+          group: x.1,
+          gen: self.background.next_gen,
+          items: self.background_kept(x.0),
+          reading: false,
+          streamed: false,
+          again: false,
+          retry: 0,
+          timer: None,
+          version: "",
+          stream_id: None,
+          swarm: false,
+          team: false,
+          opened_at: None,
+          reader: comma_protocol::SseReader::new(),
+          stream_retry: 0,
+          stream_timer: None,
+        })
+        moved = true
+      }
+    }
+    for b in kept {
+      if b.stream_id.is_some() {
+        // (its kind known since, or changed: the stream says what the workspace's grants let it)
+        if self.workspace_stream_caps(b.group) != (b.swarm, b.team) {
+          self.background_stream(b)
+        }
+      } else if !b.reading && b.timer.is_none() && b.stream_timer.is_none() {
+        self.background_read(b, false)
+      }
+    }
+  }
+  if moved {
+    self.background.ver = self.background.ver + 1
+  }
+}
+
+fn Core::background_kept(self : Core, ws : String) -> Array[comma_protocol::TaskConversation] {
+  match self.kept_json("tasks:" + ws) {
+    Some(v) =>
+      match comma_protocol::decode_page(v, "$", comma_protocol::decode_task) {
+        Ok(page) => page.data
+        Err(_) => []
+      }
+    None => []
+  }
+}
+
+// (what it has under way let go: its stream, its waits, and its read's answer with them)
+fn Core::background_close(self : Core, b : BackgroundTasks) -> Unit {
+  for t in [b.timer, b.stream_timer] {
+    match t {
+      Some(id) => self.cancel_timer(id)
+      None => ()
+    }
+  }
+  match b.stream_id {
+    Some(id) => self.emit(Effect::CloseStream(id))
+    None => ()
+  }
+  b.timer = None
+  b.stream_timer = None
+  b.stream_id = None
+  b.opened_at = None
+  b.reading = false
+  b.streamed = false
+  b.again = false
+}
+
+// The lease closed: every stream, wait and read with it; the lists stay for the next lease of the account.
+fn Core::background_lease_closed(self : Core) -> Unit {
+  for b in self.background.lists {
+    self.background_close(b)
+    b.retry = 0
+    b.stream_retry = 0
+    b.version = ""
+  }
+}
+
+// Another account (or none): nothing of the one before is kept.
+fn Core::forget_background_tasks(self : Core) -> Unit {
+  self.background_lease_closed()
+  if self.background.lists.length() > 0 {
+    self.background.lists = []
+    self.background.ver = self.background.ver + 1
+  }
+}
+
+fn Core::background_wait(self : Core, tries : Int) -> Int64 {
+  RECONNECT_MS[if tries < RECONNECT_MS.length() { tries } else { RECONNECT_MS.length() - 1 }]
+}
+
+// The list read, one at a time; `streamed`: its stream asked, and starts again where the read fails.
+fn Core::background_read(self : Core, b : BackgroundTasks, streamed : Bool) -> Unit {
+  if b.reading {
+    b.again = true
+    b.streamed = b.streamed || streamed
+    return
+  }
+  match b.timer {
+    Some(id) => self.cancel_timer(id)
+    None => ()
+  }
+  b.timer = None
+  match self.api_request_within("GET", comma_protocol::task_list_path(b.group, None), None, Pending::BackgroundTaskList(self.lease_gen(), b.gen), BACKGROUND_LIST_TIMEOUT_MS) {
+    Some(_) => {
+      b.reading = true
+      b.streamed = streamed
+      b.again = false
+    }
+    None => ()
+  }
+}
+
+// (a page the core can keep: `#refresh`'s checks beyond the page's shape)
+fn background_page(b : BackgroundTasks, v : json::Json) -> Option[Array[comma_protocol::TaskConversation]] {
+  match comma_protocol::decode_page(v, "$", comma_protocol::decode_task) {
+    Ok(page) => {
+      if page.has_more && page.next_cursor.is_none() {
+        return None
+      }
+      for t in page.data {
+        if t.group_id != b.group && t.together.length() == 0 {
+          return None
+        }
+      }
+      Some(page.data)
+    }
+    Err(_) => None
+  }
+}
+
+fn Core::on_background_list(self : Core, gen : Int, v : json::Json) -> Unit {
+  let b = match self.background_of(gen) {
+    Some(b) => b
+    None => return
+  }
+  if v.get_str("error") == Some("workspace_provisioning") {
+    b.reading = false
+    let mut s = match v.get("retry_after_seconds") {
+      Some(json::Json::Int(n)) => n.to_double()
+      Some(json::Json::Float(d)) => d
+      _ => 1.0
+    }
+    s = if s < 1.0 { 1.0 } else if s > 10.0 { 10.0 } else { s }
+    b.timer = Some(self.set_timer(Timer::BackgroundTasksRead(gen), (s * 1000.0).to_int64()))
+    return
+  }
+  match background_page(b, v) {
+    Some(items) => {
+      b.reading = false
+      b.retry = 0
+      b.items = items
+      self.put_kept("tasks:" + b.workspace, v)
+      self.background.ver = self.background.ver + 1
+      if b.stream_id.is_none() && b.stream_timer.is_none() {
+        self.background_stream(b)
+      }
+      if b.again {
+        self.background_read(b, b.streamed)
+      }
+    }
+    None => self.on_background_list_error(gen)
+  }
+}
+
+fn Core::on_background_list_error(self : Core, gen : Int) -> Unit {
+  let b = match self.background_of(gen) {
+    Some(b) => b
+    None => return
+  }
+  if !b.reading || self.lease().is_none() {
+    return
+  }
+  b.reading = false
+  b.again = false
+  if b.streamed && b.stream_id.is_some() {
+    // (a version is only a hint: the new stream's resync reads again)
+    self.background_stream_over(b, true)
+    return
+  }
+  let wait = self.background_wait(b.retry)
+  b.retry = b.retry + 1
+  b.timer = Some(self.set_timer(Timer::BackgroundTasksRead(gen), wait))
+}
+
+fn Core::on_background_read_timer(self : Core, gen : Int) -> Unit {
+  match self.background_of(gen) {
+    Some(b) => {
+      b.timer = None
+      self.background_read(b, false)
+    }
+    None => ()
+  }
+}
+
+fn Core::background_stream(self : Core, b : BackgroundTasks) -> Unit {
+  match b.stream_id {
+    Some(id) => self.emit(Effect::CloseStream(id))
+    None => ()
+  }
+  let (swarm, team) = self.workspace_stream_caps(b.group)
+  b.stream_id = self.open_stream(comma_protocol::conversation_list_events_path(b.group, swarm~, team~))
+  b.swarm = swarm
+  b.team = team
+  b.opened_at = None
+  b.reader = comma_protocol::SseReader::new()
+}
+
+// A stream over: opened again after its wait; one that failed says its version again.
+fn Core::background_stream_over(self : Core, b : BackgroundTasks, failed : Bool) -> Unit {
+  match b.stream_id {
+    Some(id) => self.emit(Effect::CloseStream(id))
+    None => ()
+  }
+  b.stream_id = None
+  if failed {
+    b.version = ""
+  }
+  match b.opened_at {
+    Some(t) if self.now - t >= STREAM_STEADY_MS => b.stream_retry = 0
+    _ => ()
+  }
+  b.opened_at = None
+  if self.lease().is_none() || b.stream_timer.is_some() {
+    return
+  }
+  let wait = self.background_wait(b.stream_retry)
+  b.stream_retry = b.stream_retry + 1
+  b.stream_timer = Some(self.set_timer(Timer::BackgroundTasksStream(b.gen), wait))
+}
+
+fn Core::on_background_stream_timer(self : Core, gen : Int) -> Unit {
+  match self.background_of(gen) {
+    Some(b) => {
+      b.stream_timer = None
+      self.background_stream(b)
+    }
+    None => ()
+  }
+}
+
+fn Core::background_streaming(self : Core, id : Int) -> Option[BackgroundTasks] {
+  for b in self.background.lists {
+    if b.stream_id == Some(id) {
+      return Some(b)
+    }
+  }
+  None
+}
+
+// (each answers whether the stream is one of these)
+fn Core::background_stream_opened(self : Core, id : Int, status : Int, body : Bytes) -> Bool {
+  let b = match self.background_streaming(id) {
+    Some(b) => b
+    None => return false
+  }
+  if status >= 200 && status < 300 {
+    b.opened_at = Some(self.now)
+    return true
+  }
+  self.background_stream_over(b, true)
+  match comma_protocol::session_refusal(status, comma_protocol::parse_body(body)) {
+    comma_protocol::SessionRefusal::Unauthorized => self.product_unauthorized()
+    comma_protocol::SessionRefusal::SessionChanged => self.product_session_changed()
+    comma_protocol::SessionRefusal::NotSession => ()
+  }
+  true
+}
+
+fn Core::background_stream_ended(self : Core, id : Int, reason : Option[String]) -> Bool {
+  match self.background_streaming(id) {
+    Some(b) => {
+      b.reader.finish()
+      self.background_stream_over(b, reason.is_some())
+      true
+    }
+    None => false
+  }
+}
+
+fn Core::background_stream_chunk(self : Core, id : Int, bytes : Bytes) -> Bool {
+  let b = match self.background_streaming(id) {
+    Some(b) => b
+    None => return false
+  }
+  let events : Array[comma_protocol::SseEvent] = []
+  let r = b.reader.feed(bytes, fn(e : comma_protocol::SseEvent) { events.push(e) }, fn(_id : String) { () })
+  for e in events {
+    // (the running Tasks' participants, which a followed Task's own feed says: worker_steps.pion)
+    if e.event == Some("task_participant_statuses") {
+      continue
+    }
+    if !self.background_event(b, e.value) {
+      self.background_stream_over(b, true)
+      return true
+    }
+  }
+  if r is Err(_) {
+    self.background_stream_over(b, true)
+  }
+  true
+}
+
+// One event of a list's stream; false: outside its contract, or another group's. A list that changed is read again; what
+// else moved in the workspace (its requests, members, org profile) as its own stream says while worked in.
+fn Core::background_event(self : Core, b : BackgroundTasks, v : json::Json) -> Bool {
+  if v.get_str("type") == Some("team_org_invalidated") {
+    if v.get_str("group_id") != Some(b.group) || !b.team {
+      return false
+    }
+    self.refresh_workspaces_for_org()
+    return true
+  }
+  match comma_protocol::decode_list_event(v, "$") {
+    Ok(comma_protocol::ConversationListEvent::Invalidated(group, version)) if group == b.group => {
+      if version != b.version {
+        b.version = version
+        self.background_read(b, true)
+      }
+      true
+    }
+    Ok(comma_protocol::ConversationListEvent::ResyncRequired(group, version)) if group == b.group => {
+      b.version = version
+      self.background_read(b, true)
+      self.requests_changed()
+      if b.team {
+        self.team_colleagues_changed(b.workspace)
+        self.refresh_workspaces_for_org()
+      }
+      true
+    }
+    Ok(comma_protocol::ConversationListEvent::TaskRequestsInvalidated(group)) if group == b.group => {
+      self.requests_changed()
+      true
+    }
+    Ok(comma_protocol::ConversationListEvent::TeamColleaguesInvalidated(group)) if group == b.group => {
+      self.team_colleagues_changed(b.workspace)
+      true
+    }
+    Ok(comma_protocol::ConversationListEvent::StationTasksInvalidated(group)) if group == b.group => true
+    Ok(comma_protocol::ConversationListEvent::SwarmRequestsInvalidated) if b.swarm => {
+      self.requests_changed()
+      true
+    }
+    _ => false
+  }
+}

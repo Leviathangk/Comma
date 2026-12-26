@@ -1,7 +1,7 @@
 // The node's listing as Electron's core pages it (drive/index.ts `#listSpace`), over a scripted `synch_list`: what a
 // page gives of each path, the pages followed to the end, a repeated cursor, the node's error, the 50,000-file stop.
 // The `synch mcp` child itself (its end mid-listing, a call past its deadline, the app's close) is in the smoke test
-// (smoke_host.pion `smoke_synch_mcp`).
+// (smoke_host.pion `smoke_synch_mcp`); a call given up while the node does not answer is here too.
 
 import "comma_protocol"
 import "json"
@@ -129,4 +129,86 @@ test "synch_list: the listing stops at 50,000 files over all spaces, without an 
     }
     Err(e) => debug_assert(false, "listed: " + e)
   }
+}
+
+test "synch_list: the node's spaces (P-512): one published here by its folder, one another device publishes, one copied here with and without its checkout, one published through the API" {
+  // (`synch_spaces` of synch v0.1.20 as it answers, the rows' other fields left as they come)
+  let v = json::parse("{\"spaces\":[" +
+    "{\"id\":\"comma-drive\",\"source_kind\":\"filesystem\",\"source_path\":\"/Users/lin/Comma Drive\",\"retention\":null,\"checkout_path\":null,\"held_bytes\":3,\"wanted\":0}," +
+    "{\"id\":\"team\",\"source_kind\":null,\"source_path\":null,\"retention\":null,\"checkout_path\":null,\"held_bytes\":0,\"wanted\":0}," +
+    "{\"id\":\"docs\",\"source_kind\":null,\"source_path\":null,\"retention\":\"current\",\"checkout_path\":\"/Users/lin/Comma Spaces/docs\",\"held_bytes\":3,\"wanted\":0}," +
+    "{\"id\":\"kept\",\"source_kind\":null,\"source_path\":null,\"retention\":\"current\",\"checkout_path\":null,\"held_bytes\":3,\"wanted\":0}," +
+    "{\"id\":\"feed\",\"source_kind\":\"api\",\"source_path\":null,\"retention\":null,\"checkout_path\":null,\"held_bytes\":3,\"wanted\":0}," +
+    "{\"id\":\"\"},{}]}").unwrap_or(json::Json::null())
+  let row = fn(id : String, source_path : String, api : Bool, replica : Bool, checkout : String) { SynchSpace::{ id, source_path, api, replica, checkout } }
+  debug_assert(parse_synch_spaces(v) == Ok([
+    row("comma-drive", "/Users/lin/Comma Drive", false, false, ""),
+    row("team", "", false, false, ""),
+    row("docs", "", false, true, "/Users/lin/Comma Spaces/docs"),
+    row("kept", "", false, true, ""),
+    row("feed", "", true, false, ""),
+  ]), "each as it is")
+  debug_assert(parse_synch_spaces(json::parse("{}").unwrap_or(json::Json::null())) == Err("bad_response"), "no list: not an empty one")
+}
+
+// (a node's CLI that answers what `answers` in its directory names and says in `asked` what it leaves unanswered)
+let sl_cli : String = "#!/bin/sh\ncd \"$2\"\n[ \"$3\" = mcp ] || exit 1\n" +
+  "while IFS= read -r line; do\n" +
+  "  id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9][0-9]*\\).*/\\1/p')\n" +
+  "  [ -n \"$id\" ] || continue\n" +
+  "  case \"$line\" in *initialize*) result='{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{}}' ;;\n" +
+  "  *synch_spaces*) [ -f answers ] || { echo spaces >> asked; continue; }\n" +
+  "    result='{\"content\":[],\"structuredContent\":{\"spaces\":[{\"id\":\"notes\"}]}}' ;;\n" +
+  "  *) echo list >> asked; continue ;; esac\n" +
+  "  printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":%s}\\n' \"$id\" \"$result\"\n" +
+  "done\n"
+
+test "P-474: a node that does not answer: its list, its spaces and a refresh of both end as they are given up, not at their time limit" (w : World) {
+  if desktop_os() == DesktopOs::Windows { return }
+  // (the call, what it waits on when given up, whether the spaces were answered, what it then says)
+  let held : Array[(String, String, Bool, String)] = [
+    ("list", "list", false, "list failed for notes: closed"),
+    ("spaces", "spaces", false, "closed"),
+    ("both", "spaces", false, "list failed: closed"),
+    ("both", "list", true, "list failed for notes: closed"),
+  ]
+  for i, h in held {
+    let (call, waits_on, answers, want) = h
+    let dir = auto_fixture(w)
+    let _ = fs_write(w, dir + "/synch", sl_cli)
+    if answers { let _ = fs_write(w, dir + "/answers", "") }
+    let stop = AtomicInt::new(0)
+    let said : Channel[String] = Channel::new(1)
+    let mut early = false
+    scope(w, fn(sc : Scope) -> Unit {
+      spawn(sc, fn() -> Unit { let _ = said.send(sl_call(w, call, dir, stop)) })
+      let mut tries = 0
+      while fs_read(w, dir + "/asked").unwrap_or("") != waits_on + "\n" && tries < 500 {
+        tries = tries + 1
+        sleep_ms(w, 10)
+      }
+      early = said.recv_timeout(0L) is Ok(Some(_))
+      stop.store(1)
+    })
+    let got = match said.recv_timeout(0L) { Ok(Some(s)) => s; _ => "" }
+    let asked = fs_read(w, dir + "/asked").unwrap_or("")
+    let _ = remove_tree(w, dir, [])
+    debug_assert(!early && asked == waits_on + "\n", "\{i}: waiting on it when given up: " + asked)
+    debug_assert(got == want, "\{i}: " + got)
+  }
+}
+
+// (long enough that only a call not given up reaches it)
+let SL_LIMIT_MS : Int64 = 8000L
+
+fn sl_call(w : World, call : String, dir : String, stop : AtomicInt) -> String {
+  let bin = dir + "/synch"
+  let why = if call == "list" {
+    match synch_mcp_list(w, bin, dir, ["notes"], "newest", false, SL_LIMIT_MS, stop) { Ok(_) => None; Err(e) => Some(e) }
+  } else if call == "spaces" {
+    match synch_mcp_spaces(w, bin, dir, SL_LIMIT_MS, stop) { Ok(_) => None; Err(e) => Some(e) }
+  } else {
+    match synch_mcp_read(w, bin, dir, fn(_spaces) { ["notes"] }, "newest", false, SL_LIMIT_MS, stop) { Ok(_) => None; Err(e) => Some(e) }
+  }
+  why.unwrap_or("answered")
 }

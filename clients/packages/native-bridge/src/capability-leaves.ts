@@ -1456,6 +1456,8 @@ export const commaClientSettingsSchema = z
     voiceLabsEnabled: z.boolean().default(false),
     // Debug: shows People in primary navigation and collaborative Task controls.
     peopleEnabled: z.boolean().default(false),
+    // Debug: shows Open in Whiteboard on generated images and the Task whiteboard panel.
+    whiteboardEnabled: z.boolean().default(false),
     // Debug: shows personal cloud meeting bot settings, invite actions, and active bot bar.
     personalMeetingBotEnabled: z.boolean().default(false),
     // Debug: Quick Control Computer's shortcut, menu-bar item and overlay (macOS; Windows with Skydive).
@@ -1529,6 +1531,7 @@ export const commaClientSettingsPatchSchema = z
     condensedWorkspaceSettingsVisible: z.boolean().optional(),
     voiceLabsEnabled: z.boolean().optional(),
     peopleEnabled: z.boolean().optional(),
+    whiteboardEnabled: z.boolean().optional(),
     personalMeetingBotEnabled: z.boolean().optional(),
     quickControlComputerEnabled: z.boolean().optional(),
     quickControlComputerEngine: quickControlComputerEngineSchema.optional(),

@@ -5,6 +5,7 @@
 // (MailPreviewPanel.tsx, StillfailPreviewPanel.tsx). The bridge feeds it (`MoreFeed::Work`) and carries out what is asked
 // (`MoreCmd::Work`); each thing asked ends once (`WorkEnd`): said in a notice here, or in the dialog that asked. No IO.
 
+import "comma_protocol"
 import "signals"
 
 // --- A coding Task ------------------------------------------------------------------------------------------------
@@ -91,7 +92,8 @@ pub fn changed_lines(files : Array[ChangedFile]) -> (Int, Int) {
 ///|
 /// A Task's sandbox (`ChatTaskRun` `place {kind: sandbox}`, with its `facts`): its repository ("" none), the branch it
 /// starts from and its own, its state (starting, ready, stopped, lost, failed, ended) and why, who may see its screen
-/// ("" none), and what the server kept of its changes (files, lines added, removed), pull request and token use.
+/// ("" none), the Device whose display that is ("" not said) and whether something is on it now, and what the server
+/// kept of its changes (files, lines added, removed), pull request and token use.
 #derive(Eq)
 pub struct SandboxView {
   owner : String
@@ -101,6 +103,8 @@ pub struct SandboxView {
   state : String
   reason : String
   screen_owner : String
+  screen_device : String
+  screen_active : Bool
   totals : Option[(Int, Int, Int)]
   pull : Option[PullView]
   usage : Option[CodingUsageView]
@@ -191,6 +195,9 @@ pub struct CodingTask {
   record : Option[CodingRecordView]
   record_failed : Bool
   record_earlier : Bool
+  // The last message that ended its Worker's turn (its result, or what it needs of a person), while something is on its
+  // sandbox's screen; "" none.
+  turn_end : String
 }
 
 ///|
@@ -673,9 +680,15 @@ pub struct MailRun {
 }
 
 ///|
-/// An email as the sidebar reads it (MailPreviewPanel.tsx): its paragraphs of lines, each a list item or not.
+/// An email as the sidebar reads it (MailPreviewPanel.tsx): its paragraphs of lines, each a list item or not; and as its
+/// hover card says it (OutlookPreviewCard, GmailMessagePreviewCard): `kind` outlook_message, outlook_event or
+/// gmail_message, its excerpt, when it came and, an event, when it starts (Unix ms, 0 not said).
 #derive(Eq)
 pub struct MailView {
+  kind : String
+  excerpt : String
+  received_ms : Int64
+  starts_ms : Int64
   href : String
   title : String
   sender : String
@@ -697,7 +710,8 @@ pub struct StillfailRow {
 }
 
 ///|
-/// A still.fail chat (StillfailPreviewPanel.tsx): `status` need, running, done or failed.
+/// A still.fail chat (StillfailPreviewPanel.tsx): `status` need, running, done or failed; `updated_ms` when it last
+/// changed (Unix ms, 0 not said).
 #derive(Eq)
 pub struct StillfailView {
   href : String
@@ -706,16 +720,19 @@ pub struct StillfailView {
   status : String
   note : String
   offline : Bool
+  updated_ms : Int64
   messages : Array[StillfailRow]
 }
 
 ///|
-/// What a link tab shows: read, an email, a still.fail chat, or nothing it can show.
+/// What a link shows: read, an email, a still.fail chat, what else a hover card alone shows (`LinkPreview`: a pull
+/// request, an issue, a page, an event, a message, a file, a web page), or nothing.
 #derive(Eq)
 pub enum LinkView {
   LinkLoading
   LinkMail(MailView)
   LinkStillfail(StillfailView)
+  LinkPreview(comma_protocol::LinkTabPreview)
   LinkGone
 }
 
@@ -801,6 +818,19 @@ pub enum WorkCmd {
   CloseLink(String, String)
   // (a proactive message the person used, `copied` its code or `link_opened`: its receipt, sent once)
   ProactiveUsed(String, String)
+  // A Task's one whiteboard: load and save, attachment pinning, crop upload, and a direct image edit (`image-ops`:
+  // board, placeholder node, client_request_id, the Task, action, source node, source file path, source title).
+  LoadBoard(String)
+  SaveBoard(String, String, String, String)
+  PinBoardFile(String, String, String, Int)
+  BoardImageOp(String, String, String, String, String, String, String, String)
+  UploadBoardFile(String, String, Bytes)
+  // (upload_key, filename, mime_type, bytes -> PUT /v1/comma/groups/:g/files?name=...&size=...)
+  UploadBoardFileStream(String, String, String, Bytes)
+  // (upload_key, board_id, task_conversation_id, filename, mime_type, bytes -> POST /v1/comma/workspaces/:ws/whiteboards/:id/media-normalize)
+  NormalizeBoardMedia(String, String, String, String, String, Bytes)
+  // (export_key, board_id, task_conversation_id, source_file_path, source_title, trim_start_ms, trim_end_ms, muted, playback_rate -> POST .../video-export)
+  ExportBoardVideo(String, String, String, String, String, Int, Int, Bool, Double)
 }
 
 ///|
@@ -858,6 +888,9 @@ pub struct TaskWork {
   coding : signals::Signal[Array[CodingTask]]
   folders : signals::Signal[Array[TaskFilesView]]
   side_details : signals::Signal[Array[TaskDetail]]
+  // The archived Tasks among the details held: apart, so that a detail's change wakes who asks this only as one is
+  // archived or restored, opened or let go.
+  archived : signals::Signal[Array[String]]
   side_loading : signals::Signal[Array[String]]
   // The Tasks open in the Feed's columns, each with its Group, one for each column showing it (`FeedChat`).
   feed_chats : signals::Signal[Array[(String, String)]]
@@ -879,6 +912,7 @@ fn TaskWork::new() -> TaskWork {
     coding: signals::signal([]),
     folders: signals::signal([]),
     side_details: signals::signal([]),
+    archived: signals::signal([]),
     side_loading: signals::signal([]),
     feed_chats: signals::signal([]),
     people: signals::signal([]),
@@ -895,6 +929,7 @@ fn TaskWork::forget(self : TaskWork) -> Unit {
   self.coding.set([])
   self.folders.set([])
   self.side_details.set([])
+  self.archived.set([])
   self.side_loading.set([])
   self.feed_chats.set([])
   self.people.set([])
@@ -932,6 +967,38 @@ pub fn AppModel::task_detail_of(self : AppModel, task : String) -> Option[TaskDe
     if d.id == task { return Some(d) }
   }
   None
+}
+
+///|
+/// Whether `thread` is an archived Task's conversation (ConversationView.tsx `isArchived`): read, never written in, till
+/// it is restored in Settings.
+pub fn AppModel::task_archived(self : AppModel, thread : String) -> Bool {
+  self.more.work.archived.get().contains(thread)
+}
+
+///|
+/// Whether `thread`'s message takes files: an archived Task's takes none (ConversationView.tsx `canReply`), and Home's
+/// none while its chat is looked for or cannot be had (RouteScreens.tsx `isBound`: with no conversation there is no
+/// `attachFiles`; what is pasted or let go is not taken, and nothing is said).
+pub fn AppModel::takes_files(self : AppModel, thread : String) -> Bool {
+  if thread == "home" {
+    let said = self.home_chat.get()
+    return said == "" || said == "ready"
+  }
+  !self.task_archived(thread)
+}
+
+// (the archived Tasks among the details held, told as one of those changed)
+fn AppModel::hold_archived(self : AppModel) -> Unit {
+  let out : Array[String] = []
+  match self.more.task_detail.untracked() {
+    Some(d) if d.archived => out.push(d.id)
+    _ => ()
+  }
+  for d in self.more.work.side_details.untracked() {
+    if d.archived && !out.contains(d.id) { out.push(d.id) }
+  }
+  if self.more.work.archived.untracked() != out { self.more.work.archived.set(out) }
 }
 
 ///|
@@ -1060,7 +1127,10 @@ fn AppModel::work_fed(self : AppModel, f : WorkFeed) -> Array[Effect] {
     WorkFeed::Me(id) => if signals::untracked(fn() { w.me.get() }) != id { w.me.set(id) }
     WorkFeed::Coding(xs) => if signals::untracked(fn() { w.coding.get() }) != xs { w.coding.set(xs) }
     WorkFeed::Folders(xs) => if signals::untracked(fn() { w.folders.get() }) != xs { w.folders.set(xs) }
-    WorkFeed::SideDetails(xs) => if w.side_details.untracked() != xs { w.side_details.set(xs) }
+    WorkFeed::SideDetails(xs) => if w.side_details.untracked() != xs {
+      w.side_details.set(xs)
+      self.hold_archived()
+    }
     WorkFeed::SideLoading(xs) => if w.side_loading.untracked() != xs { w.side_loading.set(xs) }
     WorkFeed::People(xs) => if signals::untracked(fn() { w.people.get() }) != xs { w.people.set(xs) }
     WorkFeed::Links(xs) => {
@@ -1170,6 +1240,9 @@ fn AppModel::work_ended(self : AppModel, e : WorkEnd) -> Array[Effect] {
   let good = fn(said : String, args : Array[(String, String)], actions : Array[(String, AppAction)]) { self.say("", said~, said_args=args, tone=NoticeTone::NoticeDone, actions~) }
   let bad = fn(said : String, args : Array[(String, String)], detail : String) { self.say("", said~, said_args=args, detail~, tone=NoticeTone::NoticeFailed) }
   let plugins = [("doc_import_error_connect", AppAction::Navigate(Route::Place(Nav::Plugins)))]
+  if self.on_board_work_ended(e) {
+    return []
+  }
   match e.op {
     "pull_open" | "pull_update" | "pull_ready" | "pull_merge" =>
       if e.ok {
@@ -1186,7 +1259,7 @@ fn AppModel::work_ended(self : AppModel, e : WorkEnd) -> Array[Effect] {
     "terminal" => if e.ok { return self.open_terminal(e.task, e.said("url")) } else { bad("coding_terminal_unavailable", [], "") }
     "screen" =>
       if e.ok {
-        return self.sidebar_open_tab(SideTab::Screen(ScreenTab::{ device: e.said("device"), task: e.task, screen: "display", apps: [] }))
+        return self.sidebar_open_tab(SideTab::Screen(ScreenTab::{ host: self.sidebar.host.untracked(), device: e.said("device"), task: e.task, screen: "display", apps: [] }))
       } else {
         bad(match e.code {
           "forbidden" => "coding_screen_owner_only"

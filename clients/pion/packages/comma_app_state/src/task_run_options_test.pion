@@ -1,0 +1,109 @@
+// What a Task may be switched to, as core/src/chat/model/test/taskRunOptions.test.ts says it. Made-up data.
+
+fn tro_device(id : String, models : Array[(String, Array[String])]) -> DeviceRow {
+  DeviceRow::{ id, name: id + " name", kind: "computer", connected: true, access: "full", station_id: "", link: "", screen_view: false, tasks_readiness: "ready", task_models: models, os: "", source: "", hostname: "", cpu_model: "", memory_gb: 0, os_version: "", disconnected_at: 0L, runtimes: [] }
+}
+
+fn tro_feed(rows : Array[DeviceRow], cloud : Option[DeviceRow]) -> DevicesFeed {
+  DevicesFeed::{ ..devices_feed_empty, workspace: "ws_1", rows, cloud, loaded: true, loading: false }
+}
+
+let tro_opus : NewTaskModel = NewTaskModel::{ id: "opus", name: "OPUS", vendor: "anthropic", family: "", efforts: [], explicit: false, default: false }
+
+// (each option's id and what it sends: place, device, model kind, runtime, model)
+fn tro_sent(os : Array[TaskRunOption]) -> Array[(String, (String, String, String, String, String))] {
+  let out : Array[(String, (String, String, String, String, String))] = []
+  for o in os {
+    out.push((o.id, (o.pick.place, o.pick.device_id, o.pick.model_kind, o.pick.provider, o.pick.model)))
+  }
+  out
+}
+
+test "task run options: Comma's default and its models, the Cloud VM's, then each computer's that takes a Task now" {
+  let models = TaskRunModels::{ ..task_run_models_none, models: [tro_opus] }
+  let feed = tro_feed([
+    DeviceRow::{ ..tro_device("dev_mac", [("codex", []), ("claude", ["opus"])]), name: "Studio" },
+    DeviceRow::{ ..tro_device("dev_off", [("claude", ["opus"])]), connected: false },
+    DeviceRow::{ ..tro_device("dev_old", [("claude", ["opus"])]), tasks_readiness: "station_outdated" },
+    tro_device("dev_bare", []),
+  ], Some(tro_device("dev_vm", [("codex", ["gpt-5.5"])])))
+  let os = task_run_options(models, feed)
+  debug_assert(tro_sent(os) == [
+    ("salix", ("salix", "", "", "", "")),
+    ("salix:opus", ("salix", "", "catalog", "", "opus")),
+    ("cloud_vm", ("cloud_vm", "", "", "", "")),
+    ("cloud_vm:codex:gpt-5.5", ("cloud_vm", "", "runtime", "codex", "gpt-5.5")),
+    ("station:dev_mac:claude", ("station", "dev_mac", "runtime", "claude", "")),
+    ("station:dev_mac:claude:opus", ("station", "dev_mac", "runtime", "claude", "opus")),
+  ], "each place's, no runtime without models")
+  let last = os[5]
+  debug_assert((last.place, last.place_name, last.model, last.runtime, last.vendor) == ("station", "Studio", "opus", "claude", "anthropic"), "under the computer's name, by its maker")
+  debug_assert(os[0].vendor == "comma" && os[1].model == "OPUS" && os[2].vendor == "comma" && os[3].place == "cloud_vm" && os[3].vendor == "openai", "makers")
+  // (a computer whose server says nothing of its station still takes one)
+  debug_assert(task_run_options(task_run_models_none, tro_feed([DeviceRow::{ ..tro_device("d", [("pi", ["p"])]), tasks_readiness: "" }], None)).length() == 3, "readiness not said")
+  debug_assert(tro_sent(task_run_options(task_run_models_none, devices_feed_empty)) == [("salix", ("salix", "", "", "", ""))], "Comma's default before anything is read")
+}
+
+test "task run options: every runtime in its order, its default first, with its maker" {
+  let rev : Array[(String, Array[String])] = []
+  for r in ["copilot", "cursor", "pi", "dsh", "kiro", "hermes", "devin", "grok", "agy", "codex", "claude", "unknown"] {
+    rev.push((r, [r + "-1"]))
+  }
+  let got : Array[(String, String)] = []
+  let os = task_run_options(task_run_models_none, tro_feed([tro_device("d", rev)], None))
+  for i, o in os {
+    if i > 0 && o.model == "" {
+      got.push((o.runtime, o.vendor))
+      debug_assert(os[i + 1].model == o.runtime + "-1", "then its model")
+    }
+  }
+  debug_assert(got == [("claude", "anthropic"), ("codex", "openai"), ("agy", "google"), ("grok", "xai"), ("devin", "cognition"), ("hermes", "hermes"), ("kiro", "kiro"), ("dsh", "deepseek"), ("pi", "pi"), ("cursor", "cursor"), ("copilot", "github-copilot")], "the order and the makers")
+}
+
+test "task run options: a sandbox Task has its own sandbox's models alone, none while it is not connected; nothing is waited for" {
+  let run = TaskRunView::{ place: "sandbox", device_id: "", place_name: "", sandbox_state: "ready", repo: "", model_kind: "", model_name: "", model_provider: "", vendor: "", task_models: [("claude", ["opus"]), ("codex", [])] }
+  let models = TaskRunModels::{ ..task_run_models_none, models: [tro_opus], loading: true }
+  let feed = DevicesFeed::{ ..tro_feed([tro_device("dev_mac", [("claude", ["opus"])])], Some(tro_device("dev_vm", [("codex", ["gpt-5.5"])]))), loading: true }
+  let os = task_run_options(models, feed, sandbox=task_run_sandbox(Some(run)))
+  debug_assert(tro_sent(os) == [("sandbox:claude", ("sandbox", "", "runtime", "claude", "")), ("sandbox:claude:opus", ("sandbox", "", "runtime", "claude", "opus"))], "its default and its model")
+  debug_assert(os[0].place == "sandbox" && os[0].vendor == "anthropic", "under the sandbox")
+  debug_assert(task_run_options(models, feed, sandbox=task_run_sandbox(Some(TaskRunView::{ ..run, task_models: [] }))).length() == 0, "stopped: none")
+  debug_assert(!task_run_options_loading(models, feed, sandbox=task_run_sandbox(Some(run))), "nothing waited for")
+  debug_assert(task_run_sandbox(Some(TaskRunView::{ ..run, place: "salix" })) is None && task_run_sandbox(None) is None, "no other Task is held")
+  let still = tro_feed([], None)
+  debug_assert(task_run_options_loading(models, still) && task_run_options_loading(task_run_models_none, feed) && !task_run_options_loading(task_run_models_none, still), "else the models and the computers")
+}
+
+test "task run options: the Cloud VM on an Agent VMM Host is named as its station; retired elsewhere, it is no place" {
+  let feed = tro_feed([], Some(tro_device("dev-cloudvm-abc", [("codex", ["gpt-5.5"])])))
+  for retired in [true, false] {
+    let os = task_run_options(TaskRunModels::{ ..task_run_models_none, cloud_vm_station: "dev-cloudvm-abc", cloud_vm_retired: retired }, feed)
+    debug_assert(tro_sent(os) == [("salix", ("salix", "", "", "", "")), ("cloud_vm", ("station", "dev-cloudvm-abc", "", "", "")), ("cloud_vm:codex:gpt-5.5", ("station", "dev-cloudvm-abc", "runtime", "codex", "gpt-5.5"))], "the Host's station")
+    debug_assert(os[1].place == "cloud_vm" && os[2].place == "cloud_vm", "still said to be the Cloud VM")
+  }
+  debug_assert(task_run_options(TaskRunModels::{ ..task_run_models_none, cloud_vm_retired: true }, feed).length() == 1, "retired")
+  let off = tro_feed([], Some(DeviceRow::{ ..tro_device("vm", [("codex", ["gpt-5.5"])]), connected: false }))
+  debug_assert(task_run_options(task_run_models_none, off).length() == 1, "not running")
+}
+
+test "task run options: what is watched is counted, and another workspace has none of the models of the one before" {
+  let m = AppModel::new()
+  m.act(AppAction::WatchTaskRuns(true))
+  m.act(AppAction::WatchTaskRuns(true))
+  debug_assert(m.task_runs_watched.untracked() == 2 && m.computers_watched.untracked() == 2, "both")
+  m.act(AppAction::WatchTaskRuns(false))
+  m.act(AppAction::WatchTaskRuns(false))
+  m.act(AppAction::WatchTaskRuns(false))
+  debug_assert(m.task_runs_watched.untracked() == 0 && m.computers_watched.untracked() == 0, "none")
+  m.act(AppAction::TaskRunModelsLoaded(TaskRunModels::{ ..task_run_models_none, models: [tro_opus] }))
+  debug_assert(m.task_run_models.untracked().models == [tro_opus], "read")
+  m.act(AppAction::WorkspaceSwitched)
+  debug_assert(m.task_run_models.untracked() == task_run_models_none, "let go")
+}
+
+test "task run options: a Task a station hosts has the computers' alone, never Comma's nor the Cloud VM's" {
+  let models = TaskRunModels::{ ..task_run_models_none, models: [tro_opus], cloud_vm_station: "dev_vm" }
+  let feed = tro_feed([tro_device("dev_mac", [("claude", ["opus"])])], Some(tro_device("dev_vm", [("codex", ["gpt-5.5"])])))
+  let os = task_run_options(models, feed, computers=true)
+  debug_assert(tro_sent(os) == [("station:dev_mac:claude", ("station", "dev_mac", "runtime", "claude", "")), ("station:dev_mac:claude:opus", ("station", "dev_mac", "runtime", "claude", "opus"))], "the computer's default and its model")
+}

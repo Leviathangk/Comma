@@ -24,19 +24,63 @@ fn tc_task(more : String) -> TaskConversation {
   }
 }
 
+// (a Loop of which nothing is said but that it began at 1 and has not woken)
+let tc_loop : TaskLoop = TaskLoop::{ state: "active", reason: "", cadence: TaskCadence::NoCadence, next_run_at: None, max_runs: None, ends_at: None, until: None, started_at: 1L, wake_count: 0L, last_wake_at: None, ended_at: None }
+
 test "decode_task: a Loop's state, reason, cadence and next run, as taskLoop reads them" {
   let cron = tc_task(",\"loop\":{\"state\":\"active\",\"cadence\":{\"cron\":\"0 9 * * *\",\"timezone\":\"Asia/Shanghai\"},\"started_at\":1719000000000,\"wake_count\":3,\"next_run_at\":1719100000000}")
-  debug_assert(cron.task_loop == Some(TaskLoop::{ state: "active", reason: "", cadence: TaskCadence::Cron("0 9 * * *", "Asia/Shanghai"), next_run_at: Some(1719100000000L) }), "an active cron")
+  debug_assert(cron.task_loop == Some(TaskLoop::{ ..tc_loop, state: "active", reason: "", cadence: TaskCadence::Cron("0 9 * * *", "Asia/Shanghai"), next_run_at: Some(1719100000000L), started_at: 1719000000000L, wake_count: 3L }), "an active cron")
   let paused = tc_task(",\"loop\":{\"state\":\"paused\",\"reason\":\"failed\",\"cadence\":{\"every_minutes\":30},\"started_at\":1,\"wake_count\":0}")
-  debug_assert(paused.task_loop == Some(TaskLoop::{ state: "paused", reason: "failed", cadence: TaskCadence::EveryMinutes(30), next_run_at: None }), "paused on an error")
+  debug_assert(paused.task_loop == Some(TaskLoop::{ ..tc_loop, state: "paused", reason: "failed", cadence: TaskCadence::EveryMinutes(30) }), "paused on an error")
   let events = tc_task(",\"loop\":{\"state\":\"active\",\"reason\":\"completed\",\"cadence\":{\"events\":\"a pull request\"},\"started_at\":1,\"wake_count\":0}")
-  debug_assert(events.task_loop == Some(TaskLoop::{ state: "active", reason: "", cadence: TaskCadence::Events("a pull request"), next_run_at: None }), "events; an ended Loop's reason on an active one is none")
+  debug_assert(events.task_loop == Some(TaskLoop::{ ..tc_loop, state: "active", reason: "", cadence: TaskCadence::Events("a pull request") }), "events; an ended Loop's reason on an active one is none")
   let unknown = tc_task(",\"loop\":{\"state\":\"paused\",\"reason\":\"moon\",\"cadence\":{\"lunar\":true},\"started_at\":1,\"wake_count\":0}")
-  debug_assert(unknown.task_loop == Some(TaskLoop::{ state: "paused", reason: "", cadence: TaskCadence::NoCadence, next_run_at: None }), "a reason and a cadence not known leave only themselves unsaid")
+  debug_assert(unknown.task_loop == Some(TaskLoop::{ ..tc_loop, state: "paused", reason: "", cadence: TaskCadence::NoCadence }), "a reason and a cadence not known leave only themselves unsaid")
   for bad in ["{\"state\":\"sleeping\",\"started_at\":1,\"wake_count\":0}", "{\"state\":\"pending\",\"wake_count\":0}", "{\"state\":\"active\",\"started_at\":1}", "{\"state\":\"active\",\"started_at\":1,\"wake_count\":0,\"next_run_at\":-5}"] {
     debug_assert(tc_task(",\"loop\":" + bad).task_loop is None, "not the schema's: no Loop read: " + bad)
   }
   debug_assert(tc_task("").task_loop is None, "no Loop")
+}
+
+test "decode_task: all a Loop says is kept: its limits, what it goes on until, its wakes and its end" {
+  let all = "\"state\":\"ended\",\"reason\":\"max_runs\",\"cadence\":{\"every_minutes\":30},\"max_runs\":5,\"ends_at\":1719900000000,\"until\":\"the build is green\",\"started_at\":1719000000000.0,\"wake_count\":5,\"last_wake_at\":1719800000000,\"next_run_at\":0,\"ended_at\":1719800000001"
+  debug_assert(
+    tc_task(",\"loop\":{" + all + "}").task_loop == Some(TaskLoop::{
+      state: "ended",
+      reason: "max_runs",
+      cadence: TaskCadence::EveryMinutes(30),
+      next_run_at: Some(0L),
+      max_runs: Some(5L),
+      ends_at: Some(1719900000000L),
+      until: Some("the build is green"),
+      started_at: 1719000000000L,
+      wake_count: 5L,
+      last_wake_at: Some(1719800000000L),
+      ended_at: Some(1719800000001L),
+    }),
+    "every field",
+  )
+  // (counted in UTF-16 units: 2048 Chinese characters are 6144 bytes)
+  let long = StringBuilder::new()
+  for _ in 0..<2048 {
+    long.write_string("\u{5b57}")
+  }
+  let most = long.to_string()
+  let base = "\"state\":\"active\",\"started_at\":1,\"wake_count\":0"
+  debug_assert(tc_task(",\"loop\":{" + base + ",\"until\":\"" + most + "\"}").task_loop == Some(TaskLoop::{ ..tc_loop, until: Some(most) }), "as long as it may be")
+  debug_assert(tc_task(",\"loop\":{" + base + ",\"cadence\":{\"events\":\"" + most + "\"}}").task_loop == Some(TaskLoop::{ ..tc_loop, cadence: TaskCadence::Events(most) }), "its events too")
+  let bads = ["\"until\":\"\"", "\"until\":\"" + most + "a\"", "\"until\":7", "\"until\":null", "\"max_runs\":0", "\"max_runs\":-1", "\"max_runs\":1.5", "\"max_runs\":\"5\"", "\"max_runs\":null"]
+  for key in ["ends_at", "last_wake_at", "next_run_at", "ended_at"] {
+    for v in ["-1", "1.5", "\"1\"", "null", "9007199254740992"] {
+      bads.push("\"" + key + "\":" + v)
+    }
+  }
+  for bad in bads {
+    debug_assert(tc_task(",\"loop\":{" + base + "," + bad + "}").task_loop is None, "one field not the schema's: no Loop read: " + bad.slice(0, if bad.length() < 20 { bad.length() } else { 7 }))
+  }
+  for bad in ["\"started_at\":-1,\"wake_count\":0", "\"started_at\":1.5,\"wake_count\":0", "\"started_at\":1,\"wake_count\":-1", "\"started_at\":1,\"wake_count\":null", "\"started_at\":null,\"wake_count\":0"] {
+    debug_assert(tc_task(",\"loop\":{\"state\":\"active\"," + bad + "}").task_loop is None, "no Loop read: " + bad)
+  }
 }
 
 test "decode_task: a pull request, the station it runs on and its people; an unreadable one leaves the Task without" {

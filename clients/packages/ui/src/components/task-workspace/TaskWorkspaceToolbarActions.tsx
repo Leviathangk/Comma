@@ -791,6 +791,7 @@ export function FilterOptionsPanel({
         aria-label={messages.tasks_filter_search_placeholder()}
         className="w-full"
         fieldSize="sm"
+        flat
         onChange={(event) => onQueryChange(event.target.value)}
         placeholder={messages.tasks_filter_search_placeholder()}
         suppressFocusRing

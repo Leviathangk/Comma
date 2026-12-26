@@ -589,3 +589,66 @@ test "chat unavailable bridge: AppState-only SetReplyTarget isolates pure local 
   r.b.assert_current()
   r2.b.assert_current()
 }
+
+// (a message of a document read here and `up`, uploaded, refused by its conversation while `up` is still on its way:
+// where `submitted`, its upload began only once the message had gone. Answers what of this computer the composer has back)
+fn mixed_refused(up : String, submitted : Bool) -> (Int, Int64) {
+  let r = mixed_attach_run()
+  let ready = signals::signal(submitted)
+  let sent : Array[(Int, String)] = []
+  r.b.on_local_files_send(
+    fn(_ws : String) -> Bool { signals::untracked(fn() { ready.get() }) },
+    fn(req_id : Int, _ws : String, conv : String, _text : String, _files : Array[(String, String, String)]) { sent.push((req_id, conv)) },
+  )
+  r.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RouterToggle))
+  r.app.settle()
+  r.b.sync()
+  let path = "/fixture/" + up
+  r.app.host.files.set(path, 4096L)
+  if !submitted {
+    r.b.attach_paths("home", [("lp_up", up, path, 4096L)])
+    ready.set(true)
+  }
+  r.b.attach_paths("home", [("lp_doc", "doc.pdf", "/fixture/doc.pdf", 256L)])
+  if submitted {
+    debug_assert(r.b.try_send_mixed_local_files("home", "words", [(up, "lp_up")]), "sent before its upload began")
+    r.b.upload_queued_path(r.b.upload_workspace_for("home"), "lp_up", up, path, 4096L, thread="home")
+  } else {
+    let t = ui::Tester::tree(fn(root : view::View) { render_app(root, r.b); install_keys(root, r.b) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
+    t.run_shown(450.0)
+    t.click(view::Role::TextField, label=comma_app::msg("chat_composer_placeholder"))
+    t.frame()
+    t.type_text("words")
+    t.frame()
+    t.key(ui::key_enter)
+    t.frame()
+    t.dispose()
+  }
+  debug_assert(sent.length() == 1, "sent")
+  for d in r.b.model.pasted_for("home").items { debug_assert(d.name != up, "gone from the composer") }
+  let conv = sent[0].1
+  let ev = "/v1/comma/groups/g_demo/conversations/" + conv + "/events"
+  debug_assert(r.app.host.stream_accept(ev, 403, "{\"error\":\"forbidden\"}"), "403")
+  if !r.app.host.core.is_conv_unavailable(conv) {
+    r.app.host.advance(1300L)
+    debug_assert(r.app.host.stream_accept(ev, 403, "{\"error\":\"forbidden\"}"), "403 again")
+  }
+  r.b.send_local_files(sent[0].0, conv, "words", [("lfi1_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "doc.pdf", "application/pdf", 256L)])
+  let uploads = "/v1/comma/groups/g_demo/uploads"
+  debug_assert(r.app.host.respond("POST", uploads, 201, "{\"upload_id\":\"up_1\",\"part_size\":5242880}"), "its upload starts")
+  debug_assert(r.app.host.respond("PUT", uploads + "/up_1/parts/1", 200, "{\"etag\":\"e1\"}"), "its bytes")
+  debug_assert(r.app.host.respond("POST", uploads + "/up_1/complete", 201, "{\"path\":\"/uploads/" + up + "\",\"name\":\"" + up + "\",\"size\":4096}"), "it ends")
+  let _ = r.app.signals.apply(r.app.host.core)
+  r.b.sync()
+  let back = r.b.model.pasted_for("home")
+  let mut there = false
+  for d in back.items { there = there || (d.name == up && d.status == comma_app_state::AttachmentStatus::Uploaded("/uploads/" + up)) }
+  debug_assert(back.items.length() == 2 && there, "both back: " + back.items.length().to_string())
+  back.local_files()
+}
+
+test "chat unavailable bridge: an uploaded file from this computer put back in the composer counts as one, with its bytes; a picture as an upload" {
+  debug_assert(mixed_refused("big.zip", false) == (2, 4352L), "the document and the archive")
+  debug_assert(mixed_refused("late.zip", true) == (2, 4352L), "its upload begun after the message had gone")
+  debug_assert(mixed_refused("late.png", true) == (1, 256L), "a picture is an upload")
+}

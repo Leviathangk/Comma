@@ -1,0 +1,391 @@
+// A document's new version as its writer types it (DocumentFilePreview.tsx `useDocumentPlayback` and
+// DocumentWriterCaret, documentPreview.css `.comma-document-caret`, `[data-document-writing]`,
+// `.comma-document-notice`): the page shows the version before it with the change typed in between, under a caret with
+// the writer's name; a band of light crosses the block it is in; the page follows it until the reader scrolls away, and
+// then a notice at its foot says the writer is at work and goes there. Between versions the caret waits where the writer
+// stopped, while the writer is at work; once done, the page is the reader's to edit.
+//
+// Bounds: a change is typed in at most 80 steps of 40 ms (comma_app_state's document_playback.pion).
+
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "paint"
+import "signals"
+import "ui"
+import "utf16"
+import "view"
+
+// (a panel's document as it came to be shown: the version it took the place of, and what is typed of it, once)
+struct DocShow {
+  came : Option[comma_app_state::DocArrival]
+  // (the sidebar's, whose next version starts from this one; a window's own page is not)
+  kept : Bool
+  mut play : Option[DocPlay]
+  mut begun : Bool
+}
+
+fn doc_show(came : Option[comma_app_state::DocArrival], kept~ : Bool = false) -> DocShow {
+  DocShow::{ came, kept, play: None, begun: false }
+}
+
+// (the document the sidebar showed last: its version, its page's Markdown, and where it was scrolled, told as it scrolls:
+// a page let go of says 0)
+let doc_shown : signals::Ref[Option[(String, String, signals::Ref[Double])]] = signals::ref_new(None)
+
+// (where the version is typed, in the page's own terms: the caret's right edge of the words, its line, how wide the page
+// is)
+#derive(Eq)
+struct CaretPlace {
+  x : Double
+  y : Double
+  h : Double
+  // (near the page's right edge its flag hangs to its left)
+  ends : Bool
+}
+
+// (the block being written: its first row's name, and where it is)
+#derive(Eq)
+struct LitBlock {
+  key : String
+  x : Double
+  y : Double
+  w : Double
+  h : Double
+}
+
+struct DocPlay {
+  span : comma_app_state::PlaybackSpan
+  length : Int
+  step : Int
+  mut count : Int
+  typing : signals::Signal[Bool]
+  shining : signals::Signal[Bool]
+  // (the page is the writer's: typed in, or waiting for more)
+  on : signals::Signal[Bool]
+  active : () -> Bool
+  mut follows : Bool
+  mut e : Option[DocEditing]
+  mut at : Option[Int]
+  placed : signals::Signal[Option[CaretPlace]]
+  lit : signals::Signal[Option[LitBlock]]
+  // (measures the caret's place anew)
+  mut measure : () -> Unit
+}
+
+// (the panel's scroller, where the version before was scrolled to)
+fn DocShow::scroll(self : DocShow) -> view::Scroll {
+  let scroll = view::Scroll::new()
+  match (self.came, doc_shown.v) {
+    (Some(a), Some((key, _, at))) if a.shown && key == a.from && !self.begun => scroll.put(at.v)
+    _ => ()
+  }
+  scroll
+}
+
+// (version `id`, read as `markdown`, shown: what is typed of it. A writer's version where the one before it stood is
+// typed into that; one that comes to a tab of its own, or to one nobody was looking at, onto the empty page)
+fn DocShow::begins(self : DocShow, id : String, markdown : String, page : view::View, scroll : view::Scroll, active : () -> Bool) -> Option[DocPlay] {
+  let text = comma_app_state::document_parts(markdown).1
+  if !self.begun {
+    self.begun = true
+    let before = match self.came {
+      Some(a) if a.agent =>
+        if !a.shown {
+          Some("")
+        } else {
+          match doc_shown.v { Some((key, t, _)) if key == a.from => Some(t); _ => None }
+        }
+      _ => None
+    }
+    self.play = match before {
+      Some(b) if b != text => Some(doc_play(b, text, active))
+      _ => None
+    }
+  }
+  if self.kept {
+    let at = signals::ref_new(0.0)
+    doc_shown.v = Some((id, text, at))
+    page.reacts(fn() { scroll.drawn(page.tree) }, fn(now : Double) { at.v = now })
+  }
+  self.play
+}
+
+fn doc_play(before : String, text : String, active : () -> Bool) -> DocPlay {
+  let span = comma_app_state::playback_span(before, text)
+  let length = utf16::len(span.insert)
+  let step = comma_app_state::playback_step(length)
+  let typed = !signals::untracked(fn() { ui::reduced_motion() }) && utf16::len(text) <= comma_app_state::playback_most
+  let count = if typed { comma_app_state::playback_on(span.insert, 0, step) } else { length }
+  let typing = count < length
+  let on = typing || signals::untracked(active)
+  DocPlay::{ span, length, step, count, typing: signals::signal(typing), shining: signals::signal(on), on: signals::signal(on), active, follows: true, e: None, at: None, placed: signals::signal(None), lit: signals::signal(None), measure: fn() { () } }
+}
+
+// (the page `e` is `doc` now, its rows kept where they are still its own)
+fn DocEditing::drawn_as(self : DocEditing, doc : comma_app_state::PmNode) -> Unit {
+  self.ed.doc = doc
+  if self.ed.sel.to() > doc.size {
+    self.ed.sel = comma_app_state::pm_caret(0)
+  }
+  signals::batch(fn() {
+    let shapes = self.view.shapes
+    let moved = self.view.update(doc, [])
+    if moved || self.view.shapes != shapes {
+      moves_on(self.shaped)
+    }
+    if moved {
+      self.keys_shown = None
+      self.order.set(self.view.shown(signals::untracked(fn() { self.folds.get() })))
+    }
+    moves_on(self.changed)
+  })
+}
+
+// (the page of the document `name`, its new version `text`, as far as `p` has typed it)
+fn document_written_node(parent : view::View, name : String, text : String, p : DocPlay, open_link~ : (String) -> Unit, file~ : String, layer~ : comma_ui::Layer, cut~ : Bool = false, pictures? : ChatPictures) -> DocEditing {
+  let (doc, at) = comma_app_state::playback_page(p.span, p.count)
+  let e = doc_editing_made(file, "", "", fn(_m : String) { () }, true, page=doc)
+  e.pictures = pictures
+  e.open_link = open_link
+  e.name = name
+  e.whole = Some(comma_app_state::document_page(text, read=true, named=picture_named).1)
+  p.e = Some(e)
+  p.at = at
+  let frame = document_frame(parent, name, text, fn(page : view::View) { document_canvas_node(page, Some(layer), e) }, cut~)
+  e.frame.v = Some(frame)
+  let _ = parent.on_leaving(fn() { match p.e { Some(x) if physical_equal(x, e) => p.e = None; _ => () } })
+  let mut tick = fn() { () }
+  tick = fn() {
+    p.count = comma_app_state::playback_on(p.span.insert, p.count, p.step)
+    let (doc, at) = comma_app_state::playback_page(p.span, p.count, was=e.ed.doc)
+    e.drawn_as(doc)
+    p.at = at
+    if p.count >= p.length {
+      p.typing.set(false)
+    } else {
+      let _ = ui::after(parent, comma_app_state::playback_step_ms.to_double(), tick)
+    }
+    (p.measure)()
+  }
+  if p.count < p.length {
+    let _ = ui::after(parent, comma_app_state::playback_step_ms.to_double(), tick)
+  }
+  e
+}
+
+// (how tall a line's words are, the face's own ascent and descent, of a line `line` tall: the caret is as tall as they are)
+fn words_tall(e : DocEditing, l : comma_app_state::PageLine) -> Double {
+  row_type(l.row).0.size * 1.21
+}
+
+// (the caret's place as the page is laid out now: None where the step has none of its own)
+fn DocPlay::found(self : DocPlay, sheet : view::View) -> Option[CaretPlace] {
+  let e = self.e?
+  let pos = self.at?
+  let (l, off) = e.view.spot(pos)?
+  let (x, y, _, h) = e.place_rect(ui::DocPos::new(l.key, off))?
+  let (sx, sy, sw, _) = sheet.rect()
+  let tall = words_tall(e, l)
+  // (after a picture or an equation, at the foot of it)
+  let top = if l.node.kind.is_leaf() { y + h - tall } else { y + (h - tall) / 2.0 }
+  let margin = page_margins(sw).0
+  let most = comma_tokens::width_md + 2.0 * margin
+  let wide = if sw < most { sw } else { most }
+  Some(CaretPlace::{ x: x - sx, y: top - sy, h: tall, ends: x - sx - (sw - wide) / 2.0 > wide * 0.7 })
+}
+
+fn DocPlay::block(self : DocPlay, sheet : view::View) -> Option[LitBlock] {
+  let e = self.e?
+  let keys = e.view.block_rows(self.at?)
+  if keys.length() == 0 {
+    return None
+  }
+  let first = e.view.row(keys[0])?
+  let (x, y, w, _) = e.rows.get(keys[0])?.rect()
+  let (_, y1, _, h1) = e.rows.get(keys[keys.length() - 1])?.rect()
+  let (sx, sy, _, _) = sheet.rect()
+  let top = y + joint_gap(first.joint)
+  Some(LitBlock::{ key: keys[0], x: x - sx, y: top - sy, w, h: y1 + h1 - top })
+}
+
+// (the page scrolled so that the caret is in sight, `spacing-8xl` from its edges (`scrollIntoView` nearest))
+fn DocPlay::follow(self : DocPlay, page : DocPage, at : CaretPlace) -> Unit {
+  if page.area.length() == 0 {
+    return
+  }
+  let area = page.area[0]
+  let tall = area.rect().3
+  let now = page.scroll.at(area.tree)
+  let top = at.y - comma_tokens::space_8xl - now
+  let foot = at.y + at.h + comma_tokens::space_8xl - now
+  let over = top < 0.0
+  let under = foot > tall
+  if over == under {
+    return
+  }
+  let by = if over == (foot - top <= tall) { top } else { foot - tall }
+  if by != 0.0 {
+    page.scroll.put(now + by)
+  }
+}
+
+// (the writer's caret and the light on the block it is in, over the page in `sheet`; `alone`: the version is shown by
+// itself, not compared)
+fn writer_caret(sheet : view::View, p : DocPlay, page : DocPage, alone : () -> Bool) -> Unit {
+  let place = fn() {
+    match p.found(sheet) {
+      Some(at) => {
+        p.placed.set(Some(at))
+        if signals::untracked(fn() { p.shining.get() && p.on.get() }) {
+          p.lit.set(p.block(sheet))
+        }
+        if p.follows {
+          p.follow(page, at)
+        }
+      }
+      // (a step whose last line is no words leaves the caret where it was; a new version starts with none)
+      None => ()
+    }
+  }
+  p.measure = fn() { let _ = sheet.after_layout(place) }
+  let size = signals::ref_new((-1.0, -1.0))
+  let _ = sheet.on_layout(fn(_x : Double, _y : Double, w : Double, h : Double) {
+    if size.v != (w, h) {
+      size.v = (w, h)
+      (p.measure)()
+    }
+  })
+  // (the reader who scrolls away reads on undisturbed)
+  let _ = sheet.on_wheel_moves(fn(_w : view::Wheel) -> Bool {
+    p.follows = false
+    false
+  })
+  sheet.reacts(fn() { page.scroll.in_hand() }, fn(held : Bool) { if held { p.follows = false } }, at_start=false)
+  // (each change shines for one sweep at least, however fast it is typed)
+  if signals::untracked(fn() { p.shining.get() }) {
+    let swept = signals::signal(false)
+    let _ = ui::after(sheet, comma_tokens::ms_loading_shine, fn() { swept.set(true) })
+    sheet.reacts(fn() { swept.get() && !p.typing.get() }, fn(done : Bool) { if done { p.shining.set(false) } })
+  }
+  // (typed, and its writer at rest: the page is the reader's; a later turn brings nothing of this one back)
+  sheet.reacts(fn() { p.on.get() && !p.typing.get() && !(p.active)() }, fn(done : Bool) { if done { p.on.set(false) } })
+  let present = fn() { p.on.get() && alone() }
+  // (`.node-slot[data-document-writing]::after`)
+  let _ = sheet.box(fn(over : view::View) -> Unit {
+    let _ = over.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None)).points(view::Live::Is(false))
+    let lit = comma_ui::eased_by(over, fn() { p.shining.get() }, comma_tokens::ms_feedback_out, css_ease)
+    over.switch_by(fn() { if present() { match p.lit.get() { Some(b) => b.key; None => "" } } else { "" } }, fn(slot : view::View, key : String) {
+      if key == "" {
+        return
+      }
+      let at = signals::ref_new(signals::untracked(fn() { p.lit.get() }))
+      let block = fn() {
+        match p.lit.get() { Some(b) if b.key == key => at.v = Some(b); _ => () }
+        at.v.unwrap_or(LitBlock::{ key, x: 0.0, y: 0.0, w: 0.0, h: 0.0 })
+      }
+      let _ = slot.box(fn(b : view::View) -> Unit {
+        let _ = b.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None)).points(view::Live::Is(false)).offset(view::Live::By(fn() { let k = block(); (k.x, k.y) })).width(view::Live::By(fn() { Some(block().w) })).height(view::Live::By(fn() { Some(block().h) })).clips(view::Live::Is(true)).group_alpha(view::Live::By(fn() { lit.shown(b) }))
+        b.switch_by(fn() { ui::reduced_motion() }, fn(band : view::View, still : Bool) {
+          if still {
+            // (reduced motion: no sweep, the block dimmed)
+            let _ = band.over(view::Live::Is(true)).ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().main_panel_bg, 0.4) }))
+            return
+          }
+          let wide = fn() { let w = block().w * 0.45; if w > comma_tokens::space_11xl { w } else { comma_tokens::space_11xl } }
+          let sweep = band.cycle_step(comma_tokens::ms_loading_shine)
+          let _ = band.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, Some(0.0))).row(view::Live::Is(true)).width(view::Live::By(fn() { Some(wide()) })).offset(view::Live::By(fn() { ((4.25 * sweep.phase() - 1.0) * wide(), 0.0) }))
+          for rises in [true, false] {
+            let _ = band.box(fn(half : view::View) -> Unit {
+              let _ = half.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).gradient(view::Live::By(fn() {
+                let full = comma_ui::alpha(comma_ui::colors().main_panel_bg, 0.68)
+                let none = comma_ui::alpha(full, 0.0)
+                Some(paint::linear_gradient(from=if rises { none } else { full }, to=if rises { full } else { none }, angle=90.0))
+              }))
+            })
+          }
+        })
+      })
+    })
+  })
+  // (`.comma-document-caret`)
+  let last = signals::ref_new(CaretPlace::{ x: 0.0, y: 0.0, h: 0.0, ends: false })
+  let at = fn() {
+    match p.placed.get() { Some(c) => last.v = c; None => () }
+    last.v
+  }
+  let _ = sheet.box(fn(c : view::View) -> Unit {
+    let there = fn() { present() && p.placed.get() is Some(_) }
+    let shown = comma_ui::Eased::new(0.0)
+    c.reacts(there, fn(on : Bool) { shown.go(c, if on { 1.0 } else { 0.0 }, if on { comma_tokens::ms_state_change } else { comma_tokens::ms_tooltip_exit }, css_ease) })
+    let ink = fn() { comma_ui::colors().bg_brand_solid }
+    let _ = c.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None)).points(view::Live::Is(false)).width(view::Live::Is(Some(comma_tokens::space_xxs))).height(view::Live::By(fn() { Some(at().h) })).offset(view::Live::By(fn() { let k = at(); (k.x - comma_tokens::space_xxs / 2.0, k.y) })).group_alpha(view::Live::By(fn() { shown.shown(c) }))
+    // (a caret that waits blinks; one that types stays lit)
+    c.switch_by(fn() { there() && !p.typing.get() && !ui::reduced_motion() }, fn(slot : view::View, blinks : Bool) {
+      let dark = signals::signal(false)
+      if blinks {
+        let _ = slot.while_active_every(comma_tokens::ms_caret_blink / 2.0, fn() { dark.set(!dark.get()) }, later=true)
+      }
+      let _ = slot.over(view::Live::Is(true)).radius(view::Live::Is(comma_tokens::radius_xxs)).ground(view::Live::By(fn() { if dark.get() { 0L } else { ink() } }))
+    })
+    let line = comma_tokens::type_mini.line
+    c.switch_by(fn() { at().ends }, fn(slot : view::View, ends : Bool) {
+      let r = comma_tokens::radius_xs
+      let _ = slot.over(view::Live::Is(true), edges=(if ends { None } else { Some(0.0) }, Some(-line), if ends { Some(0.0) } else { None }, None)).max_width(view::Live::Is(Some(comma_tokens::space_11xl))).padding(view::Live::Is((comma_tokens::space_sm, 0.0, comma_tokens::space_sm, 0.0))).corners(view::Live::Is(Some(if ends { (r, r, 0.0, r) } else { (r, r, r, 0.0) }))).clips(view::Live::Is(true)).ground(view::Live::By(ink))
+      let _ = words_node(slot, fn() { msg("file_preview_document_writer") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_white }, weight=comma_tokens::weight_medium, max_lines=1)
+    })
+  })
+}
+
+// (the notice of a writer at work out of sight, at the foot of what the reader sees: pressed, the page goes there and
+// follows it again)
+fn writer_notice(parent : view::View, p : DocPlay, page : DocPage, alone : () -> Bool) -> Unit {
+  if page.area.length() == 0 {
+    return
+  }
+  let area = page.area[0]
+  // (-1 the caret is above what shows, 1 below, 0 in sight)
+  let away = fn() -> Int {
+    match (p.placed.get(), area.laid_size_told()) {
+      (Some(c), Some((_, tall))) if p.on.get() && alone() => {
+        let top = c.y - page.scroll.drawn(area.tree)
+        if top + c.h < 0.0 { -1 } else if top > tall { 1 } else { 0 }
+      }
+      _ => 0
+    }
+  }
+  let _ = parent.box(fn(foot : view::View) -> Unit {
+    let _ = foot.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(comma_tokens::space_xl))).points(view::Live::Is(false)).row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::Middle))
+    let shown = comma_ui::Eased::new(0.0)
+    // (which way, kept while it fades)
+    let way = signals::signal(0)
+    let mut gone = fn() { () }
+    foot.reacts(away, fn(now : Int) {
+      gone()
+      gone = fn() { () }
+      if now != 0 {
+        way.set(now)
+        shown.go(foot, 1.0, comma_tokens::ms_panel_enter, comma_tokens::ease_smooth_out)
+      } else {
+        shown.go(foot, 0.0, comma_tokens::ms_panel_exit, css_ease)
+        gone = ui::after(foot, comma_tokens::ms_panel_exit, fn() { way.set(0) })
+      }
+    })
+    foot.switch_by(fn() { way.get() }, fn(slot : view::View, to : Int) {
+      if to == 0 {
+        return
+      }
+      let _ = slot.box(fn(n : view::View) -> Unit {
+        let _ = n.group_alpha(view::Live::By(fn() { shown.shown(foot) })).offset(view::Live::By(fn() { (0.0, if ui::reduced_motion() { 0.0 } else { comma_tokens::space_xs * (1.0 - shown.shown(foot)) }) }))
+        comma_ui::face(n, fn() { comma_tokens::radius_sm }, fn() { 0L }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_md, comma_tokens::shadow_dark_md) })
+        let _ = comma_ui::button_node(n, fn() { msg("file_preview_document_writing", args=[("name", msg("file_preview_document_writer"))]) }, fn() {
+          p.follows = true
+          match signals::untracked(fn() { p.placed.get() }) {
+            Some(c) => page.scroll.put(c.y + c.h / 2.0 - area.rect().3 / 2.0)
+            None => ()
+          }
+        }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Small, trailing=ic(if to < 0 { "ArrowUpIcon" } else { "ArrowDownIcon" }))
+      })
+    })
+  })
+}

@@ -1,0 +1,302 @@
+// The screen menu over all of a person's computers (screen_device.pion; ScreenMenus.tsx `ScreenComputerMenu`,
+// `ComputerSection`, `useOwnComputers`, useScreenListing.ts): which it lists and as what, what is read and till when, and
+// what a choice on another computer does.
+
+import "comma_app_state"
+import "comma_i18n"
+import "signals"
+import "ui"
+import "view"
+
+// What was asked of each computer's station, by its device, and how many reads were given up.
+struct ScpAsks {
+  lists : Array[(String, (Result[comma_app_state::ScreenListing, (String, String)]) -> Unit)]
+  starts : Array[(String, (Result[String, (String, String)]) -> Unit)]
+  changes : Array[String]
+  stopped : Array[String]
+}
+
+fn ScpAsks::port(self : ScpAsks) -> ScreenAsks {
+  ScreenAsks::{
+    list: fn(d : String, done : (Result[comma_app_state::ScreenListing, (String, String)]) -> Unit) {
+      self.lists.push((d, done))
+      fn() { self.stopped.push(d) }
+    },
+    start: fn(d : String, _w : comma_app_state::ScreenStartable, done : (Result[String, (String, String)]) -> Unit) {
+      self.starts.push((d, done))
+      fn() { () }
+    },
+    phones: fn(d : String, _c : comma_app_state::PhoneChange, _done : (Result[comma_app_state::ScreenPhones, (String, String)]) -> Unit) {
+      self.changes.push(d)
+      fn() { () }
+    },
+  }
+}
+
+// (the computers asked so far, and the last read of one answered)
+fn ScpAsks::asked(self : ScpAsks) -> Array[String] {
+  let out : Array[String] = []
+  for x in self.lists { out.push(x.0) }
+  out
+}
+
+fn ScpAsks::answer(self : ScpAsks, device : String, r : Result[comma_app_state::ScreenListing, (String, String)]) -> Unit {
+  let mut last : Option[(Result[comma_app_state::ScreenListing, (String, String)]) -> Unit] = None
+  for x in self.lists { if x.0 == device { last = Some(x.1) } }
+  match last { Some(done) => done(r); None => abort("never read: " + device) }
+}
+
+fn scp_row(id : String, name : String, connected~ : Bool = true, station~ : String = "st", view~ : Bool = true) -> comma_app_state::DeviceRow {
+  comma_app_state::DeviceRow::{ id, name, kind: "computer", connected, access: "full", station_id: station, link: "", screen_view: view, tasks_readiness: "", task_models: [], os: "", source: "", hostname: "", cpu_model: "", memory_gb: 0, os_version: "", disconnected_at: 0L, runtimes: [] }
+}
+
+fn scp_feed(m : comma_app_state::AppModel, rows : Array[comma_app_state::DeviceRow], local~ : String = "", workspace~ : String = "ws-one", resolving~ : Bool = false) -> Unit {
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::DevicesLoaded(comma_app_state::DevicesFeed::{ ..comma_app_state::devices_feed_empty, workspace, local, local_resolving: resolving, rows, loaded: true, loading: false })))
+}
+
+// A tab of `dev_1`'s `screen` in the workspace `ws-one`.
+fn scp_tab(screen : String, choices~ : Array[comma_app_state::ScreenChoice] = [], phone~ : Bool = false, h~ : Double = 760.0) -> (ScpAsks, comma_app_state::AppModel, ui::Tester) {
+  let asks = ScpAsks::{ lists: [], starts: [], changes: [], stopped: [] }
+  let sc = scripted_screen()
+  sc.asks = Some(asks.port())
+  sc.now.set(ScreenNow::ScreenLive)
+  sc.facts.set(ScreenFacts::{ ..screen_facts_none(), choices, phone })
+  let m = comma_app_state::AppModel::new(tasks=[])
+  m.ui.workspace_id.set("ws-one")
+  m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenScreen("dev_1", screen)))
+  (asks, m, screen_rig(sc, "", screen~, m~, w=900.0, h~))
+}
+
+fn scp_choice(id : String, instance : String, title : String, phone~ : Bool = false) -> comma_app_state::ScreenChoice {
+  comma_app_state::ScreenChoice::{ id, title, instance, buttons: [], poses: [], agent: false, closable: false, phone }
+}
+
+fn scp_none() -> comma_app_state::ScreenListing {
+  comma_app_state::ScreenListing::{ screens: [], avds: [], simulators: [], phones: None, unavailable: "" }
+}
+
+fn scp_tabs(m : comma_app_state::AppModel) -> Array[String] {
+  let out : Array[String] = []
+  for x in m.sidebar.tabs.untracked() { out.push(x.id()) }
+  out
+}
+
+fn scp_y(t : ui::Tester, words : String) -> Double {
+  match t.find(words) { Some(p) => p.1; None => abort("not drawn: " + words + " in " + drawn_words(t).join("|")) }
+}
+
+fn scp_done(t : ui::Tester) -> Unit {
+  t.dispose()
+  set_screen_view(None)
+}
+
+test "screen computers: every connected computer of the person's has a section, in their order; this one shows no display of its own" {
+  let (asks, m, t) = scp_tab("display")
+  scp_feed(m, [scp_row("dev_1", "Studio"), scp_row("dev_2", "Laptop"), scp_row("dev_3", "Asleep", connected=false), scp_row("dev_4", "Bare", station=""), scp_row("dev_5", "Penguin", view=false)], local="dev_2")
+  sm_open_menu(t)
+  let mine = "Laptop · " + msg("remote_screen_this_computer")
+  // (not answered yet: each has its heading)
+  debug_assert(asks.asked() == ["dev_1", "dev_2", "dev_5"], "each read once, at the same time: \{asks.asked().join(",")}")
+  debug_assert(scp_y(t, "Studio") < scp_y(t, mine) && scp_y(t, mine) < scp_y(t, "Penguin"), "in the list's order")
+  debug_assert(t.find("Asleep").is_none() && t.find("Bare").is_none(), "one asleep, or with no station, is not there")
+  debug_assert(sm_count(t, msg("remote_screen_display")) == 1 && scp_y(t, msg("remote_screen_display")) < scp_y(t, mine), "a display for the first alone: not this computer's, nor one whose station serves none")
+  debug_assert(t.all(view::Role::MenuItemCheckbox, label=msg("remote_screen_display"), checked=view::Check::On).length() == 1, "the one shown")
+  asks.answer("dev_5", Ok(sm_listing([sm_device("android:emu-1", "e1", "Pixel_8 · Android 16")])))
+  asks.answer("dev_1", Ok(scp_none()))
+  asks.answer("dev_2", Ok(scp_none()))
+  t.run_for(200.0)
+  debug_assert(scp_y(t, "Pixel_8") > scp_y(t, "Penguin") && t.find("Studio").is_some() && t.find(mine).is_some(), "its devices under it; one with none keeps its heading")
+  debug_assert(scp_y(t, msg("remote_screen_simulators")) > scp_y(t, "Pixel_8"), "and what it could start")
+  t.tap_text("Pixel_8")
+  t.run_for(400.0)
+  debug_assert(scp_tabs(m) == ["screen:dev_5/android:emu-1"], "another computer's device, in this tab's place: \{scp_tabs(m).join(",")}")
+  scp_done(t)
+}
+
+test "screen computers: another computer's display takes the tab; the one shown, whole or its app, does nothing" {
+  for screen in ["display", "app"] {
+    let (_, m, t) = scp_tab(screen)
+    scp_feed(m, [scp_row("dev_1", "Studio"), scp_row("dev_2", "Laptop")])
+    let was = scp_tabs(m)
+    sm_open_menu(t)
+    let shown = t.get(view::Role::MenuItemCheckbox, label=msg("remote_screen_display")).rect
+    debug_assert(shown.1 < scp_y(t, "Laptop"), "the first's is checked")
+    t.tap(shown.0 + 40.0, shown.1 + shown.3 / 2.0)
+    t.run_for(400.0)
+    debug_assert(scp_tabs(m) == was, "the one shown: nothing")
+    sm_open_menu(t)
+    t.click(view::Role::MenuItem, label=msg("remote_screen_display"))
+    t.run_for(400.0)
+    debug_assert(scp_tabs(m) == ["screen:dev_2"], "the other's: \{scp_tabs(m).join(",")}")
+    scp_done(t)
+  }
+}
+
+test "screen computers: a device's tab lists its own computer alone, a simulator's and a phone's" {
+  for x in [scp_choice("simulator:A", "one", "iPhone 17 · iOS 27.1"), scp_choice("android:R5", "one", "Galaxy S25", phone=true)] {
+    let (asks, m, t) = scp_tab(x.id, choices=[x], phone=x.phone)
+    scp_feed(m, [scp_row("dev_1", "Studio"), scp_row("dev_2", "Laptop")])
+    sm_open_menu(t)
+    debug_assert(asks.asked() == ["dev_1"] && t.find("Laptop").is_none(), "no other computer read or listed: \{asks.asked().join(",")}")
+    debug_assert(t.find("Studio").is_some() == x.phone, "a phone under its computer; a simulator among its models")
+    scp_done(t)
+  }
+}
+
+test "screen computers: a device started on another computer is asked of that one, remembered as its, and shown once up" {
+  let (asks, m, t) = scp_tab("display")
+  m.remember_screen_model("dev_2", comma_app_state::ScreenPlatform::ScreenIos, "iPhone SE")
+  scp_feed(m, [scp_row("dev_1", "Studio"), scp_row("dev_2", "Laptop")])
+  sm_open_menu(t)
+  asks.answer("dev_1", Ok(scp_none()))
+  asks.answer("dev_2", Ok(sm_listing([])))
+  t.run_for(200.0)
+  t.tap_text(msg("remote_screen_simulators"))
+  t.run_for(600.0)
+  debug_assert(t.find("iPhone SE").is_some(), "chosen there before: not behind More…, old though it is")
+  t.tap_text("iPhone Air")
+  t.run_for(400.0)
+  debug_assert(asks.starts.length() == 1 && asks.starts[0].0 == "dev_2", "started there")
+  debug_assert(m.screen_recent("dev_2", comma_app_state::ScreenPlatform::ScreenIos) == ["iPhone Air", "iPhone SE"] && m.screen_recent("dev_1", comma_app_state::ScreenPlatform::ScreenIos).length() == 0, "remembered of that one")
+  (asks.starts[0].1)(Ok("simulator:D"))
+  debug_assert(asks.lists[asks.lists.length() - 1].0 == "dev_2", "its list read")
+  asks.answer("dev_2", Ok(sm_listing([sm_device("simulator:D", "d1", "iPhone Air · iOS 27.1")])))
+  t.run_for(400.0)
+  debug_assert(scp_tabs(m) == ["screen:dev_2/simulator:D"], "up: in this tab's place")
+  scp_done(t)
+}
+
+test "screen computers: read again each 5 s while open; one out of reach keeps what it last said and holds up no other; closed, nothing more" {
+  let (asks, m, t) = scp_tab("display")
+  scp_feed(m, [scp_row("dev_1", "Studio"), scp_row("dev_2", "Laptop")])
+  debug_assert(m.computers_watched.untracked() == 0 && asks.lists.length() == 0, "closed: nothing read")
+  sm_open_menu(t)
+  debug_assert(m.computers_watched.untracked() == 1, "the person's computers read while it is open")
+  asks.answer("dev_1", Err(("http_503", "adb is not running")))
+  asks.answer("dev_2", Ok(sm_listing([sm_device("android:emu-1", "e1", "Pixel_8 · Android 16")])))
+  t.run_for(200.0)
+  debug_assert(t.find("Studio").is_some() && t.find("Pixel_8").is_some(), "one failed, the other there")
+  t.run_for(4500.0)
+  debug_assert(asks.lists.length() == 2, "not before 5 s")
+  t.run_for(500.0)
+  debug_assert(asks.asked() == ["dev_1", "dev_2", "dev_1", "dev_2"], "each again: \{asks.asked().join(",")}")
+  asks.answer("dev_1", Ok(sm_listing([sm_device("android:emu-2", "e2", "Tablet · Android 16")])))
+  asks.answer("dev_2", Err(("http_503", "adb is not running")))
+  t.run_for(200.0)
+  debug_assert(t.find("Tablet").is_some() && t.find("Pixel_8").is_some(), "the one failing now keeps its last")
+  // (one that goes off the list is read no more, and is not there)
+  scp_feed(m, [scp_row("dev_1", "Studio"), scp_row("dev_2", "Laptop", connected=false)])
+  t.run_for(200.0)
+  debug_assert(t.find("Laptop").is_none() && asks.stopped == ["dev_2"], "gone: \{asks.stopped.join(",")}")
+  t.key(ui::key_escape)
+  t.run_for(20000.0)
+  debug_assert(asks.lists.length() == 4 && m.computers_watched.untracked() == 0, "closed: nothing more is read")
+  // (open again: what is read then, never what was)
+  sm_open_menu(t)
+  debug_assert(t.find("Tablet").is_none() && t.find("Studio").is_some(), "its heading until it answers")
+  scp_done(t)
+}
+
+test "screen computers: another workspace, or the tab gone, ends its reads; another workspace's list is never this one's" {
+  for by_switch in [true, false] {
+    let (asks, m, t) = scp_tab("display")
+    scp_feed(m, [scp_row("dev_1", "Studio"), scp_row("dev_2", "Laptop")])
+    sm_open_menu(t)
+    debug_assert(asks.lists.length() == 2 && m.computers_watched.untracked() == 1, "reading")
+    if by_switch {
+      m.act(comma_app_state::AppAction::WorkspaceSwitched)
+      t.run_for(400.0)
+      asks.answer("dev_2", Ok(sm_listing([sm_device("android:emu-1", "e1", "Pixel_8 · Android 16")])))
+      t.run_for(20000.0)
+      debug_assert(t.find("Pixel_8").is_none(), "a late answer shows nothing")
+    }
+    if !by_switch { t.dispose() }
+    debug_assert(asks.stopped.length() == 2 && asks.lists.length() == 2 && m.computers_watched.untracked() == 0, "given up: \{asks.stopped.join(",")}, \{m.computers_watched.untracked()}")
+    if by_switch { t.dispose() }
+    set_screen_view(None)
+  }
+  let (asks, m, t) = scp_tab("display")
+  scp_feed(m, [scp_row("dev_9", "Elsewhere")], workspace="ws-two")
+  sm_open_menu(t)
+  debug_assert(asks.asked() == ["dev_1"] && t.find("Elsewhere").is_none(), "not read, not listed")
+  scp_done(t)
+}
+
+test "screen computers: until the list has the computer shown the view speaks for it; asleep it goes; the mesh off reads none" {
+  let (asks, m, t) = scp_tab("display", choices=[scp_choice("display", "", "Display"), scp_choice("android:emu-7", "e7", "Pixel_7 · Android 16")])
+  sm_open_menu(t)
+  debug_assert(asks.asked() == ["dev_1"] && t.find("dev_1").is_some() && t.find(msg("remote_screen_display")).is_some() && t.find("Pixel_7").is_some(), "no list yet: what the view knows")
+  scp_feed(m, [scp_row("dev_2", "Laptop")])
+  t.run_for(200.0)
+  debug_assert(asks.asked() == ["dev_1", "dev_2"] && scp_y(t, "dev_1") < scp_y(t, "Laptop"), "not on its page: still first")
+  scp_feed(m, [scp_row("dev_1", "Studio", connected=false), scp_row("dev_2", "Laptop")])
+  t.run_for(200.0)
+  debug_assert(t.find("Studio").is_none() && t.find("dev_1").is_none() && t.find("Laptop").is_some(), "known to be off: not there")
+  scp_done(t)
+  let (off, om, ot) = scp_tab("display", choices=[scp_choice("display", "", "Display")])
+  om.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("computerMesh", "off"))))
+  scp_feed(om, [scp_row("dev_1", "Studio"), scp_row("dev_2", "Laptop")])
+  sm_open_menu(ot)
+  debug_assert(off.lists.length() == 0 && ot.find("Laptop").is_none(), "the mesh off: nothing asked")
+  scp_done(ot)
+}
+
+test "screen computers: two of one name are two sections, and Phones… is of the one it is under" {
+  let (asks, m, t) = scp_tab("display")
+  scp_feed(m, [scp_row("dev_1", "MacBook Pro"), scp_row("dev_2", "MacBook Pro")])
+  sm_open_menu(t)
+  debug_assert(sm_count(t, "MacBook Pro") == 2, "a heading each: \{drawn_words(t).join("|")}")
+  asks.answer("dev_1", Ok(sm_listing([], phones=Some(sm_phones()))))
+  asks.answer("dev_2", Ok(sm_listing([], phones=Some(sm_phones()))))
+  t.run_for(200.0)
+  debug_assert(sm_count(t, "MacBook Pro") == 2, "still two")
+  scp_feed(m, [scp_row("dev_1", "MacBook Pro"), scp_row("dev_2", "Laptop")])
+  t.run_for(200.0)
+  let phones = t.all(view::Role::MenuItem, label=msg("remote_screen_phones"))
+  debug_assert(phones.length() == 2, "each its own")
+  let r = phones[1].rect
+  t.tap(r.0 + 40.0, r.1 + r.3 / 2.0)
+  t.run_for(600.0)
+  debug_assert(asks.lists[asks.lists.length() - 1].0 == "dev_2", "the second's list read")
+  debug_assert(t.find(msg("remote_screen_phones_title", args=[("computer", "Laptop")])).is_some(), "by its name")
+  asks.answer("dev_2", Ok(sm_listing([], phones=Some(sm_phones()))))
+  t.run_for(400.0)
+  t.tap_by_name(msg("remote_screen_phones_usb"))
+  t.run_for(200.0)
+  debug_assert(asks.changes == ["dev_2"], "and a change asked of it: \{asks.changes.join(",")}")
+  scp_done(t)
+}
+
+test "screen computers: a list answered elsewhere leaves the submenu open beside its row; once shut, it is there" {
+  let (asks, m, t) = scp_tab("display")
+  scp_feed(m, [scp_row("dev_1", "Studio"), scp_row("dev_2", "Laptop")])
+  sm_open_menu(t)
+  asks.answer("dev_1", Ok(sm_listing([])))
+  t.run_for(200.0)
+  t.tap_text(msg("remote_screen_simulators"))
+  t.run_for(600.0)
+  debug_assert(t.find("iPhone Air").is_some(), "open")
+  asks.answer("dev_2", Ok(comma_app_state::ScreenListing::{ ..scp_none(), screens: [sm_device("android:emu-1", "e1", "Pixel_8 · Android 16")] }))
+  t.run_for(600.0)
+  debug_assert(t.find("iPhone Air").is_some() && t.find("Pixel_8").is_none(), "still open, its row as it was")
+  // (the pointer on another row shuts it)
+  let r = t.get(view::Role::MenuItemCheckbox, label=msg("remote_screen_display")).rect
+  t.move_to(r.0 + 20.0, r.1 + r.3 / 2.0)
+  t.run_for(1500.0)
+  debug_assert(t.find("iPhone Air").is_none() && t.find("Pixel_8").is_some(), "shut: what was read since")
+  scp_done(t)
+}
+
+test "screen computers: until it is known which of them this computer is, none offers its display" {
+  let (_, m, t) = scp_tab("app", choices=[scp_choice("display", "", "Display")])
+  scp_feed(m, [], resolving=true)
+  sm_open_menu(t)
+  debug_assert(t.find("dev_1").is_some() && t.find(msg("remote_screen_display")).is_none(), "not by the view's word")
+  scp_feed(m, [scp_row("dev_1", "Studio"), scp_row("dev_2", "Laptop")], resolving=true)
+  t.run_for(200.0)
+  debug_assert(t.find("Studio").is_some() && t.find(msg("remote_screen_display")).is_none(), "nor by the list's")
+  scp_feed(m, [scp_row("dev_1", "Studio"), scp_row("dev_2", "Laptop")], local="dev_2")
+  t.run_for(200.0)
+  debug_assert(sm_count(t, msg("remote_screen_display")) == 1, "known: the other's")
+  scp_done(t)
+}

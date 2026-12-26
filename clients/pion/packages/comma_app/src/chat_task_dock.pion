@@ -1,0 +1,517 @@
+// A Task in the panel over the composer (packages/app ChatTaskPanel.tsx, styles/chat-task-dock.css): its row in the
+// popovers (`ChatTaskRow`), the bar's bubble for one that stands alone (`FocusTaskBubble`), and the actions both lay over
+// their trailing edge. `running_bar` (chat.pion) places them.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_tokens"
+import "comma_ui"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+///|
+/// What the panel's Tasks do (`ChatTaskActions`): opened beside the chat (or, Cmd or Ctrl held, on its page: the
+/// host reads what is held), acknowledged at the run it shows, shown where the chat announced it, archived. One not given
+/// is not offered.
+pub struct DockActs {
+  pub open : Option[(comma_app_state::DockTask) -> Unit]
+  pub dismiss : Option[(Array[comma_app_state::DockTask]) -> Unit]
+  pub reveal : Option[(comma_app_state::DockTask) -> Unit]
+  pub archive : Option[(comma_app_state::DockTask) -> Unit]
+  pub can_archive : (String) -> Bool
+  // The menu of Archive floats in it.
+  pub layer : Option[comma_ui::Layer]
+}
+
+///|
+/// Tasks that only show.
+pub let dock_acts_none : DockActs = DockActs::{ open: None, dismiss: None, reveal: None, archive: None, can_archive: fn(_id : String) { false }, layer: None }
+
+// (a Task with no name yet: `task.title || chat_ref_task`)
+fn dock_title(t : comma_app_state::DockTask) -> String {
+  if t.item.title != "" { t.item.title } else { msg("chat_ref_task") }
+}
+
+// (`taskStatusIcon(bucket, { loopStanding, loopStop, spins })`)
+fn dock_glyph(parent : view::View, t : () -> comma_app_state::DockTask, spins~ : Bool = true) -> Unit {
+  let _ = parent.box(fn(g : view::View) -> Unit {
+    let _ = g.shrink(view::Live::Is(0.0)).width(view::Live::Is(Some(comma_tokens::space_xl))).height(view::Live::Is(Some(comma_tokens::space_xl)))
+    g.switch_by(fn() { let x = t(); (x.item.state, match x.meta { Some(w) => w.repeats; None => None }) }, fn(slot : view::View, _k : (comma_app_state::TaskState, Option[comma_app_state::TaskLoop])) -> Unit {
+      let x = signals::untracked(t)
+      task_glyph(slot, x.item.state, loop_stop(x.item.state, x.meta), loop_standing(x.item.state, x.meta), fn() { "" }, spins)
+    })
+  })
+}
+
+///|
+/// The word after a docked Task's name, and whether it shimmers as only work that runs does: that it waits for the
+/// person's input; else why its Loop stopped, or what wakes a Loop standing between runs; else its status.
+pub fn dock_status(t : comma_app_state::DockTask) -> (String, Bool) {
+  let stop = loop_stop(t.item.state, t.meta)
+  let standing = loop_standing(t.item.state, t.meta)
+  let word = if t.needs_input {
+    msg("tasks_needs_input")
+  } else {
+    match (stop, standing) {
+      (Some((words, _)), _) => words
+      (None, Some(x)) => x.text
+      (None, None) => status_of(t.item.state).label(locale())
+    }
+  }
+  (word, t.active() && stop is None && standing is None)
+}
+
+// (`.comma-chat-task-item-action`: rounded full, `xxs md` in, text-xs medium; under the pointer sidebar-bg-item)
+fn dock_action(parent : view::View, label : () -> String, words : String, run : () -> Unit, ink : (Double) -> Int64) -> view::View {
+  plain_button(parent, label, run, fn(b : view::View) {
+    let lit = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { true }) }, comma_tokens::ms_feedback_out, comma_tokens::ease_smooth_out)
+    let _ = b
+    .row(view::Live::Is(true))
+    .shrink(view::Live::Is(0.0))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_xxs, comma_tokens::space_md, comma_tokens::space_xxs)))
+    .radius(view::Live::Is(comma_tokens::radius_full))
+    .ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().sidebar_bg_item, lit.shown(b)) }))
+    let _ = words_node(b, fn() { msg(words) }, comma_tokens::type_mini, fn() { ink(lit.shown(b)) }, weight=comma_tokens::weight_medium)
+  }, hover_ground=false)
+}
+
+// (what `host` offers for its Task over its trailing edge (`.comma-chat-task-item-actions`,
+// `.comma-chat-dock-single-actions`): Dismiss on a settled Task, Reveal in Chat on one a person's turn announced, and the
+// More button with Archive in its menu, which a right press on the host opens too (TaskArchiveMenu). Seen while the
+// pointer is on the host, the keyboard is in it or the menu is open, on `ground` (which fades in over the `3xl` before
+// them), so a long name runs under them and nothing moves. On a touch screen (`(hover: none)`) they stand in the row.
+// `menu`: whether the menu is open; `keyed`: whether the keyboard shows in the host)
+fn dock_actions(host : view::View, t : () -> comma_app_state::DockTask, acts : DockActs, reveal : (comma_app_state::DockTask) -> Unit, menu : signals::Signal[Bool], keyed : () -> Bool, ground : (view::View) -> Int64, round : Double) -> Unit {
+  let finger = fn() { ui::pointing() == ui::Pointing::Finger }
+  let settled = fn() { acts.dismiss is Some(_) && !t().active() }
+  let reveals = fn() { acts.reveal is Some(_) && t().reveals }
+  let archives = fn() { acts.archive is Some(_) && acts.layer is Some(_) && (acts.can_archive)(t().item.id) }
+  let _ = host.on_menu(fn(_e : view::Menu) {
+    if signals::untracked(archives) {
+      comma_ui::cause(fn() { menu.set(true) })
+    }
+  })
+  // (archived, or no more to be: the menu goes with the button (`if (!hasMenu) setOpen(false)`))
+  host.reacts(archives, fn(can : Bool) -> Unit {
+    if !can && signals::untracked(fn() { menu.get() }) {
+      menu.set(false)
+    }
+  })
+  host.show(fn() { settled() || reveals() || archives() }, at_once=true, contents=true, fn(slot : view::View) -> Unit {
+    let _ = slot.box(fn(row : view::View) -> Unit {
+      let _ = row
+      .over(view::Live::By(fn() { !finger() }), edges=(None, Some(0.0), Some(0.0), Some(0.0)))
+      .row(view::Live::Is(true))
+      .shrink(view::Live::Is(0.0))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .gap(view::Live::Is(comma_tokens::space_xxs))
+      .padding(view::Live::By(fn() { if finger() { (0.0, 0.0, 0.0, 0.0) } else { (comma_tokens::space_3xl, 0.0, comma_tokens::space_xs, 0.0) } }))
+      .alpha(view::Live::By(fn() { if finger() || host.pointed() || host.pointed_in() || keyed() || menu.get() { 1.0 } else { 0.0 } }))
+      row.show(fn() { !finger() }, at_once=true, contents=true, fn(under : view::View) -> Unit {
+        let _ = under.box(fn(back : view::View) -> Unit {
+          let _ = back.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).points(view::Live::Is(false)).row(view::Live::Is(true))
+          let _ = back.box(fn(fade : view::View) -> Unit {
+            let _ = fade.width(view::Live::Is(Some(comma_tokens::space_3xl))).shrink(view::Live::Is(0.0)).gradient(view::Live::By(fn() { let c = ground(host); Some(paint::linear_gradient(from=c & 0xFFFFFF00L, to=c, angle=90.0)) }))
+          })
+          let _ = back.box(fn(solid : view::View) -> Unit {
+            let _ = solid.grow(view::Live::Is(1.0)).ground(view::Live::By(fn() { ground(host) })).corners(view::Live::Is(Some((0.0, round, round, 0.0))))
+          })
+        })
+      })
+      row.show(settled, at_once=true, contents=true, fn(s : view::View) -> Unit {
+        let _ = dock_action(s, fn() { msg("chat_task_dismiss_aria", args=[("title", dock_title(t()))]) }, "chat_task_dismiss", fn() {
+          match acts.dismiss { Some(f) => f([signals::untracked(t)]); None => () }
+        }, fn(lit : Double) { let c = comma_ui::colors(); comma_ui::mix(c.text_primary, lit, c.text_tertiary) })
+      })
+      row.show(reveals, at_once=true, contents=true, fn(s : view::View) -> Unit {
+        let _ = dock_action(s, fn() { msg("chat_task_reveal_aria", args=[("title", dock_title(t()))]) }, "chat_task_reveal", fn() { reveal(signals::untracked(t)) }, fn(_lit : Double) { comma_ui::colors().button_secondary_fg })
+      })
+      row.show(archives, at_once=true, contents=true, fn(s : view::View) -> Unit {
+        // (`size-5 rounded-sm`, its glyph `size-3` in sidebar-icon-primary; under the pointer or open sidebar-bg-item)
+        let more = plain_button(s, fn() { msg("tasks_archive") }, fn() { comma_ui::cause(fn() { menu.set(!signals::untracked(fn() { menu.get() })) }) }, fn(b : view::View) {
+          let _ = b
+          .width(view::Live::Is(Some(comma_ui::tw(5.0))))
+          .height(view::Live::Is(Some(comma_ui::tw(5.0))))
+          .shrink(view::Live::Is(0.0))
+          .radius(view::Live::Is(comma_tokens::radius_sm))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .lies_along(view::Live::Is(view::Lies::Middle))
+          .ground(view::Live::By(fn() { if menu.get() || comma_ui::lit(b, fn() { true }) { comma_ui::colors().sidebar_bg_item } else { 0L } }))
+          let _ = comma_ui::icon_node(b, ic("MoreHorizontalIcon"), comma_ui::tw(3.0), fn() { comma_ui::colors().sidebar_icon_primary })
+        }, hover_ground=false)
+        match (acts.layer, acts.archive) {
+          (Some(l), Some(arch)) =>
+            comma_ui::menu_node(l, more, menu, fn() {
+              [comma_ui::menu_item(msg("tasks_archive"), fn() { arch(signals::untracked(t)) }, icon=ic("ArchiveIcon"))]
+            }, label=msg("tasks_archive"), width=comma_ui::tw(44.0), along=view::Along::End, ground_first=true)
+          _ => ()
+        }
+      })
+    })
+  })
+}
+
+// (a Task's row in the panel's popovers (`.comma-chat-task-item`): text-sm's line and `xs` over and under it tall, rounded
+// md; its status glyph, the blue dot of one not seen yet, its name cut to what is left, then its status in quaternary; a
+// press anywhere on it opens the Task; bg-secondary under the pointer, the keyboard or its open menu)
+fn dock_task_row(rows : view::View, t : () -> comma_app_state::DockTask, acts : DockActs, reveal : (comma_app_state::DockTask) -> Unit) -> Unit {
+  let menu = signals::signal(false)
+  let _ = rows.box(fn(item : view::View) -> Unit {
+    let keyed = fn() { item.focus_shown_within() }
+    let hand = comma_ui::eased_by(item, fn() { item.pointed() || item.pointed_in() || keyed() || menu.get() }, comma_tokens::ms_feedback_out, comma_tokens::ease_smooth_out)
+    let _ = item
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .shrink(view::Live::Is(0.0))
+    .height(view::Live::Is(Some(comma_tokens::type_small.line + 2.0 * comma_tokens::space_xs)))
+    .radius(view::Live::Is(comma_tokens::radius_md))
+    .ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().bg_secondary, hand.shown(item)) }))
+    let body = fn(rb : view::View) {
+      let _ = rb
+      .fill()
+      .grow(view::Live::Is(1.0))
+      .shrink(view::Live::Is(1.0))
+      .min_width(view::Live::Is(Some(0.0)))
+      .row(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .gap(view::Live::Is(comma_tokens::space_sm))
+      .padding(view::Live::Is((comma_tokens::space_xs, comma_tokens::space_xs, comma_tokens::space_xs, comma_tokens::space_xs)))
+      .radius(view::Live::Is(comma_tokens::radius_md))
+      dock_glyph(rb, t)
+      // (`.comma-chat-task-item-dot`: no width of its own while there is nothing new, half a gap drawn back at each side;
+      // `md + sm` wide with the `md` dot in its middle once there is)
+      let _ = rb.box(fn(dot : view::View) -> Unit {
+        let on = comma_ui::eased_by(dot, fn() { t().unseen }, comma_tokens::css_task_list_item_dot_duration, comma_tokens::css_task_list_item_dot_easing)
+        let _ = dot
+        .shrink(view::Live::Is(0.0))
+        .width(view::Live::By(fn() { Some((comma_tokens::space_md + comma_tokens::space_sm) * on.shown(dot)) }))
+        .height(view::Live::Is(Some(comma_tokens::space_md)))
+        .margin(view::Live::Is((-comma_tokens::space_sm / 2.0, 0.0, -comma_tokens::space_sm / 2.0, 0.0)))
+        .row(view::Live::Is(true))
+        .lies_along(view::Live::Is(view::Lies::Middle))
+        .clips(view::Live::Is(true))
+        .alpha(view::Live::By(fn() { on.shown(dot) }))
+        let _ = dot.box(fn(d : view::View) -> Unit {
+          let _ = d.width(view::Live::Is(Some(comma_tokens::space_md))).height(view::Live::Is(Some(comma_tokens::space_md))).shrink(view::Live::Is(0.0)).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { comma_ui::colors().bg_brand_solid }))
+        })
+      })
+      let _ = rb.box(fn(name : view::View) -> Unit {
+        let _ = name.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+        let _ = comma_ui::title_swap_node(name, fn() { dock_title(t()) }, fn() { comma_ui::words_in(comma_tokens::type_small, max_lines=1) }, fn() { comma_ui::colors().text_primary }, identity=fn() { let x = t(); if x.item.title != "" { x.item.id } else { "" } })
+      })
+      let _ = rb.box(fn(said : view::View) -> Unit {
+        let _ = said.shrink(view::Live::Is(0.0))
+        said.switch_by(fn() { dock_status(t()) }, fn(w : view::View, k : (String, Bool)) -> Unit {
+          let _ = comma_ui::task_progress_text_node(w, fn() { k.0 }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, shine=k.1)
+        })
+      })
+    }
+    match acts.open {
+      Some(go) => { let _ = plain_button(item, fn() { msg("tasks_open", args=[("title", dock_title(t()))]) }, fn() { go(signals::untracked(t)) }, body, hover_ground=false) }
+      None => { let _ = item.box(body) }
+    }
+    dock_actions(item, t, acts, reveal, menu, keyed, fn(_v : view::View) { let c = comma_ui::colors(); comma_ui::mix(c.bg_secondary, hand.shown(item), c.bg_popup_secondary) }, comma_tokens::radius_md)
+  })
+}
+
+// (the rows of `tasks`, at most `most` of them seen at once and the rest scrolled to, no bar (`.comma-chat-task-panel-list`:
+// `xxs` before each); a row stays its Task's as the list changes; `scroll` keeps the reader's place while it is folded)
+fn dock_task_list(section : view::View, tasks : () -> Array[comma_app_state::DockTask], most : () -> Int, scroll : view::Scroll, acts : DockActs, reveal : (comma_app_state::DockTask) -> Unit) -> Unit {
+  let row_h = comma_tokens::type_small.line + 2.0 * comma_tokens::space_xs + comma_tokens::space_xxs
+  let _ = section.box(fn(list : view::View) -> Unit {
+    let _ = list
+    .height(view::Live::By(fn() { let n = tasks().length(); let cap = most(); Some((if n < cap { n } else { cap }).to_double() * row_h) }))
+    .shrink(view::Live::Is(0.0))
+    .clips(view::Live::Is(true))
+    let _ = list.scrolls(scroll, fn(rows : view::View) -> Unit {
+      let _ = rows.padding(view::Live::Is((0.0, comma_tokens::space_xxs, 0.0, 0.0))).gap(view::Live::Is(comma_tokens::space_xxs))
+      rows.each(tasks, fn(x : comma_app_state::DockTask) { x.item.id }, fn(slot : view::View, row : signals::Signal[comma_app_state::DockTask]) -> Unit {
+        dock_task_row(slot, fn() { row.get() }, acts, reveal)
+      }, at_once=true)
+    }, slop=ui::touch_slop(), fades=false)
+  })
+}
+
+// (`.comma-chat-dock-section-label`: `xs md xxs` in, text-micro medium quaternary, `xs` before its count)
+fn dock_section_label(section : view::View, words : String, count : () -> Int) -> Unit {
+  let _ = section.box(fn(sh : view::View) -> Unit {
+    let _ = sh.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_xs, comma_tokens::space_md, comma_tokens::space_xxs)))
+    let _ = words_node(sh, fn() { msg(words) }, comma_tokens::type_micro, fn() { comma_ui::colors().text_quaternary }, weight=comma_tokens::weight_medium)
+    let n = words_node(sh, fn() { "\{count()}" }, comma_tokens::type_micro, fn() { comma_ui::colors().text_quaternary }, weight=comma_tokens::weight_medium)
+    let _ = n.words_tabular(view::Live::Is(Some(true)))
+  })
+}
+
+// (the bar's bubble for the settled Task it shows (`FocusTaskBubble`, `.comma-chat-dock-focus`): its glyph and name, all
+// of it opening the Task; alone, what a row offers over its edge (`data-single-task`, `md` in at its end); with more
+// waiting, Dismiss all (while they are folded) and `+N`, which opens them all)
+fn dock_focus_bubble(slot : view::View, t : () -> comma_app_state::DockTask, single : Bool, count : () -> Int, acts : DockActs, reveal : (comma_app_state::DockTask) -> Unit, open : () -> Bool, toggle : () -> Unit, dismiss_all : (view::View) -> Unit) -> Unit {
+  let menu = signals::signal(false)
+  let _ = slot.box(fn(b : view::View) -> Unit {
+    // The review bar takes the space released by the running pill.
+    b.lays_anew(fn() { b.laid_size_told().unwrap_or((0.0, 0.0)).0 })
+    let keyed = fn() { b.focus_shown_within() }
+    let hand = comma_ui::eased_by(b, fn() { b.pointed() || b.pointed_in() || keyed() || open() || menu.get() }, comma_tokens::ms_feedback_out, comma_tokens::ease_smooth_out)
+    let ground = fn(v : view::View) { let c = comma_ui::colors(); comma_ui::mix(c.bg_primary, hand.shown(v), c.ai_input_panel_bg_input) }
+    let _ = b
+    .min_height(view::Live::Is(Some(comma_tokens::space_3xl + comma_tokens::space_lg)))
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .gap(view::Live::Is(comma_tokens::space_sm))
+    .grow(view::Live::Is(1.0))
+    .shrink(view::Live::Is(1.0))
+    .min_width(view::Live::Is(Some(0.0)))
+    .padding(view::Live::By(fn() {
+      let line = comma_ui::default_border_width(b)
+      let end = if single && ui::pointing() != ui::Pointing::Finger { comma_tokens::space_md } else { comma_tokens::space_xs }
+      (comma_tokens::space_md + line, comma_tokens::space_xs, end + line, comma_tokens::space_xs)
+    }))
+    comma_ui::face(b, fn() { comma_tokens::radius_xl }, fn() { ground(b) }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
+    let body = fn(c : view::View) {
+      let _ = c.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(comma_tokens::space_xl))).clips(view::Live::Is(true)).radius(view::Live::Is(comma_tokens::radius_md))
+      dock_glyph(c, t)
+      // (the title takes what the bar leaves and is cut to one line there: a long one never pushes past the bar)
+      let _ = c.box(fn(w : view::View) -> Unit {
+        let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+        let _ = comma_ui::title_swap_node(w, fn() { dock_title(t()) }, fn() { comma_ui::words_in(comma_tokens::type_small, weight=comma_tokens::weight_medium, max_lines=1) }, fn() { comma_ui::colors().text_primary }, identity=fn() { let x = t(); if x.item.title != "" { x.item.id } else { "" } })
+      })
+    }
+    match acts.open {
+      Some(go) => { let _ = plain_button(b, fn() { msg("tasks_open", args=[("title", dock_title(t()))]) }, fn() { go(signals::untracked(t)) }, body, hover_ground=false) }
+      None => { let _ = b.box(body) }
+    }
+    if single {
+      dock_actions(b, t, acts, reveal, menu, keyed, ground, comma_tokens::radius_xl - comma_tokens::border_width_default)
+    } else {
+      let _ = b.box(fn(actions : view::View) -> Unit {
+        let _ = actions.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).shrink(view::Live::Is(0.0))
+        actions.show(fn() { acts.dismiss is Some(_) && !open() }, at_once=true, dismiss_all)
+        let _ = actions.box(fn(more : view::View) -> Unit {
+          let _ = more.shrink(view::Live::Is(0.0))
+          more.switch_by(count, fn(g : view::View, n : Int) -> Unit { dock_more_button(g, n - 1, toggle, open) })
+        })
+      })
+    }
+  })
+}
+
+// --- The dock of a conversation (ChatTaskDock.tsx) ---------------------------------------------------------------------
+
+// (a run of cards answered one after another in their reply threads (ChatTaskDock.tsx `CardRun`): the one shown, the
+// message it is in, its deadline (gone after it, it expired and was not answered), and which of how many it is)
+#derive(Eq)
+struct CardRun {
+  card : String
+  message : String
+  expires_at : Option[Int64]
+  index : Int
+  total : Int
+}
+
+// (`CARD_RUN_HANDOFF_MS`: how long an answered card stays up before the next takes its place)
+let card_run_handoff_ms : Double = 700.0
+
+///|
+/// The dock over the composer of conversation `thread` (Home's Router chat, or a Task's on its own page or in the
+/// Inbox), whose messages are `messages`: the Tasks it announced (on Home those of the workspace that wait for review
+/// too) and the cards it waits on the person for. Answering a card opens its message's reply thread over the
+/// conversation; with more of them waiting, the next takes its place as it is answered there, until none is left. The
+/// cards in Home's Router threads, where it has them, open those instead. `layer`: where the menus of its Tasks float.
+fn chat_dock_node(a : view::View, m : comma_app_state::AppModel, thread : String, messages : () -> Array[comma_app_state::Message], layer : comma_ui::Layer) -> Unit {
+  let home = thread == "home"
+  // (what the chat waits on the person for (useChatAttentionCards.ts): its open questions, its Agent's requests still
+  // asked and, on Home, the label proposals its replies filed (`labelCatalog={isTask ? undefined : labelCatalog}`),
+  // worked out again only as its messages, its cards or the catalog change, and as the soonest request's time is up
+  // (one wake-up for it, no polling))
+  // (the last deadline waited out: the host's clock is told as something comes, not as time goes by)
+  let waited : signals::Signal[Int64] = signals::signal(0L)
+  let now_ms = fn() -> Int64 {
+    let told = signals::untracked(fn() { m.ask_now() })
+    let past = waited.get()
+    if past > told { past } else { told }
+  }
+  let proposals = fn() -> Array[comma_app_state::LabelProposalRow] {
+    let out : Array[comma_app_state::LabelProposalRow] = []
+    let conv = if home { m.more.home_conversation.get() } else { "" }
+    if conv != "" {
+      for p in m.settings_feed.get().chat_label_proposals {
+        if p.conversation == conv {
+          out.push(p)
+        }
+      }
+    }
+    out
+  }
+  let cards = a.memo_by(fn() {
+    // (with the requests a folded Router thread raised, which the chat does not hold: `allRequests`; only these are
+    // `in_folded_thread`: the chat's own questions, requests and label proposals stay the chat's)
+    let labels = if home { m.settings_feed.get().labels.unwrap_or([]) } else { [] }
+    chat_attention_cards(messages(), fn(c) { m.card_state(c) }, now_ms(), proposals(), labels, folded=if home { m.rt.folded_cards.get() } else { [] })
+  }, fn(x, y) { x == y })
+  a.reacts(fn() { attention_next_expiry(cards(), now_ms()) }, fn(next : Option[Int64]) -> Unit {
+    match next {
+      Some(at) => {
+        let delay = (at - signals::untracked(now_ms)).to_double() + 50.0
+        let _ = ui::after(a, if delay < 0.0 { 0.0 } else { delay }, fn() { if at > signals::untracked(fn() { waited.get() }) { waited.set(at) } })
+      }
+      None => ()
+    }
+  })
+  // (the panel's dismissals read as it shows, and again as the reader comes back to the window (at most once per 30 s:
+  // chatTaskPanelDismissals.ts `useRefreshPanelDismissalsWhenAttended`))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::ReadPanelDismissals)))
+  a.reacts(fn() { ui::this_window_focused() }, fn(front : Bool) -> Unit {
+    if front {
+      m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::RefreshPanelDismissals)))
+    }
+  }, at_start=false)
+  let docked = signals::computed(fn(_was : Option[Array[comma_app_state::DockTask]]) { if home { m.home_dock(messages()) } else { m.chat_dock(messages()) } })
+  let show_message = fn(message : String) { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::RevealStep(thread, message))) }
+  let acts = DockActs::{
+    open: Some(fn(t : comma_app_state::DockTask) { open_task_in(Some(m), t.item.id) }),
+    dismiss: Some(fn(ts : Array[comma_app_state::DockTask]) {
+      // (each at the run it shows: one that runs again docks again)
+      let runs : Array[(String, Int64)] = []
+      for t in ts {
+        runs.push((t.item.id, t.run_ms))
+      }
+      m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(if runs.length() == 1 {
+        comma_app_state::MoreCmd::DismissPanelTask(runs[0].0, runs[0].1)
+      } else {
+        comma_app_state::MoreCmd::DismissPanelTasks(runs)
+      })))
+    }),
+    // (ChatTaskDock.tsx `handleReveal`: its announcing message shown and lit; that acknowledges a settled Task as
+    // Dismiss does, and leaves one under way docked)
+    reveal: Some(fn(t : comma_app_state::DockTask) {
+      show_message(t.message)
+      if !t.active() {
+        m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::DismissPanelTask(t.item.id, t.run_ms))))
+      }
+    }),
+    archive: Some(fn(t : comma_app_state::DockTask) {
+      m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::ArchiveTask(t.item.id))))
+    }),
+    can_archive: fn(id : String) { m.archive_ban(id) is None && comma_app_state::find_task(m.tasks.get(), id) is Some(_) },
+    layer: Some(layer),
+  }
+  // (Router threads open beside the chat: a card the chat shows itself is then answered where it is)
+  let threaded = fn() -> Bool { home && signals::untracked(fn() { m.rt_enabled() }) }
+  // (the cards answered in a reply thread (`opensThread`): any in a message to reply to but the request for this browser)
+  let answered_there = fn(c : AttentionCard) -> Bool { c.message != "" && c.kind != "browser" && m.can_reply_to(thread, c.message) }
+  let in_thread = fn() -> Array[AttentionCard] {
+    let out : Array[AttentionCard] = []
+    for c in signals::untracked(cards) {
+      if answered_there(c) {
+        out.push(c)
+      }
+    }
+    out
+  }
+  // (its message's thread up over the conversation, the composer taking the keyboard (`openMessageReplyThread`); false
+  // where there is none to answer in: the chat is read-only, or the message is not one to reply to, a request whose reply has not come)
+  let open_thread = fn(c : AttentionCard, progress : Option[(Int, Int)], advance : Bool) -> Bool {
+    if !answered_there(c) {
+      return false
+    }
+    for x in signals::untracked(messages) {
+      if x.id == c.message {
+        m.act(comma_app_state::AppAction::OpenCardThread(comma_app_state::ReplyTarget::{ thread, message_id: x.id, from: x.from, excerpt: cut_words(outline_words(x), 139) }, progress, advance))
+        focus_composer_of(thread)
+        return true
+      }
+    }
+    false
+  }
+  let run : signals::Signal[Option[CardRun]] = signals::signal(None)
+  // (which turn of the run is waited on: a hand-over due for an earlier one is called off)
+  let turn : signals::Ref[Int] = signals::ref_new(0)
+  a.reacts(fn() -> (Option[CardRun], Bool, Bool, Bool) {
+    match run.get() {
+      Some(r) => {
+        let open = m.reply_thread_root(thread) == Some(m.reply_root_of(r.message))
+        let mut waits = false
+        for c in cards() {
+          if c.id == r.card {
+            waits = true
+          }
+        }
+        (Some(r), open, waits, match m.reply_thread_said(thread) { Some(rt) => rt.touched; None => false })
+      }
+      None => (None, false, false, false)
+    }
+  }, fn(now : (Option[CardRun], Bool, Bool, Bool)) -> Unit {
+    turn.v = turn.v + 1
+    let mine_turn = turn.v
+    let (at, open, waits, touched) = now
+    guard at is Some(r) else { return }
+    if !open {
+      run.set(None)
+      return
+    }
+    if waits {
+      return
+    }
+    // (only an answer given here moves the run on: a card that expired, or was answered on another device, ends it and
+    // leaves its thread open)
+    let expired = match r.expires_at { Some(when) => signals::untracked(now_ms) >= when; None => false }
+    if !touched || expired {
+      run.set(None)
+      return
+    }
+    let _ = ui::after(a, card_run_handoff_ms, fn() {
+      if turn.v != mine_turn {
+        return
+      }
+      let left = in_thread()
+      if left.length() == 0 {
+        run.set(None)
+        m.act(comma_app_state::AppAction::ClearReplyTarget)
+        return
+      }
+      let next = left[0]
+      let index = r.index + 1
+      let total = r.index + left.length()
+      run.set(if open_thread(next, Some((index, total)), true) {
+        Some(CardRun::{ card: next.id, message: next.message, expires_at: next.expires_at, index, total })
+      } else {
+        None
+      })
+    })
+  })
+  // (`handleDismissCard`: a question that may be left unanswered is, in place)
+  let skip = fn(c : AttentionCard) {
+    if c.dismissible && c.question_id != "" {
+      m.act(comma_app_state::AppAction::CardSkip(c.question_id))
+    }
+  }
+  let _ = running_bar(a, fn() { docked.get() }, acts~, cards~, now=fn() { m.ask_now() }, dismiss_card=skip, dismiss_all_cards=fn(cs : Array[AttentionCard]) {
+    for c in cs {
+      skip(c)
+    }
+  }, reveal_card=fn(c : AttentionCard) {
+    run.set(None)
+    if threaded() {
+      // (only a card inside a folded thread opens that thread beside the chat; one the chat shows itself is shown where
+      // it is, brought `3xl` under the thread's top and lit in place (`revealMessageHandle`), even on a root whose
+      // thread holds a card of its own)
+      if !(c.in_folded_thread && m.rt_reveal_card(c.message)) && c.message != "" {
+        show_message(c.message)
+      }
+      return
+    }
+    let total = in_thread().length()
+    let progress = if total > 1 { Some((1, total)) } else { None }
+    if open_thread(c, progress, false) {
+      if progress is Some(_) {
+        run.set(Some(CardRun::{ card: c.id, message: c.message, expires_at: c.expires_at, index: 1, total }))
+      }
+    } else if c.message != "" {
+      // (shown where it is in the transcript (`revealTurnHandle`))
+      show_message(c.message)
+    }
+  })
+}

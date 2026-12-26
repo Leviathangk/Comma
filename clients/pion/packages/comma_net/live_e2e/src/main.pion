@@ -1,0 +1,474 @@
+// The real core on the real native host (threads, vault, HTTP/1.1, SSE, the cache on disk) against a real Comma server:
+// nothing here answers for the server. COMMA_LIVE_API is its origin and COMMA_LIVE_MAILPIT the inbox its sign-in mail
+// goes to, both on loopback only (any other host is refused: this never runs against staging or production).
+// COMMA_LIVE_CACHE names a new cache file. run.sh starts the server and runs this.
+//
+// It signs in with the code read from the mail (a wrong one first), waits for the workspace, reads `stations/me` through
+// the core and with its decoder, talks to the Router until the reply lands, makes a Task and leaves a draft in its chat.
+// Then the app starts again over the same cache and never opens that chat: a second session of the same account writes to
+// it, and the message must reach this device's kept copy by `?changes=1`. The Task is deleted on the server (the client
+// has no way to: run.sh does it, asked with a `NEED_DELETE <group> <conversation>` line): the copy and the draft must go.
+// With COMMA_LIVE_PART=tasks or =faults it runs the whole app but its window instead (tasks.pion, faults.pion).
+// Each step is printed with its time; a step that never came is `FAIL waiting for <its name>` (run.sh's controls go by
+// these names). Exits 0 only if every check held.
+
+import "comma_core"
+import "comma_net"
+import "comma_protocol"
+import "comma_store"
+import "comma_tls"
+import "json"
+
+// The longest one step may take. What follows the server here comes within a second; sign-in mail may queue for some.
+let STEP_MS : Int64 = 30000L
+// The same where the server has work of its own to do first (an Agent's answer, its lists brought up to date): seconds,
+// but ten times that on a machine busy with builds.
+let WORK_MS : Int64 = 90000L
+
+// The server mails one address a code once a minute: when the second session may ask for its own.
+let SECOND_CODE_MS : Int64 = 62000L
+
+fn step_name(stage : Int) -> String {
+  match stage {
+    0 => "the signed-out start"
+    1 => "the mailed code"
+    2 => "the wrong code's refusal"
+    3 => "the sign-in"
+    4 => "stations/me"
+    5 => "the Router chat"
+    6 => "the Router's reply"
+    7 => "the Task"
+    8 => "the Task's chat"
+    81 => "the copy and the draft on disk"
+    9 => "the sign-in kept over a restart"
+    91 => "the second session"
+    10 => "the change feed"
+    101 => "the deleted Task's copy and draft to go"
+    _ => "the sign-out"
+  }
+}
+
+fn origin_of(url : String) -> Option[comma_net::Origin] {
+  match comma_net::parse_origin(url) {
+    Ok(o) => if o.host == "127.0.0.1" || o.host == "localhost" { Some(o) } else { None }
+    Err(_) => None
+  }
+}
+
+// One plain exchange (as another device or a mail reader makes it): the status and the body; -1 with the reason.
+fn ask(w : World, o : comma_net::Origin, http_method : String, path : String, bearer : Option[String], body : Option[String]) -> (Int, String) {
+  let (st, answer, _) = ask_waiting(w, o, http_method, path, bearer, body)
+  (st, answer)
+}
+
+// The same, with the seconds the server says to wait (`retry-after`; -1 none).
+fn ask_waiting(w : World, o : comma_net::Origin, http_method : String, path : String, bearer : Option[String], body : Option[String]) -> (Int, String, Int64) {
+  let headers = [("accept", "application/json")]
+  if path.starts_with(comma_protocol::AUTH_PATH_PREFIX) {
+    headers.push((comma_protocol::SESSION_TRANSPORT_HEADER, comma_protocol::SESSION_TRANSPORT_BEARER))
+  }
+  if body.is_some() {
+    headers.push(("content-type", "application/json"))
+  }
+  let auth = match bearer {
+    Some(b) => Some("Bearer " + b)
+    None => None
+  }
+  match comma_net::encode_request(o, http_method, path, headers, auth, body) {
+    Ok(b) => {
+      let mut st = 0
+      let mut wait = -1L
+      let sb = StringBuilder::new()
+      let r = comma_net::exchange(w, o, b.to_string(), comma_tls::Interrupt::new(), fn(ev : comma_net::ResponseEvent) -> Bool {
+        match ev {
+          comma_net::ResponseEvent::Head(code, headers) => {
+            st = code
+            for h in headers {
+              if comma_protocol::ascii_lower(h.0) == "retry-after" { wait = h.1.trim().to_int64().unwrap_or(-1L) }
+            }
+          }
+          comma_net::ResponseEvent::Body(x) => sb.write_string(x.to_string())
+          comma_net::ResponseEvent::End => ()
+        }
+        true
+      })
+      match r {
+        Ok(_) => (st, sb.to_string(), wait)
+        Err(e) => (-1, e, -1L)
+      }
+    }
+    Err(e) => (-1, e, -1L)
+  }
+}
+
+// The six digits standing alone in the newest mail to `email`; "" while there is none.
+fn mailed_code(w : World, mail : comma_net::Origin, email : String) -> String {
+  let (st, body) = ask(w, mail, "GET", "/api/v1/search?query=to:" + email, None, None)
+  if st != 200 {
+    return ""
+  }
+  let list = match json::parse(body) {
+    Ok(j) => j
+    Err(_) => return ""
+  }
+  let id = match list.get("messages") {
+    Some(json::Json::Array(xs)) if xs.length() > 0 => xs[0].get_str("ID").unwrap_or("")
+    _ => ""
+  }
+  if id == "" {
+    return ""
+  }
+  let (_, one) = ask(w, mail, "GET", "/api/v1/message/" + id, None, None)
+  let text = match json::parse(one) {
+    Ok(j) => j.get_str("Text").unwrap_or("")
+    Err(_) => ""
+  }
+  let mut run = 0
+  for i in 0..=text.length() {
+    let digit = i < text.length() && text.code_unit_at(i) >= 0x30 && text.code_unit_at(i) <= 0x39
+    if digit {
+      run = run + 1
+    } else {
+      if run == 6 {
+        return text.slice(i - 6, i)
+      }
+      run = 0
+    }
+  }
+  ""
+}
+
+fn bearer_in(j : json::Json) -> Option[String] {
+  match j {
+    json::Json::Object(_) => {
+      match j.get_str("bearer") {
+        Some(b) if b != "" => return Some(b)
+        _ => ()
+      }
+      for k in ["active", "kept"] {
+        match j.get(k) {
+          Some(x) => if bearer_in(x) is Some(b) { return Some(b) }
+          None => ()
+        }
+      }
+      None
+    }
+    json::Json::Array(xs) => {
+      for x in xs {
+        if bearer_in(x) is Some(b) { return Some(b) }
+      }
+      None
+    }
+    _ => None
+  }
+}
+
+fn has_text(v : comma_core::ChatView, want : String) -> Bool {
+  for r in v.rows {
+    match r {
+      comma_core::ChatRow::Message(m) => if m.text().contains(want) { return true }
+      _ => ()
+    }
+  }
+  false
+}
+
+fn kept_text(core : comma_core::Core, group : String, conv : String) -> String {
+  for p in core.peek_kept([(group, conv)]) {
+    match p.last {
+      Some(m) => return p.count.to_string() + ":" + m.text()
+      None => ()
+    }
+  }
+  ""
+}
+
+// Whether a row of the cache has `what` in its key or its value.
+fn holds(store : dyn comma_store::KvStore, what : String) -> Bool {
+  for row in store.entries().unwrap_or([]) {
+    if row.0.contains(what) || row.1.contains(what) {
+      return true
+    }
+  }
+  false
+}
+
+// Whether anything of a chat is left on disk: a row that names it, but for another chat's (the Router's goes on naming a
+// deleted Task).
+fn left_of(store : dyn comma_store::KvStore, conv : String) -> Bool {
+  for row in store.entries().unwrap_or([]) {
+    let another_chat = row.0.contains(":chat:") && !row.0.contains(conv)
+    if !another_chat && (row.0.contains(conv) || row.1.contains(conv)) {
+      return true
+    }
+  }
+  false
+}
+
+// Another device of the same account: signed in with a mailed code of its own; its bearer, "" if it could not.
+fn second_session(w : World, api : comma_net::Origin, mail : comma_net::Origin, email : String, used : String) -> String {
+  let kind = comma_protocol::ClientKind::Electron
+  let (st, asked) = ask(w, api, "POST", comma_protocol::AUTH_EMAIL_LOGIN_PATH, None, Some(comma_protocol::encode(comma_protocol::email_login_body(email, kind))))
+  if st != 200 {
+    io_println("   [second session] " + st.to_string() + " " + asked)
+    return ""
+  }
+  let challenge = match json::parse(asked) {
+    Ok(j) => j.get_str("challenge_id").unwrap_or("")
+    Err(_) => ""
+  }
+  let mut code = used
+  let mut looks = 0
+  while (code == used || code == "") && looks < 40 {
+    sleep_ms(w, 50)
+    code = mailed_code(w, mail, email)
+    looks = looks + 1
+  }
+  let (_, session) = ask(w, api, "POST", comma_protocol::AUTH_EMAIL_VERIFY_PATH, None, Some(comma_protocol::encode(comma_protocol::verify_body(challenge, code, kind, "linux"))))
+  match json::parse(session) {
+    Ok(j) => j.get_str("token").unwrap_or("")
+    Err(_) => ""
+  }
+}
+
+pub fn main(world : World) -> Int {
+  let api_url = env_get(world, "COMMA_LIVE_API").unwrap_or("")
+  let (api, mail) = match (origin_of(api_url), origin_of(env_get(world, "COMMA_LIVE_MAILPIT").unwrap_or(""))) {
+    (Some(a), Some(m)) => (a, m)
+    _ => {
+      io_println("COMMA_LIVE_API and COMMA_LIVE_MAILPIT must be loopback origins")
+      return 2
+    }
+  }
+  let started = clock_now_ms(world)
+  let email = "lin-" + started.to_string() + "-" + (comma_net::os_random_i64() & 0xFFFFFFL).to_string() + "@example.com"
+  let info = comma_core::HostInfo::{
+    channel: comma_protocol::CommaChannel::Dev,
+    client: comma_protocol::ClientIdentity::{ kind: "electron", platform: "linux", version: Some("live-e2e") },
+    client_kind: comma_protocol::ClientKind::Electron,
+    seed: comma_net::os_random_i64(),
+    google: false,
+    timezone: Some("UTC"),
+  }
+  let cache = env_get(world, "COMMA_LIVE_CACHE").unwrap_or("")
+  if cache == "" {
+    io_println("COMMA_LIVE_CACHE must name a new cache file")
+    return 2
+  }
+  if env_get(world, "COMMA_LIVE_PART") == Some("tasks") {
+    return tasks_part(world, api_url, api, mail, cache)
+  }
+  if env_get(world, "COMMA_LIVE_PART") == Some("faults") {
+    let gate_url = env_get(world, "COMMA_LIVE_GATE").unwrap_or("")
+    return match origin_of(gate_url) {
+      Some(gate) => faults_part(world, gate_url, gate, api, mail, cache)
+      None => {
+        io_println("COMMA_LIVE_GATE must be a loopback origin")
+        2
+      }
+    }
+  }
+  let mut store = comma_store::open_cache(world, cache)
+  let _ = store.put("comma.client-settings", "{\"devApi\":\"" + api_url + "\"}")
+  let secrets = comma_net::MemorySecretStore::new()
+  let failures : Array[String] = []
+  let stop = AtomicInt::new(0)
+  let mut stage = 0
+  let mut stage_at = started
+  let mut code = ""
+  let mut last_seen = ""
+  let mut ws = ""
+  let mut group = ""
+  let mut conv = ""
+  let mut bearer = ""
+  let mut wrote_at = 0L
+  let mut other = ""
+  let task_key = "live-e2e-" + started.to_string()
+  let draft = "unsent words " + started.to_string()
+  let remote_text = "written on another device " + started.to_string()
+  let say = fn(what : String) -> Unit {
+    let now = clock_now_ms(world)
+    io_println("[" + (now - started).to_string() + " ms, +" + (now - stage_at).to_string() + "] " + what)
+    stage_at = now
+  }
+  let check = fn(ok : Bool, what : String) -> Unit {
+    say((if ok { "ok   " } else { "FAIL " }) + what)
+    if !ok {
+      failures.push(what)
+    }
+  }
+  let run = fn() -> Unit {
+  let driver = comma_net::NetDriver::new(comma_core::Core::new(info), secrets, store)
+  let tx = driver.sender()
+  let cmd = fn(c : comma_core::CoreCmd) -> Unit { let _ = tx.send(comma_net::NetEvent::Command(c)) }
+  stop.store(0)
+  scope(world, fn(s : Scope) -> Unit {
+    // (the driver looks at the core after an event only: a timer it does not know, four times a second, is one)
+    spawn(s, fn() -> Unit {
+      while stop.load() == 0 {
+        sleep_ms(world, 250)
+        if stop.load() == 0 {
+          let _ = tx.send(comma_net::NetEvent::Timer(-99))
+        }
+      }
+    })
+    driver.run(world, fn(_u : String) -> Unit { () }, fn(core : comma_core::Core) -> Bool {
+      let now = clock_now_ms(world)
+      let limit = if stage == 3 || stage == 6 || stage == 101 { WORK_MS } else { STEP_MS }
+      if now - started > RUN_MS || (now - stage_at > limit && (stage != 91 || now - started > SECOND_CODE_MS + STEP_MS)) {
+        for row in store.entries().unwrap_or([]) {
+          if conv != "" && (row.0.contains(conv) || row.1.contains(conv)) {
+            io_println("   [still on disk] " + row.0)
+          }
+        }
+        check(false, "waiting for " + step_name(stage) + " (last: " + last_seen + ")")
+        return false
+      }
+      let phase = core.session().phase_name()
+      let home = core.home_chat()
+      let seen = phase + " auth=" + core.auth().error.unwrap_or("-") + " code=" + core.auth().awaiting_code.to_string() + " ws=" + core.current_workspace().unwrap_or("-") + " home=" + home.status + "/" + home.error.unwrap_or("-")
+      if seen != last_seen {
+        io_println("   [core] " + seen)
+        last_seen = seen
+      }
+      if stage == 0 && phase == "signed_out" {
+        say("signed out at start; asking for a code")
+        stage = 1
+        cmd(comma_core::CoreCmd::RequestEmailCode(email))
+      } else if stage == 1 && core.auth().awaiting_code {
+        code = mailed_code(world, mail, email)
+        if code != "" {
+          say("the server's mail holds a code; sending a wrong one first")
+          stage = 2
+          cmd(comma_core::CoreCmd::VerifyEmailCode(if code == "000000" { "000001" } else { "000000" }))
+        }
+      } else if stage == 2 && core.auth().error.is_some() && !core.auth().in_flight {
+        check(phase != "signed_in" && core.auth().awaiting_code, "a wrong code is refused (" + core.auth().error.unwrap_or("") + ") and another may be typed")
+        stage = 3
+        cmd(comma_core::CoreCmd::VerifyEmailCode(code))
+      } else if stage == 3 && phase == "signed_in" && core.current_workspace().is_some() {
+        ws = core.current_workspace().unwrap_or("")
+        check(core.session_user_id() != "", "signed in with the mailed code; the server made a workspace")
+        stage = 4
+        cmd(comma_core::CoreCmd::ReadStationProfiles(ws, "station-not-enrolled"))
+      } else if stage == 4 {
+        // The core asks `stations/me` before anything of a station; this host has no mesh, so with a real answer decoded
+        // it fails at the mesh, and with one it cannot decode as `bad_response`.
+        match core.station_profiles(ws, "station-not-enrolled") {
+          Some(v) if !v.loading => {
+            bearer = match secrets.get(comma_net::VAULT_KEY) {
+              Ok(Some(doc)) =>
+              match json::parse(doc) {
+                Ok(j) => bearer_in(j).unwrap_or("")
+                Err(_) => ""
+              }
+              _ => ""
+            }
+            let (st, body) = ask(world, api, "GET", comma_protocol::STATIONS_ME_PATH, Some(bearer), None)
+            io_println("   [stations/me] " + st.to_string() + " " + body)
+            let said = match json::parse(body) {
+              Ok(j) =>
+              match comma_protocol::decode_stations_me(j, "$") {
+                Ok(me) => if me.user.id == core.session_user_id() { "" } else { "another user: " + me.user.id }
+                Err(e) => "not decoded: " + e.path + " " + e.message
+              }
+              Err(_) => "no JSON"
+            }
+            check(st == 200 && said == "", "stations/me decodes to this account " + said)
+            check(v.failed != "bad_response" && v.failed != "signed_out", "the core got past stations/me (then: " + v.failed + ")")
+            stage = 5
+            cmd(comma_core::CoreCmd::OpenHomeChat)
+          }
+          _ => ()
+        }
+      } else if stage == 5 && home.status == "ready" && home.chat.is_some() {
+        say("the Router chat is made; sending")
+        stage = 6
+        cmd(comma_core::CoreCmd::SendHomeMessage("Hello from the Pion client"))
+      } else if stage == 6 {
+        match home.chat {
+          Some(v) =>
+          if has_text(v, "LOCAL_CHAT_OK") {
+            check(has_text(v, "Hello from the Pion client"), "the message was taken and the Router's reply landed (" + v.rows.length().to_string() + " rows)")
+            stage = 7
+            cmd(comma_core::CoreCmd::StartTask(task_key, "Say hello from a Task"))
+          }
+          None => ()
+        }
+      } else if stage == 7 {
+        match core.started_task(task_key) {
+          Some(comma_core::StartState::Started(g, c)) => {
+            group = g
+            conv = c
+            check(true, "a Task was made on the server")
+            stage = 8
+            cmd(comma_core::CoreCmd::OpenChat(group, conv))
+          }
+          Some(comma_core::StartState::StartFailed(why, more)) => {
+            check(false, "a Task was made (" + why + " " + more + ")")
+            return false
+          }
+          _ => ()
+        }
+      } else if stage == 8 {
+        match core.chat_view(conv) {
+          Some(v) =>
+          if v.live && has_text(v, "Say hello from a Task") {
+            say("the Task's chat is shown and live; leaving a draft in it")
+            stage = 81
+            cmd(comma_core::CoreCmd::SetComposer(conv, draft))
+          }
+          None => ()
+        }
+      } else if stage == 81 && holds(store, draft) && kept_text(core, group, conv) != "" {
+        stage = 9
+        return false
+      } else if stage == 9 && phase == "signed_in" {
+        check(core.chat_view(conv) is None && kept_text(core, group, conv) != "", "started again, signed in from the vault; the chat is not open, its kept copy is: " + kept_text(core, group, conv))
+        stage = 91
+      } else if stage == 91 && now - started > SECOND_CODE_MS {
+        other = second_session(world, api, mail, email, code)
+        check(other != "" && other != bearer, "a second session of the account signed in")
+        if other == "" {
+          return false
+        }
+        let body = comma_protocol::encode(comma_protocol::send_text_body(remote_text, "live-" + started.to_string(), None, None))
+        let (st, answer) = ask(world, api, "POST", comma_protocol::send_message_path(group, conv), Some(other), Some(body))
+        check(st >= 200 && st < 300, "it wrote to the Task (" + st.to_string() + (if st >= 300 { " " + answer } else { "" }) + ")")
+        wrote_at = clock_now_ms(world)
+        stage = 10
+      } else if stage == 10 && holds(store, remote_text) {
+        check(core.chat_view(conv) is None, "its message reached the kept copy on disk by the change feed, the chat never opened (" + (now - wrote_at).to_string() + " ms)")
+        check(holds(store, draft) && left_of(store, conv) && kept_text(core, group, conv).contains(remote_text), "the draft is still there, and the copy ends with that message")
+        io_println("NEED_DELETE " + group + " " + conv)
+        say("asked for the Task to be deleted on the server")
+        stage = 101
+      } else if stage == 101 && !left_of(store, conv) && !holds(store, draft) {
+        let (st, _) = ask(world, api, "GET", comma_protocol::conversation_path(group, conv), Some(other), None)
+        check(st == 404, "the server has no such Task any more (" + st.to_string() + ")")
+        check(kept_text(core, group, conv) == "", "deleted: neither its copy nor its draft is left on disk or in the core")
+        stage = 11
+        cmd(comma_core::CoreCmd::SignOut)
+      } else if stage == 11 && phase == "signed_out" && core.session().cleanup is comma_protocol::Cleanup::Idle {
+        let (st, _) = ask(world, api, "GET", comma_protocol::STATIONS_ME_PATH, Some(bearer), None)
+        check(st == 401, "signed out; the server refuses the old bearer (" + st.to_string() + ")")
+        stage = 12
+        return false
+      }
+      true
+    })
+    stop.store(1)
+  })
+  }
+  run()
+  if stage == 9 {
+    store = comma_store::open_cache(world, cache)
+    check(holds(store, draft) && holds(store, "Say hello from a Task"), "the app ended; its cache on disk holds the Task's copy and the draft")
+    run()
+  }
+  if stage != 12 {
+    failures.push("it ended before " + step_name(stage))
+  }
+  io_println(if failures.length() == 0 { "LIVE E2E PASS" } else { "LIVE E2E FAIL (" + failures.length().to_string() + ")" })
+  if failures.length() == 0 { 0 } else { 1 }
+}

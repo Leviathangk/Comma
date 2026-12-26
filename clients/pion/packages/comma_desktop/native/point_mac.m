@@ -2622,3 +2622,22 @@ int comma_point_display(double x, double y, double *out) {
   }
   return 0;
 }
+
+// Comma's own window acted in (the key one; the main one where a panel has the keys; else its first shown), where it is
+// on screen: its frame, then its content's, from the primary display's top left. 0 none.
+int comma_app_window_frame(double *out) {
+  if (![NSThread isMainThread]) return 0;
+  NSWindow *w = [NSApp keyWindow];
+  if (!w || ([w styleMask] & NSWindowStyleMaskNonactivatingPanel) != 0) w = [NSApp mainWindow];
+  if (!w) {
+    for (NSWindow *o in [NSApp orderedWindows]) {
+      if ([o isVisible] && ([o styleMask] & NSWindowStyleMaskTitled) != 0) { w = o; break; }
+    }
+  }
+  if (!w || ![w contentView]) return 0;
+  CGFloat top = NSMaxY([[[NSScreen screens] firstObject] frame]);
+  NSRect f = [w frame], c = [w convertRectToScreen:[[w contentView] convertRect:[[w contentView] bounds] toView:nil]];
+  out[0] = f.origin.x; out[1] = top - NSMaxY(f); out[2] = f.size.width; out[3] = f.size.height;
+  out[4] = c.origin.x; out[5] = top - NSMaxY(c); out[6] = c.size.width; out[7] = c.size.height;
+  return 1;
+}

@@ -320,10 +320,16 @@ test "Chat Activity: Home names the Task its Worker runs; 250ms on its card list
 test "Chat Activity: a new Task's brief shows Working before anyone reports" {
   let brief = comma_app_state::Message::{ id: "b-1", from: "Comma", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::Markdown("Brief: write the weekly report from the sales sheet.")] }
   let m = cas_task_model("t-new", [brief])
+  let line = fn(people : Option[Array[comma_app_state::TaskLinePerson]]) {
+    let newest = comma_app_state::TaskNewest::{ from_person: false, failed: false, from_router: true, continues_turn: false, asks: false, brief: true, router_request: false }
+    m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskLines([comma_app_state::TaskLine::{ thread: "t-new", people, newest: Some(newest), in_progress: true }]))))
+  }
+  line(None)
   let (t, _) = cas_tester(m)
   debug_assert(t.query(view::Role::Status, label=msg("chat_activity_working")) is Some(_), "Working under the brief")
-  cas_live(m, [comma_app_state::ChatLive::{ thread: "t-new", status: Some(cas_status("t-new", "stopped")), activity: None, older: false, older_cursor: "", reply: comma_app_state::ReplyWait::NotAwaited }])
+  line(Some([comma_app_state::TaskLinePerson::{ name: "Claude", status: cas_status("t-new", "active", actor_role="worker") }]))
   t.run_for(600.0)
+  debug_assert(t.query(view::Role::Status, label="Claude is thinking") is Some(_), "its Worker by name")
   debug_assert(t.query(view::Role::Status, label=msg("chat_activity_working")) is None, "a reported status takes it")
   cas_done(t)
 }
@@ -435,7 +441,7 @@ fn cas_breath_height(t : ui::Tester, label : String) -> Double {
   panic("missing activity bubble")
 }
 
-test "Chat Activity: the bubble wakes at 60 Hz, then sleeps when motion is reduced or the reply times out" {
+test "Chat Activity: the bubble wakes at 60 Hz, then sleeps when motion is reduced or, on Home, the reply times out" {
   let m = cas_task_model("t-run", cas_messages(4))
   let active = comma_app_state::ChatLive::{ thread: "t-run", status: Some(cas_status("t-run", "active")), activity: None, older: false, older_cursor: "", reply: comma_app_state::ReplyWait::NotAwaited }
   cas_live(m, [active])
@@ -456,11 +462,17 @@ test "Chat Activity: the bubble wakes at 60 Hz, then sleeps when motion is reduc
   t.run_for(400.0)
   debug_assert(!t.wanted_after().is_finite(), "reduced motion stops both animations")
   ui::set_reduced_motion(None)
-  cas_live(m, [comma_app_state::ChatLive::{ ..active, status: None, reply: comma_app_state::ReplyWait::AwaitTimedOut }])
+  cas_live(m, [comma_app_state::ChatLive::{ ..active, status: None }])
   t.run_for(600.0)
-  debug_assert(cas_drawn(t, msg("chat_timeout")) is Some(_), "the timeout line is visible")
-  debug_assert(!t.wanted_after().is_finite(), "the timeout line does not breathe")
+  debug_assert(!t.wanted_after().is_finite(), "its work over, nothing breathes")
   cas_done(t)
+  let home = comma_app_state::AppModel::new(tasks=[], chat=cas_messages(3))
+  cas_live(home, [comma_app_state::ChatLive::{ ..active, thread: "home", status: None, reply: comma_app_state::ReplyWait::AwaitTimedOut }])
+  let (t2, _) = cas_tester(home)
+  t2.run_for(600.0)
+  debug_assert(cas_drawn(t2, msg("chat_timeout")) is Some(_), "the timeout line is visible")
+  debug_assert(!t2.wanted_after().is_finite(), "the timeout line does not breathe")
+  cas_done(t2)
 }
 
 test "Chat Activity: sweep starts at 0 ms on appear, restarts on new key, continues on elapsed tick, and pauses during in-viewport scroll" {
@@ -698,7 +710,9 @@ test "Chat Activity: Task slot_line prioritizes live tool with elapsed, then liv
     _ => debug_assert(false, "expected active router fallback")
   }
 
-  // 4. workerStarting (ps is None, single brief message) -> shows live_milestone
+  // 4. workerStarting (nobody told of, its brief the newest message) -> shows live_milestone
+  let newest = comma_app_state::TaskNewest::{ from_person: true, failed: false, from_router: false, continues_turn: false, asks: false, brief: true, router_request: false }
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskLines([comma_app_state::TaskLine::{ thread: "t-live", people: None, newest: Some(newest), in_progress: true }]))))
   cas_live(m, [comma_app_state::ChatLive::{
     thread: "t-live",
     status: None,
@@ -707,7 +721,7 @@ test "Chat Activity: Task slot_line prioritizes live tool with elapsed, then liv
     reply: comma_app_state::ReplyWait::NotAwaited,
   }])
   match slot_line(m, "t-live", msgs) {
-    SlotLine::SlotActive(summary, _, _, _) => debug_assert(summary == "Comparing staging and prod", "workerStarting shows live_milestone, got: " + summary)
+    SlotLine::SlotTask(summary, _, _, _) => debug_assert(summary == "Comparing staging and prod", "workerStarting shows live_milestone, got: " + summary)
     _ => debug_assert(false, "expected workerStarting milestone")
   }
 

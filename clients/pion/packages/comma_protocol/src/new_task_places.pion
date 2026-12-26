@@ -75,6 +75,24 @@ pub fn decode_coding_repos(v : json::Json, path : String) -> Result[Array[Coding
 }
 
 ///|
+/// A first page as it is kept on the device, in the shape `decode_coding_repos` reads, and when it was read.
+pub fn coding_repos_doc(repos : Array[CodingRepo], read_at : Int64) -> json::Json {
+  let rows : Array[json::Json] = []
+  for r in repos {
+    rows.push(jobj([("owner", jstr(r.owner)), ("name", jstr(r.name)), ("default_branch", jstr(r.default_branch)), ("private", json::Json::Bool(r.private))]))
+  }
+  jobj([("read_at", json::Json::Int(read_at)), ("repos", json::Json::Array(rows))])
+}
+
+pub fn coding_branches_doc(branches : Array[String]) -> json::Json {
+  let rows : Array[json::Json] = []
+  for b in branches {
+    rows.push(jstr(b))
+  }
+  jobj([("branches", json::Json::Array(rows))])
+}
+
+///|
 /// `{branches: [...]}` (at most a page).
 pub fn decode_coding_branches(v : json::Json, path : String) -> Result[Array[String], DecodeError] {
   let _ = obj_of(v, path)?
@@ -124,7 +142,7 @@ pub let SANDBOX_TASK_RUNTIMES : Array[String] = ["codex", "claude"]
 ///|
 /// One choice of what runs a coding session (`SandboxTaskRun`): its runtime, the subscription it runs on ("" none:
 /// the runtime alone) and that account's name, and a catalog model with its name and line ("" the runtime's own
-/// default model).
+/// default model); the reasoning efforts it can be asked for (none: no choice).
 #derive(Eq)
 pub struct SandboxRun {
   pub runtime : String
@@ -133,6 +151,7 @@ pub struct SandboxRun {
   pub model : String
   pub model_name : String
   pub model_family : String
+  pub efforts : Array[String]
 }
 
 ///|
@@ -176,6 +195,8 @@ pub fn sandbox_task_runs(catalog : Option[ModelCatalog], profiles : Array[ModelP
     None => []
   }
   for runtime in SANDBOX_TASK_RUNTIMES {
+    // (a runtime's own default model: the runtime's standard levels, `stationRunEfforts(runtime, null)`)
+    let defaults = station_run_efforts(runtime, None, [])
     let accounts : Array[ModelProfile] = []
     for p in profiles {
       if p.subscription && profile_usable(p) && p.source == runtime {
@@ -188,18 +209,19 @@ pub fn sandbox_task_runs(catalog : Option[ModelCatalog], profiles : Array[ModelP
         None => true
       }
       if lends {
-        out.push(SandboxRun::{ runtime, account_id: "", account_name: "", model: "", model_name: "", model_family: "" })
+        out.push(SandboxRun::{ runtime, account_id: "", account_name: "", model: "", model_name: "", model_family: "", efforts: defaults })
       }
       continue
     }
     for a in accounts {
-      let run = SandboxRun::{ runtime, account_id: a.id, account_name: a.name, model: "", model_name: "", model_family: "" }
+      let account_name = if trim_es_whitespace(a.name) != "" { a.name } else if a.email != "" { a.email } else { runtime }
+      let run = SandboxRun::{ runtime, account_id: a.id, account_name, model: "", model_name: "", model_family: "", efforts: defaults }
       out.push(run)
       match catalog {
         Some(c) => {
           for m in models {
             if m.listed && !a.disabled_models.contains(m.id) && servable(m, a, c) {
-              out.push(SandboxRun::{ ..run, model: m.id, model_name: m.name, model_family: m.family })
+              out.push(SandboxRun::{ ..run, model: m.id, model_name: m.name, model_family: m.family, efforts: m.efforts })
             }
           }
         }

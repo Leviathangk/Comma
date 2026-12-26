@@ -311,6 +311,7 @@ pub fn install_mini_app_host(bridge : comma_bridge::Bridge, log~ : (String) -> U
           h.windows.remove(wid)
           h.drop_pages(app)
           bridge.set_app_windowed(app, false)
+          bridge.set_app_covering(app, false)
         }
         None => ()
       }
@@ -546,8 +547,8 @@ pub fn MiniAppHost::windows_open(self : MiniAppHost) -> Int {
 
 // The tree of an app's own window (AppWindowRoute): only the app, under its own 44px bar (MiniAppChrome's `flush`
 // header: `h-11 gap-sm border-b-[0.5px] border-primary pr-md pl-xl`, its name `text-sm font-medium`) that moves the
-// window, the room the Mac's traffic lights take at its start (`h-8 w-13`); the grant or confirm the app asks for over
-// it; no tab strip.
+// window, the room the Mac's traffic lights take at its start (`h-8 w-13`); what the app asks for a dialog over it;
+// no tab strip.
 fn MiniAppHost::window_tree(self : MiniAppHost, root : view::View, what : String) -> Unit {
   if !what.starts_with(WINDOW_PREFIX) {
     return
@@ -561,6 +562,7 @@ fn MiniAppHost::window_tree(self : MiniAppHost, root : view::View, what : String
     }
   }
   let _ = root.fill().ground(view::Live::By(fn() { comma_ui::colors().bg_primary }))
+  let layer = comma_app::own_layer(root, None)
   let _ = root.box(fn(bar : view::View) -> Unit {
     let _ = bar
     .row(view::Live::Is(true))
@@ -585,7 +587,7 @@ fn MiniAppHost::window_tree(self : MiniAppHost, root : view::View, what : String
       let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0))).height(view::Live::Is(Some(comma_tokens::border_width_0_5))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
     })
   })
-  self.window_prompt(root, id)
+  comma_app::app_prompt_node(root, layer, fn(p : comma_app::AppPrompt) { p.app == id && p.place == comma_app::AppPromptPlace::InAppWindow })
   let _ = root.box(fn(body : view::View) -> Unit {
     let _ = body.fill().lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).says(view::Live::Is(Some(view::said(view::Role::Group, label="web-view-host:" + id))))
     // (the app's page once its session is open with its bundle; the loader, or why it does not run, before)
@@ -601,38 +603,29 @@ fn MiniAppHost::window_tree(self : MiniAppHost, root : view::View, what : String
   })
 }
 
-// The grant or confirm the app asks for, over its page in its own window (as the Apps page's prompt: the question,
-// its words, Don't allow and Allow).
-fn MiniAppHost::window_prompt(self : MiniAppHost, parent : view::View, id : String) -> Unit {
-  let deny = fn() {
-    match self.bridge.mini_app_prompt() {
-      Some(p) if p.kind == "confirm" => comma_app::msg("mini_app_cancel")
-      _ => comma_app::msg("mini_app_grant_deny")
+// The page `p` let go of: its requests ended, its view closed, what it asked for taken back (MiniAppFrame's unmount), and
+// what the system still answers for it not told to the page after it.
+fn MiniAppHost::let_go(self : MiniAppHost, p : MiniPage) -> Unit {
+  for w in p.waiting {
+    w.1.end(error="closed")
+  }
+  p.waiting.clear()
+  p.view.close()
+  self.forget_asks(p.app)
+  self.bridge.mini_app_page_gone(p.app)
+}
+
+fn MiniAppHost::forget_asks(self : MiniAppHost, app : String) -> Unit {
+  let asks : Array[HostAsk] = []
+  for a in self.asks {
+    if a.app != app {
+      asks.push(a)
     }
   }
-  parent.show(fn() { comma_app::app_host_prompt() != None }, fn(fold : view::View) -> Unit {
-    fold.switch_by(fn() { comma_app::app_host_prompt() }, fn(v : view::View, asked : Option[(String, String, String)]) -> Unit {
-      match asked {
-        None => ()
-        Some((title, words, allow)) => {
-          let _ = v.box(fn(card : view::View) -> Unit {
-            let _ = card.shrink(view::Live::Is(0.0)).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg)))
-            comma_ui::face(card, fn() { comma_tokens::radius_xl }, fn() { comma_ui::colors().bg_primary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_sm, comma_tokens::shadow_dark_sm) })
-            let _ = card.says(view::Live::Is(Some(view::said(view::Role::Group, label="mini-app-prompt:" + id))))
-            let _ = comma_app::words_node(card, fn() { title }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
-            if words != "" {
-              let _ = comma_app::words_node(card, fn() { words }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
-            }
-            let _ = card.box(fn(row : view::View) -> Unit {
-              let _ = row.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_sm)).lies_along(view::Live::Is(view::Lies::End))
-              let _ = comma_ui::button_node(row, deny, fn() { comma_app::answer_app_prompt(false) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium)
-              let _ = comma_ui::button_node(row, fn() { allow }, fn() { comma_app::answer_app_prompt(true) }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Medium)
-            })
-          })
-        }
-      }
-    })
-  })
+  self.asks.clear()
+  for a in asks {
+    self.asks.push(a)
+  }
 }
 
 fn MiniAppHost::drop_pages(self : MiniAppHost, app : String) -> Unit {
@@ -640,10 +633,7 @@ fn MiniAppHost::drop_pages(self : MiniAppHost, app : String) -> Unit {
   let keep : Array[MiniPage] = []
   for p in self.pages {
     if p.app == app {
-      for w in p.waiting {
-        w.1.end(error="closed")
-      }
-      p.view.close()
+      self.let_go(p)
     } else {
       keep.push(p)
     }
@@ -703,7 +693,8 @@ pub fn MiniAppHost::mount(self : MiniAppHost, slot : view::View, id : String) ->
   // (a page's own: the slot made again for a page anew, as a reload makes it, starts again)
   let phase = signals::signal(PagePhase::Starting)
   self.phases.set(id, phase)
-  self.pages.push(MiniPage::{ app: id, view: page, waiting: [], calls: 0, dark: comma_ui::is_dark(), watch: StartWatch::new(hostapi::now()), activated: [] })
+  let mine = MiniPage::{ app: id, view: page, waiting: [], calls: 0, dark: comma_ui::is_dark(), watch: StartWatch::new(hostapi::now()), activated: [] }
+  self.pages.push(mine)
   if !in_window {
     self.slots.set(id, slot)
   }
@@ -713,7 +704,7 @@ pub fn MiniAppHost::mount(self : MiniAppHost, slot : view::View, id : String) ->
   let _ = slot.fill().fills_across(view::Live::Is(true))
   // (the page is the host's to close, not its node's: it moves between its place and the cover over the window as the
   // app goes full screen; it closes as its place goes)
-  let _ = slot.owns(fn() { page.close() })
+  let _ = slot.owns(fn() { self.place_gone(mine) })
   silent_once_closed(slot, page)
   let cover = self.cover_of(ui::current_window_id())
   self.cover_node(slot, cover, id, page, phase)
@@ -738,6 +729,18 @@ pub fn MiniAppHost::mount(self : MiniAppHost, slot : view::View, id : String) ->
   true
 }
 
+// The place `mine` was mounted in went (another tab shown, its panel or its window closed): the page goes with it, unless
+// it went before (the app's next page took over from it).
+fn MiniAppHost::place_gone(self : MiniAppHost, mine : MiniPage) -> Unit {
+  for p in self.pages {
+    if physical_equal(p, mine) {
+      self.drop_pages(mine.app)
+      return
+    }
+  }
+  mine.view.close()
+}
+
 fn page_lives(p : PagePhase) -> Bool {
   p == PagePhase::Starting || p == PagePhase::Running
 }
@@ -753,6 +756,9 @@ fn MiniAppHost::cover_node(self : MiniAppHost, slot : view::View, cover : FullCo
       None => break
     }
   }
+  // (what it asks for is asked over it while it covers the window)
+  slot.reacts(fn() { cover.shown.get() == id }, fn(on : Bool) { self.bridge.set_app_covering(id, on) })
+  let _ = slot.owns(fn() { self.bridge.set_app_covering(id, false) })
   let _ = root.box(fn(c : view::View) -> Unit {
     let _ = c
     .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
@@ -760,9 +766,11 @@ fn MiniAppHost::cover_node(self : MiniAppHost, slot : view::View, cover : FullCo
     .laid_nowhere(view::Live::By(fn() { cover.shown.get() != id }))
     c.show(fn() { cover.shown.get() == id && page_lives(phase.get()) }, fn(o : view::View) -> Unit {
       let _ = o.fill().ground(view::Live::By(fn() { comma_ui::colors().bg_primary })).says(view::Live::Is(Some(view::said(view::Role::Group, label="mini-app-full-screen:" + id))))
-      self.window_prompt(o, id)
       let _ = ui::native(o, page, kept=true).fill().fills_across(view::Live::Is(true))
       self.camera_over(o, id)
+      let layer = comma_ui::Layer::new()
+      comma_ui::layer_node(o, layer)
+      comma_app::app_prompt_node(o, layer, fn(p : comma_app::AppPrompt) { p.app == id && p.place == comma_app::AppPromptPlace::OverApp })
     })
   }).lives_with(slot)
 }
@@ -1018,8 +1026,13 @@ fn MiniAppHost::said(self : MiniAppHost, app : String, text : String) -> Unit {
       Some(p) => p.watch.pong()
       None => ()
     }
-    // (Escape takes the app out of full screen, as a browser's does)
+    // (Escape in the page: what it asks for is not allowed, as in its dialog; else it takes the app out of full screen,
+    // as a browser's does)
     Some("escape") => {
+      if self.bridge.mini_app_escape(app) {
+        hostapi::request_frame()
+        return
+      }
       let c = self.cover_of(self.window_of(app))
       if c.app() == app {
         c.ask(app, false)
@@ -1062,10 +1075,7 @@ fn MiniAppHost::drop_over(self : MiniAppHost, app : String) -> Unit {
   for p in self.pages {
     if p.app == app && p.watch.over {
       self.stop_devices(app)
-      for w in p.waiting {
-        w.1.end(error="closed")
-      }
-      p.view.close()
+      self.let_go(p)
     } else {
       keep.push(p)
     }
@@ -1091,6 +1101,7 @@ fn MiniAppHost::pump(self : MiniAppHost) -> Unit {
     self.answer_waiting(p)
     if self.bridge.mini_app_reloaded(p.app) {
       self.stop_devices(p.app)
+      self.forget_asks(p.app)
       p.calls = 0
       p.watch.restart(now)
       let rest : Array[String] = []
@@ -1241,10 +1252,7 @@ fn MiniAppHost::sweep(self : MiniAppHost) -> Unit {
   for p in self.pages {
     if self.bridge.mini_app_key(p.app).is_none() || !p.view.here() {
       self.stop_devices(p.app)
-      for w in p.waiting {
-        w.1.end(error="closed")
-      }
-      p.view.close()
+      self.let_go(p)
       let rest : Array[String] = []
       for a in self.ready {
         if a != p.app {

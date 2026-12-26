@@ -895,7 +895,7 @@ fn intro_swapped(svg : String, from : String, to : String) -> String {
 fn intro_cursor(parent : view::View) -> Unit {
   let svg = comma_icons::stroke15_cursor_1.svg
   let filled = intro_swapped(svg, "fill=\"none\"", "fill=\"currentColor\"")
-  let edge = intro_swapped(filled, "stroke-width=\"1.5\"", "stroke-width=\"\{3.0 * 24.0 / 14.0}\"")
+  let edge = intro_swapped(filled, "stroke-width=\"2\"", "stroke-width=\"\{3.0 * 24.0 / 14.0}\"")
   let body = intro_swapped(filled, "stroke=\"currentColor\"", "stroke=\"none\"")
   let layers : Array[(String, Int64)] = [(edge, comma_tokens::palette_alpha_white100), (body, comma_tokens::palette_alpha_black100)]
   for l in layers {
@@ -4096,6 +4096,308 @@ fn perm_tile_look(id : String) -> (Int64, String) {
   }
 }
 
+// What a grant's row offers (OnboardingRowAction.tsx `OnboardingRowActionState`): nothing while its answer is not known
+// yet, Allow, a turning mark while it is asked, a check once allowed, System Settings where only that changes it.
+#derive(Eq)
+enum PermAction {
+  ActChecking
+  ActIdle
+  ActPending
+  ActDone
+  ActSettings
+}
+
+// How long a grant is waited for once Comma is in front again: the system's answer is read in the background and tells
+// nothing where it did not change, so what follows the return is given this long to say so.
+let perm_settle_ms : Double = 600.0
+
+// The longest a grant is waited for at all, where nothing else ends it (the system's window closed with Comma in front
+// all along): read once more, and Allow offered again.
+let perm_wait_limit_ms : Double = 120000.0
+
+// The grants read as `v`, which shows them, is made, and each time Comma is in front or seen again while it is there (told
+// `back` first): the one way they are kept current, no timers (useComputerUsePermissions.ts `active`, systemPermissions.ts).
+fn read_grants_while_shown(v : view::View, m : comma_app_state::AppModel, back~ : () -> Unit = fn() { () }) -> Unit {
+  let was = signals::ref_new(signals::untracked(fn() { (ui::app_visible(), ui::app_focused()) }))
+  v.reacts(fn() { (ui::app_visible(), ui::app_focused()) }, fn(now : (Bool, Bool)) {
+    let came = now.0 && (!was.v.0 || (now.1 && !was.v.1))
+    was.v = now
+    if came {
+      back()
+      m.act(comma_app_state::AppAction::ReadHostPermissions)
+    }
+  }, at_start=false)
+  let _ = ui::after(v, 0.0, fn() { m.act(comma_app_state::AppAction::ReadHostPermissions) })
+}
+
+// The grants asked for from the card and not answered yet (PermissionsPanel.tsx `LivePermissionsPanel`): `waiting` them,
+// `failed` the one whose Allow opened nothing, until the next. A wait ends as the grant is given (or notifications are
+// refused), as nothing opened, once Comma is in front again and the grants were read, or at `perm_wait_limit_ms`; the
+// timers are the card's, gone with it.
+struct PermAsks {
+  m : comma_app_state::AppModel
+  card : view::View
+  waiting : signals::Signal[Array[String]]
+  failed : signals::Signal[String]
+  // (how many times each grant asked for here was answered before it was asked)
+  asked : Map[String, Int]
+  mut stop_settle : Option[() -> Unit]
+  // (back from System Settings and settled: only the read under way is still waited for)
+  mut settled : Bool
+  mut stop_limit : Option[() -> Unit]
+}
+
+fn PermAsks::new(card : view::View, m : comma_app_state::AppModel) -> PermAsks {
+  let p = PermAsks::{ m, card, waiting: signals::signal([]), failed: signals::signal(""), asked: Map::new(), stop_settle: None, settled: false, stop_limit: None }
+  card.reacts(fn() { m.host_permission_asked.get() }, fn(all : Array[comma_app_state::HostPermissionAsk]) {
+    for a in all {
+      match p.asked.get(a.id) {
+        Some(before) if a.times > before => {
+          p.asked.set(a.id, a.times)
+          if !a.opened {
+            // (nothing opened: there is nothing to come back from)
+            p.drop(a.id)
+            p.failed.set(a.id)
+          }
+        }
+        _ => ()
+      }
+    }
+  }, at_start=false)
+  card.reacts(fn() { m.host_permissions.get() }, fn(hp : comma_app_state::HostPermissions) {
+    for id in signals::untracked(fn() { p.waiting.get() }) {
+      let st = perm_status_for(hp, id)
+      if st == comma_app_state::PermStatus::PermGranted || (id == "notifications" && st == comma_app_state::PermStatus::PermDenied) {
+        p.drop(id)
+      }
+    }
+    if p.settled && !hp.reading {
+      p.end()
+    }
+  }, at_start=false)
+  read_grants_while_shown(card, m, back=fn() {
+    if p.stop_settle is None && signals::untracked(fn() { p.waiting.get() }).length() > 0 {
+      p.stop_settle = Some(ui::after(card, perm_settle_ms, fn() {
+        if signals::untracked(fn() { m.host_permissions.get() }).reading {
+          p.settled = true
+        } else {
+          p.end()
+        }
+      }))
+    }
+  })
+  p
+}
+
+fn PermAsks::stop_timers(self : PermAsks) -> Unit {
+  for stop in [self.stop_settle, self.stop_limit] {
+    match stop {
+      Some(f) => f()
+      None => ()
+    }
+  }
+  self.stop_settle = None
+  self.settled = false
+  self.stop_limit = None
+}
+
+// (no grant waited for any more)
+fn PermAsks::end(self : PermAsks) -> Unit {
+  self.stop_timers()
+  comma_ui::cause(fn() { self.waiting.set([]) })
+}
+
+fn PermAsks::drop(self : PermAsks, id : String) -> Unit {
+  let left : Array[String] = []
+  for other in signals::untracked(fn() { self.waiting.get() }) {
+    if other != id {
+      left.push(other)
+    }
+  }
+  if left.length() == 0 {
+    self.end()
+  } else {
+    comma_ui::cause(fn() { self.waiting.set(left) })
+  }
+}
+
+// (grant `id` asked for: waited for with `wait`; a refused notifications' settings only open)
+fn PermAsks::ask(self : PermAsks, id : String, wait : Bool) -> Unit {
+  let m = self.m
+  self.asked.set(id, comma_app_state::host_permission_asks(signals::untracked(fn() { m.host_permission_asked.get() }), id))
+  comma_ui::cause(fn() { self.failed.set("") })
+  if wait {
+    // (a new flow opened: what waits, waits for the return from this one)
+    self.stop_timers()
+    let next : Array[String] = []
+    for other in signals::untracked(fn() { self.waiting.get() }) {
+      if other != id {
+        next.push(other)
+      }
+    }
+    next.push(id)
+    comma_ui::cause(fn() { self.waiting.set(next) })
+    self.stop_limit = Some(ui::after(self.card, perm_wait_limit_ms, fn() {
+      self.end()
+      m.act(comma_app_state::AppAction::ReadHostPermissions)
+    }, later=true))
+  }
+  m.act(comma_app_state::AppAction::RequestHostPermission(id))
+}
+
+fn PermAsks::action(self : PermAsks, id : String) -> PermAction {
+  let hp = self.m.host_permissions.get()
+  match perm_status_for(hp, id) {
+    comma_app_state::PermStatus::PermGranted => PermAction::ActDone
+    comma_app_state::PermStatus::PermChecking => PermAction::ActChecking
+    comma_app_state::PermStatus::PermUnknown if !hp.available => PermAction::ActChecking
+    st =>
+      if self.waiting.get().contains(id) {
+        PermAction::ActPending
+      } else if id == "notifications" && st != comma_app_state::PermStatus::PermUnknown {
+        // (macOS asks about notifications once; the other two are always asked by Allow)
+        PermAction::ActSettings
+      } else {
+        PermAction::ActIdle
+      }
+  }
+}
+
+// (what the row says in its description's place, red: "" nothing went wrong)
+fn PermAsks::problem(self : PermAsks, id : String) -> String {
+  let act = self.action(id)
+  if self.failed.get() == id && (act == PermAction::ActIdle || act == PermAction::ActSettings) {
+    msg("onboarding_permissions_open_failed")
+  } else if perm_status_for(self.m.host_permissions.get(), id) == comma_app_state::PermStatus::PermUnreadable {
+    msg("onboarding_permissions_unreadable")
+  } else {
+    ""
+  }
+}
+
+// (a label's width as the row's action and the card's primary draw it)
+fn row_action_words_width(words : String) -> Double {
+  let role = comma_tokens::type_small
+  ui::measure_text_width(words, role.size, weight=comma_tokens::weight_medium, tracking=role.size * role.tracking)
+}
+
+fn row_action_h() -> Double {
+  comma_tokens::space_3xl + comma_tokens::space_xs
+}
+
+// (a row's button, `.comma-onboarding-action__button`: the plugin list's own action style over the secondary button's
+// surface; `busy` its label gives its place to a turning mark and a press does nothing)
+fn row_action_button(parent : view::View, name : () -> String, label : () -> String, busy : () -> Bool, press : () -> Unit) -> view::View {
+  headless::button(parent, name, fn(_v : view::View) {
+    if !signals::untracked(busy) {
+      press()
+    }
+  }, fn(b : view::View, _h : headless::Button) -> Unit {
+    let pad = comma_tokens::space_md + comma_tokens::space_xxs
+    let _ = b
+    .height(view::Live::Is(Some(row_action_h())))
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .lies_along(view::Live::Is(view::Lies::Middle))
+    .shrink(view::Live::Is(0.0))
+    .padding(comma_ui::inside_border(b, pad, 0.0, pad, 0.0))
+    .cursor(view::Live::By(fn() { comma_ui::interactive_cursor() }))
+    let held = fn() { b.pressed() && !busy() }
+    comma_ui::face(
+      b,
+      fn() { comma_tokens::radius_md },
+      fn() { comma_ui::colors().plugin_bg_button },
+      edge=fn() { (comma_ui::default_border_width(b), comma_ui::colors().border_primary) },
+      shadow=fn() { if held() { [] } else { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) } },
+      insets=fn() { comma_ui::surface_insets(comma_ui::Surface::Flat, held(), comma_ui::is_dark()) },
+      radius=comma_tokens::radius_md,
+    )
+    comma_ui::press_scale(b, comma_tokens::motion_scale_action_pressed, on=fn() { !busy() })
+    comma_ui::ring_node(b, ink=comma_ui::focus_ink_gray())
+    let turning = comma_ui::eased_by(b, busy, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+    let words = words_node(b, label, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
+    let _ = words
+    .alpha(view::Live::By(fn() { 1.0 - turning.shown(words) }))
+    .blur(view::Live::By(fn() { comma_tokens::motion_blur_menu_enter * turning.shown(words) }))
+    // (the mark is there only while it turns or leaves: a hidden one would draw the window again every frame)
+    b.show(busy, fn(spin : view::View) -> Unit {
+      let _ = spin
+      .over(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .lies_along(view::Live::Is(view::Lies::Middle))
+      .points(view::Live::Is(false))
+      .alpha(view::Live::By(fn() { turning.shown(spin) }))
+      .blur(view::Live::By(fn() { comma_tokens::motion_blur_menu_enter * (1.0 - turning.shown(spin)) }))
+      ui::cycle_spin(comma_ui::icon_node(spin, ic("LoaderIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().text_tertiary }), 1000.0)
+    }, leave=comma_tokens::ms_state_change)
+  })
+}
+
+// (OnboardingRowAction.tsx for the grants: every state in one cell as wide as the widest of them, trading places by
+// their opacity and blur, so the row's words never move; `settings` where System Settings can take over. `settled` told
+// as the row settles while its button has the focus)
+fn perm_row_action(row : view::View, act : () -> PermAction, title : () -> String, ask : () -> Unit, settings : Option[() -> Unit], settled : () -> Unit) -> Unit {
+  let _ = row.box(fn(cell : view::View) -> Unit {
+    let _ = cell
+    .shrink(view::Live::Is(0.0))
+    .height(view::Live::Is(Some(row_action_h())))
+    .width(view::Live::By(fn() {
+      let button = fn(words : String) { row_action_words_width(words) + 2.0 * (comma_tokens::space_md + comma_tokens::space_xxs + comma_ui::default_border_width(cell)) }
+      let done = comma_tokens::space_xl + comma_tokens::space_xs + row_action_words_width(msg("onboarding_permissions_allowed")) + comma_tokens::space_xxs
+      let mut w = done.max(button(msg("onboarding_permissions_allow")))
+      if settings is Some(_) {
+        w = w.max(button(msg("onboarding_permissions_open_settings")))
+      }
+      Some(w.ceil())
+    }))
+    .says(view::Live::By(fn() {
+      match act() {
+        PermAction::ActPending => Some(view::said(view::Role::Status, label=msg("onboarding_permissions_waiting")))
+        PermAction::ActDone => Some(view::said(view::Role::Status, label=msg("onboarding_permissions_allowed")))
+        _ => None
+      }
+    }))
+    let layer = fn(on : () -> Bool, fill : (view::View) -> Unit) -> view::View {
+      cell.box(fn(l : view::View) -> Unit {
+        let e = comma_ui::eased_by(l, on, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+        let _ = l
+        .over(view::Live::Is(true), edges=(None, Some(0.0), Some(0.0), Some(0.0)))
+        .alpha(view::Live::By(fn() { e.shown(l) }))
+        .blur(view::Live::By(fn() { comma_tokens::motion_blur_menu_enter * (1.0 - e.shown(l)) }))
+        .hides(view::Live::By(fn() { !on() }))
+        .presses(view::Live::By(on))
+        fill(l)
+      })
+    }
+    let offered = fn() { let a = act(); a == PermAction::ActIdle || a == PermAction::ActPending }
+    let allow = layer(offered, fn(l : view::View) -> Unit {
+      let _ = row_action_button(l, fn() { msg("onboarding_permissions_allow_named", args=[("permission", title())]) }, fn() { msg("onboarding_permissions_allow") }, fn() { act() == PermAction::ActPending }, ask)
+    })
+    let _ = layer(fn() { act() == PermAction::ActDone }, fn(l : view::View) -> Unit {
+      // (the cell says it, as it settles)
+      let _ = onboarding_action_done(l, fn() { msg("onboarding_permissions_allowed") }).hides(view::Live::Is(true))
+    })
+    match settings {
+      Some(open) => {
+        let _ = layer(fn() { act() == PermAction::ActSettings }, fn(l : view::View) -> Unit {
+          let words = fn() { msg("onboarding_permissions_open_settings") }
+          let _ = row_action_button(l, words, words, fn() { false }, open)
+        })
+      }
+      None => ()
+    }
+    let had = signals::ref_new(false)
+    cell.reacts(fn() { (offered(), allow.focus_within()) }, fn(now : (Bool, Bool)) {
+      if now.0 {
+        had.v = now.1
+      } else if had.v {
+        had.v = false
+        settled()
+      }
+    }, at_start=false)
+  })
+}
+
 // (P1-8: PermissionsPanel inside `.comma-onboarding-card`, reading live `m.host_permissions` and dispatching real OS prompts)
 fn desktop_card_permissions(
   slot : view::View,
@@ -4112,6 +4414,8 @@ fn desktop_card_permissions(
     ("notifications", "onboarding_permissions_notifications", "onboarding_permissions_notifications_description"),
   ]
   let _ = onboarding_inline_card(slot, fn() { onboarding_question_text("permissions", voice) }, leaving, on_card, fn(card : view::View) -> Unit {
+    let asks = PermAsks::new(card, m)
+    let primary : signals::Ref[Option[view::View]] = signals::ref_new(None)
     let _ = card.box(fn(helper : view::View) -> Unit {
       let _ = helper.fills_across(view::Live::Is(true)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_xs)))
       let _ = words_node(helper, fn() { msg("onboarding_permissions_helper", args=[("product", "Comma")]) }, comma_tokens::type_scale_text_xs, fn() { comma_ui::colors().text_tertiary }, wrap=true)
@@ -4121,10 +4425,10 @@ fn desktop_card_permissions(
       for r in rows {
         let (id, title_k, desc_k) = r
         let (tile_bg, tile_icon) = perm_tile_look(id)
-        let st = fn() { perm_status_for(m.host_permissions.get(), id) }
         let _ = list.box(fn(row : view::View) -> Unit {
           let _ = row
           .fills_across(view::Live::Is(true))
+          .min_height(view::Live::Is(Some(comma_tokens::space_5xl + comma_tokens::space_xs + 2.0 * comma_tokens::space_md)))
           .row(view::Live::Is(true))
           .lines_up(view::Live::Is(Some(view::Along::Middle)))
           .gap(view::Live::Is(comma_tokens::space_lg))
@@ -4149,35 +4453,30 @@ fn desktop_card_permissions(
           let _ = row.box(fn(copy : view::View) -> Unit {
             let _ = copy.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xxs))
             let _ = words_node(copy, fn() { msg(title_k) }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
-            let _ = words_node(copy, fn() { if id == "notifications" { msg(desc_k, args=[("name", speaker())]) } else { msg(desc_k) } }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, wrap=true)
+            // (what went wrong in the description's place, read out as it comes)
+            let problem = copy.memo(fn() { asks.problem(id) })
+            let about = words_node(copy, fn() {
+              let wrong = problem()
+              if wrong != "" { wrong } else if id == "notifications" { msg(desc_k, args=[("name", speaker())]) } else { msg(desc_k) }
+            }, comma_tokens::type_small, fn() { if problem() != "" { comma_ui::colors().text_error_primary } else { comma_ui::colors().text_quaternary } }, wrap=true)
+            let _ = about.says(view::Live::By(fn() { if problem() != "" { Some(view::said(view::Role::Status, label=problem())) } else { None } }))
           })
-          row.switch_by(st, fn(act : view::View, cur : comma_app_state::PermStatus) -> Unit {
-            let _ = act.shrink(view::Live::Is(0.0))
-            match cur {
-              comma_app_state::PermStatus::PermGranted => {
-                let _ = onboarding_action_done(act, fn() { msg("onboarding_permissions_allowed") })
-              }
-              comma_app_state::PermStatus::PermDenied => {
-                let _ = comma_ui::button_node(
-                  act,
-                  fn() { msg("onboarding_permissions_open_settings") },
-                  fn() { m.act(comma_app_state::AppAction::RequestHostPermission(id)) },
-                  hierarchy=comma_ui::Hierarchy::SecondaryGray,
-                  size=comma_ui::Size::Small,
-                )
-              }
-              comma_app_state::PermStatus::PermUnknown => {
-                let _ = comma_ui::button_node(
-                  act,
-                  fn() { msg("onboarding_permissions_allow") },
-                  fn() { m.act(comma_app_state::AppAction::RequestHostPermission(id)) },
-                  hierarchy=comma_ui::Hierarchy::SecondaryGray,
-                  size=comma_ui::Size::Small,
-                )
-              }
-              comma_app_state::PermStatus::PermUnreadable => ()
-            }
-          })
+          perm_row_action(
+            row,
+            row.memo(fn() { asks.action(id) }),
+            fn() { msg(title_k) },
+            fn() { asks.ask(id, true) },
+            if id == "notifications" { Some(fn() { asks.ask(id, false) }) } else { None },
+            fn() {
+              // (once the primary says what the row now makes it say)
+              let _ = ui::after(card, 0.0, fn() {
+                match primary.v {
+                  Some(b) if b.alive() => { let _ = b.ask_focus(visible=false) }
+                  _ => ()
+                }
+              })
+            },
+          )
         })
       }
     })
@@ -4189,14 +4488,15 @@ fn desktop_card_permissions(
       .lies_along(view::Live::Is(view::Lies::End))
       .gap(view::Live::Is(comma_tokens::space_lg))
       .padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_md)))
-      let any_granted = fn() {
+      // ("Skip for now" as plain words until every grant is allowed: `quietSkip`)
+      let all_granted = fn() {
         let hp = m.host_permissions.get()
-        hp.accessibility == comma_app_state::PermStatus::PermGranted ||
-        hp.screen_recording == comma_app_state::PermStatus::PermGranted ||
+        hp.accessibility == comma_app_state::PermStatus::PermGranted &&
+        hp.screen_recording == comma_app_state::PermStatus::PermGranted &&
         hp.notifications == comma_app_state::PermStatus::PermGranted
       }
-      foot.switch_by(any_granted, fn(btn : view::View, done : Bool) -> Unit {
-        let _ = comma_ui::button_node(
+      foot.switch_by(all_granted, fn(btn : view::View, done : Bool) -> Unit {
+        let b = comma_ui::button_node(
           btn,
           fn() { if done { msg("onboarding_continue") } else { msg("onboarding_skip_for_now") } },
           fn() {
@@ -4215,9 +4515,18 @@ fn desktop_card_permissions(
             finish_item(res, None)
             m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingAnswer(res)))
           },
-          hierarchy=if done { comma_ui::Hierarchy::Primary } else { comma_ui::Hierarchy::SecondaryGray },
-          size=comma_ui::Size::Small,
+          hierarchy=if done { comma_ui::Hierarchy::Primary } else { comma_ui::Hierarchy::TertiaryGray },
+          size=comma_ui::Size::Normal,
+          compact=(comma_tokens::space_lg, 0.0),
+          height=row_action_h(),
+          corner=comma_tokens::radius_md,
         )
+        // (both labels hold the button's width)
+        let _ = b.min_width(view::Live::By(fn() {
+          let words = row_action_words_width(msg("onboarding_skip_for_now")).max(row_action_words_width(msg("onboarding_continue")))
+          Some((words + 2.0 * (comma_tokens::space_lg + comma_tokens::space_xxs + comma_ui::default_border_width(b))).ceil())
+        }))
+        primary.v = Some(b)
       })
     })
   })

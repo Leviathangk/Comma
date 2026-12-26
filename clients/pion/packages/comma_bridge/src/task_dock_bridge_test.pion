@@ -1,0 +1,80 @@
+// What the chat's Task panel is told past the Task list (dock_facts_from_core): the account's summaries of the Tasks
+// messages name, where the list has none of them or an older one, and which reviews were not seen yet.
+
+import "comma_app_state"
+import "comma_core"
+import "comma_protocol"
+
+fn tdb_row(id : String, status : String, at : Int, run~ : Int = 0, title~ : String = "T") -> String {
+  "{\"kind\":\"agent_task\",\"group_id\":\"g_ws_p\",\"id\":\"\{id}\",\"title\":\"\{title}\",\"status\":\"\{status}\",\"updated_at\":\{at}" + (if run > 0 { ",\"run_started_at\":\{run}" } else { "" }) + "}"
+}
+
+// (a Task the list has with a name is never asked of the server: one it has none for is)
+// (the workspace's Task list answered with `rows`, wherever it is asked)
+fn tdb_list(h : comma_core::FakeHost, rows : Array[String]) -> Bool {
+  let mut done = false
+  for r in h.waiting() {
+    if !r.req.path.contains("task-summaries") && (r.req.path.contains("/tasks") || r.req.path.contains("conversations?")) {
+      h.answer_id(r.id, 200, [], ("{\"data\":[" + rows.join(",") + "],\"has_more\":false}").to_bytes())
+      done = true
+    }
+  }
+  done
+}
+
+fn tdb_facts(b : Bridge) -> String {
+  let out : Array[String] = []
+  for f in b.model.more.task_ref_facts.get() {
+    out.push(f.item.id + ":" + f.meta.activity + ":" + f.run_ms.to_string())
+  }
+  // (told in no order: the panel goes by the chat's)
+  out.sort()
+  out.join(",")
+}
+
+test "chat Task panel facts: a summary counts where the list has no such Task or an older one, never an archived one" {
+  let (h, s, b) = summary_fixture_boot()
+  debug_assert(tdb_list(h, [tdb_row("t-old", "in_progress", 1700000010, title=""), tdb_row("t-same", "in_progress", 1700000010), tdb_row("t-kept", "archived", 1700000030, title=""), tdb_row("t-back", "archived", 1700000010, title="")]), "the list")
+  ctw_sync(h, s, b)
+  let refs : Array[String] = []
+  for id in ["t-old", "t-same", "t-far", "t-gone", "t-kept", "t-back"] {
+    refs.push("{\"type\":\"conversation_ref\",\"kind\":\"agent_task\",\"conversation_id\":\"\{id}\"}")
+  }
+  b.record_task_ref_snapshots(Some(summary_fixture_chat("g_ws_p", refs.join(","))))
+  debug_assert(tdb_facts(b) == "", "nothing said before it answers")
+  let mut path = ""
+  for r in h.waiting() { if r.req.path.contains("task-summaries") { path = r.req.path } }
+  debug_assert(ctw_respond_exact(h, "GET", path, 200, ctw_page([tdb_row("t-old", "escalated", 1700000020, run=1700000015), tdb_row("t-same", "in_progress", 1700000010), tdb_row("t-far", "failed", 1700000020, run=1700000012), tdb_row("t-gone", "archived", 1700000020), tdb_row("t-kept", "failed", 1700000020), tdb_row("t-back", "failed", 1700000020, run=1700000014)])), "summaries: " + path)
+  ctw_sync(h, s, b)
+  // (archived since its summary was made: not docked; run again since it was archived: docked)
+  debug_assert(tdb_facts(b) == "t-back:failed:1700000014000,t-far:failed:1700000012000,t-old:escalated:1700000015000", "facts: " + tdb_facts(b))
+  debug_assert(b.model.more.task_review_unseen.get().join(",") == "t-old", "the newer word to review: " + b.model.more.task_review_unseen.get().join(","))
+  // (the list read again: every summary is asked anew, and what was said stands until it answers)
+  h.cmd(comma_core::CoreCmd::RefreshTasks)
+  debug_assert(tdb_list(h, [tdb_row("t-same", "in_progress", 1700000010), tdb_row("t-kept", "archived", 1700000030, title=""), tdb_row("t-back", "archived", 1700000010, title="")]), "the list again")
+  ctw_sync(h, s, b)
+  debug_assert(tdb_facts(b) == "t-back:failed:1700000014000,t-far:failed:1700000012000,t-old:escalated:1700000015000", "kept while read again: " + tdb_facts(b))
+  let mut again = ""
+  for r in h.waiting() { if r.req.path.contains("task-summaries") { again = r.req.path } }
+  debug_assert(ctw_respond_exact(h, "GET", again, 200, ctw_page([tdb_row("t-far", "failed", 1700000040, run=1700000030)])), "summaries again: " + again)
+  ctw_sync(h, s, b)
+  debug_assert(tdb_facts(b) == "t-far:failed:1700000030000", "one no longer there is gone: " + tdb_facts(b))
+  // (another workspace: none of them is left)
+  b.model.act(comma_app_state::AppAction::WorkspaceSwitched)
+  debug_assert(tdb_facts(b) == "" && b.model.more.task_review_unseen.get().length() == 0, "left behind: " + tdb_facts(b))
+}
+
+test "chat Task panel facts: a review is unseen until marked, and again once its Task changes" {
+  let (h, s, b) = summary_fixture_boot()
+  debug_assert(tdb_list(h, [tdb_row("t-1", "needs_review", 1700000010), tdb_row("t-2", "escalated", 1700000010), tdb_row("t-3", "in_progress", 1700000010), tdb_row("t-4", "failed", 1700000010)]), "the list")
+  ctw_sync(h, s, b)
+  let unseen = fn() { b.model.more.task_review_unseen.get().join(",") }
+  debug_assert(unseen() == "t-1,t-2", "to review alone: " + unseen())
+  h.cmd(comma_core::CoreCmd::MarkInboxRead([comma_protocol::inbox_item_id("g_ws_p", "t-1")].to_imm()))
+  ctw_sync(h, s, b)
+  debug_assert(unseen() == "t-2", "seen: " + unseen())
+  h.cmd(comma_core::CoreCmd::RefreshTasks)
+  debug_assert(tdb_list(h, [tdb_row("t-1", "needs_review", 1700000030), tdb_row("t-2", "escalated", 1700000010)]), "the list again")
+  ctw_sync(h, s, b)
+  debug_assert(unseen() == "t-1,t-2", "changed since: " + unseen())
+}

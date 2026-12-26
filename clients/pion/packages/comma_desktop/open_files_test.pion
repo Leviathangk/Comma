@@ -1,0 +1,292 @@
+// A saved file handed to an application (open_with.pion `open_files_loop`, more_host.pion `hand_over`, the bridge's
+// `saved_file_opened`): from the press in the chat to the system's answer and back, on the opens' own thread. The system
+// answers once the application is up (NSWorkspace's completion handler), late or never: the window, the other opens and
+// the app's exit wait for none of it, and what was pressed says "Opening…" until its own answer or a minute.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_bridge"
+import "comma_core"
+import "comma_protocol"
+import "signals"
+import "ui"
+
+// (a system played by the test, on whatever thread asks: what it was asked, the answers it gives, its clock)
+struct FakeSystem {
+  asked : Channel[(Int, String, String)]
+  answers : Channel[(Int, OpenAnswer)]
+  clock : AtomicInt
+}
+
+fn fake_system() -> FakeSystem {
+  FakeSystem::{ asked: Channel::new(64), answers: Channel::new(64), clock: AtomicInt::new(0) }
+}
+
+fn FakeSystem::ports(self : FakeSystem) -> OpenFilePorts {
+  OpenFilePorts::{
+    start: fn(id : Int, path : String, app : String) { let _ = self.asked.send((id, path, app)); true },
+    answer: fn() { match self.answers.recv_timeout(0L) { Ok(x) => x; Err(_) => None } },
+    now_ms: fn() { self.clock.load().to_int64() },
+  }
+}
+
+// (the next open the system is asked for; within 10 s)
+fn FakeSystem::next(self : FakeSystem) -> (Int, String, String) {
+  match self.asked.recv_timeout(10000L) {
+    Ok(Some(x)) => x
+    _ => abort("nothing asked of the system")
+  }
+}
+
+fn FakeSystem::says(self : FakeSystem, id : Int, a : OpenAnswer) -> Unit {
+  let _ = self.answers.send((id, a))
+}
+
+let CLIP_KEY : String = "file:/uploads/0123456789abcdefghijkl-clip.mp4"
+
+let CLIP_AT : String = "/v1/comma/groups/g_p/uploads/0123456789abcdefghijkl-clip.mp4"
+
+struct OpenRig {
+  host : comma_core::FakeHost
+  b : comma_bridge::Bridge
+  h : MoreHost
+  t : ui::Tester
+  sys : FakeSystem
+  settle : () -> Unit
+}
+
+// (`run` with a signed-in Mac's bridge and desktop host, the opens' thread running over a played system; over once the
+// thread ended, which it does only if it waits for no application)
+fn with_opens(w : World, run : (OpenRig) -> Unit) -> Unit {
+  let t = ui::Tester::new(fn(_c : ui::Ctx) -> Unit {}, w=800.0, h=600.0, env=[("INVAR_DOWNLOADS_DIR", "/home/lin/Downloads")])
+  let host = comma_core::FakeHost::new(host_info(comma_protocol::CommaChannel::Staging, 7L))
+  let sig = comma_core::CoreSignals::new(host.core)
+  let b = comma_bridge::Bridge::new(comma_bridge::BridgePorts::{
+    core: host.core,
+    signals: sig,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      host.cmd(c)
+      let _ = sig.apply(host.core)
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::MacOS,
+    traffic_lights: false,
+  })
+  let settle = fn() {
+    let _ = sig.apply(host.core)
+    b.sync()
+  }
+  host.start()
+  settle()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  let _ = host.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\",\"expires_in\":600}")
+  settle()
+  b.act(comma_app_state::AppAction::TypeCode("123456"))
+  let _ = host.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_1\",\"token\":\"t_1\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}")
+  let _ = host.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"en\"}")
+  let _ = host.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_p\",\"id\":\"ws_personal\",\"name\":\"Mine\",\"kind\":\"standard\",\"status\":\"ready\"}]}")
+  settle()
+  b.on_stream_downloads(false)
+  b.on_save(fn(name : String, _data : Bytes) -> Result[String, String] { Ok("/home/lin/Downloads/" + name) })
+  let h = MoreHost::new(b, reveal=fn(_p : String) { true }, open_url=fn(_u : String) { false })
+  b.on_shell(fn(e : comma_app_state::Effect) {
+    match e {
+      comma_app_state::Effect::More(c) => h.effect(c)
+      _ => ()
+    }
+  })
+  let sys = fake_system()
+  let (worker, ctx) : (ui::Worker[OpenFileCmd, OpenFileEv], ui::WorkerCtx[OpenFileCmd, OpenFileEv]) = ui::Worker::pair()
+  h.opens_with(worker)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit { open_files_loop(ctx, sys.ports()) })
+    run(OpenRig::{ host, b, h, t, sys, settle })
+    worker.close()
+  })
+  t.dispose()
+}
+
+fn OpenRig::press(self : OpenRig, app : String, task~ : Bool = false) -> Unit {
+  self.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::OpenChatFile(CLIP_KEY, "clip.mp4", app, task))))
+}
+
+fn OpenRig::arrives(self : OpenRig) -> Bool {
+  let got = self.host.respond_bytes("GET", CLIP_AT, 200, Bytes::new(64))
+  (self.settle)()
+  got
+}
+
+fn OpenRig::card(self : OpenRig) -> comma_app_state::FileOpen {
+  self.b.model.file_open_of(CLIP_KEY)
+}
+
+fn OpenRig::said(self : OpenRig) -> String {
+  match self.b.model.ui.notice.get() { Some(n) => n.said; None => "" }
+}
+
+// (frames until `over`, 10 s at most)
+fn OpenRig::until(self : OpenRig, w : World, over : () -> Bool) -> Bool {
+  for _i in 0..<2000 {
+    self.t.draw()
+    if over() {
+      return true
+    }
+    sleep_ms(w, 5)
+  }
+  false
+}
+
+test "opening a chat's file: Opening… until the system answers, and only its answer says how it went" (w : World) {
+  with_opens(w, fn(r : OpenRig) {
+    r.press("words.app")
+    debug_assert(r.arrives(), "the file asked for")
+    let (id, path, app) = r.sys.next()
+    debug_assert(path == "/home/lin/Downloads/clip.mp4" && app == "words.app", "the saved file, the application chosen: \{path} \{app}")
+    for _i in 0..<5 {
+      r.t.draw()
+    }
+    debug_assert(r.card() == comma_app_state::FileOpen::OpenBusy && r.said() == "", "nothing said before the system answers")
+    r.sys.says(id, OpenAnswer::OpenTaken)
+    debug_assert(r.until(w, fn() { r.card() == comma_app_state::FileOpen::OpenIdle }), "opened")
+    // the saved file is kept: the next open reads nothing again
+    r.press("words.app")
+    let (again, _, _) = r.sys.next()
+    r.sys.says(again, OpenAnswer::OpenRefused)
+    debug_assert(r.until(w, fn() { r.card() == comma_app_state::FileOpen::OpenFailed }), "refused")
+  })
+}
+
+test "opening a Task's file: its refusal is its notice's, a card of the same file goes on opening" (w : World) {
+  with_opens(w, fn(r : OpenRig) {
+    r.press("words.app", task=true)
+    debug_assert(r.arrives(), "the file asked for")
+    let (task, _, _) = r.sys.next()
+    debug_assert(r.card() == comma_app_state::FileOpen::OpenIdle && r.said() == "", "the card is not Opening…")
+    r.press("slow.app")
+    let (card, _, _) = r.sys.next()
+    r.sys.says(task, OpenAnswer::OpenRefused)
+    debug_assert(r.until(w, fn() { r.said() == "file_download_open_failed_title" }), "said in the notice")
+    debug_assert(r.card() == comma_app_state::FileOpen::OpenBusy, "the card's own still opens")
+    r.sys.says(card, OpenAnswer::OpenTaken)
+    debug_assert(r.until(w, fn() { r.card() == comma_app_state::FileOpen::OpenIdle }), "then taken")
+  })
+}
+
+test "opening: an application that never comes up holds up no other, and is given up after a minute; the exit waits for none" (w : World) {
+  with_opens(w, fn(r : OpenRig) {
+    r.press("never.app")
+    debug_assert(r.arrives(), "the file asked for")
+    let _ = r.sys.next()
+    // a second file, asked while the first still starts, has its answer at once
+    let second = signals::ref_new("")
+    r.h.hand_over("/home/lin/Downloads/notes.md", "words.app", fn(a : OpenAnswer) { second.v = if a == OpenAnswer::OpenTaken { "taken" } else { "refused" } })
+    let (id, path, _) = r.sys.next()
+    debug_assert(path == "/home/lin/Downloads/notes.md", "asked beside it")
+    r.sys.says(id, OpenAnswer::OpenTaken)
+    debug_assert(r.until(w, fn() { second.v != "" }) && second.v == "taken" && r.card() == comma_app_state::FileOpen::OpenBusy, "the second opened, the first still starting")
+    r.sys.clock.store(59000)
+    sleep_ms(w, 150)
+    r.t.draw()
+    debug_assert(r.card() == comma_app_state::FileOpen::OpenBusy, "within its minute")
+    r.sys.clock.store(60001)
+    debug_assert(r.until(w, fn() { r.card() == comma_app_state::FileOpen::OpenFailed }), "given up")
+    // (one more that never answers is under way as the worker is closed)
+    r.h.hand_over("/home/lin/Downloads/last.md", "never.app", fn(_a : OpenAnswer) { () })
+    let _ = r.sys.next()
+  })
+}
+
+test "opening: one file asked of one application meanwhile is one open, told to each; more than 32 waited for are refused" (w : World) {
+  with_opens(w, fn(r : OpenRig) {
+    let told : Array[String] = []
+    let ask = fn(path : String, app : String) {
+      r.h.hand_over(path, app, fn(a : OpenAnswer) { told.push(path + ">" + app + (if a == OpenAnswer::OpenTaken { ":taken" } else { ":refused" })) })
+    }
+    ask("/d/a", "words.app")
+    ask("/d/a", "words.app")
+    ask("/d/a", "other.app")
+    let (first, _, _) = r.sys.next()
+    let (other, _, app) = r.sys.next()
+    debug_assert(app == "other.app" && first != other, "another application is another open")
+    r.sys.says(first, OpenAnswer::OpenTaken)
+    debug_assert(r.until(w, fn() { told.length() == 2 }) && told == ["/d/a>words.app:taken", "/d/a>words.app:taken"], "both told: " + told.join(", "))
+    for i in 0..<31 {
+      ask("/d/f" + i.to_string(), "never.app")
+    }
+    debug_assert(told.length() == 2, "32 wait")
+    ask("/d/more", "never.app")
+    debug_assert(told.length() == 3 && told[2] == "/d/more>never.app:refused", "one more refused at once")
+    r.sys.says(other, OpenAnswer::OpenTaken)
+    debug_assert(r.until(w, fn() { told.length() == 4 }), "the waiting go on")
+  })
+}
+
+test "opening: what the account before was opening tells the next one nothing" (w : World) {
+  with_opens(w, fn(r : OpenRig) {
+    let told : Array[OpenAnswer] = []
+    r.h.effect(comma_app_state::MoreCmd::OpenPath("/home/lin/Downloads/a.txt"))
+    let (path_open, _, app) = r.sys.next()
+    debug_assert(app == "", "a notice's Open: the system's default")
+    r.h.hand_over("/home/lin/Downloads/b.txt", "words.app", fn(a : OpenAnswer) { told.push(a) })
+    let (named, _, _) = r.sys.next()
+    // (nothing else asks the host anything from here on: only the answers themselves tell it whose they are)
+    r.b.on_shell(fn(_e : comma_app_state::Effect) { () })
+    r.b.sign_out()
+    (r.settle)()
+    let before = r.said()
+    r.sys.says(path_open, OpenAnswer::OpenRefused)
+    r.sys.says(named, OpenAnswer::OpenRefused)
+    // (theirs come while nothing else asks the host anything: the thread looks every 50 ms)
+    for _i in 0..<60 {
+      r.t.draw()
+      sleep_ms(w, 5)
+    }
+    debug_assert(told.length() == 0 && r.said() == before, "not told as they come: \{r.said()}")
+    // (one after them, answered: theirs came before)
+    let after = signals::ref_new(false)
+    r.h.hand_over("/home/lin/Downloads/c.txt", "words.app", fn(_a : OpenAnswer) { after.v = true })
+    let (mine, _, _) = r.sys.next()
+    r.sys.says(mine, OpenAnswer::OpenTaken)
+    debug_assert(r.until(w, fn() { after.v }), "this one's own")
+    debug_assert(told.length() == 0 && r.said() == before, "nothing of the other's: \{r.said()}")
+  })
+}
+
+// (the host reads the session as the core has it now, the bridge as it last followed it: one may see it gone for a moment
+// that the other does not)
+test "opening: a card hears its answer though the host took the session for another's meanwhile" (w : World) {
+  with_opens(w, fn(r : OpenRig) {
+    r.press("words.app")
+    debug_assert(r.arrives(), "the file asked for")
+    let (id, _, _) = r.sys.next()
+    r.h.pending_account = "another"
+    r.h.pending_session = r.h.pending_session + 1000
+    r.h.check_session_isolation()
+    r.sys.says(id, OpenAnswer::OpenTaken)
+    debug_assert(r.until(w, fn() { r.card() == comma_app_state::FileOpen::OpenIdle }), "answered, not Opening… for good")
+  })
+}
+
+// (nothing is launched: neither the file nor the application is there)
+test "opening: this system's own answer comes on its own thread, by its number; none is started for no file" (w : World) {
+  let (worker, ctx) : (ui::Worker[OpenFileCmd, OpenFileEv], ui::WorkerCtx[OpenFileCmd, OpenFileEv]) = ui::Worker::pair()
+  let t = ui::Tester::new(fn(_c : ui::Ctx) -> Unit {}, w=100.0, h=100.0)
+  let got : Array[(Int, OpenAnswer)] = []
+  worker.bind(fn(ev : OpenFileEv) { match ev { OpenFileEv::OpenedFile(id, a) => got.push((id, a)) } })
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit { open_files_loop(ctx, system_open_file_ports()) })
+    let _ = worker.send(OpenFileCmd::OpenFile(7001, "/nowhere/gone.commatest", "/nowhere/Gone.app"))
+    let _ = worker.send(OpenFileCmd::OpenFile(7002, "", "/nowhere/Gone.app"))
+    for _i in 0..<2000 {
+      t.draw()
+      if got.length() == 2 {
+        break
+      }
+      sleep_ms(w, 5)
+    }
+    worker.close()
+  })
+  debug_assert(got.length() == 2 && got.contains((7001, OpenAnswer::OpenRefused)) && got.contains((7002, OpenAnswer::OpenRefused)), "both refused: \{got.length()}")
+  t.dispose()
+}

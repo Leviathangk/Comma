@@ -1,0 +1,186 @@
+// A running app's header beside a chat and on Apps (apps.pion `app_body`; MiniAppChrome.tsx, SidebarMiniApp.tsx), over a
+// host's reads made up here.
+
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+// (what the made-up host says: the Version a chat's card opened the app at, its icon, who made it, the apps open, and
+// what was asked of it)
+struct ChromeHost {
+  version : signals::Signal[Option[Int64]]
+  icon : signals::Signal[Option[Option[(String, Bytes)]]]
+  tabs : signals::Signal[Array[String]]
+  away : signals::Signal[Bool]
+  wanted : Array[String]
+  closed : Array[String]
+  changes : Array[String]
+}
+
+fn chrome_host() -> ChromeHost {
+  let h = ChromeHost::{ version: signals::signal(None), icon: signals::signal(None), tabs: signals::signal(["a-standup"]), away: signals::signal(false), wanted: [], closed: [], changes: [] }
+  set_apps_host(Some(AppsHost::{
+    status: fn(_id : String) { None },
+    prompt: fn() { None },
+    answer: fn(_n : Int, _allow : Bool) { () },
+    reload: fn(_id : String) { () },
+    windows: fn() { true },
+    open_window: fn(_id : String) { () },
+    elsewhere: fn(_id : String) { h.away.get() },
+    move_back: fn(_id : String) { () },
+  }))
+  set_apps_source(Some(AppsSource::{
+    listed: fn() { AppsListed::Listed },
+    refresh: fn() { () },
+    image: fn(_id : String, cover : Bool) { if cover { Some(None) } else { h.icon.get() } },
+    want_image: fn(id : String, cover : Bool) { if !cover { h.wanted.push(id) } },
+    run: fn(_id : String) { AppRun::Running },
+    open_settings: fn(_id : String) { () },
+    settings: fn(_id : String) { AppSettingsRead::SettingsReady(AppSettingsShown::{ ..AppSettingsShown::named("Standup Board", "Daily"), owner: false }) },
+    change: fn(id : String, c : AppChange, done : (Bool) -> Unit) {
+      h.changes.push(id + (if c == AppChange::Remove { ":remove" } else { ":other" }))
+      done(true)
+    },
+    busy: fn(_id : String) { false },
+    public_links: fn() { true },
+    shot: fn(_id : String, _url : String) { None },
+    want_shot: fn(_id : String, _url : String) { () },
+    author: fn(_id : String) { "Lin" },
+    tabs: fn() { h.tabs.get() },
+    named: fn(id : String) { id },
+    close_tab: fn(id : String) { h.closed.push(id) },
+    restore: fn(_id : String) { () },
+    version: fn(_id : String) { h.version.get() },
+    link: fn() { AppLinkShown::NoLink },
+    joins: fn(_id : String) { false },
+    join: fn(_id : String, _add : Bool) { () },
+    joining: fn(_id : String) { "" },
+  }))
+  h
+}
+
+fn chrome_done(t : ui::Tester) -> Unit {
+  t.dispose()
+  set_apps_host(None)
+  set_apps_source(None)
+}
+
+// (a chat whose Task built Standup Board, `state` now, the app open beside it)
+fn beside_chat(state : comma_app_state::TaskState, carded~ : Bool = true) -> comma_app_state::AppModel {
+  let card = comma_app_state::MiniAppCard::{ id: "c1", app_id: "a-standup", version: 3L, name: "Standup Board", summary: "", conversation_id: "t-app", group_id: "g-1", review_version: 7L, collab_group: "", collab_task: "", gone: "" }
+  let m = comma_app_state::AppModel::new(
+    route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-app")),
+    tasks=[comma_app_state::TaskItem::{ ..comma_app_state::fixture_tasks()[0], id: "t-app", title: "Build Standup", state }],
+    threads=[("t-app", if !carded { [] } else { [comma_app_state::Message::{ id: "m-app", from: "Worker", at_ms: comma_app_state::fixture_now_ms - 5000L, parts: [comma_app_state::Part::Card(comma_app_state::Card::MiniApp(card))] }] })],
+  )
+  m.apps.set([comma_app_state::MiniApp::{ id: "a-standup", name: "Standup Board", state: "Live", about: "Daily", runnable: true }])
+  m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenApp(comma_app_state::AppTab::{ app: "a-standup", workspace: "", name: "Standup Board" })))
+  m
+}
+
+fn chrome_of(t : ui::Tester) -> ui::SemNode {
+  t.get(view::Role::Group, label="mini-app-chrome:a-standup")
+}
+
+fn chrome_menu(t : ui::Tester) -> Array[String] {
+  t.click(view::Role::Button, label=msg("mini_app_actions"), within=chrome_of(t))
+  t.run_for(300.0)
+  let out : Array[String] = []
+  for i in t.all(view::Role::MenuItem) {
+    out.push(i.label)
+  }
+  out
+}
+
+test "P-619: an app beside a chat: its icon once read, its name, the version it was opened at, one actions button; its menu as MiniAppChrome's" {
+  let h = chrome_host()
+  let m = beside_chat(comma_app_state::TaskState::NeedsReview)
+  let t = fs_page(m)
+  let bar = chrome_of(t)
+  debug_assert(h.wanted.contains("a-standup"), "its icon asked for")
+  debug_assert(t.query(view::Role::Group, label="apps-icon:a-standup", within=bar) is None, "no icon before there is one, and no glyph in its place")
+  debug_assert(t.all(view::Role::Button, within=bar).length() == 1 && bar.rect.3 == comma_ui::tw(11.0), "44 tall, one button")
+  debug_assert(!fs_shows(t, "Live"), "its state is not said in the header")
+  let version = msg("mini_app_preview_version", args=[("version", "3")])
+  debug_assert(!fs_shows(t, version), "the live version: none said")
+  h.version.set(Some(3L))
+  h.icon.set(Some(Some(("/icon", Bytes::new(8)))))
+  t.run_for(200.0)
+  let icon = t.get(view::Role::Group, label="apps-icon:a-standup", within=bar).rect
+  debug_assert(icon.2 == comma_ui::tw(6.0) && icon.3 == comma_ui::tw(6.0) && fs_shows(t, version), "a 24px icon, the version: \{icon.2}")
+  debug_assert(chrome_menu(t) == [msg("mini_app_open_in_window"), msg("mini_app_settings"), msg("mini_app_publish"), msg("mini_app_report")], "the menu, in order")
+  let button = t.get(view::Role::Button, label=msg("mini_app_actions"), within=chrome_of(t)).rect
+  let menu = t.get(view::Role::Menu, label=msg("mini_app_actions")).rect
+  debug_assert((menu.0 + menu.2 - button.0 - button.2).abs() < 1.0, "the menu ends where its button does: \{menu.0 + menu.2} \{button.0 + button.2}")
+  debug_assert(t.query(view::Role::Group, label="mini-app-made-by") is Some(_) && fs_shows(t, "Lin"), "who made it, at its foot")
+  t.click(view::Role::MenuItem, label=msg("mini_app_publish"))
+  t.run_for(300.0)
+  match m.publish_dialog_now() {
+    Some(d) => debug_assert(d.app_id == "a-standup" && d.version == 3L && d.conversation_id == "t-app" && d.review_version == 7L && d.name == "Standup Board", "this version, for this Task")
+    None => debug_assert(false, "no publish dialog")
+  }
+  chrome_done(t)
+}
+
+test "P-619: the header asks for the app's icon itself, and the name begins the header while there is none" {
+  let h = chrome_host()
+  let t = fs_page(beside_chat(comma_app_state::TaskState::InProgress, carded=false))
+  // (where the name begins in the header)
+  let from = fn() {
+    let (x, y, w, tall) = chrome_of(t).rect
+    let mut at = -1.0
+    for d in t.words() {
+      if d.0 == "Standup Board" && d.1 >= x && d.1 < x + w && d.2 >= y && d.2 < y + tall {
+        at = d.1 - x
+      }
+    }
+    at
+  }
+  debug_assert(h.wanted.contains("a-standup"), "asked for, no card of it in the chat")
+  debug_assert((from() - comma_tokens::space_xl).abs() < 1.0, "the name first: \{from()}")
+  h.icon.set(Some(None))
+  t.run_for(200.0)
+  debug_assert((from() - comma_tokens::space_xl).abs() < 1.0, "none to show: the name first still: \{from()}")
+  chrome_done(t)
+}
+
+test "P-619: Publish only at a version of the app whose Task is in review, never on Apps" {
+  let h = chrome_host()
+  let t = fs_page(beside_chat(comma_app_state::TaskState::InProgress))
+  h.version.set(Some(3L))
+  t.run_for(100.0)
+  debug_assert(!chrome_menu(t).contains(msg("mini_app_publish")), "its Task not in review")
+  chrome_done(t)
+  let h2 = chrome_host()
+  let t2 = fs_page(beside_chat(comma_app_state::TaskState::NeedsReview))
+  debug_assert(!chrome_menu(t2).contains(msg("mini_app_publish")), "the live version")
+  h2.version.set(Some(3L))
+  chrome_done(t2)
+  let h3 = chrome_host()
+  h3.version.set(Some(3L))
+  let m = beside_chat(comma_app_state::TaskState::NeedsReview)
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Apps)))
+  m.act(comma_app_state::AppAction::RunApp(Some("a-standup")))
+  let t3 = fs_page(m)
+  debug_assert(!chrome_menu(t3).contains(msg("mini_app_publish")), "beside no chat")
+  chrome_done(t3)
+}
+
+test "P-619: an app removed in its settings closes its own tab alone; the other apps run on" {
+  let h = chrome_host()
+  h.tabs.set(["a-other", "a-standup"])
+  let m = beside_chat(comma_app_state::TaskState::InProgress)
+  let t = fs_page(m)
+  t.click(view::Role::Button, label=msg("mini_app_actions"), within=chrome_of(t))
+  t.run_for(300.0)
+  t.click(view::Role::MenuItem, label=msg("mini_app_settings"))
+  t.run_for(400.0)
+  t.click(view::Role::Button, label=msg("mini_app_remove"))
+  t.run_for(500.0)
+  debug_assert(h.changes == ["a-standup:remove"] && h.closed == ["a-standup"], "its session closed, no other's: " + h.closed.join(","))
+  debug_assert(m.app_running.get() == Some("a-standup") && m.sidebar_view().active() != "app:a-standup", "its tab gone from the sidebar")
+  chrome_done(t)
+}

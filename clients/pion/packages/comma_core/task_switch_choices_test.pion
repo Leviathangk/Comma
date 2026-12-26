@@ -1,0 +1,96 @@
+// What a Task already made can be switched to, from the reads of the workspace's models and the person's computers: each
+// way they end, none left being read for ever.
+
+let tsw_agents : String = "{\"workspace_id\":\"ws_1\",\"agents\":{\"router\":{\"agent_id\":\"ag_r\",\"name\":\"Comma\",\"role\":\"router\"}},\"task_model\":{\"selection\":{\"kind\":\"builtin\"}},\"task_place\":{\"place\":{\"kind\":\"salix\"},\"cloud_vm_station\":\"dev_vm\",\"cloud_vm_retired\":true}}"
+
+fn tsw_ids(h : FakeHost) -> Array[String] {
+  let out : Array[String] = []
+  for m in h.core.task_switch_choices().0.models {
+    out.push(m.id)
+  }
+  out
+}
+
+test "task run choices: read with the models: those a profile serves, and how a Task names the Cloud VM; loading until answered" {
+  let h = nw_host()
+  debug_assert(!h.core.task_switch_choices().1, "nothing asked: nothing on its way")
+  h.cmd(CoreCmd::ReadTaskModels)
+  debug_assert(h.core.task_switch_choices().1, "being read")
+  mw_answer(h, [(200, np_catalog), (200, np_profiles), (200, tsw_agents)])
+  let (c, loading) = h.core.task_switch_choices()
+  debug_assert(tsw_ids(h) == ["claude-opus-5-5"] && c.models[0].name == "Opus 5.5" && !loading, "what Lin's Claude serves")
+  debug_assert(c.cloud_vm_station == "dev_vm" && c.cloud_vm_retired, "the Host's station")
+  // (read again: what is there stays, nothing spins)
+  h.cmd(CoreCmd::ReadTaskModels)
+  debug_assert(tsw_ids(h).length() == 1 && !h.core.task_switch_choices().1, "kept while read again")
+  mw_answer(h, [(500, mw_refused), (500, mw_refused), (500, mw_refused)])
+  debug_assert(tsw_ids(h).length() == 1, "a refused read takes nothing away")
+}
+
+test "task run choices: refused, offline, or a workspace still being set up that no page waits for: none, and no longer loading" {
+  for i in 0..<3 {
+    let h = nw_host()
+    h.cmd(CoreCmd::ReadTaskModels)
+    let answers = [(200, np_catalog), (200, np_profiles), (200, tsw_agents)]
+    answers[i] = (500, mw_refused)
+    mw_answer(h, answers)
+    debug_assert(!h.core.task_switch_choices().1 && tsw_ids(h) == [], "refused \{i}")
+  }
+  let h = nw_host()
+  h.cmd(CoreCmd::ReadTaskModels)
+  for p in mw_paths("ws_1") {
+    debug_assert(h.fail("GET", p, "offline"), "no network")
+  }
+  debug_assert(!h.core.task_switch_choices().1, "offline")
+  let w = mw_waiting()
+  debug_assert(w.core.task_switch_choices().1, "waited for while a page shows it")
+  w.cmd(CoreCmd::HoldTaskModels(""))
+  debug_assert(!w.core.task_switch_choices().1, "the page gone: no longer")
+}
+
+test "task run choices: another workspace has none of the ones before" {
+  let h = mw_two()
+  h.cmd(CoreCmd::ReadTaskModels)
+  mw_answer(h, [(200, np_catalog), (200, np_profiles), (200, tsw_agents)])
+  debug_assert(tsw_ids(h).length() == 1, "ws_1's")
+  h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  debug_assert(tsw_ids(h) == [] && h.core.task_switch_choices().0.cloud_vm_station == "", "none in ws_2")
+  h.cmd(CoreCmd::ReadTaskModels)
+  debug_assert(tsw_ids(h) == [] && h.core.task_switch_choices().1, "ws_2's being read")
+}
+
+test "own computers: a visit whose read has no answer to come says it failed, never that it is still being read" {
+  // (closed while it is read: the answer still ends it)
+  let shut = sd_host()
+  shut.cmd(sd(DevicesCmd::Open("")))
+  debug_assert(shut.core.settings_devices().loading, "being read")
+  shut.cmd(sd(DevicesCmd::Close))
+  debug_assert(shut.respond("GET", SD_WS + "?limit=20", 500, mw_refused), "answered")
+  debug_assert(!shut.core.settings_devices().loading, "ended")
+  shut.cmd(sd(DevicesCmd::Open("")))
+  debug_assert(shut.core.settings_devices().loading && !shut.core.settings_devices().failed, "opened again: read again")
+  // (the session moves to another of the same account while it is read: its answer will be dropped)
+  nt_session_moves(shut)
+  debug_assert(!shut.core.settings_devices().loading, "the session before over: no longer")
+  shut.cmd(sd(DevicesCmd::Open("")))
+  debug_assert(shut.core.settings_devices().loading && shut.has_request("GET", SD_WS + "?limit=20"), "opened again: read under the new one")
+  let off = sd_host()
+  off.cmd(sd(DevicesCmd::Open("")))
+  debug_assert(off.fail("GET", SD_WS + "?limit=20", "offline"), "no network")
+  debug_assert(!off.core.settings_devices().loading && off.core.settings_devices().failed, "offline")
+  let out = sd_host()
+  out.cmd(CoreCmd::SignOut)
+  debug_assert(out.core.lease() is None, "signed out")
+  out.cmd(sd(DevicesCmd::Open("")))
+  debug_assert(!out.core.settings_devices().loading, "no one signed in")
+  // (its read asked for as the session is gone: never sent, so it has failed, not begun)
+  let unsent = sd_host()
+  unsent.cmd(sd(DevicesCmd::Open("")))
+  debug_assert(unsent.core.settings_devices().loading, "being read")
+  unsent.cmd(CoreCmd::SignOut)
+  unsent.core.sdev.workspace = "ws_1"
+  unsent.core.sdev.loading = true
+  unsent.core.sdev.failed = false
+  unsent.core.sdev_read("")
+  debug_assert(!unsent.core.settings_devices().loading && unsent.core.settings_devices().failed, "not sent: failed")
+}

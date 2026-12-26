@@ -26,7 +26,7 @@ defmodule SalixAgent.Loops.TaskOwner do
 
   @type loop :: %{required(String.t()) => term()}
   @callback loop_wake(loop(), map(), String.t()) ::
-              {:ok, :created | :duplicate} | {:error, term()}
+              {:ok, :created | :duplicate | :skipped} | {:error, term()}
   @callback loop_ended(loop(), map()) :: :ok | {:error, term()}
   @callback loop_worker(loop()) :: {:ok, String.t()} | {:error, term()}
   @callback loop_quiet(loop(), String.t(), String.t(), [String.t()]) ::

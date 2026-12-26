@@ -1,0 +1,307 @@
+// `--native-probe <dir>`: what only the system itself shows of two things the tests hold elsewhere, asked by
+// scripts/windows-drill/lsun-batch-verify.ps1 on a person's own Windows computer. No window, no account, nothing
+// written, nothing sent out: every address dialed is this computer's own, and no proxy is asked for those.
+//
+// - the files of <dir> are read from the disk and decoded as a file's preview decodes them (a table, a JSON document,
+//   JSON Lines, a ZIP's names), and what was read is said, whether it is right left to who wrote the files;
+// - HTTP requests are given up at each step one can hang at (the connect, the name's lookup, the reply): how long each took
+//   to end, and how many handles the process holds before and after.
+//
+// One line of JSON; exit 0 when the files could be read and every request ended as given up. Never a verdict on the
+// words or the handles: those are the caller's.
+
+import "comma_app"
+import "comma_net"
+import "comma_tls"
+
+extern "C" fn comma_process_handles() -> Int
+
+fn native_handles() -> Int { unsafe { comma_process_handles() } }
+
+/// The most of a file read here, and the most of its words said.
+let native_probe_file_max : Int = 1048576
+
+let native_probe_rounds : Int = 40
+
+let native_probe_handles_slack : Int = 8
+
+/// The requests' whole time (ms), and one's own where giving it up does not end it.
+let native_probe_limit_ms : Int = 60000
+
+let native_probe_each_ms : Int = 3000
+
+fn native_list(xs : Array[String]) -> String {
+  let sb = StringBuilder::new()
+  sb.write_string("[")
+  for i, x in xs {
+    if i > 0 {
+      sb.write_string(",")
+    }
+    sb.write_string(jstr(x))
+  }
+  sb.write_string("]")
+  sb.to_string()
+}
+
+// What the preview reads of a file's bytes, by its name's ending: a table's cells row by row (its header first), a JSON
+// document's text, an archive's paths. None: no kind of file asked about here.
+fn native_file_words(name : String, b : Bytes) -> Option[Array[String]] {
+  let low = ascii_lower(name)
+  if low.ends_with(".csv") {
+    let t = comma_app::csv_parse(comma_app::decode_text_bytes(b))
+    let out : Array[String] = []
+    for h in t.headers { out.push(h) }
+    for r in t.rows {
+      for c in r { out.push(c) }
+    }
+    return Some(out)
+  }
+  if low.ends_with(".jsonl") {
+    let out : Array[String] = []
+    match comma_app::json_lines_parse(comma_app::decode_text_bytes(b)).table {
+      Some(t) => {
+        for h in t.headers { out.push(h) }
+        for r in t.rows {
+          for c in r { out.push(c) }
+        }
+      }
+      None => ()
+    }
+    return Some(out)
+  }
+  if low.ends_with(".json") {
+    return Some([comma_app::decode_text_bytes(b)])
+  }
+  if low.ends_with(".zip") {
+    let out : Array[String] = []
+    match comma_app::archive_read_all(b, name) {
+      Ok(p) => {
+        for e in p.entries { out.push(e.path) }
+      }
+      Err(_) => ()
+    }
+    return Some(out)
+  }
+  None
+}
+
+// The files of `dir`, each `{"name", "read", "words"}`, and whether every one was read.
+fn native_files(w : World, dir : String) -> (String, Bool) {
+  let names : Array[String] = []
+  for n in fs_list_dir(w, dir) {
+    if n != "" && n != "." && n != ".." {
+      names.push(n)
+    }
+  }
+  names.sort()
+  let sb = StringBuilder::new()
+  sb.write_string("[")
+  let mut all = names.length() > 0
+  for i, n in names {
+    if i > 0 {
+      sb.write_string(",")
+    }
+    let words = match fs_read_bytes(w, dir + "/" + n) {
+      Ok(b) => if b.length() <= native_probe_file_max { native_file_words(n, b) } else { None }
+      Err(_) => None
+    }
+    match words {
+      Some(x) => sb.write_string("{\"name\":" + jstr(n) + ",\"read\":true,\"words\":" + native_list(x) + "}")
+      None => {
+        all = false
+        sb.write_string("{\"name\":" + jstr(n) + ",\"read\":false,\"words\":[]}")
+      }
+    }
+  }
+  sb.write_string("]")
+  (sb.to_string(), all)
+}
+
+// The steps a request is given up at: its connect not answered, its host's name looked up, its reply not sent.
+enum NativeStep {
+  Connect
+  Lookup
+  Reply
+}
+
+fn NativeStep::name(self : NativeStep) -> String {
+  match self {
+    NativeStep::Connect => "connect"
+    NativeStep::Lookup => "lookup"
+    NativeStep::Reply => "reply"
+  }
+}
+
+// `run` with a port here that takes each connection and the request on it and never answers; how many it was sent. A
+// connection its client keeps is closed after `each_ms`.
+fn native_silent_port(w : World, each_ms : Int, run : (Int) -> Unit) -> Int {
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  if lfd < 0 {
+    run(-1)
+    return 0
+  }
+  let port = tcp_local_port(w, lfd)
+  let done = AtomicInt::new(0)
+  let heard = AtomicInt::new(0)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      while true {
+        // (accepted only once one is there, so its end is never waited for in vain)
+        if !comma_tls::plain_readable(lfd, 100) {
+          if done.load() != 0 { break }
+          continue
+        }
+        let c = tcp_accept(w, lfd)
+        if done.load() != 0 || c < 0 {
+          if c >= 0 { tcp_close(w, c) }
+          break
+        }
+        if comma_tls::plain_readable(c, each_ms) && tcp_read(w, c, 4096) != "" {
+          let _ = heard.fetch_add(1)
+          // (until its client closes it)
+          let _ = comma_tls::plain_readable(c, each_ms)
+        }
+        tcp_close(w, c)
+      }
+    })
+    run(port)
+    done.store(1)
+  })
+  tcp_close(w, lfd)
+  heard.load()
+}
+
+// What a request that `said` this ended as, given up at `at` and over at `ended` (us; `at` None: never given up). One already
+// connected ends as a connection cut off: given up all the same, but only where it ended after that and before anything else
+// could have ended it. One that had failed by then was not given up.
+fn native_ended_as(said : String, at : Option[Int64], ended : Int64, each_ms : Int) -> String {
+  match at {
+    Some(t) if said != "answered" && ended >= t && ended - t < (each_ms / 2).to_int64() * 1000L => "cancelled"
+    _ => said
+  }
+}
+
+// One request to `host`, given up `after` ms into it (-1: never): what it ended with, and how long after it was given up
+// (ms).
+fn native_given_up(w : World, host : String, port : Int, after : Int, each_ms : Int) -> (String, Int64) {
+  let intr = comma_tls::Interrupt::new()
+  let o = match comma_net::parse_origin("http://" + host + ":" + port.to_string()) {
+    Ok(o) => o
+    Err(e) => return (e, 0L)
+  }
+  let mut said = ""
+  let mut ended = 0L
+  let fired : Channel[Int64] = Channel::new(1)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      if after >= 0 { sleep_ms(w, after) }
+      let at = clock_monotonic_us()
+      if after >= 0 { intr.fire() }
+      fired.send(at)
+    })
+    let request = "GET / HTTP/1.1\r\nhost: " + o.host_header() + "\r\nconnection: close\r\n\r\n"
+    said = match comma_net::exchange(w, o, request, intr, fn(_ev : comma_net::ResponseEvent) -> Bool { true }, connect_timeout_ms=each_ms) {
+      Ok(_) => "answered"
+      Err(e) => e
+    }
+    ended = clock_monotonic_us()
+  })
+  let at = fired.recv().unwrap_or(ended)
+  let late = (ended - at) / 1000L
+  (native_ended_as(said, if after >= 0 { Some(at) } else { None }, ended, each_ms), if late > 0L { late } else { 0L })
+}
+
+struct NativeCancels {
+  tries : Int
+  slowest_ms : Int64
+  slowest_at : String
+  // (what those that did not end as given up said)
+  other : Array[String]
+  // How many requests reached the port that never answers.
+  heard : Int
+  before : Int
+  after : Int
+}
+
+// `after`: how far into it each is given up (ms; -1: never). `hold_ms`: how long a lookup takes at the least.
+fn native_cancels(
+  w : World,
+  rounds : Int,
+  after~ : Int = 20,
+  hold_ms~ : Int = 500,
+  each_ms~ : Int = native_probe_each_ms,
+  limit_ms~ : Int = native_probe_limit_ms,
+) -> NativeCancels {
+  let mut slowest = 0L
+  let mut slowest_at = ""
+  let mut tries = 0
+  let other : Array[String] = []
+  let mut held = -1
+  let mut left = -1
+  let until = clock_monotonic_us() + limit_ms.to_int64() * 1000L
+  let late = fn() -> Bool { clock_monotonic_us() >= until }
+  let mut heard = 0
+  comma_tls::test_stalled_port(fn(stalled : Int) -> Unit {
+    heard = native_silent_port(w, each_ms, fn(silent : Int) -> Unit {
+      if stalled <= 0 || silent <= 0 {
+        other.push("no port that does not answer")
+        return
+      }
+      let steps = [(NativeStep::Connect, "127.0.0.1", stalled), (NativeStep::Lookup, "localhost", stalled), (NativeStep::Reply, "127.0.0.1", silent)]
+      // (long enough that a lookup never answers before it is given up, however late the giving up on a busy computer)
+      comma_tls::test_resolver_hold(hold_ms)
+      let batch = fn(told : Bool) -> Unit {
+        for i in 0..<rounds {
+          if late() { break }
+          let (step, host, port) = steps[i % steps.length()]
+          let (said, ms) = native_given_up(w, host, port, after, each_ms)
+          if !told { continue }
+          tries = tries + 1
+          if said != "cancelled" {
+            other.push(step.name() + ": " + said)
+          }
+          if ms > slowest {
+            slowest = ms
+            slowest_at = step.name()
+          }
+        }
+      }
+      // The lookups nobody waits for end by themselves: a count that stopped falling, or is no more than `most`.
+      let settled = fn(most : Int) -> Int {
+        let mut n = native_handles()
+        let mut still = 0
+        for _ in 0..<150 {
+          if n <= most || still >= 10 || late() { break }
+          sleep_ms(w, 100)
+          let now = native_handles()
+          still = if now < n { 0 } else { still + 1 }
+          n = now
+        }
+        n
+      }
+      // (the same once first: what the system opens for good is open then, and only what each request leaves is counted)
+      batch(false)
+      held = settled(0)
+      batch(true)
+      left = settled(held)
+      comma_tls::test_resolver_hold(0)
+      if tries < rounds {
+        other.push("out of time after " + tries.to_string() + " of " + rounds.to_string())
+      }
+    })
+  })
+  NativeCancels::{ tries, slowest_ms: slowest, slowest_at, other, heard, before: held, after: left }
+}
+
+// The line said of both, and whether the files were read and every request ended as given up.
+fn native_said(files : String, read : Bool, c : NativeCancels) -> (String, Bool) {
+  let ok = read && c.tries > 0 && c.other.length() == 0 && c.before > 0 && c.after > 0
+  ("{\"ok\":" + (if ok { "true" } else { "false" }) + ",\"files\":" + files + ",\"cancel\":{\"tries\":" + c.tries.to_string() + ",\"slowest_ms\":" + c.slowest_ms.to_string() + ",\"slowest_at\":" + jstr(c.slowest_at) + ",\"not_cancelled\":" + native_list(c.other) + ",\"heard\":" + c.heard.to_string() + ",\"handles_before\":" + c.before.to_string() + ",\"handles_after\":" + c.after.to_string() + "}}", ok)
+}
+
+pub fn native_probe(w : World, dir : String, rounds~ : Int = native_probe_rounds) -> Int {
+  let (files, read) = native_files(w, dir)
+  let (line, ok) = native_said(files, read, native_cancels(w, rounds))
+  io_println(line)
+  if ok { 0 } else { 1 }
+}

@@ -243,8 +243,9 @@ pub struct SiteNow {
 /// - `now(tab)` where its page is (read again as the host says it changed), None while it has no web view.
 /// - `go(tab, step)` drives it.
 /// - `site(url)` what the site of `url` may use (None: not an HTTPS page, which may use neither), `set_site(url, kind,
-///   choice)` and `reset_site(url)` change what is kept. `site_enforced`: whether the host's web view follows what is
-///   kept (else it asks the person itself each time, and the popup says so).
+///   choice)` and `reset_site(url)` change what is kept, which the host's web view follows.
+/// - `system_settings(kind)` shows the system's own settings of the microphone or the camera, and says whether it could
+///   (None: a system the page menu offers none on; Electron's only on macOS).
 /// - `clear_logins()` lets go of the cookies and storage the browser keeps for this workspace, every Task's; whether it
 ///   did.
 /// - `imports`: whether this host can bring another browser's sign-ins in (none can yet: Settings offers none).
@@ -256,7 +257,7 @@ pub struct BrowserPort {
   site : (String) -> Option[SiteNow]
   set_site : (String, String, String) -> Unit
   reset_site : (String) -> Unit
-  site_enforced : Bool
+  system_settings : Option[(String) -> Bool]
   clear_logins : () -> Bool
   // A workspace clear may finish after the person moves to another workspace.
   clear_workspace_logins : (String, Bool) -> Bool
@@ -672,34 +673,73 @@ fn browser_control_strip(page : view::View, m : comma_app_state::AppModel, at : 
     }
     dock.switch_by(who, fn(pill : view::View, control : comma_app_state::BrowserControl) -> Unit {
       let agent = control == comma_app_state::BrowserControl::ByAgent
-      let status = fn() { msg(if agent { "chat_browser_status_agent" } else { "chat_browser_status_human" }) }
       let away = fn() { if ui::reduced_motion() { 1.0 } else { e.shown(pill) } }
       let _ = pill.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_lg)).height(view::Live::Is(Some(browser_toolbar_height))).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_sm, 0.0)))
       .alpha(view::Live::By(fn() { e.shown(pill) })).scale(view::Live::By(fn() { comma_tokens::motion_scale_picture_in_picture + (1.0 - comma_tokens::motion_scale_picture_in_picture) * away() }), about=view::Pivot::At(0.5, 1.0))
       .offset(view::Live::By(fn() { (0.0, comma_tokens::space_lg * (1.0 - away())) })).points(view::Live::By(fn() { driving() })).presses(view::Live::By(driving)).on_press(fn() { () })
-      .says(view::Live::By(fn() { Some(view::said(view::Role::Toolbar, label=status())) }))
+      .says(view::Live::By(fn() { Some(view::said(view::Role::Toolbar, label=agent_control_status(agent))) }))
       comma_ui::face(pill, fn() { comma_tokens::radius_full }, fn() { comma_ui::colors().bg_popup_primary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_lg, comma_tokens::shadow_dark_lg) })
-      let _ = pill.box(fn(who_row : view::View) -> Unit {
-        let _ = who_row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-        if agent {
-          let _ = comma_ui::task_progress_text_node(who_row, status, comma_tokens::type_mini, fn() { comma_ui::colors().text_secondary }, shine=true)
-        } else {
-          // (`size-3.5`)
-          let _ = comma_ui::icon_node(who_row, ic("WindowCursorIcon"), comma_ui::tw(3.5), fn() { comma_ui::colors().utility_brand_400 })
-          let _ = words_node(who_row, status, comma_tokens::type_mini, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
-        }
+      // (`h-7 px-lg rounded-full`)
+      agent_control_parts(pill, agent, fn() { m.act(comma_app_state::AppAction::Sidebar(if agent { comma_app_state::SidebarAct::TakeControl(at) } else { comma_app_state::SidebarAct::ReturnControl(at, browser_return_words(m, at)) })) }, fn() { !driving() }, comma_tokens::space_lg, comma_ui::tw(7.0) * 0.5)
+    })
+  })
+}
+
+// (ChatSidebar.tsx `onAgentControlReturned`: what the Agent is told as web page `at` is handed back: its tab, by the id
+// the Agent knows it by, and where it is now)
+fn browser_return_words(m : comma_app_state::AppModel, at : Int) -> String {
+  let mut page = ""
+  for t in signals::untracked(fn() { m.ui.browser_tabs.get() }) {
+    if t.id == at { page = comma_app_state::browser_return_url(t.url) }
+  }
+  if page == "" { msg("chat_browser_returned", args=[("tab", at.to_string())]) } else { msg("chat_browser_returned_at", args=[("tab", at.to_string()), ("url", page)]) }
+}
+
+// (who drives, as RightSidebarAgentControlToolbar says it)
+fn agent_control_status(agent : Bool) -> String {
+  msg(if agent { "chat_browser_status_agent" } else { "chat_browser_status_human" })
+}
+
+// (what RightSidebarAgentControlToolbar holds in either `variant`: who drives, `gap-sm text-xs font-medium` (the Agent:
+// `comma-shiny-text` over text-quaternary; the person: text-primary after a 14 WindowCursor in utility-brand-400), then Take control
+// (secondary-gray) or Return to agent (secondary-color), `h-7 text-xs`, `pad` at its sides and `corner` round)
+fn agent_control_parts(bar : view::View, agent : Bool, press : () -> Unit, disabled : () -> Bool, pad : Double, corner : Double) -> Unit {
+  let status = fn() { agent_control_status(agent) }
+  let _ = bar.box(fn(who_row : view::View) -> Unit {
+    let _ = who_row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+    if agent {
+      let _ = comma_ui::task_progress_text_node(who_row, status, comma_tokens::type_mini, fn() { comma_ui::colors().text_quaternary }, shine=true, weight=comma_tokens::weight_medium)
+    } else {
+      // (`size-3.5`)
+      let _ = comma_ui::icon_node(who_row, ic("WindowCursorIcon"), comma_ui::tw(3.5), fn() { comma_ui::colors().utility_brand_400 })
+      let _ = words_node(who_row, status, comma_tokens::type_mini, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
+    }
+  })
+  let _ = comma_ui::button_node(
+    bar,
+    fn() { msg(if agent { "chat_browser_take_control" } else { "chat_browser_return_control" }) },
+    press,
+    hierarchy=if agent { comma_ui::Hierarchy::SecondaryGray } else { comma_ui::Hierarchy::SecondaryColor },
+    size=comma_ui::Size::Small,
+    disabled~,
+    compact=(pad, (comma_ui::tw(7.0) - comma_tokens::type_mini.line) * 0.5),
+    corner~,
+  )
+}
+
+// (RightSidebarAgentControlToolbar's `inline` variant, under a screen's toolbar (ScreenStreamPanel.tsx) while `shown`:
+// `flex h-10 items-center justify-between gap-md bg-secondary px-lg` over a 0.5px border-primary foot inside it, its
+// button `h-7 rounded-sm px-md`)
+fn agent_control_bar(parent : view::View, shown : () -> Bool, human : () -> Bool, can_take : () -> Bool, take : () -> Unit, give_back : () -> Unit) -> Unit {
+  parent.show(shown, fn(slot : view::View) -> Unit {
+    let _ = slot.shrink(view::Live::Is(0.0))
+    slot.switch_by(human, fn(bar : view::View, on : Bool) -> Unit {
+      let _ = bar.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Between)).gap(view::Live::Is(comma_tokens::space_md)).height(view::Live::Is(Some(browser_toolbar_height))).padding(view::Live::Is((comma_tokens::space_lg, 0.0, comma_tokens::space_lg, 0.0))).ground(view::Live::By(fn() { comma_ui::colors().bg_secondary }))
+      .says(view::Live::By(fn() { Some(view::said(view::Role::Toolbar, label=agent_control_status(!on))) }))
+      agent_control_parts(bar, !on, if on { give_back } else { take }, fn() { !on && !can_take() }, comma_tokens::space_md, comma_tokens::radius_sm)
+      let _ = bar.box(fn(rule : view::View) -> Unit {
+        let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0))).height(view::Live::Is(Some(comma_tokens::border_width_0_5))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
       })
-      let _ = comma_ui::button_node(
-        pill,
-        fn() { msg(if agent { "chat_browser_take_control" } else { "chat_browser_return_control" }) },
-        fn() { m.act(comma_app_state::AppAction::Sidebar(if agent { comma_app_state::SidebarAct::TakeControl(at) } else { comma_app_state::SidebarAct::ReturnControl(at) })) },
-        hierarchy=if agent { comma_ui::Hierarchy::SecondaryGray } else { comma_ui::Hierarchy::SecondaryColor },
-        size=comma_ui::Size::Small,
-        disabled=fn() { !driving() },
-        // (`h-7 px-lg rounded-full`)
-        compact=(comma_tokens::space_lg, (comma_ui::tw(7.0) - comma_tokens::type_mini.line) * 0.5),
-        corner=comma_ui::tw(7.0) * 0.5,
-      )
     })
   })
 }
@@ -757,7 +797,12 @@ pub fn chat_sidebar_node(parent : view::View, f : Frame) -> Unit {
   })
   // (as wide as it was last drawn while open: it leaves at that width)
   let drawn = signals::ref_new(signals::untracked(fn() { m.clamped_sidebar_width() }))
+  // (all of the window while a screen fills it, its tabs laid out nowhere: screen_full.pion)
+  let whole = match screen_full.untracked(parent) { Some(x) => fn() { x.on.get() }; None => fn() { false } }
   let width = followed(parent, fn() {
+    if whole() && m.right_sidebar_open.get() {
+      return m.window.get().0
+    }
     if m.right_sidebar_open.get() {
       drawn.v = m.clamped_sidebar_width()
     }
@@ -766,11 +811,15 @@ pub fn chat_sidebar_node(parent : view::View, f : Frame) -> Unit {
   let _ = parent.width(view::Live::By(fn() { Some(width.get()) })).shrink(view::Live::Is(0.0)).ground(view::Live::By(fn() { comma_ui::colors().main_panel_bg })).says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("settings_toggle_right_sidebar")))))
   let _ = parent.box(fn(head : view::View) -> Unit {
     let bare = fn() { shown.get().items.length() == 0 }
-    let _ = head.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).height(view::Live::Is(Some(comma_ui::tw(11.0)))).shrink(view::Live::Is(0.0))
+    let _ = head.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).height(view::Live::Is(Some(comma_ui::tw(11.0)))).shrink(view::Live::Is(0.0)).laid_nowhere(view::Live::By(whole))
     // (`pr-lg`, and `pl-xs` with no tab, else `pl-lg`)
     .padding(view::Live::By(fn() { (if bare() { comma_tokens::space_xs } else { comma_tokens::space_lg }, 0.0, comma_tokens::space_lg, 0.0) }))
-    // (the room the tabs have: the sidebar less its header's insets and `+` with its gap)
-    let room = fn() { width.get() - comma_tokens::space_lg * 2.0 - comma_ui::tw(7.0) - comma_tokens::space_sm }
+    // (the room the tabs have: the sidebar less its header's insets, `+` and, inside a Task, the whiteboard button)
+    let has_board = fn() { m.whiteboard_enabled() && wb_active_task_id(m) != "" }
+    let room = fn() {
+      let btns = if has_board() { 2.0 } else { 1.0 }
+      width.get() - comma_tokens::space_lg * 2.0 - comma_ui::tw(7.0) * btns - comma_tokens::space_sm * btns
+    }
     // A new tab changes the space left for the add button at once. Use the
     // target width so the glide on close is still checked frame by frame.
     let span = signals::signal(0.0)
@@ -780,6 +829,15 @@ pub fn chat_sidebar_node(parent : view::View, f : Frame) -> Unit {
       sidebar_strip(strip, f, shown, room, span)
     })
     sidebar_add_tab(head, fn() { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenBrowserTab(""))) })
+    head.show(has_board, at_once=true, fn(bv : view::View) -> Unit {
+      let _ = bv.shrink(view::Live::Is(0.0))
+      sidebar_open_board_btn(bv, fn() {
+        let tid = signals::untracked(fn() { wb_active_task_id(m) })
+        if tid != "" {
+          m.open_default_board(tid, msg("whiteboard_default_title"))
+        }
+      })
+    })
     let _ = head.box(fn(rule : view::View) -> Unit {
       let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0))).height(view::Live::Is(Some(comma_tokens::border_width_0_5))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
     })
@@ -1455,6 +1513,17 @@ pub fn sidebar_add_tab(parent : view::View, press : () -> Unit) -> Unit {
   })
 }
 
+///|
+/// Right sidebar header entry button to open or re-open the current conversation's whiteboard.
+pub fn sidebar_open_board_btn(parent : view::View, press : () -> Unit) -> Unit {
+  let _ = plain_button(parent, fn() { msg("whiteboard_open") }, press, fn(b : view::View) {
+    let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+    let _ = b.width(view::Live::Is(Some(comma_ui::tw(7.0)))).height(view::Live::Is(Some(comma_ui::tw(7.0)))).shrink(view::Live::Is(0.0)).radius(view::Live::Is(comma_tokens::radius_sm)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+    .ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().sidebar_bg_item, hand.shown(b)) }))
+    let _ = comma_ui::icon_node(b, ic("ShapesPlusXSquareCircleIcon"), comma_ui::tw(3.5), fn() { comma_ui::colors().sidebar_icon_primary })
+  })
+}
+
 // (a previewed object's name: a Drive file's, or a message's file's (`att:…`), or the name it was opened by, before what
 // it is of is read)
 fn preview_name(m : comma_app_state::AppModel, key : String) -> String {
@@ -1495,7 +1564,7 @@ fn is_chat_doc_preview(name : String, mime : String) -> Bool {
     return true
   }
   match lower_ascii(extension(name)) {
-    "pdf" | "docx" | "xlsx" | "pptx" | "doc" | "xls" | "ppt" => true
+    "pdf" | "docx" | "xlsx" | "xlsm" | "pptx" | "doc" | "xls" | "ppt" => true
     _ => false
   }
 }
@@ -1520,7 +1589,44 @@ fn chat_media_menu(anchor : view::View, layer : comma_ui::Layer, m : comma_app_s
 
 // (what the panel reads an attachment's bytes for: a picture, HTML, text, a document)
 fn chat_file_drawn(cf : comma_app_state::ChatFile) -> Bool {
-  cf.kind == "image" || is_html_preview(cf.name, cf.mime) || is_chat_text_preview(cf.name, cf.mime) || is_chat_doc_preview(cf.name, cf.mime) || is_chat_archive(cf.name)
+  cf.kind == "image" || is_html_preview(cf.name, cf.mime) || is_chat_text_preview(cf.name, cf.mime) || is_chat_doc_preview(cf.name, cf.mime) || is_chat_archive(cf.name) || is_chat_notebook(cf.name) || is_chat_tiff(cf.name, cf.mime)
+}
+
+// (a notebook, drawn as its cells (NotebookFilePreview), however it is typed: they often come as `application/json`)
+fn is_chat_notebook(name : String) -> Bool {
+  comma_app_state::preview_as(name) == comma_app_state::PreviewAs::AsNotebook
+}
+
+fn is_chat_pdf(name : String, mime : String) -> Bool {
+  lower_ascii(extension(name)) == "pdf" || lower_ascii(mime) == "application/pdf"
+}
+
+// (a TIFF, decoded here, as no host draws it everywhere (TiffFilePreview))
+fn is_chat_tiff(name : String, mime : String) -> Bool {
+  let ext = lower_ascii(extension(name))
+  ext == "tif" || ext == "tiff" || (lower_ascii(mime).starts_with("image/tiff") && comma_app_state::preview_as(name) == comma_app_state::PreviewAs::AsNone)
+}
+
+// (why a file read in parts shows nothing, as its kind's preview says it (`too_large`, `failed`): past the most that kind
+// reads, or it could not be read. None: a PDF or a kind read at once, whose card says it)
+fn chat_part_refusal(cf : comma_app_state::ChatFile, why : String) -> Option[String] {
+  if is_chat_pdf(cf.name, cf.mime) {
+    return None
+  }
+  let most = match comma_app_state::preview_read(cf.name, cf.mime, cf.size) {
+    comma_app_state::PreviewRead::OneRead => return None
+    comma_app_state::PreviewRead::WholeUpTo(n) => n
+    comma_app_state::PreviewRead::ArchiveListing => comma_app_state::preview_archive_max
+    comma_app_state::PreviewRead::HeadOf(_) => comma_app_state::html_preview_max_bytes
+  }
+  let pptx = lower_ascii(extension(cf.name)) == "pptx" || lower_ascii(cf.mime).contains("presentationml")
+  Some(if why != "too_large" {
+    msg("file_preview_failed")
+  } else if pptx {
+    msg("file_preview_slides_too_large")
+  } else {
+    msg("file_preview_office_too_large", args=[("limit", (most / 1048576).to_string())])
+  })
 }
 
 // (an archive the panel lists from its bytes (ArchiveFilePreview))
@@ -1595,6 +1701,7 @@ pub fn document_target(m : comma_app_state::AppModel, id : String) -> (String, S
 
 fn preview_tab_panel(parent : view::View, m : comma_app_state::AppModel, id : String, layer : comma_ui::Layer) -> Unit {
   let host = document_windows.v
+  let show = doc_show(m.doc_shows(id), kept=true)
   parent.switch_by(fn() {
     match host {
       Some(h) => {
@@ -1608,9 +1715,11 @@ fn preview_tab_panel(parent : view::View, m : comma_app_state::AppModel, id : St
     let _ = slot.fill()
     match host {
       Some(h) if away => {
+        // (read in its window meanwhile: nothing is typed as it comes back)
+        show.begun = true
         let _ = in_window_slot(slot, fn() { msg("file_preview_document_in_window_title") }, fn() { msg("file_preview_document_in_window_description") }, fn() { (h.show)(id) }, fn() { (h.back)(key) })
       }
-      _ => preview_content(slot, m, id, layer, if key == "" { None } else { host })
+      _ => preview_content(slot, m, id, layer, if key == "" { None } else { host }, show~)
     }
   })
 }
@@ -1626,16 +1735,59 @@ pub fn desktop_document_page(root : view::View, m : comma_app_state::AppModel, i
 
 // (the object shown (FilePreviewPanel): its name `text-sm text-primary` over a 0.5px rule, Download at its end (both
 // Drive files and chat attachments), then its preview; made again as what it is of comes to be known)
-fn preview_content(parent : view::View, m : comma_app_state::AppModel, id : String, layer : comma_ui::Layer, host : Option[DocumentWindows], thread~ : String = "", select~ : Option[(String) -> Unit] = None) -> Unit {
+fn preview_content(parent : view::View, m : comma_app_state::AppModel, id : String, layer : comma_ui::Layer, host : Option[DocumentWindows], thread~ : String = "", select~ : Option[(String) -> Unit] = None, show~ : DocShow = doc_show(None)) -> Unit {
+  // (the attachment shown, once known: its read ends as the preview goes)
+  let read_for : Array[comma_app_state::ChatFile] = []
+  let shown = signals::signal(false)
+  // (what was last seen of it: 0 nothing, 1 asked or refused, 2 here; and whether it was asked again after it was here)
+  let seen = [0]
+  let again = [false]
+  let shows = fn() {
+    if !shown.untracked() {
+      seen[0] = 0
+      again[0] = false
+      m.preview_shows(id)
+      shown.set(true)
+    }
+  }
+  let goes = fn() {
+    if shown.untracked() {
+      shown.set(false)
+      m.preview_goes(id)
+      if read_for.length() > 0 && m.preview_ends(id, read_for[0]) {
+        m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::CancelPreview(id))))
+      }
+    }
+  }
+  shows()
+  let _ = parent.on_leaving(goes)
+  let _ = parent.on_back_while(shows)
+  // (let go of without leaving: its window closed)
+  let _ = parent.owns(goes)
   parent.switch_by(fn() { if comma_app_state::find_file(m.files.get(), id) != None { (true, None, false) } else { (false, m.previewed_file(id), m.chat_loading.get()) } }, fn(body : view::View, k : (Bool, Option[comma_app_state::ChatFile], Bool)) -> Unit {
     let _ = body.fill()
     let found = comma_app_state::find_file(signals::untracked(fn() { m.files.get() }), id)
     let chat_file = k.1
     let unread = k.2
     match chat_file {
-      Some(cf) if !cf.local && chat_file_drawn(cf) && signals::untracked(fn() { m.media_of(id) is None }) => {
-        before_frame_once(body, fn() {
-          m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::LoadMedia(id))))
+      // (asked as it is shown, as it comes back and once another view of it stopped its read. One that was here and is let
+      // go of under it is asked once more, never each time: files that push each other out are not read without end)
+      Some(cf) if !cf.local && chat_file_drawn(cf) => {
+        read_for.clear()
+        read_for.push(cf)
+        body.reacts(fn() {
+          (shown.get(), match m.media_of(id) { None => 0; Some(comma_app_state::MediaState::MediaHere(_, _)) => 2; Some(_) => 1 })
+        }, fn(now : (Bool, Int)) {
+          let was = seen[0]
+          seen[0] = now.1
+          if now.1 == 0 && !(was == 2 && again[0]) {
+            again[0] = again[0] || was == 2
+            before_frame_once(body, fn() {
+              if shown.untracked() {
+                m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::LoadMedia(id))))
+              }
+            })
+          }
         })
       }
       _ => ()
@@ -1646,8 +1798,9 @@ fn preview_content(parent : view::View, m : comma_app_state::AppModel, id : Stri
       (None, Some(cf)) => data_preview_reset(chat_preview_file(id, cf).id)
       _ => ()
     }
-    // (a document's page, for its outline in the toolbar)
-    let page = doc_page(view::Scroll::new())
+    // (a document's page, for its outline in the toolbar; a PDF's reader, for its controls there)
+    let page = doc_page(show.scroll())
+    let pdf_tools = PdfTools::new()
     let _ = body.box(fn(bar : view::View) -> Unit {
       let _ = bar.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).min_height(view::Live::Is(Some(comma_ui::tw(11.0)))).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xs, comma_ui::tw(2.5), comma_tokens::space_xs))).shrink(view::Live::Is(0.0))
       let name = signals::untracked(fn() { preview_name(m, id) })
@@ -1663,6 +1816,7 @@ fn preview_content(parent : view::View, m : comma_app_state::AppModel, id : Stri
           (None, Some(cf)) if !cf.local && is_chat_data_preview(cf) => data_preview_tools(acts, chat_preview_file(id, cf))
           _ => ()
         }
+        pdf_tools_node(acts, pdf_tools, layer)
         document_outline_node(acts, layer, page)
         // FilePreviewPanel: only message attachments in a Task. Sent workspace paths have negative
         // indices, and the separate document window (select) has no shareable conversation.
@@ -1718,13 +1872,21 @@ fn preview_content(parent : view::View, m : comma_app_state::AppModel, id : Stri
     })
     match found {
       Some(fl) => {
-        if preview_of(fl) == comma_app_state::PreviewAs::AsHtml {
+        // (a web page and a workbook fill the panel, each its own scroller)
+        if preview_of(fl) == comma_app_state::PreviewAs::AsHtml || is_sheet_name(fl.name) {
           file_preview_body(body, fl, model=m, layer=layer, fill=true)
         } else {
+          let notebook = preview_of(fl) == comma_app_state::PreviewAs::AsNotebook
+          // (RenderedFilePreview's column has no soft edges: a page is cut where the panel is)
+          let page_like = notebook || preview_of(fl) == comma_app_state::PreviewAs::AsOffice
           let area = comma_ui::scroll_area_node(body, fn(s : view::View) {
             let _ = s.padding(view::Live::Is(preview_inset(fl))).gap(view::Live::Is(comma_tokens::space_md))
+            if notebook {
+              // (one with no cells says so in the middle of the panel)
+              let _ = s.min_height(view::Live::By(fn() { Some(drive_document_height(m)) }))
+            }
             file_preview_body(s, fl, model=m, layer=layer, reads=fn(e : DocEditing) { page.shows(s, e) })
-          }, label=fl.name, by_hand=true, scroll=page.scroll)
+          }, label=fl.name, by_hand=true, scroll=page.scroll, fades=!page_like)
           page.area.push(area)
         }
       }
@@ -1742,9 +1904,20 @@ fn preview_content(parent : view::View, m : comma_app_state::AppModel, id : Stri
               body.switch_by(fn() { m.media_of(id) }, fn(slot : view::View, st : Option[comma_app_state::MediaState]) -> Unit {
                 let _ = slot.fill()
                 match st {
-                  Some(comma_app_state::MediaState::MediaHere(bytes, mime)) => {
+                  Some(comma_app_state::MediaState::MediaHere(read, mime)) => {
                     let effective_mime = if mime != "" { mime } else { cf.mime }
-                    if cf.kind == "image" || effective_mime.starts_with("image/") {
+                    // (a TIFF drawn as the PNG it is decoded to; saved as the TIFF it is)
+                    let tiff = is_chat_tiff(cf.name, effective_mime)
+                    let bytes = if tiff {
+                      match drawable_picture(read) {
+                        Ok(b) => b
+                        Err(why) => {
+                          let _ = preview_message_node(slot, chat_part_refusal(cf, if why == TiffRefused::TiffTooLarge { "too_large" } else { "failed" }).unwrap_or(msg("file_preview_failed")), alert=true)
+                          return
+                        }
+                      }
+                    } else { read }
+                    if tiff || cf.kind == "image" || effective_mime.starts_with("image/") {
                       let key = mem_key(id)
                       ui::add_image(key, bytes)
                       let (nw, nh) = match pixels::image_size(bytes) {
@@ -1765,15 +1938,22 @@ fn preview_content(parent : view::View, m : comma_app_state::AppModel, id : Stri
                         chat_media_menu(pic, layer, m, id, cf, bytes)
                       }, label=chat_file_label(cf), by_hand=true)
                       comma_ui::lightbox_node(layer, fn() { [comma_ui::GroupImage::{ src: key, alt: chat_file_label(cf), width: nw, height: nh, uploading: false, failed: false }] }, open, index, title=chat_file_label(cf), owner=slot)
-                    } else if is_chat_doc_preview(cf.name, effective_mime) {
+                    } else if is_chat_notebook(cf.name) {
+                      let _ = comma_ui::scroll_area_node(slot, fn(s : view::View) {
+                        notebook_node(s, m, cf.name, bytes)
+                      }, label=chat_file_label(cf), by_hand=true, fades=false)
+                    } else if !is_chat_data_preview(cf) && is_chat_doc_preview(cf.name, effective_mime) {
+                      // (a table goes by its name: a Windows with Excel types a `.csv` as a workbook)
                       // (a PDF in the reader, page by page; an Office file read natively)
-                      if lower_ascii(extension(cf.name)) == "pdf" || lower_ascii(effective_mime) == "application/pdf" {
-                        public_share_pdf(slot, bytes, chat_file_label(cf))
+                      if is_chat_pdf(cf.name, effective_mime) {
+                        public_share_pdf(slot, bytes, chat_file_label(cf), edits?=chat_pdf_edits(m, cf, bytes), tools=pdf_tools, layer~)
+                      } else if is_sheet_name(cf.name) {
+                        sheet_file_node(slot, cf.name, bytes, fn(url : String) { open_link_url(Some(m), url) })
                       } else {
                         let _ = comma_ui::scroll_area_node(slot, fn(s : view::View) {
                           let _ = s.padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl)))
-                          office_file_node(s, cf.name, bytes)
-                        }, label=chat_file_label(cf), by_hand=true)
+                          office_file_node(s, cf.name, bytes, open=fn(url : String) { open_link_url(Some(m), url) })
+                        }, label=chat_file_label(cf), by_hand=true, fades=false)
                       }
                     } else if is_html_preview(cf.name, effective_mime) {
                       html_preview_panel(slot, id, cf.name, bytes, fill=true)
@@ -1794,7 +1974,7 @@ fn preview_content(parent : view::View, m : comma_app_state::AppModel, id : Stri
                       let ext = lower_ascii(extension(cf.name))
                       // (a Markdown file: its versions and the page the person edits (chat_document.pion))
                       if ext == "md" || ext == "markdown" {
-                        chat_document_view(slot, layer, m, id, cf, comma_app_state::file_text(bytes), thread~, select~, outline=page)
+                        chat_document_view(slot, layer, m, id, cf, bytes, thread~, select~, outline=page, show~)
                         return
                       }
                       // (its first 256 KB, as Drive shows it)
@@ -1823,6 +2003,11 @@ fn preview_content(parent : view::View, m : comma_app_state::AppModel, id : Stri
                   Some(comma_app_state::MediaState::MediaRefused(why)) =>
                     if why == "too_large" && is_html_preview(cf.name, cf.mime) {
                       html_preview_too_large_node(slot, fill=true)
+                    } else if chat_part_refusal(cf, why) is Some(words) {
+                      let _ = preview_message_node(slot, words, alert=true)
+                    } else if is_chat_pdf(cf.name, cf.mime) {
+                      // (with Download beside the words: past what the reader takes whole, saving it is the way to read it)
+                      chat_file_download_card(slot, m, cf, id, if why == "too_large" { msg("file_preview_office_too_large", args=[("limit", (comma_app_state::preview_pdf_max / 1048576).to_string())]) } else { msg("file_preview_failed") })
                     } else {
                       chat_file_download_card(slot, m, cf, id, msg(if why == "too_large" { "file_preview_too_large" } else { "file_preview_unavailable" }))
                     }
@@ -1863,121 +2048,154 @@ fn choice_words(choice : String) -> String {
   if choice == "allow" { msg("settings_permission_allow") } else if choice == "block" { msg("browser_site_block") } else { msg("browser_site_ask") }
 }
 
-// (a row of the More actions popup that does something: `gap-md rounded-sm px-md py-sm`, its 16 icon text-tertiary, its
-// words `text-sm text-primary`, bg-secondary under the pointer)
-fn browser_more_row(parent : view::View, icon : comma_icons::Icon, label : () -> String, press : () -> Unit, disabled~ : () -> Bool = fn() { false }) -> Unit {
-  let _ = plain_button(parent, label, press, fn(b : view::View) {
-    let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { !disabled() }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
-    let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).radius(view::Live::Is(comma_tokens::radius_sm)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_sm)))
-    .ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().bg_secondary, hand.shown(b)) }))
-    .alpha(view::Live::By(fn() { if disabled() { 0.4 } else { 1.0 } }))
-    let _ = comma_ui::icon_node(b, icon, comma_tokens::space_xl, fn() { comma_ui::colors().text_tertiary })
-    let _ = words_node(b, label, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, max_lines=1)
-  }, disabled~)
+// (the page menu's window is 352 wide and 480 tall at most (site-permission-menu-window.ts `menuWidth`, `menuHeight`),
+// the menu in it `p-lg` in from its edges)
+let browser_menu_width : Double = 352.0 - 2.0 * comma_tokens::space_lg
+
+let browser_menu_most : Double = 480.0 - 2.0 * comma_tokens::space_lg
+
+// (words over or under the page menu's rows, in line with a row's: `px-[calc(var(--spacing-sm)+var(--spacing-md))]`)
+fn browser_menu_words(parent : view::View, top : Double, foot : Double, make : (view::View) -> Unit) -> Unit {
+  let _ = parent.box(fn(w : view::View) -> Unit {
+    let side = comma_tokens::space_sm + comma_tokens::space_md
+    let _ = w.padding(view::Live::Is((side, top, side, foot)))
+    make(w)
+  })
 }
 
-// (the toolbar's More actions (RightSidebarBrowserToolbar.tsx `onPageMenu`; the Electron app's page menu,
-// site-permission-menu-window.ts): the page handed to the system's browser, its picture sent to the Agent with the next
-// message, and what its site may use: the microphone and the camera each asked, allowed or blocked for its origin as
-// the host keeps it, read from the host each time it opens, kept as it is chosen, and Reset back to asking)
+// (the toolbar's More actions (RightSidebarBrowserToolbar.tsx `onPageMenu`): the page menu the Electron app opens in a
+// window of its own (SitePermissionMenuApp.tsx, site-permission-menu-window.ts), here a menu under the button's end.
+// - A site over HTTPS: its origin over the rows, what it may use of the microphone and the camera (each a page of the
+//   menu: Back, then Ask, Allow, Block as the host keeps it for the origin), Reset, the page loaded again, and where the
+//   host can open them the system's own settings of both. Another page has none of these.
+// - Then another browser's sign-ins brought in, and the page handed to the system's browser. The page's picture sent to
+//   the Agent is this app's own and has no other place.
+// Only what leaves the page or hands it on closes the menu; a page that begins to load does too (site-permissions.ts
+// `did-start-navigation`))
 fn browser_more(bar : view::View, m : comma_app_state::AppModel, at : Int, url : () -> String, on_import : () -> Unit) -> Unit {
   let open = signals::signal(false)
   let rev = signals::signal(0)
-  let anchor = browser_tool_button(bar, fn() { ic("MoreHorizontalIcon") }, fn() { msg("browser_more_actions") }, fn() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) }, disabled=fn() { url() == "" })
+  // (the device whose page of the menu shows, "" the menu itself; whether something was changed since it opened; the
+  // system's settings it could not open)
+  let device = signals::signal("")
+  let changed = signals::signal(false)
+  let failed = signals::signal(false)
+  let origin_was = signals::ref_new("")
+  let anchor = browser_tool_button(bar, fn() { ic("MoreHorizontalIcon") }, fn() { msg("browser_more_actions") }, fn() {
+    comma_ui::cause(fn() {
+      let opens = !signals::untracked(fn() { open.get() })
+      if opens {
+        device.set("")
+        changed.set(false)
+        failed.set(false)
+      }
+      open.set(opens)
+    })
+  }, disabled=fn() { url() == "" })
   let layer = match chat_layer() {
     Some(l) => l
     None => return
   }
-  // (RightSidebarBrowserToolbar.tsx: `title={messages.browser_more_actions()}`; none while its popup is open over it)
+  // (RightSidebarBrowserToolbar.tsx: `title={messages.browser_more_actions()}`; none while its menu is open over it)
   comma_ui::tooltip_node(layer, anchor, fn() { msg("browser_more_actions") }, side=view::Side::Bottom, disabled=fn() { open.get() || url() == "" })
-  let close = fn() { comma_ui::cause(fn() { open.set(false) }) }
-  comma_ui::popup_node(layer, anchor, open, fn(p : view::View) {
-    let _ = p.gap(view::Live::Is(comma_tokens::space_xs)).padding(view::Live::Is((comma_tokens::space_sm, comma_tokens::space_sm, comma_tokens::space_sm, comma_tokens::space_sm)))
-    p.show(browser_imports, at_once=true, fn(slot : view::View) -> Unit {
-      browser_more_row(slot, ic("SignInKeyIcon"), fn() { msg("browser_import_sign_ins") }, fn() {
-        close()
-        on_import()
-      })
-    })
-    browser_more_row(p, ic("ArrowUpRightIcon"), fn() { msg("chat_open_in_default_browser") }, fn() {
-      close()
-      m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenExternal(signals::untracked(url))))
-    })
-    browser_more_row(p, ic("CameraIcon"), fn() { msg("browser_send_screenshot") }, fn() {
-      close()
-      m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::CaptureBrowser(at))))
-    })
-    let _ = p.box(fn(rule : view::View) -> Unit {
-      let _ = rule.height(view::Live::Is(Some(comma_tokens::border_width_0_5))).margin(view::Live::Is((0.0, comma_tokens::space_xs, 0.0, comma_tokens::space_xs))).ground(view::Live::By(fn() { comma_ui::colors().border_secondary }))
-    })
-    let site = fn() -> Option[SiteNow] {
-      let _ = rev.get()
-      match browser_port.v {
-        Some(port) => (port.site)(url())
-        None => None
-      }
+  let port = fn(use_it : (BrowserPort) -> Unit) { match browser_port.v { Some(p) => use_it(p); None => () } }
+  let site = fn() -> Option[SiteNow] {
+    let _ = rev.get()
+    match browser_port.v {
+      Some(p) => (p.site)(url())
+      None => None
     }
-    let _ = p.box(fn(perms : view::View) -> Unit {
-      let _ = perms.gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_sm))).says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("browser_site_permissions")))))
-      let _ = words_node(perms, fn() { msg("browser_site_permissions") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_quaternary }, weight=comma_tokens::weight_medium)
-      perms.switch_by(fn() { match site() { Some(s) => s.origin; None => "" } }, fn(body : view::View, origin : String) -> Unit {
-        let _ = body.gap(view::Live::Is(comma_tokens::space_sm))
-        if origin == "" {
-          let _ = words_node(body, fn() { msg("browser_site_permissions_https") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, wrap=true)
-          return
-        }
-        let _ = words_node(body, fn() { origin }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
+  }
+  anchor.reacts(fn() {
+    let loading = match browser_port.v { Some(p) => (match (p.now)(at) { Some(n) => n.loading; None => false }); None => false }
+    (loading, match site() { Some(s) => s.origin; None => "" })
+  }, fn(now : (Bool, String)) {
+    let (loading, origin) = now
+    if loading || origin != origin_was.v {
+      comma_ui::cause(fn() { open.set(false) })
+    }
+    origin_was.v = origin
+  })
+  // (what is kept for the site changed: said at once, and back to the menu itself. One page of the menu takes the
+  // other's place in one frame, as Electron's window is sized to what it shows: no cause told, nothing on its way)
+  let kept = fn(change : (BrowserPort) -> Unit) {
+    port(change)
+    signals::batch(fn() {
+      rev.set(signals::untracked(fn() { rev.get() }) + 1)
+      changed.set(true)
+      failed.set(false)
+      device.set("")
+    })
+  }
+  let rows = fn() -> Array[comma_ui::MenuRow] {
+    let out : Array[comma_ui::MenuRow] = []
+    let now = site()
+    let kept_for = fn(s : SiteNow, kind : String) -> String { if kind == "camera" { s.camera } else { s.microphone } }
+    match (now, device.get()) {
+      (Some(s), "") => {
         for kind in browser_permission_kinds {
           let k = kind
-          let kept = fn() { match site() { Some(s) => if k == "camera" { s.camera } else { s.microphone }; None => "ask" } }
-          let _ = body.box(fn(r : view::View) -> Unit {
-            let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md))
-            let _ = words_node(r, fn() { permission_words(k) }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary })
-            let _ = spring_node(r)
-            browser_choice(r, fn() { permission_words(k) }, kept, fn(choice : String) {
-              match browser_port.v {
-                Some(port) => (port.set_site)(signals::untracked(url), k, choice)
-                None => ()
-              }
-              comma_ui::cause(fn() { rev.set(signals::untracked(fn() { rev.get() }) + 1) })
-            })
-          })
+          out.push(comma_ui::menu_staying(permission_words(k), fn() { device.set(k) }, leads=true, chosen=choice_words(kept_for(s, k)), key=k))
         }
-        if !(match browser_port.v { Some(port) => port.site_enforced; None => false }) {
-          let _ = words_node(body, fn() { msg("browser_site_permissions_kept") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
-        }
-        let _ = body.box(fn(foot : view::View) -> Unit {
-          let _ = foot.row(view::Live::Is(true))
-          let _ = comma_ui::button_node(foot, fn() { msg("browser_site_permissions_reset") }, fn() {
-            match browser_port.v {
-              Some(port) => (port.reset_site)(signals::untracked(url))
-              None => ()
+        out.push(comma_ui::menu_staying(msg("browser_site_permissions_reset"), fn() { kept(fn(p : BrowserPort) { (p.reset_site)(signals::untracked(url)) }) }, divided=true))
+        out.push(comma_ui::menu_item(msg("browser_site_reload"), fn() { port(fn(p : BrowserPort) { (p.go)(at, BrowserGo::GoReload) }) }))
+        match (match browser_port.v { Some(p) => p.system_settings; None => None }) {
+          Some(show) => {
+            for kind in browser_permission_kinds {
+              let k = kind
+              out.push(comma_ui::menu_staying(msg(if k == "camera" { "browser_site_system_camera" } else { "browser_site_system_microphone" }), fn() {
+                failed.set(!show(k))
+              }, divided=k == browser_permission_kinds[0]))
             }
-            comma_ui::cause(fn() { rev.set(signals::untracked(fn() { rev.get() }) + 1) })
-          }, hierarchy=comma_ui::Hierarchy::LinkGray, size=comma_ui::Size::Small, disabled=fn() { match site() { Some(s) => s.microphone == "ask" && s.camera == "ask"; None => true } })
+          }
+          None => ()
+        }
+      }
+      (Some(s), kind) => {
+        out.push(comma_ui::menu_staying(msg("shell_back"), fn() { device.set("") }, icon=ic("ArrowLeftIcon")))
+        for choice in browser_permission_choices {
+          let c = choice
+          out.push(comma_ui::menu_choice(choice_words(c), kept_for(s, kind) == c, fn() { kept(fn(p : BrowserPort) { (p.set_site)(signals::untracked(url), kind, c) }) }, divided=c == browser_permission_choices[0]))
+        }
+        return out
+      }
+      _ => ()
+    }
+    let mut divided = now is Some(_)
+    if browser_imports() {
+      out.push(comma_ui::menu_item(msg("browser_import_sign_ins"), on_import, divided~, icon=ic("SignInKeyIcon")))
+      divided = false
+    }
+    out.push(comma_ui::menu_item(msg("chat_open_in_default_browser"), fn() { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenExternal(signals::untracked(url)))) }, divided~, icon=ic("GlobeIcon")))
+    out.push(comma_ui::menu_item(msg("browser_send_screenshot"), fn() { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::CaptureBrowser(at)))) }, icon=ic("CameraIcon")))
+    out
+  }
+  comma_ui::menu_node(layer, anchor, open, rows, label=msg("browser_site_permissions"), width=browser_menu_width, along=view::Along::End, ground_first=true, pages=comma_ui::menu_pages(
+    page=fn() { device.get() },
+    named=fn() { let d = device.get(); if d == "" { msg("browser_site_permissions") } else { permission_words(d) } },
+    head=fn(top : view::View) {
+      match signals::untracked(site) {
+        Some(s) =>
+          browser_menu_words(top, comma_tokens::space_sm, comma_tokens::space_xs, fn(h : view::View) {
+            let _ = words_node(h, fn() { msg("browser_site_this") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_quaternary }, weight=comma_tokens::weight_medium, max_lines=1)
+            let _ = words_node(h, fn() { s.origin }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
+            // (`role={changed ? "status" : undefined}`)
+            let _ = words_node(h, fn() { msg("browser_site_reload_hint") }, comma_tokens::type_micro, fn() { comma_ui::colors().text_quaternary }, wrap=true)
+            .says(view::Live::By(fn() { if changed.get() { Some(view::said(view::Role::Status, label=msg("browser_site_reload_hint"))) } else { None } }))
+          })
+        None => ()
+      }
+    },
+    tail=fn(foot : view::View) {
+      foot.show(fn() { failed.get() }, at_once=true, fn(slot : view::View) -> Unit {
+        browser_menu_words(slot, comma_tokens::space_sm, comma_tokens::space_sm, fn(w : view::View) {
+          let _ = words_node(w, fn() { msg("browser_site_system_failed") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_error_primary }, wrap=true)
+          .says(view::Live::Is(Some(view::said(view::Role::Alert, label=msg("browser_site_system_failed")))))
         })
       })
-    })
-  }, label=msg("browser_more_actions"), ground_first=true)
-}
-
-// (one of Ask, Allow, Block for what `named` names: three in one `rounded-sm bg-tertiary p-xxs` box, each `rounded-xs
-// px-md py-xxs text-xs font-medium`, the one kept on bg-primary in text-primary, the rest text-tertiary; a radio group,
-// the arrow keys going between them)
-fn browser_choice(parent : view::View, named : () -> String, kept : () -> String, choose : (String) -> Unit) -> Unit {
-  let _ = headless::radio_group(parent, named, kept, choose, fn(g : view::View, group : headless::RadioGroup[String]) -> Unit {
-    let _ = g.row(view::Live::Is(true)).shrink(view::Live::Is(0.0)).radius(view::Live::Is(comma_tokens::radius_sm)).padding(view::Live::Is((comma_tokens::space_xxs, comma_tokens::space_xxs, comma_tokens::space_xxs, comma_tokens::space_xxs))).ground(view::Live::By(fn() { comma_ui::colors().bg_tertiary }))
-    for choice in browser_permission_choices {
-      let c = choice
-      let _ = group.item(g, fn() { c }, fn() { named() + ": " + choice_words(c) }, fn(b : view::View, it : headless::RadioItem) -> Unit {
-        let on = fn() { it.chosen() }
-        let _ = b.radius(view::Live::Is(comma_tokens::radius_xs)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_xxs, comma_tokens::space_md, comma_tokens::space_xxs))).cursor(view::Live::By(fn() { comma_ui::interactive_cursor() }))
-        .ground(view::Live::By(fn() { if on() { comma_ui::colors().bg_primary } else { 0L } }))
-        let _ = words_node(b, fn() { choice_words(c) }, comma_tokens::type_mini, fn() { let k = comma_ui::colors(); if on() { k.text_primary } else { k.text_tertiary } }, weight=comma_tokens::weight_medium)
-        comma_ui::ring_node(b, ink=comma_ui::focus_ink_gray())
-      })
-    }
-  })
+    },
+    most=browser_menu_most,
+  ))
 }
 
 // (the conversation the Chat Sidebar's file is of, where annotations go: the Task open, the Inbox's conversation, or
@@ -1989,6 +2207,39 @@ fn annotation_thread(m : comma_app_state::AppModel) -> String {
     comma_app_state::Route::Home => "home"
     _ => ""
   }
+}
+
+// (Request edits of a conversation's PDF (FilePreviewPanel's `requestEdits`): sent beside its composer, whose draft
+// stays, by the conversation the sidebar is of; None where it is of none that can be written to from here)
+fn chat_pdf_edits(m : comma_app_state::AppModel, cf : comma_app_state::ChatFile, bytes : Bytes) -> Option[PdfEdits] {
+  let host = signals::untracked(fn() { m.sidebar.host.get() })
+  match browser_inspect_thread(host) {
+    Some(thread) =>
+      Some(PdfEdits::{
+        bytes,
+        send: fn(edit : PdfRegionEdit) {
+          let (words, files) = pdf_region_message(edit, cf.name, reference=signals::untracked(fn() { chat_file_reference(m, thread, cf) }))
+          m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::SendInspection(thread, words, files))))
+        },
+        failed: fn() { m.say("", said="file_preview_pdf_edit_failed", tone=comma_app_state::NoticeTone::NoticeFailed) },
+        dictates: Some(m),
+      })
+    None => None
+  }
+}
+
+// (how the agent finds file `cf` of `thread` (`conversationFileSourceKey`); one written into the message by its path is
+// counted back from the end here (comma_bridge's ChatFile))
+fn chat_file_reference(m : comma_app_state::AppModel, thread : String, cf : comma_app_state::ChatFile) -> String {
+  let group = m.thread_group_of(thread)
+  conversation_file_key(
+    if group != "" { group } else { m.more.current_group.get() },
+    if thread == "home" { m.more.home_conversation.get() } else { thread },
+    cf.message,
+    if cf.index < 0 { -1 - cf.index } else { cf.index },
+    cf.name,
+    path=if cf.index < 0 { cf.path } else { "" },
+  )
 }
 
 // (annotations sent by the conversation's own send (ChatSidebar.tsx `sendInspection(text, { consumeDraft: false })`):

@@ -7,6 +7,12 @@ import "signals"
 import "ui"
 import "view"
 
+// One thing said in the selection's conversation: a question (`mine`), or the Router's answer to one under its own id.
+#derive(Eq)
+pub struct PointSaid {
+  pub id : String; pub mine : Bool; pub text : String
+}
+
 #derive(Eq)
 pub struct PointAskUiState {
   pub bridge_owned : Bool
@@ -16,9 +22,8 @@ pub struct PointAskUiState {
   pub committing_region : Bool
   pub protected_target : Bool; pub window_only : Bool; pub input_top : Option[Double]
   pub region_notice : String
-  pub question : String; pub awaiting : Bool; pub mixed_pending : Bool; pub failed : Bool
-  pub answer : String
-  pub answer_id : String
+  pub messages : Array[PointSaid] // every question and answer since the target was picked, oldest first
+  pub awaiting : Bool; pub mixed_pending : Bool; pub failed : Bool
   pub draft_text : String
   pub activity_summary : Option[String]
   pub notice : Option[Bool] // Mixed batch (true) or missing attribution (false).
@@ -32,8 +37,53 @@ pub let point_ask_closed_ui : PointAskUiState = PointAskUiState::{
   bridge_owned: false,
   app_icon: None, bundle_id: "", app_name: "", summary: "", ox: 0.0, oy: 0.0, bx: 0.0, by: 0.0, bw: 0.0, bh: 0.0,
   drag_preview: None, committing_region: false, protected_target: false, window_only: false, input_top: None, region_notice: "",
-  question: "", awaiting: false, mixed_pending: false, failed: false, answer: "", answer_id: "", draft_text: "", activity_summary: None, notice: None,
+  messages: [], awaiting: false, mixed_pending: false, failed: false, draft_text: "", activity_summary: None, notice: None,
   editable_mode: "", fill_back_msg_id: "", fill_back_status: "", fill_back_error: "",
+}
+
+fn PointAskUiState::with_said(self : PointAskUiState, said : PointSaid) -> Array[PointSaid] {
+  let all : Array[PointSaid] = []
+  for m in self.messages { all.push(m) }
+  all.push(said)
+  all
+}
+
+///|
+/// The next question sent (point-to-ask.ts `submit`): it joins what was said before, which stays, and an answer to it is
+/// waited for. What was filled back is told no more.
+pub fn PointAskUiState::asks(self : PointAskUiState, text : String) -> PointAskUiState {
+  let said = PointSaid::{ id: "ask-" + self.messages.length().to_string(), mine: true, text }
+  PointAskUiState::{ ..self, messages: self.with_said(said), awaiting: true, mixed_pending: false, failed: false, draft_text: "",
+    activity_summary: None, notice: None, fill_back_msg_id: "", fill_back_status: "", fill_back_error: "" }
+}
+
+///|
+/// The question under way answered by the Router's message `id`.
+pub fn PointAskUiState::answered(self : PointAskUiState, id : String, text : String) -> PointAskUiState {
+  PointAskUiState::{ ..self, messages: self.with_said(PointSaid::{ id, mine: false, text }), awaiting: false, mixed_pending: false,
+    failed: false, draft_text: "", activity_summary: None }
+}
+
+///|
+/// The question asked last ("" none yet).
+pub fn PointAskUiState::question(self : PointAskUiState) -> String {
+  let mut asked = ""
+  for m in self.messages { if m.mine { asked = m.text } }
+  asked
+}
+
+///|
+/// What the answer `id` said, however many came after it.
+pub fn PointAskUiState::answer_of(self : PointAskUiState, id : String) -> Option[String] {
+  for m in self.messages { if !m.mine && m.id == id { return Some(m.text) } }
+  None
+}
+
+///|
+/// The answer the conversation ends with: the last question's ("" while it has none).
+pub fn PointAskUiState::last_answer(self : PointAskUiState) -> String {
+  let n = self.messages.length()
+  if n > 0 && !self.messages[n - 1].mine { self.messages[n - 1].id } else { "" }
 }
 
 ///|
@@ -462,7 +512,7 @@ pub fn point_floating_shadow_dark() -> Array[comma_tokens::ShadowLayer] {
 
 // (the surface's ground as `c` draws it; the label's own shadow and edge at the label's end)
 fn point_floating_face(v : view::View, c : PointCard) -> Unit {
-  let corner = if c.pill { comma_tokens::radius_full } else { comma_tokens::radius_2xl }
+  let corner = fn() { if !c.pill { comma_tokens::radius_2xl } else if (c.heard)() { comma_tokens::radius_3xl } else { comma_tokens::radius_full } }
   let sh = fn() { comma_ui::elevation(point_floating_shadow_light, point_floating_shadow_dark) }
   let mut i = 2
   while i >= 0 {
@@ -478,7 +528,7 @@ fn point_floating_face(v : view::View, c : PointCard) -> Unit {
         }))
         .radius(.By(fn() {
           let l = layer()
-          if corner + l.spread > 0.0 { corner + l.spread } else { 0.0 }
+          if corner() + l.spread > 0.0 { corner() + l.spread } else { 0.0 }
         }))
         .ground_drawn(.By(fn() { c.ground(spread=layer().spread) }))
         .shadow(.By(fn() {
@@ -491,7 +541,7 @@ fn point_floating_face(v : view::View, c : PointCard) -> Unit {
   }
   let _ = v.box(fn(f : view::View) -> Unit {
     let _ = f.over(.Is(true)).points(.Is(false)).ground_drawn(.By(fn() { c.ground() }))
-    comma_ui::face(f, fn() { corner }, fn() { comma_ui::colors().main_panel_bg },
+    comma_ui::face(f, corner, fn() { comma_ui::colors().main_panel_bg },
       edge=fn() { (comma_tokens::border_width_default, comma_ui::mix(comma_ui::colors().border_primary, c.open(), comma_ui::colors().border_secondary)) },
       shadow=fn() {
         let o = c.open()
@@ -528,9 +578,23 @@ fn point_fill_back_error_message(error : String) -> String {
   }
 }
 
+// What the buttons under the answers need of the panel's state: which way a fill-back goes and into what, whether one may
+// start (`blocked`: an answer is waited for, or one goes back), and what became of the last (`id`: the answer it was of).
+#derive(Eq)
+struct PointActs {
+  mode : String; app : String; blocked : Bool
+  id : String; status : String; error : String
+}
+
+fn PointAskUiState::acts(self : PointAskUiState) -> PointActs {
+  PointActs::{ mode: self.editable_mode, app: self.app_name.trim(" \t\r\n").to_string(), blocked: self.awaiting || self.fill_back_status == "filling",
+    id: self.fill_back_msg_id, status: self.fill_back_status, error: self.fill_back_error }
+}
+
 fn point_assistant_bubble_actions(
   parent : view::View,
-  state : signals::Signal[PointAskUiState],
+  all : signals::Computed[PointActs],
+  id : String,
   text : String,
   on_fill_back : (String) -> Unit,
   on_copy : (String) -> Unit,
@@ -539,26 +603,29 @@ fn point_assistant_bubble_actions(
   let copy_seq : signals::Ref[Int] = signals::ref_new(0)
   let _ = parent.box(fn(col : view::View) -> Unit {
     // mt-1.5 flex flex-col items-start gap-1 (PointToAskSurface.tsx AssistantBubbleActions)
+    // (its foot: the reply's own `mb-[7px]`, which is under these)
     let _ = col.margin(.Is((0.0, comma_ui::tw(1.5), 0.0, 0.0)))
+      .padding(.Is((0.0, 0.0, 0.0, 7.0)))
       .gap(.Is(comma_tokens::space_xs))
       .lines_up(.Is(Some(.Start)))
       .min_width(.Is(Some(0.0)))
+    // (what became of a fill-back is said at the answer it was of alone)
+    let acts = signals::computed(fn(_) -> PointActs {
+      let a = all.get()
+      if a.id == id { a } else { PointActs::{ ..a, id: "", status: "", error: "" } }
+    })
     let show_fill = fn() -> Bool {
-      let m = state.get().editable_mode
+      let m = acts.get().mode
       m == "replace" || m == "insert"
     }
-    let matches_msg = fn() -> Bool {
-      let s = state.get()
-      s.fill_back_msg_id == "" || s.answer_id == "" || s.fill_back_msg_id == s.answer_id
-    }
-    let is_filling = fn() -> Bool { matches_msg() && state.get().fill_back_status == "filling" }
-    let is_filled = fn() -> Bool { matches_msg() && state.get().fill_back_status == "filled" }
-    let is_failed = fn() -> Bool { matches_msg() && state.get().fill_back_status == "failed" }
+    let is_filling = fn() -> Bool { acts.get().status == "filling" }
+    let is_filled = fn() -> Bool { acts.get().status == "filled" }
+    let is_failed = fn() -> Bool { acts.get().status == "failed" }
     let _ = col.box(fn(row : view::View) -> Unit {
       // flex items-center gap-1.5 (28px tall action row)
       let _ = row.row(.Is(true)).lines_up(.Is(Some(.Middle))).gap(.Is(comma_ui::tw(1.5))).min_width(.Is(Some(0.0)))
       let _ = row.show(show_fill, fn(fill_slot : view::View) -> Unit {
-        fill_slot.switch_by(fn() { (is_filled(), state.get().editable_mode) }, fn(slot : view::View, pair : (Bool, String)) -> Unit {
+        fill_slot.switch_by(fn() { (is_filled(), acts.get().mode) }, fn(slot : view::View, pair : (Bool, String)) -> Unit {
           let (filled, mode) = pair
           if filled {
             // inline-flex h-7 items-center gap-1 px-1 text-xs font-medium text-tertiary
@@ -578,13 +645,12 @@ fn point_assistant_bubble_actions(
           } else {
             // Button size="xs" hierarchy="secondary-gray" h-7 rounded-full px-2.5 text-xs (14px icon)
             let label = fn() -> String {
-              let s = state.get()
               if is_filling() {
                 msg("point_to_ask_filling")
               } else if mode == "replace" {
                 msg("point_to_ask_replace_selection")
               } else {
-                let app = s.app_name.trim(" \t\r\n").to_string()
+                let app = acts.get().app
                 if app != "" {
                   msg("point_to_ask_fill_back_app", args=[("appName", app)])
                 } else {
@@ -597,15 +663,12 @@ fn point_assistant_bubble_actions(
               slot,
               label,
               fn() {
-                let s = state.untracked()
-                if !s.awaiting && !signals::untracked(is_filling) {
-                  on_fill_back(s.answer_id)
-                }
+                if !acts.untracked().blocked { on_fill_back(id) }
               },
               hierarchy=comma_ui::Hierarchy::SecondaryGray,
               size=comma_ui::Size::Small,
               leading=lead,
-              disabled=fn() { state.get().awaiting || is_filling() },
+              disabled=fn() { acts.get().blocked },
               compact=(comma_ui::tw(2.5), 0.0),
               height=comma_ui::tw(7.0),
               words=comma_tokens::type_mini,
@@ -658,9 +721,9 @@ fn point_assistant_bubble_actions(
     let _ = col.show(fn() { show_fill() && is_failed() }, fn(err_slot : view::View) -> Unit {
       let _ = err_slot.box(fn(e : view::View) -> Unit {
         let _ = e.says(.By(fn() {
-          Some(view::said(view::Role::Status, label=point_fill_back_error_message(state.get().fill_back_error)))
+          Some(view::said(view::Role::Status, label=point_fill_back_error_message(acts.get().error)))
         }))
-          .words(.By(fn() { point_fill_back_error_message(state.get().fill_back_error) }),
+          .words(.By(fn() { point_fill_back_error_message(acts.get().error) }),
             look=comma_ui::words_in(comma_tokens::type_mini, wrap=true))
           .ink(.By(fn() { comma_ui::colors().text_error_primary }))
       })
@@ -669,12 +732,12 @@ fn point_assistant_bubble_actions(
 }
 
 // (`from`: the thinking bubble's size, and `grown`, `said`: how far the bubble has come from it and its words in,
-// startAnswerMorph)
-fn point_markdown_bubble(parent : view::View, text : String, from~ : () -> (Double, Double), grown~ : () -> Double, said~ : () -> Double, model~ : Option[comma_app_state::AppModel] = None) -> Unit {
+// startAnswerMorph; `foot`: the room under it)
+fn point_markdown_bubble(parent : view::View, text : String, from~ : () -> (Double, Double), grown~ : () -> Double, said~ : () -> Double, foot~ : Double, model~ : Option[comma_app_state::AppModel] = None) -> Unit {
   let items = static_md_blocks(text)
   let info = static_md_info(items)
   let _ = parent.box(fn(msg_box : view::View) -> Unit {
-    let _ = msg_box.shrink(.Is(1.0)).min_width(.Is(Some(0.0))).padding(.Is((0.0, 0.0, 0.0, 7.0)))
+    let _ = msg_box.shrink(.Is(1.0)).min_width(.Is(Some(0.0))).padding(.Is((0.0, 0.0, 0.0, foot)))
     let laid = signals::signal((0.0, 0.0))
     // (the words' own ground: a reply of one bubble is as wide as they are, not as the room it is in)
     let parts : Array[view::View] = []
@@ -711,6 +774,7 @@ fn point_markdown_bubble(parent : view::View, text : String, from~ : () -> (Doub
 
 pub fn point_ask_panel_node(root : view::View, state : signals::Signal[PointAskUiState],
   on_submit : (String) -> Unit, on_open_main : () -> Unit, on_close : () -> Unit,
+  on_retry~ : () -> Unit = fn() { () },
   fitted~ : (Double) -> Unit = fn(_) { () }, auto_focus~ : Bool = true,
   model~ : Option[comma_app_state::AppModel] = None,
   on_interactive~ : (Bool) -> Unit = fn(_) { () },
@@ -730,6 +794,8 @@ pub fn point_ask_panel_node(root : view::View, state : signals::Signal[PointAskU
   let pad = comma_tokens::space_xl; let gap = comma_tokens::space_lg
   let field = ui::Field::new()
   let voice_error : signals::Signal[String] = signals::signal("")
+  // (the question as a dictation left it: that change of it is no typing, which takes `voice_error` away)
+  let put = signals::ref_new("")
   composer_serial.v = composer_serial.v + 1
   let me = composer_serial.v
   let ours = fn() -> Bool {
@@ -743,6 +809,24 @@ pub fn point_ask_panel_node(root : view::View, state : signals::Signal[PointAskU
       Some(m) => ours() && dictation_face(m) > 0
       None => false
     }
+  }
+  // (the words heard live so far, while it dictates (AiInputShell.tsx `trimmedTranscript`))
+  let heard = fn() -> String {
+    match model {
+      Some(m) => if voice_busy() { m.more.dictation.get().words().trim(" \t\r\n").to_string() } else { "" }
+      None => ""
+    }
+  }
+  // (as tall as those are drawn, the latest kept in sight: past that the panel would leave the screen)
+  let heard_most = fn(first : Bool) -> Double {
+    let most = match place.get() {
+      Some(p) => {
+        let over = if field.text().trim() == "" { 0.0 } else { point_heard_typed + 3.0 * comma_tokens::space_xs }
+        p.tallest - point_heard_bar - 2.0 * comma_tokens::space_md - (if first { 0.0 } else { point_card_tallest() }) - over
+      }
+      None => comma_ui::tw(64.0)
+    }
+    if most < 2.0 * comma_tokens::type_small.line { 2.0 * comma_tokens::type_small.line } else { most }
   }
   let cancel_voice = fn() -> Unit {
     match model {
@@ -763,7 +847,7 @@ pub fn point_ask_panel_node(root : view::View, state : signals::Signal[PointAskU
         if signals::untracked(fn() { dictation_face(m) }) != 0 {
           return false
         }
-        dictation_owner_view.v = Some((me, root))
+        dictation_owner_view.v = Some((me, "", root))
         m.more.dictation_for.set(me)
         dictation_levels.set([])
         m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Dictate(comma_app_state::DictationEvent::Start)))
@@ -789,10 +873,11 @@ pub fn point_ask_panel_node(root : view::View, state : signals::Signal[PointAskU
     Some(m) => {
       let _ = root.reacts(fn() { m.more.dictated.get() }, fn(d : (Int, String)) -> Unit {
         if d.1 != "" && signals::untracked(ours) {
-          voice_error.set("")
+          // (`voice_error` went as it started: one said now is of this dictation, cut short)
           let now = signals::untracked(fn() { field.text() })
           let (a, b) = signals::untracked(fn() { field.selection() })
           let (s, c) = insert_dictation_range(now, a, b, d.1)
+          put.v = s
           field.set(s)
           field.set_selection(c, c)
           field.focus()
@@ -872,7 +957,7 @@ pub fn point_ask_panel_node(root : view::View, state : signals::Signal[PointAskU
   })
   root.switch_by(fn() {
     let s = state.get()
-    s.question == "" && s.answer == "" && s.draft_text == "" && !s.awaiting && !s.failed && s.notice.is_none()
+    s.messages.length() == 0 && s.draft_text == "" && !s.awaiting && !s.failed && s.notice.is_none()
   },fn(card,first) {
     let _ = card.shrink(.Is(0.0))
     // (startExpandMorph runs only on the pill's turn into the card: never as the card is mounted expanded, with motion
@@ -880,14 +965,15 @@ pub fn point_ask_panel_node(root : view::View, state : signals::Signal[PointAskU
     let was = was_first.v
     was_first.v = Some(first)
     let now = state.untracked()
-    let turn = if !first && was == Some(true) && compact_h.v > 0.0 && !ui::reduced_motion() && now.draft_text == "" && now.answer == "" {
+    let turn = if !first && was == Some(true) && compact_h.v > 0.0 && !ui::reduced_motion() && now.draft_text == "" && now.messages.length() <= 1 {
       Some(PointTurn::start(card))
     } else {
       None
     }
-    let c = PointCard::{ ways, card, pill: first, turn, laid: signals::signal((0.0, 0.0)), label: signals::signal((0.0, 0.0)), tall: motion::Eased::new(if turn is Some(_) { compact_h.v } else { 0.0 }) }
+    let c = PointCard::{ ways, card, pill: first, heard: fn() { heard() != "" }, turn, laid: signals::signal((0.0, 0.0)), label: signals::signal((0.0, 0.0)), tall: motion::Eased::new(if turn is Some(_) { compact_h.v } else { 0.0 }) }
     let open = fn() { c.open() }
     let travel = fn() { c.travel() }
+    let scroll = view::Scroll::new()
     let _ = card.alpha(.By(fn() { if place.get() is Some(_) { ways.seen.shown(card) } else { 1.0 } }))
       .offset(.By(fn() { let s = state.get(); c.off((s.bx - s.ox, s.by - s.oy, s.bw, s.bh)) }))
     point_floating_face(card, c)
@@ -896,7 +982,8 @@ pub fn point_ask_panel_node(root : view::View, state : signals::Signal[PointAskU
         Some((w,h)) => {
           if first { compact_h.v = h }
           c.laid.set((w, h))
-          c.grown(h)
+          // (startGrow: never while the transcript scrolls, whose end would show late; the pill's turn runs on)
+          c.grown(h, shrinks=state.untracked().failed, at_once=scroll.most() > 1.0 && signals::untracked(travel) >= 1.0)
           fitted(h)
         }
         None => ()
@@ -942,7 +1029,7 @@ pub fn point_ask_panel_node(root : view::View, state : signals::Signal[PointAskU
       let _ = content.box(fn(row) {
         // (the row's middle is the surface's)
         let _ = row.offset(.By(fn() { let (_, h, _, still) = c.shape(); if still { (0.0, 0.0) } else { (0.0, (h - c.laid.get().1) * 0.5) } }))
-        point_composer(row,state,field,voice_error,model,voice_busy,hold,submit_wrapped,auto_focus,true,PointBarLook::{
+        point_composer(row,state,field,voice_error,put,model,voice_busy,heard,fn() { heard_most(true) },hold,submit_wrapped,auto_focus,true,PointBarLook::{
           logo: fn(l) {
             let _ = l.offset(.By(fn() {
                 let less = 1.0 - open()
@@ -964,16 +1051,20 @@ pub fn point_ask_panel_node(root : view::View, state : signals::Signal[PointAskU
     let one_line = fn() { asked.get().1 <= comma_tokens::type_small.line + 2.0 * user_bubble_pad_y + 0.5 }
     // (the thinking bubble's size, and the answer's way from it)
     let thought = signals::signal((0.0, 0.0))
-    let grown = motion::Eased::new(1.0)
-    let said = motion::Eased::new(1.0)
-    card.reacts(fn() { let s = state.get(); s.draft_text != "" || s.answer != "" }, fn(on) {
-      if on && thought.untracked().0 > 0.0 && !ui::reduced_motion() {
-        grown.go_from(card, 0.0, 1.0, point_out(point_grow_ms))
-        said.go_from(card, 0.0, 1.0, point_out(160.0, delay=40.0))
+    // (each round's own: the replies before it stay as they are)
+    let fresh = fn() -> (motion::Eased, motion::Eased) { (motion::Eased::new(1.0), motion::Eased::new(1.0)) }
+    let round : signals::Ref[(motion::Eased, motion::Eased)] = signals::ref_new(fresh())
+    card.reacts(fn() { let s = state.get(); s.draft_text != "" || s.last_answer() != "" }, fn(on) {
+      if !on {
+        round.v = fresh()
+      } else if thought.untracked().0 > 0.0 && !ui::reduced_motion() {
+        round.v.0.go_from(card, 0.0, 1.0, point_out(point_grow_ms))
+        round.v.1.go_from(card, 0.0, 1.0, point_out(160.0, delay=40.0))
       }
     }, at_start=false)
-    let bubble = fn(v : view::View, text : String) {
-      point_markdown_bubble(v, text, from=fn() { thought.get() }, grown=fn() { grown.shown(card) }, said=fn() { said.shown(card) }, model~)
+    let bubble = fn(v : view::View, text : String, foot : Double) {
+      let (grown, said) = round.v
+      point_markdown_bubble(v, text, from=fn() { thought.get() }, grown=fn() { grown.shown(card) }, said=fn() { said.shown(card) }, foot~, model~)
     }
     let _ = content.box(fn(header) {
       point_row(header)
@@ -1003,32 +1094,36 @@ pub fn point_ask_panel_node(root : view::View, state : signals::Signal[PointAskU
     let body = content.box(fn(v) { let _ = v.padding(.Is((0.0,gap,0.0,gap))).gap(.Is(gap)).alpha(.By(fn() { c.words() })) })
     let show_thinking = fn() {
       let s = state.get()
-      s.awaiting && s.draft_text == "" && s.answer == ""
+      s.awaiting && s.draft_text == ""
     }
+    // (told to every answer, only as a question is asked, answered or filled back)
+    let acts = signals::broadcast_computed(fn(_) -> PointActs { state.get().acts() })
     let has_transcript = fn() {
       let s = state.get()
-      (s.question != "" && !s.failed) || s.answer != "" || s.draft_text != "" || show_thinking()
+      s.messages.length() > 0 || s.draft_text != "" || show_thinking()
     }
     let _ = body.show(has_transcript, fn(t_slot) {
-      let scroll = view::Scroll::new()
       let _ = t_slot.box(fn(port) {
         // (the question starts in the pill's row, over the transcript)
         let _ = port.max_height(.Is(Some(comma_ui::tw(64.0)))).min_width(.Is(Some(0.0)))
           .clips_past(.By(fn() { -c.short() }))
           .scrolls(scroll, fn(inner) {
             let _ = inner.padding(.Is((pad, comma_tokens::space_xs, pad, comma_tokens::space_xs))).gap(.Is(gap)).min_width(.Is(Some(0.0)))
-            let _ = inner.show(fn() { state.get().question != "" && !state.get().failed }, fn(q) {
+            // (the question the pill turned into the card with, if it did)
+            let opening = if turn is Some(_) && now.messages.length() > 0 { now.messages[0].id } else { "" }
+            let question = fn(q : view::View, item : signals::Signal[PointSaid]) -> Unit {
+              let turn = if opening != "" && item.untracked().id == opening { turn } else { None }
               let _ = q.box(fn(row) {
                 let _ = row.row(.Is(true)).lies_along(.Is(.End)).padding(.Is((0.0,0.0,0.0,7.0))).min_width(.Is(Some(0.0)))
-                let ground = fn() { comma_ui::alpha(comma_ui::colors().bg_brand_solid, if one_line() { c.of_turn(fn(t) { t.fill }) } else { 1.0 }) }
+                let ground = fn() { comma_ui::alpha(comma_ui::colors().bg_brand_solid, if turn is Some(_) && one_line() { c.of_turn(fn(t) { t.fill }) } else { 1.0 }) }
                 let _ = row.box(fn(b) {
-                  b.reacts(fn() { b.laid_size_told() }, fn(size) { match size { Some(x) => asked.set(x); None => () } })
+                  if turn is Some(_) { b.reacts(fn() { b.laid_size_told() }, fn(size) { match size { Some(x) => asked.set(x); None => () } }) }
                   let _ = b.shrink(.Is(1.0)).min_width(.Is(Some(50.0))).padding(.Is((user_bubble_pad_x,user_bubble_pad_y,user_bubble_pad_x,user_bubble_pad_y)))
                     .radius(.Is(20.0)).ground(.By(ground))
-                    .words(.By(fn() { state.get().question }),look=comma_ui::words_in(comma_tokens::type_small, wrap=true))
+                    .words(.By(fn() { item.get().text }),look=comma_ui::words_in(comma_tokens::type_small, wrap=true))
                     .ink(.By(fn() {
                       let c0 = comma_ui::colors()
-                      if one_line() { comma_ui::mix(c0.text_white, c.of_turn(fn(t) { t.ink }), c0.text_primary) } else { c0.text_white }
+                      if turn is Some(_) && one_line() { comma_ui::mix(c0.text_white, c.of_turn(fn(t) { t.ink }), c0.text_primary) } else { c0.text_white }
                     }))
                   let _ = comma_ui::bubble_tail_node(b, comma_ui::BubbleSide::Mine, ground)
                 })
@@ -1049,19 +1144,20 @@ pub fn point_ask_panel_node(root : view::View, state : signals::Signal[PointAskU
                   None => ()
                 }
               })
-            })
-            let _ = inner.show(fn() { state.get().answer != "" }, fn(ans_slot) {
-              ans_slot.switch_by(fn() { state.get().answer }, fn(v, text) {
-                if text != "" {
-                  bubble(v, text)
-                  point_assistant_bubble_actions(v, state, text, on_fill_back, on_copy)
-                }
-              })
-            })
+            }
+            inner.each(fn() { state.get().messages }, fn(m) { m.id }, fn(v, item) {
+              let said = item.untracked()
+              if said.mine {
+                question(v, item)
+              } else {
+                bubble(v, said.text, 0.0)
+                point_assistant_bubble_actions(v, acts, said.id, said.text, on_fill_back, on_copy)
+              }
+            }, at_once=true)
             let _ = inner.show(fn() { state.get().draft_text != "" }, fn(draft_slot) {
               draft_slot.switch_by(fn() { state.get().draft_text }, fn(v, text) {
                 if text != "" {
-                  bubble(v, text)
+                  bubble(v, text, 7.0)
                 }
               })
             })
@@ -1108,12 +1204,17 @@ pub fn point_ask_panel_node(root : view::View, state : signals::Signal[PointAskU
             })
           }, bar=comma_ui::scroll_bar(), slop=ui::touch_slop())
           .clips(.By(fn() { travel() >= 1.0 || !one_line() }))
+        // (at its foot, and there as more comes, till the reader leaves it to read back: then what streams in leaves them
+        // there, till they are at its foot again or ask)
+        let waited : signals::Ref[Bool] = signals::ref_new(false)
         port.reacts(fn() {
           let s = state.get()
-          (s.question, s.answer, s.draft_text, s.activity_summary, s.awaiting)
-        }, fn(_) {
-          scroll.put(1.0e9)
-        }, at_start=false)
+          (s.messages.length(), s.draft_text, s.activity_summary, s.awaiting, s.failed)
+        }, fn(at) {
+          let asks = at.3 && !waited.v
+          waited.v = at.3
+          if asks || signals::untracked(fn() { scroll.at_foot_now() }) { scroll.put(point_scroll_foot) }
+        })
       })
     })
     let _ = body.show(fn() { state.get().notice.is_some() },fn(n_slot) {
@@ -1133,18 +1234,30 @@ pub fn point_ask_panel_node(root : view::View, state : signals::Signal[PointAskU
         })
       })
     })
-    let _ = body.show(fn() { state.get().failed },fn(e_slot) {
-      let _ = e_slot.padding(.Is((pad,0.0,pad,0.0)))
+    // (in the composer's place: `mx-4 flex items-start justify-between gap-3 rounded-xl bg-secondary px-3.5 py-2.5
+    // text-sm leading-5 text-secondary dark:bg-tertiary`)
+    let _ = body.show(fn() { let s = state.get(); s.failed && s.notice.is_none() },fn(e_slot) {
+      // (at the foot of the card as it is drawn)
+      let _ = e_slot.padding(.Is((pad,0.0,pad,0.0))).offset(.By(fn() { (0.0, -c.short()) }))
       let _ = e_slot.box(fn(err) {
-        let _ = err.padding(.Is((gap,gap,gap,gap))).radius(.Is(comma_tokens::radius_lg)).ground(.By(fn() { comma_ui::colors().bg_tertiary }))
-        let _ = err.box(fn(t) { let _ = t.words(.By(fn() { msg("point_to_ask_send_failed") }),look=comma_ui::words_in(comma_tokens::type_small)).ink(.By(fn() { comma_ui::colors().text_error_primary })) })
+        let _ = err.row(.Is(true)).lies_along(.Is(.Between)).lines_up(.Is(Some(.Start))).gap(.Is(comma_ui::tw(3.0))).min_width(.Is(Some(0.0)))
+          .padding(.Is((comma_ui::tw(3.5),comma_ui::tw(2.5),comma_ui::tw(3.5),comma_ui::tw(2.5)))).radius(.Is(comma_tokens::radius_xl))
+          .ground(.By(fn() { let c = comma_ui::colors(); if comma_ui::is_dark() { c.bg_tertiary } else { c.bg_secondary } }))
+        let _ = err.box(fn(t) {
+          let _ = t.shrink(.Is(1.0)).min_width(.Is(Some(0.0)))
+            .words(.By(fn() { msg("chat_selection_reply_failed") }),look=comma_ui::words_in(comma_tokens::type_small,wrap=true)).ink(.By(fn() { comma_ui::colors().text_secondary }))
+        })
+        let _ = err.box(fn(again) {
+          let _ = again.shrink(.Is(0.0))
+          let _ = comma_ui::button_node(again,fn() { msg("common_retry") },on_retry,size=.Small,hierarchy=.LinkColor)
+        })
       })
     })
-    let _ = body.show(fn() { state.get().notice.is_none() },fn(slot) {
+    let _ = body.show(fn() { let s = state.get(); s.notice.is_none() && !s.failed },fn(slot) {
       let _ = slot.padding(.Is((pad,0.0,pad,0.0)))
       // (the pill's row becomes the card's, at the foot of the card as it is drawn)
       let _ = slot.offset(.By(fn() { (0.0, (gap - (compact_h.v - point_card_bar) * 0.5) * (1.0 - travel()) - c.short()) }))
-      point_composer(slot,state,field,voice_error,model,voice_busy,hold,submit_wrapped,auto_focus,false,PointBarLook::{
+      point_composer(slot,state,field,voice_error,put,model,voice_busy,heard,fn() { heard_most(false) },hold,submit_wrapped,auto_focus,false,PointBarLook::{
         logo: fn(_) { () },
         field: fn() { c.of_turn(fn(t) { t.field }) },
         end: fn(e) { let _ = e.offset(.By(fn() { ((pad + comma_tokens::space_xs - comma_tokens::space_md) * (1.0 - travel()), 0.0) })) },
@@ -1154,95 +1267,126 @@ pub fn point_ask_panel_node(root : view::View, state : signals::Signal[PointAskU
   })
 }
 
+// (Scroll::put there: at the foot however far that comes to be, till the reader scrolls)
+let point_scroll_foot : Double = Double::from_bits(0x7ff0000000000000L)
+
 // (the composer's row in the card: `h-9.5`)
 let point_card_bar : Double = comma_ui::tw(9.5)
 
+// (the dictation strip's row under words heard live: `AI_INPUT_SMALL_TOOLBAR_HEIGHT_PX`)
+let point_heard_bar : Double = 36.0
+
+// (the question so far, over those words: `AI_INPUT_SMALL_EXPANDED_TEXTAREA_MIN_HEIGHT_PX`)
+let point_heard_typed : Double = 40.0
+
 fn point_composer(slot : view::View, state : signals::Signal[PointAskUiState], field : ui::Field,
-  voice_error : signals::Signal[String], model : Option[comma_app_state::AppModel],
-  voice_busy : () -> Bool, hold : VoiceHold, on_submit : (String) -> Unit, auto_focus : Bool, first : Bool, look : PointBarLook) -> Unit {
+  voice_error : signals::Signal[String], put : signals::Ref[String], model : Option[comma_app_state::AppModel],
+  voice_busy : () -> Bool, heard : () -> String, heard_most : () -> Double, hold : VoiceHold, on_submit : (String) -> Unit, auto_focus : Bool, first : Bool, look : PointBarLook) -> Unit {
   let waiting = fn() { state.get().awaiting }
   let filled = fn() { field.text().trim() != "" }
   let disabled = fn() { waiting() || !filled() }
   let send = fn() { if !field.composing() && !disabled() && state.untracked().notice.is_none() { on_submit(field.text().trim()) } }
   let voice_enabled = model.is_some()
   let click_voice = fn() { let _ = (hold.start)() }
-  slot.reacts(fn() { (waiting(),state.get().failed) },fn(status) {
-    if status.0 { field.set("") } else if status.1 { field.set(state.untracked().question) }
-  })
-  slot.reacts(fn() { field.text() }, fn(_) {
-    if signals::untracked(fn() { voice_error.get() }) != "" {
+  slot.reacts(waiting,fn(on) { if on { field.set("") } })
+  slot.reacts(fn() { field.text() }, fn(now : String) {
+    if now != put.v && signals::untracked(fn() { voice_error.get() }) != "" {
       voice_error.set("")
     }
   }, at_start=false)
   let bar_height = if first { point_input_height() } else { point_card_bar }
-  let strip_inset = (bar_height - 30.0) * 0.5
+  let live = slot.memo(fn() { heard() != "" })
+  let bar_now = fn() { if live() { point_heard_bar } else { bar_height } }
   let _ = slot.box(fn(wrap) {
     let _ = wrap.gap(.Is(comma_tokens::space_sm)).min_width(.Is(Some(0.0)))
-    let _ = wrap.box(fn(bar) {
-      point_row(bar)
-      if first {
-        let _ = bar.height(.Is(Some(bar_height))).padding(.Is((comma_tokens::space_xl,0.0,comma_tokens::space_md,0.0)))
-        let _ = bar.show(fn() { !voice_busy() }, fn(lslot) { (look.logo)(lslot); point_logo(lslot,state,point_pill_logo) })
-      } else {
-        let _ = bar.box(fn(face) {
+    let edge = comma_tokens::border_width_default
+    let heard_pad = (comma_tokens::space_xs, 0.0, comma_tokens::space_xs, 0.0)
+    // (AiInputShell.tsx, `size="small"` with words heard: `rounded-3xl px-xs pt-sm pb-0` in its border, the words `mx-xs`
+    // over the dictation strip's row, the prompt over them and dimmed where it has words)
+    let _ = wrap.box(fn(shell) {
+      let _ = shell.min_width(.Is(Some(0.0))).gap(.By(fn() { if live() { comma_tokens::space_xs } else { 0.0 } }))
+        .padding(.By(fn() { if live() { (edge, edge + comma_tokens::space_sm, edge, edge) } else { (0.0, 0.0, 0.0, 0.0) } }))
+      if !first {
+        let _ = shell.box(fn(face) {
           let _ = face.over(.Is(true)).points(.Is(false)).alpha(.By(look.face))
-          composer_face(face,fn() { false })
+          composer_face(face, live)
         })
-        let _ = bar.height(.Is(Some(bar_height))).padding(.Is((comma_tokens::space_lg,0.0,comma_tokens::space_xs,0.0)))
       }
-      let _ = bar.box(fn(inner) {
-        let _ = inner.grow(.Is(1.0)).shrink(.Is(1.0)).min_width(.Is(Some(0.0)))
-        let _ = inner.alpha(.By(fn() { if voice_busy() { 0.0 } else { (look.field)() } }))
-        let input = ui::field(inner,field,placeholder=msg("point_to_ask_placeholder"),label=msg("point_to_ask_question"),
-          min_lines=1,max_lines=1,max_length=4096,enter_sends=true,submitted=fn(_) { send() },
-          size_by=fn() { comma_tokens::type_small.size },line=comma_tokens::type_small.line,
-          colors_by=fn() { let c = comma_ui::colors(); (c.text_primary,c.text_placeholder,c.fg_brand_primary) })
-        let _ = input.presses(.By(fn() { !waiting() && !voice_busy() })).points(.By(fn() { waiting() || voice_busy() })).focusable(.By(fn() { !waiting() && !voice_busy() }),keys=0)
-        comma_ui::field_edit_menu_on(input,field,disabled=fn() { waiting() || voice_busy() })
-        if auto_focus {
-          input.reacts(fn() { input.laid_size_told().is_some() && !waiting() && !voice_busy() },fn(ready) { if ready { field.focus() } })
+      let _ = shell.show(live, fn(v) {
+        let scroll = view::Scroll::new()
+        let _ = v.min_width(.Is(Some(0.0))).padding(.Is((2.0 * comma_tokens::space_xs, 0.0, 2.0 * comma_tokens::space_xs, 0.0)))
+        let _ = v.show(filled, fn(typed) {
+          let _ = typed.alpha(.Is(0.7)).min_height(.Is(Some(point_heard_typed)))
+          let _ = words_node(typed, fn() { field.text() }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, max_lines=1)
+        })
+        let _ = v.box(fn(port) {
+          let _ = port.max_height(.By(fn() { Some(heard_most()) })).min_width(.Is(Some(0.0)))
+            .scrolls(scroll, fn(inner) { live_words_node(inner, heard, filled, comma_tokens::type_small) }, bar=comma_ui::scroll_bar(), slop=ui::touch_slop())
+          port.reacts(heard, fn(_) { scroll.put(point_scroll_foot) })
+        })
+      })
+      let _ = shell.box(fn(bar) {
+        point_row(bar)
+        if first {
+          let _ = bar.height(.By(fn() { Some(bar_now()) })).padding(.By(fn() { if live() { heard_pad } else { (comma_tokens::space_xl,0.0,comma_tokens::space_md,0.0) } }))
+          let _ = bar.show(fn() { !voice_busy() }, fn(lslot) { (look.logo)(lslot); point_logo(lslot,state,point_pill_logo) })
+        } else {
+          let _ = bar.height(.By(fn() { Some(bar_now()) })).padding(.By(fn() { if live() { heard_pad } else { (comma_tokens::space_lg,0.0,comma_tokens::space_xs,0.0) } }))
+        }
+        let _ = bar.box(fn(inner) {
+          let _ = inner.grow(.Is(1.0)).shrink(.Is(1.0)).min_width(.Is(Some(0.0)))
+          let _ = inner.alpha(.By(fn() { if voice_busy() { 0.0 } else { (look.field)() } }))
+          let input = ui::field(inner,field,placeholder=msg("point_to_ask_placeholder"),label=msg("point_to_ask_question"),
+            min_lines=1,max_lines=1,max_length=4096,enter_sends=true,submitted=fn(_) { send() },
+            size_by=fn() { comma_tokens::type_small.size },line=comma_tokens::type_small.line,
+            colors_by=fn() { let c = comma_ui::colors(); (c.text_primary,c.text_placeholder,c.fg_brand_primary) })
+          let _ = input.presses(.By(fn() { !waiting() && !voice_busy() })).points(.By(fn() { waiting() || voice_busy() })).focusable(.By(fn() { !waiting() && !voice_busy() }),keys=0)
+          comma_ui::field_edit_menu_on(input,field,disabled=fn() { waiting() || voice_busy() })
+          if auto_focus {
+            input.reacts(fn() { input.laid_size_told().is_some() && !waiting() && !voice_busy() },fn(ready) { if ready { field.focus() } })
+          }
+        })
+        if voice_enabled {
+          // (while dictating only a microphone still held is left here, unseen under the strip)
+          let _ = bar.show(fn() { !voice_busy() || hold.by.get() == VoiceHeld::HeldMain || hold.by.get() == VoiceHeld::HeldBeside }, fn(slot) {
+            let _ = slot.shrink(.Is(0.0)).alpha(.By(fn() { if voice_busy() { 0.0 } else { 1.0 } }))
+            let ctrls = slot.box(fn(ctrls) {
+              (look.end)(ctrls)
+              let _ = ctrls.row(.Is(true)).lines_up(.Is(Some(.Middle))).gap(.Is(comma_tokens::space_md)).shrink(.Is(0.0))
+            })
+            let _ = ctrls.show(filled, fn(v) {
+              let b = round_button(v, ic("MicrophoneFilledIcon"), fn() { msg("ui_ai_voice_input") }, click_voice,
+                fn() { comma_ui::alpha(comma_ui::colors().bg_quaternary, 0.0) },
+                fn() { comma_ui::colors().bg_quaternary },
+                fn() { comma_ui::colors().ai_input_panel_icon_primary },
+                disabled=waiting)
+              hold.on(b, VoiceHeld::HeldBeside, disabled=waiting)
+            })
+            ctrls.switch_by(filled, fn(v, has_text) {
+              if has_text {
+                composer_send(v, fn() { msg("common_send") }, send, disabled)
+              } else {
+                let b = round_button(v, ic("MicrophoneFilledIcon"), fn() { msg("ui_ai_voice_input") }, click_voice,
+                  fn() { let c = comma_ui::colors(); if waiting() { c.ai_input_panel_bg_disabled } else { c.button_primary_bg } },
+                  fn() { let c = comma_ui::colors(); if waiting() { c.ai_input_panel_bg_disabled } else { c.button_primary_bg_hover } },
+                  fn() { let c = comma_ui::colors(); if waiting() { c.ai_input_panel_icon_disabled } else { c.ai_input_panel_icon_fg } },
+                  disabled=waiting)
+                hold.on(b, VoiceHeld::HeldMain, disabled=waiting)
+              }
+            })
+          })
+          match model {
+            Some(m) => {
+              let _ = bar.show(voice_busy, fn(v) {
+                voice_strip(v, m, fn() { (comma_tokens::space_xs + (if live() { 0.0 } else { edge }), (bar_now() - 30.0) * 0.5) }, fn() { None })
+              })
+            }
+            None => ()
+          }
+        } else {
+          let _ = bar.box(fn(end) { let _ = end.shrink(.Is(0.0)); (look.end)(end); composer_send(end,fn() { msg("common_send") },send,disabled) })
         }
       })
-      if voice_enabled {
-        // (while dictating only a microphone still held is left here, unseen under the strip)
-        let _ = bar.show(fn() { !voice_busy() || hold.by.get() == VoiceHeld::HeldMain || hold.by.get() == VoiceHeld::HeldBeside }, fn(slot) {
-          let _ = slot.shrink(.Is(0.0)).alpha(.By(fn() { if voice_busy() { 0.0 } else { 1.0 } }))
-          let ctrls = slot.box(fn(ctrls) {
-            (look.end)(ctrls)
-            let _ = ctrls.row(.Is(true)).lines_up(.Is(Some(.Middle))).gap(.Is(comma_tokens::space_md)).shrink(.Is(0.0))
-          })
-          let _ = ctrls.show(filled, fn(v) {
-            let b = round_button(v, ic("MicrophoneFilledIcon"), fn() { msg("ui_ai_voice_input") }, click_voice,
-              fn() { comma_ui::alpha(comma_ui::colors().bg_quaternary, 0.0) },
-              fn() { comma_ui::colors().bg_quaternary },
-              fn() { comma_ui::colors().ai_input_panel_icon_primary },
-              disabled=waiting)
-            hold.on(b, VoiceHeld::HeldBeside, disabled=waiting)
-          })
-          ctrls.switch_by(filled, fn(v, has_text) {
-            if has_text {
-              composer_send(v, fn() { msg("common_send") }, send, disabled)
-            } else {
-              let b = round_button(v, ic("MicrophoneFilledIcon"), fn() { msg("ui_ai_voice_input") }, click_voice,
-                fn() { let c = comma_ui::colors(); if waiting() { c.ai_input_panel_bg_disabled } else { c.button_primary_bg } },
-                fn() { let c = comma_ui::colors(); if waiting() { c.ai_input_panel_bg_disabled } else { c.button_primary_bg_hover } },
-                fn() { let c = comma_ui::colors(); if waiting() { c.ai_input_panel_icon_disabled } else { c.ai_input_panel_icon_fg } },
-                disabled=waiting)
-              hold.on(b, VoiceHeld::HeldMain, disabled=waiting)
-            }
-          })
-        })
-        match model {
-          Some(m) => {
-            let _ = bar.show(voice_busy, fn(v) {
-              voice_strip(v, m, strip_inset, fn() { None })
-            })
-          }
-          None => ()
-        }
-      } else {
-        let _ = bar.box(fn(end) { let _ = end.shrink(.Is(0.0)); (look.end)(end); composer_send(end,fn() { msg("common_send") },send,disabled) })
-      }
     })
     let _ = wrap.show(fn() { voice_error.get() != "" }, fn(err_slot) {
       let _ = err_slot.box(fn(e) {

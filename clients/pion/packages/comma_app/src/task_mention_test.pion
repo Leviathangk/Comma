@@ -1,0 +1,609 @@
+// A Task a message names (MessageInlineTask, InlineTask.tsx): its card under the pointer and the keyboard's focus, read
+// again at each opening; its menu; and what becomes of both as the read, the account and the Task move.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_ui"
+import "ui"
+import "view"
+
+let tmn_now : Int64 = comma_app_state::fixture_now_ms
+
+fn tmn_meta(id : String, labels~ : Array[String] = [], origin~ : String = "", activity~ : String = "", repeats? : comma_app_state::TaskLoop) -> comma_app_state::TaskMeta {
+  comma_app_state::TaskMeta::{ id, activity, labels, origin, pull: None, repeats, together: [], together_count: 0, runs_on: None, requested_by: "", requested_by_id: "", created_ms: 0L, client_platform: "", requested_by_avatar: "", host: None }
+}
+
+fn tmn_ready(id : String, title : String, state~ : comma_app_state::TaskState = comma_app_state::TaskState::NeedsReview, at~ : Int64 = tmn_now + 60000L, archived~ : Bool = false, meta? : comma_app_state::TaskMeta) -> comma_app_state::TaskRefPreview {
+  comma_app_state::TaskRefPreview::RefReady(comma_app_state::TaskItem::{ ..acd_task(id, title, state~), updated_ms: at }, match meta { Some(x) => x; None => tmn_meta(id) }, archived)
+}
+
+fn tmn_previews(m : comma_app_state::AppModel, xs : Array[(String, comma_app_state::TaskRefPreview)]) -> Unit {
+  cha_feed(m, comma_app_state::MoreFeed::TaskRefPreviews(xs))
+}
+
+fn tmn_show(id : String) -> comma_app_state::Effect {
+  comma_app_state::Effect::More(comma_app_state::MoreCmd::ShowTaskRef(id))
+}
+
+fn tmn_leave(id : String) -> comma_app_state::Effect {
+  comma_app_state::Effect::More(comma_app_state::MoreCmd::LeaveTaskRef(id))
+}
+
+fn tmn_archive(id : String) -> comma_app_state::Effect {
+  comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::ArchiveTask(id))
+}
+
+fn tmn_count(fx : Array[comma_app_state::Effect], e : comma_app_state::Effect) -> Int {
+  let mut n = 0
+  for x in fx { if x == e { n += 1 } }
+  n
+}
+
+// (the capsule saying `title` in the thread: the middle of its button there, never the sidebar's row of the same Task)
+fn tmn_chip(t : ui::Tester, title : String) -> (Double, Double) {
+  let mut at : Option[(Double, Double)] = None
+  for r in t.all(view::Role::Button, label=title) {
+    let (x, y, w, h) = r.rect
+    if h <= 23.0 { at = Some((x + w / 2.0, y + h / 2.0)) }
+  }
+  match at { Some(p) => p; None => panic("the capsule \{title}") }
+}
+
+// (whether the card named `title` is open)
+fn tmn_card(t : ui::Tester, title : String) -> Bool {
+  t.query(view::Role::Group, label=title) is Some(_)
+}
+
+// (how many times `words` are drawn in the conversation or over it, never in the sidebar)
+fn tmn_said(t : ui::Tester, words : String) -> Int {
+  let mut n = 0
+  for d in t.drawn() { if d.words == words && d.alpha > 0.5 && d.x > 250.0 { n += 1 } }
+  n
+}
+
+fn tmn_updated() -> String {
+  msg("tasks_updated_date", args=[("date", task_date(tmn_now))])
+}
+
+fn tmn_row(t : ui::Tester, key : String) -> Option[ui::SemNode] {
+  t.query(view::Role::MenuItem, label=msg(key))
+}
+
+fn tmn_page(m : comma_app_state::AppModel) -> (ui::Tester, Array[comma_app_state::Effect]) {
+  let (t, _) = cas_tester(m)
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  (t, cas_effects(m))
+}
+
+fn tmn_layer(root : view::View) -> Unit {
+  let layer = comma_ui::Layer::new()
+  set_chat_layer(layer)
+  comma_ui::layer_node(root, layer)
+}
+
+fn tmn_end(t : ui::Tester) -> Unit {
+  ui::set_pointing(None)
+  cas_done(t)
+}
+
+test "Task mention: the pointer on it, its card is there at once and says the Task as it is known while its preview is read; read, what is newer shows; 100ms after the pointer leaves it goes" {
+  let m = cha_named(["t-1"], [acd_task("t-1", "Book the venue")])
+  let (t, fx) = tmn_page(m)
+  let (x, y) = tmn_chip(t, "Book the venue")
+  t.move_to(x, y)
+  t.run_for(200.0)
+  debug_assert(tmn_card(t, "Book the venue"), "open with no delay")
+  debug_assert(tmn_count(fx, tmn_show("t-1")) == 1, "its preview asked once")
+  tmn_previews(m, [("t-1", comma_app_state::TaskRefPreview::RefLoading)])
+  t.run_for(100.0)
+  debug_assert(cas_drawn(t, tmn_updated()) is Some(_) && t.query(view::Role::Status, label=msg("common_loading")) is None, "what is known stands while it is read, no spinner")
+  tmn_previews(m, [("t-1", tmn_ready("t-1", "Book the big venue", meta=tmn_meta("t-1", origin="slack")))])
+  t.run_for(600.0)
+  debug_assert(tmn_said(t, "Book the big venue") == 2, "the capsule and the card say the newer title: \{tmn_said(t, "Book the big venue")}")
+  debug_assert(cas_drawn(t, origin_words("slack")) is Some(_), "the card wears where it was asked for")
+  t.move_to(5.0, 5.0)
+  t.run_for(50.0)
+  debug_assert(tmn_count(fx, tmn_leave("t-1")) == 0, "held 100ms")
+  t.run_for(400.0)
+  debug_assert(tmn_count(fx, tmn_leave("t-1")) == 1 && cas_drawn(t, origin_words("slack")) is None, "gone, its read let go")
+  debug_assert(tmn_said(t, "Book the big venue") == 1, "the capsule keeps what was read")
+  tmn_end(t)
+}
+
+test "Task mention: a read that fails leaves what was read before, and each opening asks again" {
+  let m = cha_named(["t-1"], [acd_task("t-1", "Book the venue")])
+  let (t, fx) = tmn_page(m)
+  let (x, y) = tmn_chip(t, "Book the venue")
+  t.move_to(x, y)
+  t.run_for(200.0)
+  tmn_previews(m, [("t-1", comma_app_state::TaskRefPreview::RefFailed)])
+  t.run_for(200.0)
+  debug_assert(tmn_card(t, "Book the venue") && cas_drawn(t, tmn_updated()) is Some(_), "failed: the card says what is known")
+  t.move_to(5.0, 5.0)
+  t.run_for(400.0)
+  tmn_previews(m, [])
+  t.move_to(x, y)
+  t.run_for(200.0)
+  debug_assert(tmn_count(fx, tmn_show("t-1")) == 2, "asked again: \{tmn_count(fx, tmn_show("t-1"))}")
+  tmn_previews(m, [("t-1", tmn_ready("t-1", "Venue booked"))])
+  t.run_for(600.0)
+  debug_assert(tmn_said(t, "Venue booked") == 2, "the retry's answer shows")
+  tmn_previews(m, [("t-1", comma_app_state::TaskRefPreview::RefFailed)])
+  t.run_for(300.0)
+  debug_assert(tmn_said(t, "Venue booked") == 2, "failed after: what was read stands")
+  tmn_end(t)
+}
+
+test "Task mention: an older preview changes nothing" {
+  let m = cha_named(["t-1"], [acd_task("t-1", "Book the venue")])
+  let (t, _) = tmn_page(m)
+  let (x, y) = tmn_chip(t, "Book the venue")
+  t.move_to(x, y)
+  t.run_for(200.0)
+  for at in [tmn_now - 1L, tmn_now] {
+    tmn_previews(m, [("t-1", tmn_ready("t-1", "An old title", at~))])
+    t.run_for(400.0)
+    debug_assert(tmn_said(t, "An old title") == 0 && tmn_said(t, "Book the venue") >= 2, "the account's own stands")
+  }
+  tmn_end(t)
+}
+
+test "Task mention: refused (403, 404) it is unavailable from then on: no card, no menu, nothing to press" {
+  let m = cha_named(["t-1"], [acd_task("t-1", "Book the venue")])
+  let (t, fx) = tmn_page(m)
+  let (x, y) = tmn_chip(t, "Book the venue")
+  t.move_to(x, y)
+  t.run_for(200.0)
+  tmn_previews(m, [("t-1", comma_app_state::TaskRefPreview::RefRevoked)])
+  t.run_for(400.0)
+  debug_assert(cas_drawn(t, msg("chat_ref_task_unavailable")) is Some(_) && !tmn_card(t, "Book the venue"), "unavailable, its card gone")
+  debug_assert(tmn_count(fx, tmn_leave("t-1")) == 1, "its read let go")
+  tmn_previews(m, [])
+  t.run_for(200.0)
+  let d = match cas_drawn(t, msg("chat_ref_task_unavailable")) { Some(d) => d; None => panic("still unavailable") }
+  t.move_to(5.0, 5.0)
+  t.run_for(200.0)
+  t.move_to(d.x + 10.0, d.y + 8.0)
+  t.run_for(300.0)
+  t.right_click(d.x + 10.0, d.y + 8.0)
+  t.run_for(300.0)
+  debug_assert(tmn_count(fx, tmn_show("t-1")) == 1 && tmn_row(t, "chat_task_open") is None, "neither card nor menu")
+  tmn_end(t)
+}
+
+test "Task mention: one card at a time, the next at once in its place; Escape closes it" {
+  let m = cha_named(["t-1", "t-2"], [acd_task("t-1", "Book the venue"), acd_task("t-2", "Send the invites")])
+  let (t, fx) = tmn_page(m)
+  // (from the lower one to the one over it: a card stands under its own capsule)
+  let a = tmn_chip(t, "Send the invites")
+  let b = tmn_chip(t, "Book the venue")
+  t.move_to(a.0, a.1)
+  t.run_for(300.0)
+  t.move_to(b.0, b.1)
+  t.run_for(32.0)
+  debug_assert(tmn_card(t, "Book the venue") && !tmn_card(t, "Send the invites"), "handed over at once")
+  debug_assert(tmn_count(fx, tmn_leave("t-2")) == 1 && tmn_count(fx, tmn_show("t-1")) == 1, "one read let go, the other asked")
+  t.key(ui::key_escape)
+  t.run_for(300.0)
+  debug_assert(!tmn_card(t, "Book the venue") && tmn_count(fx, tmn_leave("t-1")) == 1, "Escape")
+  tmn_end(t)
+}
+
+test "Task mention: pressed, it opens the Task beside the chat and its card goes" {
+  let m = cha_named(["t-1"], [acd_task("t-1", "Book the venue")])
+  let (t, fx) = tmn_page(m)
+  let (x, y) = tmn_chip(t, "Book the venue")
+  t.move_to(x, y)
+  t.run_for(300.0)
+  t.tap(x, y)
+  t.run_for(32.0)
+  debug_assert(tmn_count(fx, tmn_leave("t-1")) == 1 && tmn_count(fx, tmn_show("t-1")) == 1, "the card closed and not opened again")
+  debug_assert(m.sidebar.tabs.get().length() == 1, "opened beside")
+  tmn_end(t)
+}
+
+test "Task mention: the keyboard's focus opens its card, the menu key and Shift+F10 its menu" {
+  for by_f10 in [false, true] {
+    let m = cha_named(["t-1"], [acd_task("t-1", "Book the venue")])
+    let fx = cas_effects(m)
+    set_locale(comma_i18n::Locale::En)
+    let t = ui::Tester::tree(fn(root : view::View) {
+      tmn_layer(root)
+      let _ = root.box(fn(b : view::View) -> Unit {
+        mention_route.provide_is(b, Some(b))
+        let _ = b.width(view::Live::Is(Some(600.0)))
+        let _ = inline_task_node(b, acd_task("t-1", "Book the venue"), model=m)
+      })
+    }, w=600.0, h=400.0, theme=comma_ui::ui_theme, platform=0)
+    t.run_for(100.0)
+    t.key(ui::key_tab)
+    t.run_for(300.0)
+    debug_assert(tmn_count(fx, tmn_show("t-1")) == 1 && tmn_card(t, "Book the venue"), "focus opens the card")
+    if by_f10 { t.key(ui::key_code_f10, mods=ui::mod_shift_key) } else { t.key(ui::key_code_context_menu) }
+    t.run_for(300.0)
+    debug_assert(tmn_row(t, "chat_task_open_sidebar") is Some(_), "its menu (Shift+F10 \{by_f10})")
+    debug_assert(!tmn_card(t, "Book the venue") && tmn_count(fx, tmn_leave("t-1")) == 1, "the card gives way")
+    t.dispose()
+  }
+}
+
+// (with no pointer in the window none was left where the menu was asked for)
+test "Task mention: its menu closed, the keyboard's focus opens cards again, wherever the pointer is" {
+  for way in ["no pointer", "elsewhere", "right pressed"] {
+    let m = cha_named(["t-1", "t-2"], [acd_task("t-1", "Book the venue"), acd_task("t-2", "Send the invites")])
+    let fx = cas_effects(m)
+    set_locale(comma_i18n::Locale::En)
+    let t = ui::Tester::tree(fn(root : view::View) {
+      tmn_layer(root)
+      let _ = root.box(fn(b : view::View) -> Unit {
+        mention_route.provide_is(b, Some(b))
+        let _ = b.width(view::Live::Is(Some(600.0)))
+        let _ = inline_task_node(b, acd_task("t-1", "Book the venue"), model=m)
+        let _ = inline_task_node(b, acd_task("t-2", "Send the invites"), model=m)
+      })
+    }, w=600.0, h=400.0, theme=comma_ui::ui_theme, platform=0)
+    t.run_for(100.0)
+    if way == "elsewhere" { t.move_to(500.0, 350.0) }
+    t.key(ui::key_tab)
+    t.run_for(300.0)
+    debug_assert(tmn_card(t, "Book the venue"), "focus opens the card: " + way)
+    if way == "right pressed" {
+      let (x, y) = tmn_chip(t, "Book the venue")
+      t.right_click(x, y)
+    } else {
+      t.key(ui::key_code_f10, mods=ui::mod_shift_key)
+    }
+    t.run_for(300.0)
+    debug_assert(tmn_row(t, "chat_task_open_sidebar") is Some(_) && !tmn_card(t, "Book the venue"), "its menu, no card: " + way)
+    t.key(ui::key_escape)
+    t.run_for(400.0)
+    debug_assert(tmn_row(t, "chat_task_open_sidebar") is None, "closed: " + way)
+    // (the menu gives the focus back to its capsule (P-714), and the card comes with it: InlineTask.tsx's, React Aria's
+    // tooltip on a focus that shows)
+    debug_assert(match t.focused() { Some(n) => n.label == "Book the venue"; None => false }, "the focus back: " + way)
+    debug_assert(tmn_card(t, "Book the venue") && tmn_count(fx, tmn_show("t-1")) == 2 && tmn_count(fx, tmn_leave("t-1")) == 1, "its card again, once: \{way} \{tmn_count(fx, tmn_show("t-1"))}")
+    t.key(ui::key_tab)
+    t.run_for(300.0)
+    debug_assert(tmn_card(t, "Send the invites") && !tmn_card(t, "Book the venue"), "the next capsule's: " + way)
+    t.key(ui::key_tab, mods=ui::mod_shift_key)
+    t.run_for(300.0)
+    debug_assert(tmn_card(t, "Book the venue") && !tmn_card(t, "Send the invites"), "and back: " + way)
+    t.dispose()
+  }
+}
+
+test "Task mention: right pressed, its menu stands under the capsule and no card opens while it is up; its rows open the Task beside the chat and on its page" {
+  for row in ["chat_task_open_sidebar", "chat_task_open"] {
+    let m = cha_named(["t-1", "t-2"], [acd_task("t-1", "Book the venue"), acd_task("t-2", "Send the invites")])
+    let (t, fx) = tmn_page(m)
+    let (x, y) = tmn_chip(t, "Book the venue")
+    t.move_to(x, y)
+    t.run_for(300.0)
+    t.right_click(x, y)
+    t.run_for(300.0)
+    debug_assert(!tmn_card(t, "Book the venue") && tmn_count(fx, tmn_leave("t-1")) == 1, "the card gives way to the menu")
+    let r = match tmn_row(t, row) { Some(r) => r; None => panic(row) }
+    let first = match tmn_row(t, "chat_task_open_sidebar") { Some(r) => r; None => panic("its first row") }
+    debug_assert(first.rect.1 > y + 10.0 && first.rect.1 < y + 40.0, "under the capsule: \{first.rect.1} of \{y}")
+    let b = tmn_chip(t, "Send the invites")
+    t.move_to(b.0, b.1)
+    t.run_for(300.0)
+    debug_assert(tmn_count(fx, tmn_show("t-2")) == 0, "no card while the menu is up")
+    t.tap(r.rect.0 + 20.0, r.rect.1 + r.rect.3 / 2.0)
+    t.run_for(400.0)
+    debug_assert(tmn_row(t, row) is None, "the menu goes")
+    if row == "chat_task_open" {
+      debug_assert(m.route.get() is comma_app_state::Route::Tasks(_, None, Some("t-1")), "its own page")
+    } else {
+      debug_assert(m.sidebar.tabs.get().length() == 1, "beside the chat")
+    }
+    tmn_end(t)
+  }
+}
+
+test "Task mention: its menu closed with the pointer left where it was asked for, no card opens; the pointer gone and back, one does" {
+  let m = cha_named(["t-1"], [acd_task("t-1", "Book the venue")])
+  let (t, fx) = tmn_page(m)
+  let (x, y) = tmn_chip(t, "Book the venue")
+  t.right_click(x, y)
+  t.run_for(300.0)
+  debug_assert(tmn_row(t, "chat_task_open") is Some(_), "its menu")
+  let before = tmn_count(fx, tmn_show("t-1"))
+  t.key(ui::key_escape)
+  t.run_for(500.0)
+  debug_assert(tmn_row(t, "chat_task_open") is None, "Escape: gone")
+  debug_assert(!tmn_card(t, "Book the venue") && tmn_count(fx, tmn_show("t-1")) == before, "no card where the menu was: \{tmn_count(fx, tmn_show("t-1"))} of \{before}")
+  t.move_to(5.0, 5.0)
+  t.run_for(300.0)
+  t.move_to(x, y)
+  t.run_for(300.0)
+  debug_assert(tmn_card(t, "Book the venue"), "again")
+  tmn_end(t)
+}
+
+test "Task mention: Archive asks once, stands dimmed till it is answered, and the menu goes then, done or refused" {
+  for done in [true, false] {
+    let m = cha_named(["t-1"], [])
+    cha_feed(m, comma_app_state::MoreFeed::TaskRefSnapshots([acd_task("t-1", "Book the venue", state=comma_app_state::TaskState::Done)]))
+    let facts = comma_app_state::TaskMentionFacts::{ id: "t-1", said_ms: tmn_now, said_activity: "", meta: Some(tmn_meta("t-1")), can_archive: true }
+    cha_feed(m, comma_app_state::MoreFeed::TaskMentionFacts([facts]))
+    let (t, fx) = tmn_page(m)
+    let (x, y) = tmn_chip(t, "Book the venue")
+    t.right_click(x, y)
+    t.run_for(300.0)
+    let press = fn() {
+      let r = match tmn_row(t, "tasks_archive") { Some(r) => r; None => panic("Archive") }
+      t.tap(r.rect.0 + 20.0, r.rect.1 + r.rect.3 / 2.0)
+      t.run_for(300.0)
+    }
+    debug_assert(match tmn_row(t, "tasks_archive") { Some(r) => !r.disabled; None => false }, "it may be archived")
+    press()
+    debug_assert(match tmn_row(t, "tasks_archive") { Some(r) => r.disabled; None => false }, "still there, taking no press")
+    press()
+    debug_assert(tmn_count(fx, tmn_archive("t-1")) == 1, "asked once: \{tmn_count(fx, tmn_archive("t-1"))}")
+    if done { cha_feed(m, comma_app_state::MoreFeed::TaskRefArchived(["t-1"])) }
+    cha_feed(m, comma_app_state::MoreFeed::TaskArchiveEnded("t-1"))
+    t.run_for(400.0)
+    debug_assert(tmn_row(t, "tasks_archive") is None, "answered: the menu goes (done \{done})")
+    if done {
+      debug_assert(t.query(view::Role::Button, label="Book the venue") is None, "archived: words alone")
+    } else {
+      t.right_click(x, y)
+      t.run_for(300.0)
+      debug_assert(match tmn_row(t, "tasks_archive") { Some(r) => !r.disabled; None => false }, "refused: it may be asked again")
+    }
+    tmn_end(t)
+  }
+}
+
+test "Task mention: one that may not be archived has no Archive; one archived has no menu of its own" {
+  let m = cha_named(["t-1", "t-2"], [])
+  cha_feed(m, comma_app_state::MoreFeed::TaskRefSnapshots([acd_task("t-1", "Book the venue"), acd_task("t-2", "Send the invites")]))
+  cha_feed(m, comma_app_state::MoreFeed::TaskRefArchived(["t-2"]))
+  let (t, fx) = tmn_page(m)
+  let (x, y) = tmn_chip(t, "Book the venue")
+  t.right_click(x, y)
+  t.run_for(300.0)
+  debug_assert(tmn_row(t, "chat_task_open") is Some(_) && tmn_row(t, "tasks_archive") is None, "no Archive")
+  t.key(ui::key_escape)
+  t.run_for(300.0)
+  let d = match cas_drawn(t, "Send the invites") { Some(d) => d; None => panic("the archived one") }
+  t.move_to(d.x + 10.0, d.y + 8.0)
+  t.run_for(300.0)
+  t.right_click(d.x + 10.0, d.y + 8.0)
+  t.run_for(300.0)
+  debug_assert(tmn_row(t, "chat_task_open") is None && tmn_count(fx, tmn_show("t-2")) == 0, "no Task menu, no card")
+  tmn_end(t)
+}
+
+test "Task mention: a card open as the account or the conversation changes goes, and its read with it" {
+  for account in [true, false] {
+    let m = cha_named(["t-1"], [acd_task("t-1", "Book the venue")])
+    m.user_id.set("u_1")
+    let (t, fx) = tmn_page(m)
+    let there = m.route.untracked()
+    let (x, y) = tmn_chip(t, "Book the venue")
+    t.move_to(x, y)
+    t.run_for(300.0)
+    tmn_previews(m, [("t-1", tmn_ready("t-1", "Book the big venue"))])
+    t.run_for(300.0)
+    if account {
+      m.act(comma_app_state::AppAction::AccountSwitched("u_other"))
+      m.act(comma_app_state::AppAction::ChatLoaded("home", []))
+    } else {
+      m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None)))
+    }
+    t.run_for(600.0)
+    debug_assert(tmn_count(fx, tmn_leave("t-1")) == 1, "its read let go (account \{account}): \{tmn_count(fx, tmn_leave("t-1"))}")
+    debug_assert(tmn_said(t, "Book the big venue") == 0, "nothing of it left on screen (account \{account})")
+    if !account {
+      t.move_to(5.0, 5.0)
+      m.act(comma_app_state::AppAction::Navigate(there))
+      t.run_for(20.0)
+      debug_assert(!tmn_card(t, "Book the venue") && !tmn_card(t, "Book the big venue"), "back at the conversation: no card of before, not for a moment")
+      t.run_for(600.0)
+      debug_assert(!tmn_card(t, "Book the venue") && !tmn_card(t, "Book the big venue") && tmn_count(fx, tmn_show("t-1")) == 1, "back at the conversation: no card of before")
+    }
+    tmn_end(t)
+  }
+}
+
+test "Task mention: the conversation left and come back to with the pointer never moved: a card there has asked for its Task again" {
+  let m = cha_named(["t-1"], [acd_task("t-1", "Book the venue")])
+  let (t, fx) = tmn_page(m)
+  let there = m.route.untracked()
+  let (x, y) = tmn_chip(t, "Book the venue")
+  t.move_to(x, y)
+  t.run_for(300.0)
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None)))
+  t.run_for(30.0)
+  m.act(comma_app_state::AppAction::Navigate(there))
+  t.run_for(600.0)
+  let (up, shows, leaves) = (tmn_card(t, "Book the venue"), tmn_count(fx, tmn_show("t-1")), tmn_count(fx, tmn_leave("t-1")))
+  debug_assert(leaves >= 1 && up == (shows == leaves + 1), "up \{up}, asked \{shows}, let go \{leaves}")
+  tmn_end(t)
+}
+
+test "Task mention: in the person's own words the capsule has the same card and menu, each under its run" {
+  let m = cha_named(["t-1"], [acd_task("t-1", "Book the venue", state=comma_app_state::TaskState::Done)], from="")
+  let (t, fx) = tmn_page(m)
+  let words = fn(title : String) -> view::Drawn {
+    let mut out : Option[view::Drawn] = None
+    for d in t.drawn() { for r in d.runs { if r.text == title { out = Some(d) } } }
+    match out { Some(d) => d; None => panic("the capsule \{title}") }
+  }
+  let d = words("Book the venue")
+  let (x, y) = (d.x + d.w * 0.5, d.y + d.h * 0.5)
+  // (on the words beside it: nothing)
+  t.move_to(d.x + 4.0, y)
+  t.run_for(300.0)
+  debug_assert(tmn_count(fx, tmn_show("t-1")) == 0, "none beside it")
+  t.move_to(x, y)
+  t.run_for(300.0)
+  debug_assert(tmn_card(t, "Book the venue") && tmn_count(fx, tmn_show("t-1")) == 1, "its card")
+  tmn_previews(m, [("t-1", tmn_ready("t-1", "Book the big venue", state=comma_app_state::TaskState::Done))])
+  t.run_for(400.0)
+  // (the capsule says what was read)
+  let d = words("Book the big venue")
+  t.right_click(x, y)
+  t.run_for(300.0)
+  debug_assert(tmn_count(fx, tmn_leave("t-1")) == 1, "the card gives way")
+  let first = match tmn_row(t, "chat_task_open_sidebar") { Some(r) => r; None => panic("its menu") }
+  debug_assert(first.rect.1 > y + 8.0 && first.rect.1 < y + 40.0 && first.rect.0 > d.x + 10.0, "under the capsule, level with its start: \{first.rect.0} \{first.rect.1} of \{d.x} \{y}")
+  // (closed with the pointer left where it was asked for: no card; gone and back, one)
+  t.key(ui::key_escape)
+  t.run_for(500.0)
+  debug_assert(tmn_row(t, "chat_task_open") is None, "Escape: gone")
+  debug_assert(!tmn_card(t, "Book the big venue") && tmn_count(fx, tmn_show("t-1")) == 1, "no card where the menu was")
+  t.move_to(5.0, 5.0)
+  t.run_for(300.0)
+  t.move_to(x, y)
+  t.run_for(300.0)
+  debug_assert(tmn_card(t, "Book the big venue"), "again")
+  tmn_end(t)
+}
+
+test "Task mention: the keyboard's focus on it and its menu asked for with the pointer: Escape gives the focus back and its card with it" {
+  let m = cha_named(["t-1"], [acd_task("t-1", "Book the venue")])
+  let fx = cas_effects(m)
+  set_locale(comma_i18n::Locale::En)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    tmn_layer(root)
+    let _ = root.box(fn(b : view::View) -> Unit {
+      mention_route.provide_is(b, Some(b))
+      let _ = b.width(view::Live::Is(Some(600.0)))
+      let _ = inline_task_node(b, acd_task("t-1", "Book the venue"), model=m)
+    })
+  }, w=600.0, h=400.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(100.0)
+  let (x, y) = tmn_chip(t, "Book the venue")
+  t.key(ui::key_tab)
+  t.run_for(300.0)
+  debug_assert(tmn_card(t, "Book the venue"), "its card by focus")
+  t.right_click(x, y)
+  t.run_for(300.0)
+  debug_assert(!tmn_card(t, "Book the venue") && tmn_row(t, "chat_task_open") is Some(_), "the menu in its place")
+  let before = tmn_count(fx, tmn_show("t-1"))
+  t.key(ui::key_escape)
+  t.run_for(500.0)
+  debug_assert(tmn_row(t, "chat_task_open") is None && tmn_card(t, "Book the venue") && tmn_count(fx, tmn_show("t-1")) == before + 1, "its card again, once")
+  t.dispose()
+}
+
+test "Task mention: a label proposal's Task has its menu and no card; a conversation only shown has neither" {
+  let m = cha_named([], [acd_task("t-1", "Book the venue")])
+  for live in [true, false] {
+    let fx = cas_effects(m)
+    let t = ui::Tester::tree(fn(root : view::View) {
+      tmn_layer(root)
+      let _ = root.box(fn(b : view::View) -> Unit {
+        if live { mention_route.provide_is(b, Some(b)) }
+        if live { proposal_task(b, m, "t-1", "") } else { let _ = inline_task_node(b, acd_task("t-1", "Book the venue"), model=m) }
+      })
+    }, w=600.0, h=400.0, theme=comma_ui::ui_theme, platform=0)
+    ui::set_pointing(Some(ui::Pointing::Mouse))
+    t.run_for(100.0)
+    let (x, y) = tmn_chip(t, "Book the venue")
+    t.move_to(x, y)
+    t.run_for(300.0)
+    debug_assert(tmn_count(fx, tmn_show("t-1")) == 0, "no card (live \{live})")
+    t.right_click(x, y)
+    t.run_for(300.0)
+    debug_assert((tmn_row(t, "chat_task_open") is Some(_)) == live, "its menu (live \{live})")
+    ui::set_pointing(None)
+    t.dispose()
+  }
+}
+
+test "Task mention: near the conversation's end edge its card stays 12 inside it" {
+  let m = cha_named([], [acd_task("t-1", "Book the venue")])
+  let t = ui::Tester::tree(fn(root : view::View) {
+    tmn_layer(root)
+    let _ = root.box(fn(b : view::View) -> Unit {
+      mention_route.provide_is(b, Some(b))
+      let _ = b.width(view::Live::Is(Some(500.0))).padding(view::Live::Is((300.0, 0.0, 0.0, 0.0)))
+      let _ = inline_task_node(b, acd_task("t-1", "Book the venue"), model=m)
+    })
+  }, w=1000.0, h=400.0, theme=comma_ui::ui_theme, platform=0)
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  t.run_for(100.0)
+  let (x, y) = tmn_chip(t, "Book the venue")
+  t.move_to(x, y)
+  t.run_for(400.0)
+  let g = match t.query(view::Role::Group, label="Book the venue") { Some(g) => g.rect; None => panic("the card") }
+  debug_assert((g.2 - 320.0).abs() < 0.6 && (g.0 + g.2 - 488.0).abs() < 0.6, "320 wide, 12 inside 500: \{g.0} \{g.2}")
+  ui::set_pointing(None)
+  t.dispose()
+}
+
+test "Task mention: in the person's own words near the conversation's end edge its card stays 12 inside it, not the window" {
+  let m = cha_named(["t-1"], [acd_task("t-1", "Book the venue")], from="")
+  let t = ui::Tester::tree(fn(root : view::View) {
+    tmn_layer(root)
+    let _ = root.box(fn(b : view::View) -> Unit {
+      let _ = b.width(view::Live::Is(Some(500.0))).height(view::Live::Is(Some(400.0)))
+      followed_thread_node(b, fn() { m.chat.get() }, m, "home", thread_scroll())
+    })
+  }, w=1000.0, h=400.0, theme=comma_ui::ui_theme, platform=0)
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  t.run_for(300.0)
+  let mut at : Option[view::Drawn] = None
+  for d in t.drawn() { for r in d.runs { if r.text == "Book the venue" { at = Some(d) } } }
+  let d = match at { Some(d) => d; None => panic("the capsule") }
+  t.move_to(d.x + d.w * 0.5, d.y + d.h * 0.5)
+  t.run_for(400.0)
+  let g = match t.query(view::Role::Group, label="Book the venue") { Some(g) => g.rect; None => panic("the card") }
+  debug_assert((g.2 - 320.0).abs() < 0.6 && (g.0 + g.2 - 488.0).abs() < 0.6, "320 wide, 12 inside 500: \{g.0} \{g.2}")
+  ui::set_pointing(None)
+  t.dispose()
+}
+
+test "Task mention: its card wears the Task's labels, read where nothing had read them, and its Loop's next run in place of its date" {
+  let m = cha_named(["t-1"], [])
+  let daily = comma_app_state::TaskLoop::{ state: "active", reason: "", cadence: comma_app_state::LoopCadence::EveryMinutes(60), next_run_ms: tmn_now + 3600000L }
+  cha_feed(m, comma_app_state::MoreFeed::TaskRefSnapshots([acd_task("t-1", "Watch the sign-ups")]))
+  cha_feed(m, comma_app_state::MoreFeed::TaskMentionFacts([comma_app_state::TaskMentionFacts::{ id: "t-1", said_ms: tmn_now, said_activity: "", meta: Some(tmn_meta("t-1", labels=["l-1", "l-gone"], repeats=daily)), can_archive: false }]))
+  let (t, fx) = tmn_page(m)
+  let ask = comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::OpenArea("labels"))
+  let before = tmn_count(fx, ask)
+  let (x, y) = tmn_chip(t, "Watch the sign-ups")
+  t.move_to(x, y)
+  t.run_for(300.0)
+  debug_assert(tmn_count(fx, ask) == before + 1, "the labels' catalog asked for as the card opens")
+  debug_assert(cas_drawn(t, "Release") is None && cas_drawn(t, tmn_updated()) is None, "not known yet; a Loop's next run, not its date")
+  debug_assert(cas_drawn(t, msg("task_loop_next_run", args=[("time", comma_app_state::next_run_stamp(tmn_now + 3600000L, false))])) is Some(_), "when it runs next")
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, labels: Some([comma_app_state::LabelRow::{ id: "l-1", name: "Release", color: "blue", description: "", created_ms: 0L, task_count: None }]) })))
+  t.run_for(300.0)
+  debug_assert(cas_drawn(t, "Release") is Some(_), "its label once the catalog is in")
+  // (a preview says no Loop of its own: the Task's own stands)
+  tmn_previews(m, [("t-1", tmn_ready("t-1", "Watch the new sign-ups", state=comma_app_state::TaskState::InProgress))])
+  t.run_for(500.0)
+  debug_assert(tmn_said(t, "Watch the new sign-ups") == 2 && cas_drawn(t, tmn_updated()) is None, "still its next run")
+  t.move_to(5.0, 5.0)
+  t.run_for(400.0)
+  t.move_to(x, y)
+  t.run_for(300.0)
+  debug_assert(tmn_count(fx, ask) == before + 1, "read once")
+  tmn_end(t)
+}
+
+test "Task mention: what its message says stands for one the account does not know, and only a preview as new as that counts" {
+  let m = cha_named(["t-1"], [])
+  cha_feed(m, comma_app_state::MoreFeed::TaskRefSnapshots([acd_task("t-1", "Book the venue")]))
+  cha_feed(m, comma_app_state::MoreFeed::TaskMentionFacts([comma_app_state::TaskMentionFacts::{ id: "t-1", said_ms: tmn_now, said_activity: "thinking", meta: None, can_archive: false }]))
+  let (t, _) = tmn_page(m)
+  let (x, y) = tmn_chip(t, "Book the venue")
+  t.move_to(x, y)
+  t.run_for(300.0)
+  debug_assert(cas_drawn(t, msg("chat_activity_thinking")) is Some(_), "what it did then")
+  tmn_previews(m, [("t-1", tmn_ready("t-1", "Before the message", at=tmn_now - 1L, meta=tmn_meta("t-1", activity="waiting")))])
+  t.run_for(300.0)
+  debug_assert(tmn_said(t, "Before the message") == 0 && cas_drawn(t, msg("chat_activity_thinking")) is Some(_) && cas_drawn(t, msg("tasks_activity_waiting")) is None, "older than its message: neither its title nor what it did")
+  tmn_previews(m, [("t-1", tmn_ready("t-1", "As the message", state=comma_app_state::TaskState::InProgress, at=tmn_now, meta=tmn_meta("t-1", activity="waiting")))])
+  t.run_for(500.0)
+  debug_assert(tmn_said(t, "As the message") == 2 && cas_drawn(t, msg("tasks_activity_waiting")) is Some(_), "as new as it: the preview's title and activity")
+  tmn_previews(m, [("t-1", tmn_ready("t-1", "As the message", at=tmn_now + 1L, archived=true))])
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::Button, label="As the message") is None && cas_drawn(t, "As the message") is Some(_), "archived since: words alone")
+  tmn_end(t)
+}

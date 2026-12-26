@@ -1,32 +1,191 @@
-// A clock that only wakes the frames (`ui::wake_now`), on a thread of its own (`qc_leave_clock_run` over its channel):
-// it sleeps until the time asked and wakes the frame once then, whether a window is shown or draws. A frame's own
-// timers (`ui::wake_after`, `ui::after`) wait for that window's frames, and a window minimized or put away to the
-// tray draws none. It only wakes: what runs then, and whether, stays its owner's, in the owner's own frame hook.
+// Shared multi-slot monotonic wake clock (`WakeHub`): one channel and one thread wake frames (`ui::wake_now`) for every
+// caller that needs a deadline delivered even while no window is shown or drawing. A frame's own timers
+// (`ui::wake_after`, `ui::after`) wait for that window's frames, and a window minimized or put away to the tray draws
+// none. It only wakes: what runs then, and whether, stays each slot owner's, in its own frame hook.
 
 ///|
+/// Message sent to `WakeHub`'s thread (or returned by a virtual `next` in tests).
+pub enum WakeHubIn {
+  WakeArm(Int, Int64)
+  WakeCancel(Int)
+  WakeStop
+  WakeTimeUp
+}
+
+///|
+/// Shared multi-slot clock: one channel and one thread backing lightweight `WakeClock` handles.
+pub struct WakeHub {
+  ch : Channel[WakeHubIn]
+  stopped : AtomicInt
+  slots : AtomicInt
+}
+
+///|
+/// A slot handle on a `WakeHub` (or a single-slot standalone hub from `WakeClock::new()` for tests).
 pub struct WakeClock {
-  // (to the thread: a time on `qc_mono_ms`, `qc_clock_cancel` or `qc_clock_stop`)
-  ch : Channel[Int64]
+  hub : WakeHub
+  slot : Int
+  // True only for standalone `WakeClock::new()`, so `stop()` on a shared slot cancels only that slot and cannot
+  // tear down sibling slots before `main.pion` calls `wake_hub.stop()`.
+  owns_hub : Bool
 }
 
+pub fn WakeHub::new() -> WakeHub {
+  WakeHub::{ ch: Channel::new(0), stopped: AtomicInt::new(0), slots: AtomicInt::new(0) }
+}
+
+///|
+/// Allocates a slot handle on this hub.
+pub fn WakeHub::slot(self : WakeHub) -> WakeClock {
+  let slot = self.slots.fetch_add(1)
+  WakeClock::{ hub: self, slot, owns_hub: false }
+}
+
+///|
+/// Ends the hub's thread (idempotent). Closing the channel wakes any blocked receive and turns later sends into no-ops.
+pub fn WakeHub::stop(self : WakeHub) -> Unit {
+  self.stopped.store(1)
+  self.ch.close()
+}
+
+///|
+/// The hub's thread, until `stop`: `wake` once per batch of due slots (`ui::wake_now`).
+pub fn WakeHub::run(self : WakeHub, wake : () -> Unit) -> Unit {
+  wake_hub_run(self.slots.load(), wake_hub_next(self.ch, self.stopped), fn() { qc_mono_ms() }, wake)
+}
+
+///|
+/// Standalone single-slot wrapper (used by tests).
 pub fn WakeClock::new() -> WakeClock {
-  WakeClock::{ ch: Channel::new(16) }
+  let hub = WakeHub::new()
+  let slot = hub.slots.fetch_add(1)
+  WakeClock::{ hub, slot, owns_hub: true }
 }
 
 ///|
-/// Wakes the frames once at `due_ms` on `qc_mono_ms` (a later ask replaces it).
+/// Wakes the frames once at `due_ms` on `qc_mono_ms` (a later ask replaces this slot's deadline).
 pub fn WakeClock::wake_at(self : WakeClock, due_ms : Int64) -> Unit {
-  let _ = self.ch.send(if due_ms < 0L { 0L } else { due_ms })
+  if self.hub.stopped.load() != 0 {
+    return
+  }
+  let _ = self.hub.ch.send(WakeHubIn::WakeArm(self.slot, if due_ms < 0L { 0L } else { due_ms }))
 }
 
 ///|
-/// Ends the clock's thread (the app quits).
+/// Clears this slot's pending deadline without affecting other slots.
+pub fn WakeClock::cancel(self : WakeClock) -> Unit {
+  if self.hub.stopped.load() != 0 {
+    return
+  }
+  let _ = self.hub.ch.send(WakeHubIn::WakeCancel(self.slot))
+}
+
+///|
+/// Cancels a shared slot, or stops the backing hub if created with `WakeClock::new()`.
 pub fn WakeClock::stop(self : WakeClock) -> Unit {
-  let _ = self.ch.send(qc_clock_stop)
+  if self.owns_hub {
+    self.hub.stop()
+  } else {
+    self.cancel()
+  }
 }
 
 ///|
-/// The clock's thread, until `stop`: `wake` once per time come (`ui::wake_now`).
-pub fn WakeClock::run(self : WakeClock, wake : () -> Unit) -> Unit {
-  qc_leave_clock_run(qc_leave_clock_next(self.ch), fn() { qc_mono_ms() }, wake)
+/// The clock loop: `next` waits `wait_ms` (`-1L` = until told), `mono_ms` reads the monotonic clock, and `wake` fires
+/// once for every batch of slots whose deadlines have arrived (`due <= now`).
+pub fn wake_hub_run(
+  slot_count : Int,
+  next : (Int64) -> WakeHubIn,
+  mono_ms : () -> Int64,
+  wake : () -> Unit,
+) -> Unit {
+  let dues : Array[Int64] = []
+  let mut i = 0
+  while i < slot_count {
+    dues.push(-1L)
+    i = i + 1
+  }
+  while true {
+    let mut min_due : Int64 = -1L
+    let mut j = 0
+    while j < dues.length() {
+      let d = dues[j]
+      if d >= 0L && (min_due < 0L || d < min_due) {
+        min_due = d
+      }
+      j = j + 1
+    }
+    let wait = if min_due < 0L {
+      -1L
+    } else {
+      let left = min_due - mono_ms()
+      if left < 0L { 0L } else { left }
+    }
+    let event = next(wait)
+    match event {
+      WakeHubIn::WakeArm(slot, at) => {
+        if slot >= 0 {
+          while dues.length() <= slot {
+            dues.push(-1L)
+          }
+          dues[slot] = at
+        }
+      }
+      WakeHubIn::WakeCancel(slot) => {
+        if slot >= 0 && slot < dues.length() {
+          dues[slot] = -1L
+        }
+      }
+      WakeHubIn::WakeStop => break
+      WakeHubIn::WakeTimeUp => ()
+    }
+    // Give a queued cancel or re-arm its turn, then service due slots even if the channel stays busy.
+    // A timed wait can also return early, so check the clock in both cases.
+    if wait == 0L || (event is WakeHubIn::WakeTimeUp) {
+      let now = mono_ms()
+      let mut fired = false
+      let mut k = 0
+      while k < dues.length() {
+        let d = dues[k]
+        if d >= 0L && now >= d {
+          dues[k] = -1L
+          fired = true
+        }
+        k = k + 1
+      }
+      if fired {
+        wake()
+      }
+    }
+  }
+}
+
+///|
+/// The thread's `next` over the hub's channel (`recv_timeout`; `recv` when no slot is armed).
+pub fn wake_hub_next(ch : Channel[WakeHubIn], stopped : AtomicInt) -> (Int64) -> WakeHubIn {
+  fn(wait : Int64) {
+    if stopped.load() != 0 {
+      return WakeHubIn::WakeStop
+    }
+    let got = if wait < 0L {
+      ch.recv()
+    } else {
+      match ch.recv_timeout(wait) {
+        Ok(v) => v
+        Err(_) =>
+          if stopped.load() != 0 {
+            return WakeHubIn::WakeStop
+          } else {
+            return WakeHubIn::WakeTimeUp
+          }
+      }
+    }
+    if stopped.load() != 0 {
+      return WakeHubIn::WakeStop
+    }
+    match got {
+      Some(v) => v
+      None => WakeHubIn::WakeStop
+    }
+  }
 }

@@ -423,6 +423,7 @@ export const AiInputMenuBrowsePanel = ({
         ref={inputRef}
         role="combobox"
         size="sm"
+        flat
         spellCheck={false}
         suppressFocusRing
         type="text"

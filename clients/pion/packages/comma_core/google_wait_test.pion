@@ -1,0 +1,106 @@
+// The desktop's Google sign-in's wait for its browser (google-desktop-auth.ts): five minutes, then it fails and its
+// listener closes; every way out of it before then ends the wait, and tells a browser that came back.
+
+import "comma_protocol"
+
+let GW_ATTEMPT : String = "/v1/comma/auth/google/attempt"
+
+let GW_COMPLETE : String = "/v1/comma/auth/google"
+
+fn gw_start(info~ : HostInfo = test_host_info()) -> FakeHost {
+  let h = FakeHost::new(info)
+  h.start()
+  h
+}
+
+// (pressed, the browser opened: its window)
+fn gw_open(h : FakeHost) -> Int {
+  h.cmd(CoreCmd::SignInWithGoogle)
+  debug_assert(h.respond("POST", GW_ATTEMPT, 200, "{\"attempt_id\":\"ga_1\",\"client_id\":\"cid\",\"nonce\":\"n1\",\"platform\":\"electron\"}"), "attempt")
+  h.google_windows[h.google_windows.length() - 1].0
+}
+
+fn gw_waiting(h : FakeHost) -> Int {
+  let mut n = 0
+  for id in h.core.timers.keys() { if h.core.timers.get(id) is Some(Timer::GoogleWait(_)) { n = n + 1 } }
+  n
+}
+
+test "google wait: five minutes after the browser opened the sign-in fails, once, its listener closed; pressed again it starts anew" {
+  let h = gw_start()
+  let w = gw_open(h)
+  h.advance(299999L)
+  debug_assert(phase(h) == "authenticating" && h.google_cancels.length() == 0 && h.core.auth().error is None, "still waiting")
+  let rev = h.core.auth().error_rev
+  h.advance(1L)
+  debug_assert(phase(h) == "signed_out" && h.core.auth().error == Some("unknown") && h.core.auth().error_rev == rev + 1, "failed: \{phase(h)}")
+  debug_assert(h.google_cancels == [w] && gw_waiting(h) == 0, "closed")
+  // (its thread says it ended; a browser back too late is told it failed)
+  h.inputs.push(Input::GoogleGranted(w, Err("cancelled")))
+  h.pump()
+  debug_assert(h.grant_google("late") && h.google_done == [("grant-1", false)], "told")
+  debug_assert(sa_count(h, "POST", GW_COMPLETE) == sa_count(h, "POST", GW_ATTEMPT) && h.core.auth().error_rev == rev + 1, "nothing asked, nothing said again")
+  let next = gw_open(h)
+  debug_assert(next != w && phase(h) == "authenticating" && h.core.auth().error is None && gw_waiting(h) == 1, "a new one")
+}
+
+test "google wait: every way out ends it: cancelled, another sign-in, declined, back, and nothing is said when it would have ended" {
+  let ends : Array[(String, (FakeHost, Int) -> Unit)] = [
+    ("cancelled", fn(h : FakeHost, _w : Int) { h.cmd(CoreCmd::CancelSignIn) }),
+    ("signed out", fn(h : FakeHost, _w : Int) { h.cmd(CoreCmd::SignOut) }),
+    ("an address instead", fn(h : FakeHost, _w : Int) { h.cmd(CoreCmd::RequestEmailCode("lin@example.com")) }),
+    ("declined", fn(h : FakeHost, w : Int) {
+      h.inputs.push(Input::GoogleGranted(w, Err("cancelled")))
+      h.pump()
+    }),
+  ]
+  for e in ends {
+    let h = gw_start()
+    let w = gw_open(h)
+    (e.1)(h, w)
+    debug_assert(gw_waiting(h) == 0, e.0 + ": the wait over")
+    debug_assert((h.google_cancels == [w]) == (e.0 != "declined"), e.0 + ": the listener closed, or closed by itself")
+    if e.0 == "an address instead" {
+      debug_assert(h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\"}"), "a code")
+    }
+    let (p, rev) = (phase(h), h.core.auth().error_rev)
+    h.advance(600000L)
+    debug_assert(phase(h) == p && h.core.auth().error_rev == rev, e.0 + ": nothing said later")
+  }
+}
+
+test "google wait: pressed again, the first one's wait does not end the second" {
+  let h = gw_start()
+  let first = gw_open(h)
+  h.advance(200000L)
+  let second = gw_open(h)
+  debug_assert(h.google_cancels == [first] && gw_waiting(h) == 1, "the first closed")
+  // (the first one's thread says it ended: not the second's answer)
+  h.inputs.push(Input::GoogleGranted(first, Err("cancelled")))
+  h.pump()
+  debug_assert(phase(h) == "authenticating" && gw_waiting(h) == 1, "the second still waits")
+  h.advance(299999L)
+  debug_assert(phase(h) == "authenticating" && h.core.auth().error is None, "its own five minutes")
+  h.advance(1L)
+  debug_assert(phase(h) == "signed_out" && h.google_cancels == [first, second], "then over")
+}
+
+test "google wait: a browser back in time is not timed; let go while the server is asked, its page is told at once" {
+  let h = gw_start()
+  let _ = gw_open(h)
+  h.advance(299999L)
+  debug_assert(h.grant_google("code-1") && gw_waiting(h) == 0, "back")
+  h.advance(2L)
+  debug_assert(phase(h) == "authenticating" && h.core.auth().error is None && h.google_done.length() == 0, "the server is asked")
+  h.cmd(CoreCmd::CancelSignIn)
+  debug_assert(h.google_done == [("grant-1", false)], "told as it is cancelled")
+  debug_assert(h.respond("POST", GW_COMPLETE, 200, session_json("s_late", "bearer-late")), "the late answer")
+  debug_assert(phase(h) == "signed_out" && h.google_done.length() == 1, "told once")
+}
+
+test "google wait: a web page's Google button is Google's to end" {
+  let h = gw_start(info={ ..test_host_info(), client_kind: comma_protocol::ClientKind::Web })
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 401, "{\"error\":\"unauthorized\"}"), "no session")
+  let _ = gw_open(h)
+  debug_assert(gw_waiting(h) == 0, "not timed")
+}

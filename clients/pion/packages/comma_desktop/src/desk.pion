@@ -287,7 +287,7 @@ pub fn desk_step_with(w : World, cmd : DeskCmd, emit : (DeskEv) -> Unit, sleep_g
         n = n + remove_tree(w, dir + "/" + f, failed)
       }
       for f in fs_list_dir(w, dir) {
-        if f.starts_with(RECORDING_PREFIX) && f.ends_with(".wav") {
+        if f.starts_with(RECORDING_PREFIX) && (f.ends_with(".wav") || f.ends_with(".wav.partial.m4a")) {
           n = n + remove_tree(w, dir + "/" + f, failed)
         }
       }
@@ -344,7 +344,7 @@ pub fn desk_step_with(w : World, cmd : DeskCmd, emit : (DeskEv) -> Unit, sleep_g
     DeskCmd::Play(file) =>
       if file != "" && fs_exists(w, file) {
         if desktop_os() == DesktopOs::Windows {
-          let _ = comma_audio_play_wav(file.as_cstr())
+          let _ = unsafe { comma_audio_play_wav(file.as_cstr()) }
         } else {
           let cmd = play_command(desktop_os(), file)
           if cmd.length() > 0 {
@@ -569,7 +569,7 @@ pub fn default_desk_prefs() -> DeskPrefs {
     // (native-bridge `appPreferences` default: shown nearby unless turned off)
     show_in_airdrop: true,
     airdrop_name: "",
-    show_in_notch: false,
+    show_in_notch: comma_app_state::show_in_notch_default,
     notch_side_width: NOTCH_SIDE_WIDTH_DEFAULT,
   }
 }
@@ -597,7 +597,7 @@ pub fn desk_prefs_of(text : String) -> DeskPrefs {
       keep_awake_when_lid_closed: v.get_bool("keepAwakeWhenLidClosed").unwrap_or(false),
       show_in_airdrop: v.get_bool("showInAirDrop").unwrap_or(true),
       airdrop_name: v.get_str("airDropName").unwrap_or(""),
-      show_in_notch: v.get_bool("showInNotch").unwrap_or(false),
+      show_in_notch: v.get_bool("showInNotch").unwrap_or(comma_app_state::show_in_notch_default),
       notch_side_width: match v.get_i64("notchSideWidth") {
         Some(w) => clamp_notch_side_width(w.to_int())
         None => NOTCH_SIDE_WIDTH_DEFAULT
@@ -1012,13 +1012,9 @@ fn DeskHost::heard(self : DeskHost, ev : DeskEv) -> Unit {
       if ok {
         self.notch_active_prog = prog
       } else {
-        // Fail-closed: NotchHost failed to launch — revert toggle honestly.
+        // (a Notch that did not start is never pretended on; Show in Notch stays as the person set it, as notch.ts
+        // leaves it: a computer with no Notch, or one start that failed, never turns it off for good)
         self.notch_active_prog = ""
-        self.change(fn(p : DeskPrefs) { DeskPrefs::{ ..p, show_in_notch: false } })
-        let m = self.bridge.model
-        if signals::untracked(fn() { m.pref_on("showInNotch", false) }) {
-          let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("showInNotch", "false"))))
-        }
       }
     }
   }
@@ -1128,7 +1124,7 @@ pub fn DeskHost::notch_to(self : DeskHost, f : (DeskCmd) -> Unit) -> Unit {
 }
 
 ///|
-/// The NotchHost started (`prog`: its program path) or failed (`ok` false: pairing file removed & toggle reverted).
+/// The NotchHost started (`prog`: its program path) or failed (`ok` false).
 pub fn DeskHost::notch_said(self : DeskHost, prog : String, ok : Bool) -> Unit {
   self.heard(DeskEv::NotchResult(prog, ok))
 }
@@ -1162,10 +1158,9 @@ pub fn DeskHost::apply_notch_state(self : DeskHost) -> Unit {
     return
   }
   if prog == "" {
-    if signals::untracked(fn() { self.helpers.get() }) != "" {
-      // Probe already completed and NotchHost is unavailable: fail-closed and revert toggle honestly.
-      self.heard(DeskEv::NotchResult("", false))
-    }
+    // (no NotchHost here: no Notch, the preference untouched)
+    self.notch_active_prog = ""
+    self.notch_pending_prog = ""
     return
   }
   // Only mark `notch_active_prog` when worker confirms `DeskEv::NotchResult(prog, true)`.
@@ -1455,17 +1450,5 @@ pub fn take_shared_in(bridge : comma_bridge::Bridge, said : String, file : (Int)
     }
   })
   files.length()
-}
-
-///|
-/// A request about an area of the PDF `id` (comma_app pdf_pages.pion's reader): sent on the chat open now, the files on its
-/// composer left there.
-pub fn ask_about_pdf(bridge : comma_bridge::Bridge, id : String, a : comma_app::PdfAsk) -> Unit {
-  let m = bridge.model
-  let name = match comma_app_state::find_file(signals::untracked(fn() { m.files.get() }), id) {
-    Some(f) => f.name
-    None => id
-  }
-  bridge.effect(comma_app_state::Effect::SendMessage(m.thread_now(), comma_app::pdf_ask_message(name, a)))
 }
 

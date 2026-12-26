@@ -8,7 +8,6 @@ import "comma_i18n"
 import "comma_tokens"
 import "comma_ui"
 import "signals"
-import "text"
 import "ui"
 import "view"
 
@@ -42,14 +41,28 @@ fn doc_version_at(vs : Array[comma_app_state::DocVersion], id : String) -> Int {
 fn doc_select(m : comma_app_state::AppModel, from : String, to : String) -> Unit {
   if from != to {
     m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::PreviewOpen(to)))
-    m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::PreviewClose(from)))
   }
 }
 
-// (a file's text once here, else asked for)
+// (a file's text as its page shows it: its first 256 KB, and whether it goes on (DocumentFilePreview's `blob.slice(0,
+// textPreviewLimit)`))
+fn doc_head(bytes : Bytes) -> (String, Bool) {
+  let cut = bytes.length() > text_preview_max
+  (comma_app_state::file_text(if cut { utf8_head(bytes, text_preview_max) } else { bytes }), cut)
+}
+
+// (file `media`'s whole text; None where what is here is only its start, or it is not here)
+fn doc_whole(m : comma_app_state::AppModel, media : String) -> Option[String] {
+  match (m.media_of(media), m.previewed_file(media)) {
+    (Some(comma_app_state::MediaState::MediaHere(bytes, _)), Some(f)) if comma_app_state::preview_holds_whole(f.name, f.mime, f.size, bytes) => Some(comma_app_state::file_text(bytes))
+    _ => None
+  }
+}
+
+// (a file's text as its page shows it once here, else asked for)
 fn doc_text(owner : view::View, m : comma_app_state::AppModel, media : String) -> Option[String] {
   match m.media_of(media) {
-    Some(comma_app_state::MediaState::MediaHere(bytes, _)) => Some(comma_app_state::file_text(bytes))
+    Some(comma_app_state::MediaState::MediaHere(bytes, _)) => Some(doc_head(bytes).0)
     Some(_) => None
     None => {
       before_frame_once(owner, fn() {
@@ -78,10 +91,10 @@ fn doc_bar_words(parent : view::View, words : String, name~ : Bool = false) -> U
 }
 
 ///|
-/// Markdown file `id` (`cf`, read as `text`) of the open conversation as its page in the Chat Sidebar, over `layer` for
+/// Markdown file `id` (`cf`, what was read of it `bytes`) of the open conversation as its page in the Chat Sidebar, over `layer` for
 /// its menus: the bar of its versions, the bar of an earlier version or of a comparison, then the page, which the
 /// person edits where the file is of a conversation. `outline`: the page as it is drawn is told there.
-pub fn chat_document_view(parent : view::View, layer : comma_ui::Layer, m : comma_app_state::AppModel, id : String, cf : comma_app_state::ChatFile, text : String, thread~ : String = "", select~ : Option[(String) -> Unit] = None, outline~ : DocPage = doc_page(view::Scroll::new())) -> Unit {
+pub fn chat_document_view(parent : view::View, layer : comma_ui::Layer, m : comma_app_state::AppModel, id : String, cf : comma_app_state::ChatFile, bytes : Bytes, thread~ : String = "", select~ : Option[(String) -> Unit] = None, outline~ : DocPage = doc_page(view::Scroll::new()), show~ : DocShow = doc_show(None)) -> Unit {
   let thread = if select is None { annotation_thread(m) } else { thread }
   let choose = fn(next : String) {
     match select {
@@ -90,6 +103,7 @@ pub fn chat_document_view(parent : view::View, layer : comma_ui::Layer, m : comm
     }
   }
   let name = cf.name
+  let (text, cut) = doc_head(bytes)
   let edits = thread != ""
   let key = comma_app_state::doc_edit_key(thread, id, name)
   // (the earlier version the page compares the shown one with: its media key, "" none)
@@ -99,6 +113,8 @@ pub fn chat_document_view(parent : view::View, layer : comma_ui::Layer, m : comm
   let resets : signals::Signal[Int] = signals::signal(0)
   let restoring : signals::Signal[Bool] = signals::signal(false)
   let versions = fn() { m.doc_versions(thread, name) }
+  // (its pictures: the ones the person puts in go with the chat's next message, so a page in a window of its own takes none)
+  let pictures = ChatPictures::{ m, thread, name, key, takes: select is None }
   let unsent = fn() { edits && m.doc_edit(key) is Some(_) && !m.doc_edit_sent(key) }
   let reset = fn() { comma_ui::cause(fn() { resets.set(signals::untracked(fn() { resets.get() }) + 1) }) }
   // (a new version of the document ends the edits of the earlier ones that a message carried: they are in it)
@@ -125,6 +141,10 @@ pub fn chat_document_view(parent : view::View, layer : comma_ui::Layer, m : comm
   })
   // (an earlier version restored (`onRestore`): its text becomes the edits of the newest one, once both are read, and
   // the newest is shown; nothing is sent)
+  let unrestored = fn() {
+    comma_ui::cause(fn() { restoring.set(false) })
+    m.say("", said="file_preview_document_restore_failed", tone=comma_app_state::NoticeTone::NoticeFailed, key="comma-document-restore")
+  }
   let restore = fn() {
     let vs = signals::untracked(versions)
     if vs.length() == 0 {
@@ -132,8 +152,14 @@ pub fn chat_document_view(parent : view::View, layer : comma_ui::Layer, m : comm
     }
     let latest = vs[vs.length() - 1]
     match signals::untracked(fn() { doc_text(parent, m, latest.key) }) {
-      Some(current) => {
-        m.act(comma_app_state::AppAction::DocEdit(comma_app_state::DocEditAct::DocRestore(comma_app_state::doc_edit_key(thread, latest.key, name), text, current)))
+      Some(_) => {
+        // (all of both: a document too long to be read whole is not restored, as `resolveConversationFile` refuses it)
+        let mine = if comma_app_state::preview_holds_whole(name, cf.mime, cf.size, bytes) { Some(comma_app_state::file_text(bytes)) } else { None }
+        let (whole, current) = match (mine, signals::untracked(fn() { doc_whole(m, latest.key) })) {
+          (Some(a), Some(b)) => (a, b)
+          _ => return unrestored()
+        }
+        m.act(comma_app_state::AppAction::DocEdit(comma_app_state::DocEditAct::DocRestore(comma_app_state::doc_edit_key(thread, latest.key, name), whole, current)))
         comma_ui::cause(fn() {
           restoring.set(false)
           comparing.set("")
@@ -153,10 +179,7 @@ pub fn chat_document_view(parent : view::View, layer : comma_ui::Layer, m : comm
       Some(comma_app_state::MediaState::MediaHere(_, _)) => {
         before_frame_once(_s, fn() { if signals::untracked(fn() { restoring.get() }) { restore() } })
       }
-      Some(_) => {
-        comma_ui::cause(fn() { restoring.set(false) })
-        m.say("", said="file_preview_document_restore_failed", tone=comma_app_state::NoticeTone::NoticeFailed, key="comma-document-restore")
-      }
+      Some(_) => unrestored()
       None => ()
     }
   })
@@ -275,23 +298,38 @@ pub fn chat_document_view(parent : view::View, layer : comma_ui::Layer, m : comm
     }
   })
   // --- The page ------------------------------------------------------------------------------------------------
-  let area = comma_ui::scroll_area_node(parent, fn(s : view::View) {
+  // (an Agent's version that came is typed in, and is no editor till its writer is done)
+  let play = show.begins(id, text, parent, outline.scroll, fn() { m.doc_writer_active(cf) })
+  let written = fn() { match play { Some(p) => p.on.get(); None => false } }
+  let area = comma_ui::scroll_area_node(parent, fn(all : view::View) {
+    let s = all.box(fn(sheet : view::View) -> Unit { let _ = sheet.fills_across(view::Live::Is(true)).min_width(view::Live::Is(Some(0.0))).shrink(view::Live::Is(0.0)) })
     let open_link = fn(href : String) { open_link_url(Some(m), href) }
-    s.switch_by(fn() { (comparing.get(), resets.get(), edits && m.doc_edit_sent(key), if comparing.get() == "" { None } else { m.media_of(comparing.get()) }) }, fn(page : view::View, k : (String, Int, Bool, Option[comma_app_state::MediaState])) -> Unit {
+    s.switch_by(fn() { (comparing.get(), resets.get(), edits && m.doc_edit_sent(key), if comparing.get() == "" { None } else { m.media_of(comparing.get()) }, written()) }, fn(page : view::View, k : (String, Int, Bool, Option[comma_app_state::MediaState], Bool)) -> Unit {
       let base = k.0
       if base != "" {
-        // (two versions as one page: what the newer took away struck through on red, what it added on green)
+        // (two versions as one page, laid out as either is: what the newer took away struck through on red, what it added
+        // underlined on green)
         let _ = ui::words_picked(page)
-        let _ = document_frame(page, name, text, fn(sheet : view::View) {
-          match signals::untracked(fn() { doc_text(sheet, m, base) }) {
-            Some(before) => doc_diff_node(sheet, before, text)
-            None => { let _ = words_node(sheet, fn() { msg("file_preview_loading") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }) }
+        match signals::untracked(fn() { doc_text(page, m, base) }) {
+          Some(before) => outline.shows(page, document_compared_node(page, name, before, text, open_link~, cut~))
+          None => {
+            let _ = document_frame(page, name, text, fn(sheet : view::View) {
+              let _ = words_node(sheet, fn() { msg("file_preview_loading") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
+            }, cut~)
           }
-        })
+        }
         return
       }
-      if !edits {
-        outline.shows(page, document_reader_node(page, name, text, open_link~, file="chat-doc:" + key, layer~))
+      match play {
+        Some(p) if k.4 => {
+          outline.shows(page, document_written_node(page, name, text, p, open_link~, file="chat-doc:" + key, layer~, cut~, pictures~))
+          return
+        }
+        _ => ()
+      }
+      // (a file cut short is read only: edits made of its start would be sent as the whole of it)
+      if !edits || cut {
+        outline.shows(page, document_reader_node(page, name, text, open_link~, cut~, file="chat-doc:" + key, layer~, pictures~))
         return
       }
       // (the page the person edits: their saved edits of this version, else the file; each edit saved as made, none
@@ -303,42 +341,15 @@ pub fn chat_document_view(parent : view::View, layer : comma_ui::Layer, m : comm
       let e = doc_editing_open(eid, draft.unwrap_or(text), "", edited=fn(md : String) {
         m.act(comma_app_state::AppAction::DocEdit(if md == file_md { comma_app_state::DocEditAct::DocDiscard(key) } else { comma_app_state::DocEditAct::DocSave(key, md) }))
       })
+      e.pictures = Some(pictures)
       e.passage = Some(PassageTarget::{ m, thread, media: id, file: cf, asking: signals::signal(None), version: -1, text: "", offsets: Map::new() })
       let _ = page.on_leaving(fn() { e.passage = None })
       document_writer_node(page, layer, name, text, e, open_link~)
       outline.shows(page, e)
     })
+    match play { Some(p) => writer_caret(s, p, outline, fn() { comparing.get() == "" }); None => () }
   }, label=name, by_hand=true, scroll=outline.scroll)
   outline.area.clear()
   outline.area.push(area)
-}
-
-///|
-/// Two versions of a document as one page (DocumentDiffView), line by line: what the newer took away on red and struck
-/// through, what it added on green; "These two versions read the same." over a page with no change.
-pub fn doc_diff_node(parent : view::View, before : String, after : String) -> Unit {
-  let d = comma_app_state::doc_line_diff(before, after)
-  let _ = parent.box(fn(col : view::View) -> Unit {
-    let _ = col.says(view::Live::Is(Some(view::said(view::Role::Group, label="document-diff"))))
-    if !comma_app_state::doc_diff_changed(d) {
-      let _ = words_node(col, fn() { msg("file_preview_document_no_changes") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, wrap=true)
-    }
-    for x in d {
-      let (how, line) = x
-      let _ = col.box(fn(l : view::View) -> Unit {
-        let _ = l.padding(view::Live::Is((comma_tokens::space_xs, 0.0, comma_tokens::space_xs, 0.0))).radius(view::Live::Is(comma_tokens::radius_xs)).ground(view::Live::By(fn() {
-          let c = comma_ui::colors()
-          if how < 0 { comma_ui::alpha(c.text_error_primary, 0.12) } else if how > 0 { comma_ui::alpha(c.text_success_primary, 0.12) } else { 0L }
-        }))
-        // (struck through on the words themselves, every line they wrap to: `text-decoration: line-through`)
-        let ink = fn() {
-          let c = comma_ui::colors()
-          if how < 0 { c.text_error_primary } else if how > 0 { c.text_success_primary } else { c.text_primary }
-        }
-        let _ = l.box(fn(w : view::View) -> Unit {
-          let _ = w.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).words_runs(view::Live::By(fn() { [text::Run::{ ..text::plain(if line == "" { " " } else { line }), strike: how < 0, color: ink() }] }), look=comma_ui::words_in(comma_tokens::type_small, wrap=true)).ink(view::Live::By(ink))
-        })
-      })
-    }
-  })
+  match play { Some(p) => writer_notice(parent, p, outline, fn() { comparing.get() == "" }); None => () }
 }

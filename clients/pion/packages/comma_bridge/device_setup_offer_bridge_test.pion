@@ -1,0 +1,84 @@
+// P-506: a device setup offer in the chat through the bridge: the device's name where the block stands, as its latest
+// hidden update says it (conversationChannel.ts `withLatestSetupOffers`, MessageInlineElements.tsx "device-setup-offer").
+
+import "comma_app_state"
+
+fn dsb_offer(name : String, revision : Int, id~ : String = "off_1") -> String {
+  "{\"type\":\"device_setup_offer\",\"offer_id\":\"" + id + "\",\"name\":\"" + name + "\",\"model\":\"mini\",\"short_id\":\"a1b2\",\"reporter_device_id\":\"dev_phone\",\"status\":\"open\",\"expires_at\":2000000000,\"revision\":\{revision}}"
+}
+
+fn dsb_made(name : String, revision~ : Int = 1, words~ : String = "Found one: ") -> String {
+  "{\"message_id\":\"m-offer\",\"seq\":1,\"kind\":\"message\",\"actor_type\":\"agent\",\"agent_id\":\"ag_demo\",\"created_at\":1720000000,\"content\":[{\"type\":\"text\",\"text\":\"" + words + "\"}," + dsb_offer(name, revision) + "]}"
+}
+
+fn dsb_update(seq : Int, name : String, revision : Int, id~ : String = "off_1") -> String {
+  "{\"message_id\":\"m-up\{seq}\",\"seq\":\{seq},\"kind\":\"app_event\",\"actor_type\":\"system\",\"created_at\":1720000001,\"content\":[],\"metadata\":{\"event_type\":\"device_setup_offer.updated\",\"offer\":" + dsb_offer(name, revision, id~) + "}}"
+}
+
+fn dsb_home(messages : Array[String]) -> Run {
+  let r = signed_in()
+  r.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RouterOpen(true)))
+  dsb_snapshot(r, messages)
+  r
+}
+
+fn dsb_snapshot(r : Run, messages : Array[String]) -> Unit {
+  debug_assert(r.app.host.stream_push(HOME_EVENTS, "data: {\"type\":\"snapshot\",\"messages\":[" + messages.join(",") + "]}\n\n"), "Home's chat is live")
+  r.app.settle()
+}
+
+fn dsb_parts(r : Run) -> Array[comma_app_state::Part] {
+  let chat = r.b.model.chat.get()
+  debug_assert(chat.length() == 1 && chat[0].id == "m-offer", "the offer's message alone: \{chat.length()}")
+  if chat.length() == 1 { chat[0].parts } else { [] }
+}
+
+fn dsb_shown(name : String) -> Array[comma_app_state::Part] {
+  [comma_app_state::Part::Markdown("Found one: " + name), comma_app_state::Part::Pieces("Found one: ", [("Found one: ", false), (name, true)])]
+}
+
+test "P-506 bridge: an offer shows as its device's name, and an update that comes later over the stream renames it, itself never shown" {
+  let r = dsb_home([dsb_made("Comma Mini")])
+  debug_assert(dsb_parts(r) == dsb_shown("Comma Mini"), "as it was made")
+  debug_assert(r.app.host.stream_push(HOME_EVENTS, "event: message\ndata: {\"type\":\"message\",\"message\":" + dsb_update(2, "Living room", 2) + "}\n\n"), "pushed")
+  r.app.settle()
+  debug_assert(dsb_parts(r) == dsb_shown("Living room"), "as its update says")
+  let _ = r.app.host.stream_push(HOME_EVENTS, "event: message\ndata: {\"type\":\"message\",\"message\":" + dsb_update(3, "Comma Mini", 1) + "}\n\n")
+  r.app.settle()
+  debug_assert(dsb_parts(r) == dsb_shown("Living room"), "a late older one changes nothing")
+  r.b.assert_current()
+}
+
+test "P-506 bridge: a name that reads as syntax or an address is escaped where Markdown is read, and as it is among the pieces" {
+  let shown = fn(name : String, escaped : String) {
+    [comma_app_state::Part::Markdown("Found one: " + escaped), comma_app_state::Part::Pieces("Found one: ", [("Found one: ", false), (name, true)])]
+  }
+  let r = dsb_home([dsb_made("Living_room_2")])
+  debug_assert(dsb_parts(r) == shown("Living_room_2", "Living\\_room\\_2"), "as it was made")
+  let _ = r.app.host.stream_push(HOME_EVENTS, "event: message\ndata: {\"type\":\"message\",\"message\":" + dsb_update(2, "https://example.com", 2) + "}\n\n")
+  r.app.settle()
+  debug_assert(dsb_parts(r) == shown("https://example.com", "https\\://example.com"), "as its update says")
+}
+
+test "P-506 bridge: a message made after an update keeps its own later state; another offer's update is not its" {
+  let r = dsb_home([dsb_made("Now", revision=5), dsb_update(2, "Before", 4), dsb_update(3, "Other", 9, id="off_2")])
+  debug_assert(dsb_parts(r) == dsb_shown("Now"), "its own")
+}
+
+test "P-506 bridge: a person's block is no offer, and an offer alone is a message still" {
+  let r = dsb_home([dsb_made("Comma Mini", words="")])
+  debug_assert(dsb_parts(r) == [comma_app_state::Part::Markdown("Comma Mini"), comma_app_state::Part::Pieces("", [("", false), ("Comma Mini", true)])], "the name alone")
+  let p = dsb_home([dsb_made("Comma Mini").replace("\"actor_type\":\"agent\",\"agent_id\":\"ag_demo\"", "\"actor_type\":\"user\",\"user_id\":\"u_demo\"")])
+  let said = dsb_parts(p)
+  debug_assert(said.length() > 0 && (match said[0] { comma_app_state::Part::Said(w) => w.trim(" ").to_string() == "Found one:"; _ => false }), "a person's: its words alone")
+  for x in said {
+    debug_assert(!(x is comma_app_state::Part::Markdown(_)) && !(x is comma_app_state::Part::Pieces(_, _)), "no name of a device")
+  }
+}
+
+test "P-506 bridge: what a new Task together starts with is the message's words, without the name" {
+  let of = fn(parts : Array[comma_app_state::Part]) -> (String, Bool) {
+    forward_words([comma_app_state::Message::{ id: "m-offer", from: "Comma", at_ms: 0L, parts }], "m-offer")
+  }
+  debug_assert(of(dsb_shown("Comma \\_Mini")) == ("Found one:", true), "the words, and nothing lost by them")
+}

@@ -37,9 +37,8 @@ struct RtLink {
   // The requests folded threads raised, as the last read of the chat's cards said them (their messages, each card's
   // message's root).
   mut folded_requests : (Array[comma_app_state::Message], Array[(String, String)])
-  // The roots with a card waiting, each with its latest reply, as last asked of the core to read ahead for their
-  // questions (`ReadAhead`): their questions are the dock's.
-  mut pending_read : Map[String, String]
+  // The roots with a card waiting, each with its latest reply, as last asked of the core to read ahead (`ReadAhead`):
+  // read, a request one of their older replies raised is known to be the thread's (`rt_request_root`).
   mut ahead_said : Array[(String, String)]
   // Sends under way, each followed till the core says it taken or refused: its thread, its words, its request id.
   mut sends : Array[(comma_core::RouterThreadTarget, String, String)]
@@ -71,7 +70,6 @@ fn RtLink::new() -> RtLink {
     pane_seen: None,
     folded_seen: ([], []),
     folded_requests: ([], []),
-    pending_read: Map::new(),
     ahead_said: [],
     sends: [],
     ws_told: "",
@@ -100,7 +98,6 @@ fn RtLink::reset(self : RtLink) -> Unit {
   self.pane_seen = None
   self.folded_seen = ([], [])
   self.folded_requests = ([], [])
-  self.pending_read.clear()
   self.ahead_said = []
   self.sends = []
   self.ws_told = ""
@@ -265,7 +262,6 @@ fn Bridge::rt_from_core(self : Bridge) -> Unit {
     l.pane_seen = None
     l.folded_seen = ([], [])
     l.folded_requests = ([], [])
-    l.pending_read.clear()
     l.target_key = key
     l.ws = ws
     l.group = group
@@ -334,17 +330,13 @@ fn Bridge::rt_from_core(self : Bridge) -> Unit {
     l.bars_seen = bars
     self.model_do(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Bars(bars)))
   }
-  // (the threads with a card waiting read ahead by the core, two at a time, each till read for its latest reply: their
-  // questions are the dock's; one whose card no longer waits is no longer the dock's)
+  // (the threads with a card waiting read ahead by the core, two at a time, each till read for its latest reply: a
+  // request an older reply of theirs raised is then the thread's in the dock)
   let ahead : Array[(String, String)] = []
   for b in bars {
     if b.pending_card {
       ahead.push((b.root, b.last_reply))
     }
-  }
-  l.pending_read.clear()
-  for a in ahead {
-    l.pending_read.set(a.0, a.1)
   }
   if ahead != l.ahead_said {
     l.ahead_said = ahead
@@ -449,36 +441,12 @@ fn Bridge::rt_failures(self : Bridge) -> Unit {
   }
 }
 
-// (the dock's cards of folded threads: the requests they raised, and their open questions the core holds)
+// (the dock's cards of folded threads: the requests they raised. A question a folded reply asks is not among them:
+// useChatAttentionCards.ts reads questions from the chat's own `messages` alone, so it waits in its thread, whose root's
+// bar says a card waits)
 fn Bridge::rt_folded_cards_said(self : Bridge) -> Unit {
   let l = self.rt
-  let (req_msgs, req_roots) = l.folded_requests
-  let msgs = req_msgs.copy()
-  let roots = req_roots.copy()
-  if self.model.rt_folded() {
-    for root in l.pending_read.keys() {
-      let t = l.target(root)
-      for q in self.ports.core.router_thread_questions(t) {
-        let open = match q.state {
-          comma_core::CardState::Open | comma_core::CardState::AnswerFailed(_) => true
-          _ => false
-        }
-        // (the root's own question is the chat's, in its row there: only its replies' are the thread's)
-        if !open || q.card.message_id == root {
-          continue
-        }
-        let c = q.card
-        let choices : Array[comma_app_state::Choice] = []
-        for ch in c.choices {
-          choices.push(comma_app_state::Choice::{ id: ch.id, label: ch.label, detail: ch.description.unwrap_or(""), recommended: ch.recommended })
-        }
-        let meta = comma_app_state::QuestionMeta::{ multi: c.multi_select, allow_other: c.allow_other, dismiss: c.dismiss_on_skip }
-        self.home_refs.set(c.message_id, CardRef::QuestionRef(l.conv, c.message_id))
-        attach(msgs, c.message_id, comma_app_state::Part::Card(comma_app_state::Card::Question(c.message_id, c.prompt, choices, meta)))
-        roots.push((c.message_id, root))
-      }
-    }
-  }
+  let (msgs, roots) = l.folded_requests
   // (`attach` names a message it made for a card by `card:<id>`: the dock brings the message itself into view)
   let named : Array[comma_app_state::Message] = []
   for m in msgs {
@@ -491,28 +459,13 @@ fn Bridge::rt_folded_cards_said(self : Bridge) -> Unit {
   }
 }
 
-// (the questions Home's folded threads hold as the core read them: the open thread's and those read ahead)
+// (the questions of the thread open beside Home's chat, as the core read them: the only folded ones anything shows)
 fn Bridge::rt_thread_questions(self : Bridge) -> Array[comma_core::QuestionCardView] {
   let l = self.rt
-  let out : Array[comma_core::QuestionCardView] = []
-  if l.conv == "" {
-    return out
+  if l.conv == "" || l.open_root == "" {
+    return []
   }
-  let roots : Array[String] = []
-  if l.open_root != "" {
-    roots.push(l.open_root)
-  }
-  for r in l.pending_read.keys() {
-    if !roots.contains(r) {
-      roots.push(r)
-    }
-  }
-  for r in roots {
-    for q in self.ports.core.router_thread_questions(l.target(r)) {
-      out.push(q)
-    }
-  }
-  out
+  self.ports.core.router_thread_questions(l.target(l.open_root))
 }
 
 // (the thread followed in the core: one at a time, the last let go)

@@ -117,6 +117,7 @@ test "station task: archived at once on its station and out again (POST, DELETE 
   debug_assert(stc_failed(h) == "", "nothing said: " + stc_failed(h))
   stc_say(h, stc_ask(h, "POST", "/threads/43/archive", Some("{\"requireFinished\":true}")), 200, "{}")
   debug_assert(stc_status(h, STC_REVIEW) == "archived" && h.core.extra().busy.length() == 0 && stc_failed(h) == "", "archived")
+  debug_assert(h.core.task_archived(STC_REVIEW) && !h.core.task_archived(STC_RUN), "only read, by its row")
   h.cmd(CoreCmd::Extra(ExtraCmd::Unarchive(STC_REVIEW)))
   debug_assert(stc_status(h, STC_REVIEW) == "active", "at work until its station says")
   stc_say(h, stc_ask(h, "DELETE", "/threads/43/archive", None), 409, "{}")
@@ -124,6 +125,7 @@ test "station task: archived at once on its station and out again (POST, DELETE 
   h.cmd(CoreCmd::Extra(ExtraCmd::Unarchive(STC_REVIEW)))
   stc_say(h, stc_ask(h, "DELETE", "/threads/43/archive", None), 204, "")
   debug_assert(stc_status(h, STC_REVIEW) == "active" && stc_failed(h) == "", "out of the archive")
+  debug_assert(!h.core.task_archived(STC_REVIEW), "written in again")
   debug_assert(no_salix_station_requests(h), "no Salix route")
 }
 
@@ -325,9 +327,9 @@ test "station task: a review accepted again after its workspace was left and com
   let both = stc_asks(h, "PUT", "/threads/43/status", done)
   debug_assert(both.length() == 2 && both[0] == first, "asked again")
   stc_say(h, first, 200, "{\"status\":\"done\"}")
-  debug_assert(stc_accepts(h, STC_REVIEW) == "sending" && stc_status(h, STC_REVIEW) == "escalated", "the one before changes nothing")
+  debug_assert(stc_accepts(h, STC_REVIEW) == "sending" && stc_status(h, STC_REVIEW) == "completed", "done, as its station said; this one still asked")
   stc_say(h, both[1], 500, "{}")
-  debug_assert(stc_accepts(h, STC_REVIEW) == "http_500" && stc_status(h, STC_REVIEW) == "escalated", "refused, as its own answer says")
+  debug_assert(stc_accepts(h, STC_REVIEW) == "http_500" && stc_status(h, STC_REVIEW) == "completed", "refused, as its own answer says; the first one stands")
 }
 
 test "station task: labels of the same chat in two workspaces are two: a refusal in one puts back its own" {
@@ -697,4 +699,147 @@ test "station task: the model it was switched to is shown and kept until its sta
   debug_assert(model(h) == "opus" && model(ahead_restart(h)) == "opus", "taken: " + model(h) + " " + model(ahead_restart(h)))
   stc_reread(h, [stc_row("st_a", "1", "active", "[]", 10)])
   debug_assert(model(h) == "sonnet" && model(ahead_restart(h)) == "sonnet", "as its station says next")
+}
+
+// (what is shown and what a restart shows of `id`: its labels, its status)
+fn stc_both(h : FakeHost, id : String) -> String {
+  let said = fn(x : FakeHost) -> String { stc_task(x, id).labels.join("+") + " " + stc_status(x, id) }
+  said(h) + " | " + said(ahead_restart(h))
+}
+
+test "P-557 station task: of two changes to one field, its workspace left and come back to between them, the first taken and the second refused leaves the first" {
+  let h = stc_two_ws()
+  h.cmd(CoreCmd::SetTaskLabels(STC_RUN, ["x"]))
+  let first = stc_ask(h, "PUT", "/threads/42/labels", Some("{\"labels\":[\"x\"]}"))
+  stc_switch(h, "ws_2", "g_2", "[]")
+  stc_switch(h, "ws_1", "g_1", "[\"a\"]")
+  h.cmd(CoreCmd::SetTaskLabels(STC_RUN, ["y"]))
+  let second = stc_ask(h, "PUT", "/threads/42/labels", Some("{\"labels\":[\"y\"]}"))
+  stc_say(h, first, 200, "{\"labels\":[\"x\",\"own\"]}")
+  debug_assert(stc_both(h, STC_RUN) == "y active | x+own active", "the newer one still shown over it: " + stc_both(h, STC_RUN))
+  debug_assert(h.core.task_edit(STC_RUN).labels_busy, "and still under way")
+  stc_say(h, second, 500, "{}")
+  debug_assert(stc_both(h, STC_RUN) == "x+own active | x+own active" && h.core.task_edit(STC_RUN).labels_failed, "as its station has it: " + stc_both(h, STC_RUN))
+  // (its status alike: ended by hand, then archived)
+  let h = stc_two_ws()
+  h.cmd(CoreCmd::SetTaskStatus(STC_REVIEW, "completed"))
+  let first = stc_ask(h, "PUT", "/threads/43/status", Some("{\"status\":\"done\"}"))
+  stc_switch(h, "ws_2", "g_2", "[]")
+  stc_switch(h, "ws_1", "g_1", "[]")
+  h.cmd(CoreCmd::Extra(ExtraCmd::Archive(STC_REVIEW)))
+  let second = stc_ask(h, "POST", "/threads/43/archive", Some("{\"requireFinished\":true}"))
+  stc_say(h, first, 200, "{\"status\":\"done\"}")
+  debug_assert(stc_both(h, STC_REVIEW) == " archived |  completed", "still shown archived: " + stc_both(h, STC_REVIEW))
+  stc_say(h, second, 500, "{}")
+  debug_assert(stc_both(h, STC_REVIEW) == " completed |  completed", "refused: done, not at review: " + stc_both(h, STC_REVIEW))
+}
+
+test "P-557 station task: the first change taken after a newer list was read stands as it is kept, whatever the second's answer" {
+  for code in [200, 500] {
+    let h = stc_two_ws()
+    h.cmd(CoreCmd::SetTaskLabels(STC_RUN, ["x"]))
+    let first = stc_ask(h, "PUT", "/threads/42/labels", Some("{\"labels\":[\"x\"]}"))
+    stc_switch(h, "ws_2", "g_2", "[]")
+    stc_switch(h, "ws_1", "g_1", "[\"a\"]")
+    h.cmd(CoreCmd::SetTaskLabels(STC_RUN, ["y"]))
+    let second = stc_ask(h, "PUT", "/threads/42/labels", Some("{\"labels\":[\"y\"]}"))
+    stc_reread(h, [stc_row("mac-mini-1", "42", "active", "[\"z\"]", 9)])
+    debug_assert(stc_both(h, STC_RUN) == "z active | z active", "read again: " + stc_both(h, STC_RUN))
+    stc_say(h, first, 200, "{}")
+    debug_assert(stc_both(h, STC_RUN) == "x active | x active", "taken since: " + stc_both(h, STC_RUN))
+    stc_say(h, second, code, "{}")
+    debug_assert(stc_both(h, STC_RUN) == "x active | x active", code.to_string() + ": " + stc_both(h, STC_RUN))
+  }
+}
+
+test "P-557 station archive: refused as still at work (409), it is at work after a restart too, not as it was before" {
+  let body = Some("{\"requireFinished\":true}")
+  for case in [(409, "active"), (500, "escalated")] {
+    let h = stc_host()
+    h.cmd(CoreCmd::Extra(ExtraCmd::Archive(STC_REVIEW)))
+    linked(h)
+    stc_say(h, stc_ask(h, "POST", "/threads/43/archive", body), case.0, "{}")
+    debug_assert(stc_both(h, STC_REVIEW) == " " + case.1 + " |  " + case.1, case.0.to_string() + ": " + stc_both(h, STC_REVIEW))
+  }
+  // (a list read meanwhile stands, shown and kept, with a revision or none)
+  for rev in [false, true] {
+    let row = fn(status : String, n : Int) -> String { if rev { stc_row("mac-mini-1", "43", status, "[]", n) } else { stc_row_no_rev("43", status, "[]") } }
+    let h = signed_in_host()
+    debug_assert(h.respond("GET", STC_LIST, 200, stc_tasks([row("needs_review", 5)])), "read")
+    h.cmd(CoreCmd::Extra(ExtraCmd::Archive(STC_REVIEW)))
+    linked(h)
+    stc_reread(h, [row("cancelled", 6)])
+    stc_say(h, stc_ask(h, "POST", "/threads/43/archive", body), 409, "{}")
+    debug_assert(stc_both(h, STC_REVIEW) == " cancelled |  cancelled", "read since: " + stc_both(h, STC_REVIEW))
+  }
+  // (taking one out of the archive has no such answer)
+  let h = signed_in_host()
+  debug_assert(h.respond("GET", STC_LIST, 200, stc_tasks([stc_row("mac-mini-1", "43", "archived", "[]", 5)])), "read")
+  h.cmd(CoreCmd::Extra(ExtraCmd::Unarchive(STC_REVIEW)))
+  linked(h)
+  stc_say(h, stc_ask(h, "DELETE", "/threads/43/archive", None), 409, "{}")
+  debug_assert(stc_both(h, STC_REVIEW) == " archived |  archived", "still archived: " + stc_both(h, STC_REVIEW))
+}
+
+test "P-557 station archive: refused (409) after its workspace was left, it is at work there, unless read or changed since" {
+  let body = Some("{\"requireFinished\":true}")
+  // (answered in the other workspace; answered back in its own)
+  for back in [false, true] {
+    let h = stc_two_ws()
+    h.cmd(CoreCmd::Extra(ExtraCmd::Archive(STC_REVIEW)))
+    let id = stc_ask(h, "POST", "/threads/43/archive", body)
+    stc_switch(h, "ws_2", "g_2", "[]")
+    if back { stc_switch(h, "ws_1", "g_1", "[]") }
+    stc_say(h, id, 409, "{}")
+    if !back {
+      debug_assert(stc_status(h, STC_REVIEW) == "escalated", "nothing of it in ws_2")
+      h.cmd(CoreCmd::SelectWorkspace("ws_1"))
+    }
+    debug_assert(stc_status(h, STC_REVIEW) == "active", "at work: " + stc_status(h, STC_REVIEW))
+  }
+  // (refused for another reason, or as it is taken out of the archive: nothing said of it)
+  for out in [false, true] {
+    let h = stc_two_ws()
+    if out { stc_reread(h, [stc_row("mac-mini-1", "43", "archived", "[]", 6)]) }
+    h.cmd(CoreCmd::Extra(if out { ExtraCmd::Unarchive(STC_REVIEW) } else { ExtraCmd::Archive(STC_REVIEW) }))
+    let id = if out { stc_ask(h, "DELETE", "/threads/43/archive", None) } else { stc_ask(h, "POST", "/threads/43/archive", body) }
+    h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+    stc_say(h, id, if out { 409 } else { 500 }, "{}")
+    h.cmd(CoreCmd::SelectWorkspace("ws_1"))
+    debug_assert(stc_status(h, STC_REVIEW) == (if out { "archived" } else { "escalated" }), "as it was: " + stc_status(h, STC_REVIEW))
+  }
+  // (a newer list read back there, in the same words or others)
+  for status in ["needs_review", "cancelled"] {
+    let h = stc_two_ws()
+    h.cmd(CoreCmd::Extra(ExtraCmd::Archive(STC_REVIEW)))
+    let id = stc_ask(h, "POST", "/threads/43/archive", body)
+    stc_switch(h, "ws_2", "g_2", "[]")
+    stc_switch(h, "ws_1", "g_1", "[]")
+    stc_reread(h, [stc_row("mac-mini-1", "43", status, "[]", 6)])
+    let before = stc_both(h, STC_REVIEW)
+    stc_say(h, id, 409, "{}")
+    debug_assert(stc_both(h, STC_REVIEW) == before, "as read: " + before + ", then " + stc_both(h, STC_REVIEW))
+  }
+  // (ended by hand there since)
+  let h = stc_two_ws()
+  h.cmd(CoreCmd::Extra(ExtraCmd::Archive(STC_REVIEW)))
+  let id = stc_ask(h, "POST", "/threads/43/archive", body)
+  stc_switch(h, "ws_2", "g_2", "[]")
+  stc_switch(h, "ws_1", "g_1", "[]")
+  h.cmd(CoreCmd::SetTaskStatus(STC_REVIEW, "cancelled"))
+  stc_say(h, stc_ask(h, "PUT", "/threads/43/status", Some("{\"status\":\"cancelled\"}")), 200, "{}")
+  stc_say(h, id, 409, "{}")
+  debug_assert(stc_both(h, STC_REVIEW) == " cancelled |  cancelled", "ended since: " + stc_both(h, STC_REVIEW))
+}
+
+test "P-557 station archive: taken after its workspace was left and a newer list was read there, it is archived" {
+  let h = stc_two_ws()
+  h.cmd(CoreCmd::Extra(ExtraCmd::Archive(STC_REVIEW)))
+  let id = stc_ask(h, "POST", "/threads/43/archive", Some("{\"requireFinished\":true}"))
+  stc_switch(h, "ws_2", "g_2", "[]")
+  stc_switch(h, "ws_1", "g_1", "[]")
+  stc_reread(h, [stc_row("mac-mini-1", "43", "cancelled", "[]", 6)])
+  debug_assert(stc_both(h, STC_REVIEW) == " cancelled |  cancelled", "as read: " + stc_both(h, STC_REVIEW))
+  stc_say(h, id, 200, "{}")
+  debug_assert(stc_both(h, STC_REVIEW) == " archived |  archived", "taken since: " + stc_both(h, STC_REVIEW))
 }

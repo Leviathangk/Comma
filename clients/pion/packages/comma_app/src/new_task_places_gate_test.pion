@@ -16,7 +16,7 @@ struct NtSource {
   machines : signals::Signal[(Bool, Array[NewTaskMachine], Array[NewTaskInstall])]
   add_device : signals::Signal[Bool]
   runs : signals::Signal[(Array[NewTaskRun], Bool)]
-  chosen : signals::Signal[String]
+  chosen : signals::Signal[(String, String)]
   more_asked : signals::Ref[Int]
 }
 
@@ -25,7 +25,7 @@ fn nt_repos_of(list : Array[NewTaskRepo], more~ : Bool = false) -> NewTaskRepos 
 }
 
 fn nt_run_of(runtime : String, account : String, model : String, model_name : String) -> NewTaskRun {
-  NewTaskRun::{ key: runtime + "\t" + account + "\t" + model, runtime, model, model_name, account, account_name: if account == "" { "" } else { "Lin's " + runtime } }
+  NewTaskRun::{ key: runtime + "\t" + account + "\t" + model, runtime, model, model_name, account, account_name: if account == "" { "" } else { "Lin's " + runtime }, family: "", efforts: [] }
 }
 
 // (the window's source, installed; `repos` the account's repositories, recently pushed first)
@@ -36,7 +36,7 @@ fn nt_source(repos : Array[NewTaskRepo], picker? : RepoBrowsePort) -> NtSource {
     machines: signals::signal((true, [], [])),
     add_device: signals::signal(true),
     runs: signals::signal(([nt_run_of("codex", "", "", ""), nt_run_of("claude", "pf_cl", "", ""), nt_run_of("claude", "pf_cl", "claude-opus-5-5", "Opus 5.5")], true)),
-    chosen: signals::signal(""),
+    chosen: signals::signal(("", "")),
     more_asked: signals::ref_new(0),
   }
   set_new_task_source(Some(NewTaskSource::{
@@ -48,7 +48,7 @@ fn nt_source(repos : Array[NewTaskRepo], picker? : RepoBrowsePort) -> NtSource {
     add_device: fn() { s.add_device.get() },
     runs: fn() { s.runs.get() },
     run_chosen: fn() { s.chosen.get() },
-    choose_run: fn(k : String) { s.chosen.set(k) },
+    choose_run: fn(k : String, e : String) { s.chosen.set((k, e)) },
   }))
   s
 }
@@ -132,6 +132,24 @@ test "New task places: the base branch chip lists the repository's branches; one
   t.dispose()
 }
 
+test "New task places: the repository and branch chips keep their words as the window goes" {
+  let _ = nt_source(nt_example_repos(0))
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None))
+  let t = page(m)
+  nt_open(m, t)
+  m.act(comma_app_state::AppAction::NewTaskSetTarget(comma_app_state::NewTaskTarget::TargetRepo("example", "older", "dev")))
+  t.run_for(400.0)
+  let from = msg("coding_from_branch", args=[("branch", "dev")])
+  debug_assert(shows(t, "example/older") && shows(t, from), "chosen: \{joined(drawn_words(t))}")
+  m.act(comma_app_state::AppAction::CloseNewTask)
+  t.run_for(32.0)
+  debug_assert(m.new_task.get() is None && shows(t, "example/older") && shows(t, from), "still said as it goes: \{joined(drawn_words(t))}")
+  t.run_for(600.0)
+  debug_assert(!shows(t, "example/older"), "gone")
+  set_new_task_source(None)
+  t.dispose()
+}
+
 test "New task places: GitHub not connected says so, and Create waits" {
   let src = nt_source([])
   src.repos.set(NewTaskRepos::{ list: Some([]), more: false, loading_more: false, more_failed: false, refusal: "github_not_connected", refusal_words: "github_not_connected" })
@@ -169,7 +187,7 @@ test "New task places: what runs the sandbox is chosen in the model chip; Create
   debug_assert(shows(t, msg("coding_runtime_claude")) && shows(t, "Opus 5.5"), "each run: \{joined(drawn_words(t))}")
   t.click(view::Role::MenuItem, label="Opus 5.5")
   t.run_for(400.0)
-  debug_assert(src.chosen.get() == "claude\tpf_cl\tclaude-opus-5-5" && shows(t, "Opus 5.5"), "Opus 5.5 on Lin's Claude chosen")
+  debug_assert(src.chosen.get() == ("claude\tpf_cl\tclaude-opus-5-5", "") && shows(t, "Opus 5.5"), "Opus 5.5 on Lin's Claude chosen")
   m.act(comma_app_state::AppAction::NewTaskType("Fix the footer"))
   t.run_for(200.0)
   t.click(view::Role::Button, label=msg("station_task_create"))
@@ -223,15 +241,15 @@ test "New task places: Your devices lists the account's stations; a computer's r
   let mut started = false
   for e in fx {
     match e {
-      comma_app_state::Effect::StartTaskAt(_, _, _) | comma_app_state::Effect::StartTask(_, _) | comma_app_state::Effect::StartComputerTask(_, _, _, _, _, _) => started = true
+      comma_app_state::Effect::StartTaskAt(_, _, _) | comma_app_state::Effect::StartTask(_, _) | comma_app_state::Effect::StartComputerTask(_, _, _, _, _, _, _) => started = true
       _ => ()
     }
   }
   debug_assert(!started && nt_stage_editing(m), "Create holds back")
   // Its station said its runs: the first is chosen, another can be, and Create makes the Task there.
   let runs = [
-    comma_app_state::NewTaskComputerRun::{ key: "default\tsonnet", profile: "default", profile_name: "Default", runtime: "claude", model: "sonnet" },
-    comma_app_state::NewTaskComputerRun::{ key: "default\topus", profile: "default", profile_name: "Default", runtime: "claude", model: "opus" },
+    comma_app_state::NewTaskComputerRun::{ key: "default\tsonnet", profile: "default", profile_name: "Default", runtime: "claude", model: "sonnet", efforts: [] },
+    comma_app_state::NewTaskComputerRun::{ key: "default\topus", profile: "default", profile_name: "Default", runtime: "claude", model: "opus", efforts: [] },
   ]
   m.act(comma_app_state::AppAction::NewTaskComputerRunsLoaded(comma_app_state::NewTaskComputerRuns::{ station: "st_lab", loading: false, failed: "", runs }))
   t.run_for(300.0)
@@ -245,7 +263,7 @@ test "New task places: Your devices lists the account's stations; a computer's r
   let mut made = false
   for e in fx {
     match e {
-      comma_app_state::Effect::StartComputerTask(_, words, station, runtime, profile, model) => made = words == "Run the tests" && station == "st_lab" && runtime == "claude" && profile == "default" && model == "opus"
+      comma_app_state::Effect::StartComputerTask(_, words, station, runtime, profile, model, _) => made = words == "Run the tests" && station == "st_lab" && runtime == "claude" && profile == "default" && model == "opus"
       _ => ()
     }
   }
@@ -432,7 +450,7 @@ fn nt_enroll_asked(fx : Array[comma_app_state::Effect]) -> Int {
 fn nt_started(fx : Array[comma_app_state::Effect]) -> Bool {
   for e in fx {
     match e {
-      comma_app_state::Effect::StartTaskAt(_, _, _) | comma_app_state::Effect::StartTask(_, _) | comma_app_state::Effect::StartComputerTask(_, _, _, _, _, _) => return true
+      comma_app_state::Effect::StartTaskAt(_, _, _) | comma_app_state::Effect::StartTask(_, _) | comma_app_state::Effect::StartComputerTask(_, _, _, _, _, _, _) => return true
       _ => ()
     }
   }
@@ -455,7 +473,7 @@ fn nt_ready_on_lab(src : NtSource) -> (comma_app_state::AppModel, ui::Tester, Ar
   let t = page(m)
   nt_open(m, t)
   m.act(comma_app_state::AppAction::NewTaskSetTarget(comma_app_state::NewTaskTarget::TargetComputer("st_lab")))
-  m.act(comma_app_state::AppAction::NewTaskComputerRunsLoaded(comma_app_state::NewTaskComputerRuns::{ station: "st_lab", loading: false, failed: "", runs: [comma_app_state::NewTaskComputerRun::{ key: "default\tsonnet", profile: "default", profile_name: "Default", runtime: "claude", model: "sonnet" }] }))
+  m.act(comma_app_state::AppAction::NewTaskComputerRunsLoaded(comma_app_state::NewTaskComputerRuns::{ station: "st_lab", loading: false, failed: "", runs: [comma_app_state::NewTaskComputerRun::{ key: "default\tsonnet", profile: "default", profile_name: "Default", runtime: "claude", model: "sonnet", efforts: [] }] }))
   m.act(comma_app_state::AppAction::NewTaskType("Run the tests"))
   t.run_for(400.0)
   (m, t, fx)
@@ -509,7 +527,7 @@ test "New task places: Add device ends Your devices; only its press asks for the
   let mut made = false
   for e in fx {
     match e {
-      comma_app_state::Effect::StartComputerTask(_, words, station, _, _, _) => made = words == "Run the tests" && station == "st_lab"
+      comma_app_state::Effect::StartComputerTask(_, words, station, _, _, _, _) => made = words == "Run the tests" && station == "st_lab"
       _ => ()
     }
   }

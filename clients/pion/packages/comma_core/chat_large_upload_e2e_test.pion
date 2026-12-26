@@ -3,6 +3,8 @@
 // (`Effect::Abort`), honest >512 MiB and missing-file refusals, `QueueSend` ownership protection, and clean abort on
 // workspace switch / sign-out.
 
+import "json"
+
 fn imm_str(s : String) -> ImmArray[Byte] {
   let b = s.to_bytes()
   let out : Array[Byte] = []
@@ -919,4 +921,25 @@ test "P1-301 R8: cold followup proceeds immediately after history confirms head 
   debug_assert(lv_count(next, "POST", endpoint) == 2, "second sent automatically after head confirmed & replay settled")
   let body2 = match next.find("POST", endpoint) { Some(r) => r.req.body.unwrap_or(""); None => "" }
   debug_assert(body2.contains("still pending second"), "second POST carries pending followup: " + body2)
+}
+
+test "core: an empty file is uploaded like any other, started and completed with no part (chat/http.ts:284-312)" {
+  let h = signed_in_host()
+  h.files.set("/fixture/empty.txt", 0L)
+  h.cmd(CoreCmd::UploadGroupFilePath("k-path", "ws_1", "empty.txt", "/fixture/empty.txt", 0L))
+  h.cmd(CoreCmd::UploadGroupFile("k-bin", "empty.bin", imm_str("")))
+  for name in ["empty.txt", "empty.bin"] {
+    let start = match h.find("POST", "/v1/comma/groups/g_1/uploads") { Some(r) => r; None => panic(name + ": not started") }
+    debug_assert(match json::parse(start.req.body.unwrap_or("")) { Ok(v) => v.get("size") is Some(json::Json::Int(0L)); _ => false }, name + ": its size said")
+    h.answer_id(start.id, 201, [], ("{\"upload_id\":\"up_" + name + "\",\"part_size\":5242880}").to_bytes())
+    debug_assert(large_upload_find_prefix(h, "PUT", "/v1/comma/groups/g_1/uploads/") is None, name + ": no part")
+    let done = match h.find("POST", "/v1/comma/groups/g_1/uploads/up_" + name + "/complete") { Some(r) => r; None => panic(name + ": not completed") }
+    let told = match json::parse(done.req.body.unwrap_or("")) { Ok(v) => v; _ => json::Json::Null }
+    debug_assert(match told.get("etags") { Some(json::Json::Array(xs)) => xs.length() == 0; _ => false }, name + ": completed with no part")
+    h.answer_id(done.id, 201, [], ("{\"path\":\"/uploads/" + name + "\",\"name\":\"" + name + "\",\"size\":0}").to_bytes())
+  }
+  debug_assert(h.core.group_upload("k-path") == Some(GroupUpload::Uploaded("/uploads/empty.txt")) && h.core.group_upload("k-bin") == Some(GroupUpload::Uploaded("/uploads/empty.bin")), "both uploaded")
+  h.cmd(CoreCmd::UploadGroupFile("k-md", "empty.md", imm_str("")))
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_1/files", 201, "{\"path\":\"/uploads/empty.md\",\"name\":\"empty.md\",\"size\":0}"), "a small text file by the short way")
+  debug_assert(h.core.group_upload("k-md") == Some(GroupUpload::Uploaded("/uploads/empty.md")) && h.core.group_uploads_active() == 0, "uploaded, slots released")
 }

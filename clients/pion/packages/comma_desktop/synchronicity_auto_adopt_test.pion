@@ -4,6 +4,7 @@ fn auto_fixture(w : World) -> String {
   let dir = match create_exclusive_temp_dir(comma_store::temp_dir(), prefix="drive-") { Some(path) => path; None => abort("test directory") }
   let _ = fs_write(w, dir + "/control.token", "0123456789abcdef0123456789abcdef")
   let _ = fs_write(w, dir + "/control.sock", "sock")
+  let _ = fs_write(w, dir + "/spaces", "{\"id\":\"notes\",\"source_kind\":\"filesystem\",\"source_path\":\"" + dir + "\"},{\"id\":\"off\",\"source_kind\":\"filesystem\",\"source_path\":\"" + dir + "\"},{\"id\":\"replica\",\"retention\":\"current\",\"checkout_path\":\"" + dir + "/copy\"}")
   let _ = fs_write(w, dir + "/synch", auto_cli)
   if proc_exec_capture(w, ["/bin/chmod", "+x", dir + "/synch"]) is Err(_) {
     let _ = remove_tree(w, dir, [])
@@ -21,6 +22,7 @@ let auto_cli : String = "#!/bin/sh\nset -eu\ncd \"$2\"\nshift 2\necho \"$*\" >> 
   "  id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9][0-9]*\\).*/\\1/p')\n" +
   "  [ -n \"$id\" ] || continue\n" +
   "  case \"$line\" in *initialize*) result='{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{}}' ;;\n" +
+  "  *synch_spaces*) result='{\"content\":[],\"isError\":false,\"structuredContent\":{\"spaces\":['$(cat spaces)']}}' ;;\n" +
   "  *) echo \"$line\" >> lists; result='{\"content\":[],\"isError\":false,\"structuredContent\":{\"entries\":[{\"path\":\"new.md\",\"kind\":\"file\",\"origin\":\"key:peer\",\"versions\":1}]}}' ;; esac\n" +
   "  printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":%s}\\n' \"$id\" \"$result\"\n" +
   "done ;;\n" +
@@ -118,13 +120,16 @@ test "synch auto: filtered views, single flight and attachment reads while adopt
       let link = SynchLink::new()
       for cmd in commands { link.send(cmd) }
       link.cmds.close()
-      synch_dispatch(w, st, link, fn(ev) {
+      let heard = fn(ev : SynchEv) {
         match ev {
           SynchEv::Snapshot(raw) => if raw.contains("\"status\":\"ready\"") { events.push("ready") }
           SynchEv::FileReadForAttach(_, _) => events.push("read")
           _ => ()
         }
-      }, jobs)
+      }
+      scope(w, fn(sc : Scope) -> Unit { synch_dispatch(w, st, link, heard, jobs, sc) })
+      // (a view of another device: read through the node, on a thread of its own)
+      let _ = link.events.drain(heard)
     }
     // Hold the consumer back. Refresh and view changes must leave its job intact.
     dispatch([SynchCmd::SetView(view.0, view.1), SynchCmd::Refresh, SynchCmd::SetView(view.0, view.1),

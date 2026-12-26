@@ -1,0 +1,450 @@
+// A read link's card (linkPreviewCards.tsx): what each kind says, in both languages, light and dark; its people's
+// pictures and a page's own; and every way out of it: the pointer gone, the page left, a press, Escape, a failed read.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_protocol"
+import "comma_ui"
+import "pixels"
+import "ui"
+import "view"
+
+let lpc_now : Int64 = comma_app_state::fixture_now_ms
+
+fn lpc_who(name : String, face~ : String = "") -> Option[comma_protocol::LinkPerson] {
+  Some(comma_protocol::LinkPerson::{ name, avatar_ref: face, avatar_url: "" })
+}
+
+fn lpc_pull(href : String, title : String, state~ : String = "open", author~ : Option[comma_protocol::LinkPerson] = None, add~ : Option[Int64] = None, del~ : Option[Int64] = None, files~ : Option[Int64] = None, repository~ : String = "acme/web") -> comma_app_state::LinkView {
+  comma_app_state::LinkView::LinkPreview(comma_protocol::LinkTabPreview::PullTab(comma_protocol::PullRequestPreview::{ href, title, repository, number: 42L, state, author, additions: add, deletions: del, changed_files: files, updated_ms: lpc_now - 3L * 3600000L }))
+}
+
+fn lpc_page(href : String, title : String, about : String, site : String, image : String, icon : String) -> comma_protocol::WebPagePreview {
+  comma_protocol::WebPagePreview::{ href, title, description: about, site, image, icon }
+}
+
+fn lpc_web(p : comma_protocol::WebPagePreview) -> comma_app_state::LinkView {
+  comma_app_state::LinkView::LinkPreview(comma_protocol::LinkTabPreview::PageTab(p))
+}
+
+// (one card alone, `face` in it, as `chat_link_hover` puts it)
+fn lpc_card(m : comma_app_state::AppModel, face : LinkCardFace, href : String) -> ui::Tester {
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let layer = comma_ui::Layer::new()
+    let _ = root.box(fn(c : view::View) {
+      let _ = c.width(view::Live::Is(Some(link_card_wide)))
+      link_card_body(c, layer, Some(m), face, href, "the link")
+    })
+    comma_ui::layer_node(root, layer)
+  }, w=800.0, h=600.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(400.0)
+  t
+}
+
+// (all it draws in words, top to bottom)
+fn lpc_said(t : ui::Tester) -> Array[String] {
+  let out : Array[String] = []
+  for d in t.drawn() {
+    if d.words != "" && d.alpha > 0.5 && d.w > 0.0 {
+      out.push(d.words)
+    }
+  }
+  out
+}
+
+// (how tall one line of a card's words stands)
+fn lpc_line_of(title : String) -> Double {
+  let href = "https://example.com/a"
+  let t = lpc_card(lpc_model(), LinkCardFace::LinkRich(lpc_web(lpc_page(href, title, "", "", "", ""))), href)
+  let h = match ctc_words(t, title) { Some(d) => d.h; None => 0.0 }
+  t.dispose()
+  h
+}
+
+// (where the picture read under `key` is drawn)
+fn lpc_image(t : ui::Tester, key : String) -> Option[view::Drawn] {
+  for d in t.drawn() {
+    match d.image {
+      Some((src, _, _)) if src == mem_key(key) => return Some(d)
+      _ => ()
+    }
+  }
+  None
+}
+
+fn lpc_model() -> comma_app_state::AppModel {
+  comma_app_state::AppModel::new(tasks=[], clock=lpc_now)
+}
+
+fn lpc_read(m : comma_app_state::AppModel, xs : Array[(String, comma_app_state::LinkView)]) -> Unit {
+  more_fed(m, comma_app_state::MoreFeed::Work(comma_app_state::WorkFeed::Links(xs)))
+}
+
+test "P-166 cards: each kind says its own state, reference, title, people and facts, in English and Chinese" {
+  comma_app_state::set_local_offset(fn(_ms : Int64) { 0 })
+  let seen = fn(p : comma_protocol::LinkTabPreview) { comma_app_state::LinkView::LinkPreview(p) }
+  let issue = fn(name : String, kind : String, priority : Int64) {
+    seen(comma_protocol::LinkTabPreview::IssueTab(comma_protocol::LinearIssuePreview::{ href: "", title: "Launch checklist", identifier: "ENG-128", state: Some(("#f2c94c", name, kind)), assignee: lpc_who("Ray Ortiz"), priority: Some(priority), priority_label: "High", project: "Desktop", team: "", updated_ms: lpc_now - 86400000L * 2L }))
+  }
+  let notion = fn(parent : String, archived : Bool) {
+    seen(comma_protocol::LinkTabPreview::NotionTab(comma_protocol::NotionPagePreview::{ href: "", title: "Q4 plan", icon: "📌", parent, archived, created_ms: 0L, updated_ms: 0L }))
+  }
+  let event = fn(status : String, all_day : Bool) {
+    seen(comma_protocol::LinkTabPreview::EventTab(comma_protocol::CalendarEventPreview::{ href: "", title: "Launch review", status, all_day, starts_ms: Some(1720083600000L), ends_ms: Some(1720086300000L), location: "", meeting_url: "", organizer: "Lin Chen", attendees: None, updated_ms: 0L }))
+  }
+  let slack = seen(comma_protocol::LinkTabPreview::SlackTab(comma_protocol::SlackMessagePreview::{ href: "", channel_id: "C1", channel: "", text: "First line\n  second line", author: lpc_who("Sam Park"), posted_ms: lpc_now - 60000L * 40L }))
+  let drive = fn(kind : String) {
+    seen(comma_protocol::LinkTabPreview::DriveTab(comma_protocol::DriveFilePreview::{ href: "", title: "Numbers", file_kind: kind, owner: lpc_who("Lin Chen"), size: None, modified_ms: 0L }))
+  }
+  let mail = fn(kind : String, sender : String) {
+    comma_app_state::LinkView::LinkMail(comma_app_state::MailView::{ kind, href: "", title: "Weekly sync", sender, recipients: "", starts_ms: 1720083600000L, received_ms: 0L, at_ms: 0L, excerpt: "What is left.", body: [] })
+  }
+  let chat = fn(status : String, offline : Bool, text : String) {
+    comma_app_state::LinkView::LinkStillfail(comma_app_state::StillfailView::{ href: "", title: "Launch prep", station: "", status, note: "Waiting for **you**", offline, updated_ms: 0L, messages: [comma_app_state::StillfailRow::{ seq: 1L, person: false, text, at_ms: 0L, card: None }] })
+  }
+  let gh = "https://github.com/acme/web/pull/42"
+  let li = "https://linear.app/acme/issue/ENG-128"
+  let no = "https://www.notion.so/acme/Q4-4b8e7d0d9f1a4ed89d6ba8d11080a812"
+  let ca = "https://calendar.google.com/calendar/event?eid=ZXZ0"
+  let sl = "https://acme.slack.com/archives/C1/p1786900000000000"
+  let dr = "https://drive.google.com/open?id=1AbC_dEf-9"
+  let ou = "https://outlook.office.com/calendar/item/AAMk1"
+  let gm = "https://mail.google.com/mail/u/0/#inbox/abc"
+  let sf = "https://still.fail/o/acme/station-1/chat-1"
+  for c in [
+    (gh, lpc_pull(gh, "Fix\n the redirect", author=lpc_who("lin"), add=Some(1204L), del=Some(36L), files=Some(8L)), ["Open", "acme/web #42", "3h ago", "Fix the redirect", "L", "lin", "+1,204", "-36", "8 files"], ["进行中", "acme/web #42", "3小时前", "Fix the redirect", "L", "lin", "+1,204", "-36", "8 个文件"]),
+    (gh, lpc_pull(gh, "T", state="merged", files=Some(1L)), ["Merged", "acme/web #42", "3h ago", "T", "1 files"], ["已合并"]),
+    (gh, lpc_pull(gh, "T", state="closed", add=Some(2L)), ["Closed", "acme/web #42", "3h ago", "T", "+2", "-0"], ["已关闭"]),
+    (gh, lpc_pull(gh, "T", state="draft"), ["Draft", "acme/web #42", "3h ago", "T"], ["草稿"]),
+    (li, issue("In Progress", "started", 2L), ["In Progress", "ENG-128 · Desktop", "Jul 1", "Launch checklist", "RO", "Ray Ortiz", "High"], ["In Progress"]),
+    (li, issue("Todo", "unstarted", 0L), ["Todo", "ENG-128 · Desktop", "Jul 1", "Launch checklist", "RO", "Ray Ortiz"], ["Todo"]),
+    (no, notion("database", false), ["Notion · Database page", "📌", "Q4 plan"], ["Notion · 数据库页面", "📌", "Q4 plan"]),
+    (no, notion("page", true), ["Notion · Subpage", "📌", "Q4 plan", "Archived"], ["Notion · 子页面"]),
+    (no, notion("workspace", false), ["Notion · Page", "📌", "Q4 plan"], ["Notion · 页面"]),
+    (ca, event("confirmed", false), ["Confirmed", "tomorrow", "Launch review", "Thu, Jul 4 · 9:00 – 9:45 AM", "LC", "Lin Chen"], ["已确认"]),
+    (ca, event("tentative", true), ["Tentative", "tomorrow", "Launch review", "Thu, Jul 4 · All day", "LC", "Lin Chen"], ["待定"]),
+    (ca, event("cancelled", true), ["Cancelled", "tomorrow", "Launch review", "Thu, Jul 4 · All day", "LC", "Lin Chen"], ["已取消"]),
+    (sl, slack, ["#C1", "40m ago", "First line second line", "SP", "Sam Park"], ["#C1"]),
+    (dr, drive("folder"), ["Folder", "Numbers", "LC", "Lin Chen"], ["文件夹"]),
+    (dr, drive("file"), ["File", "Numbers", "LC", "Lin Chen"], ["文件"]),
+    (ou, mail("outlook_event", "Sam Park"), ["Sam Park", "Weekly sync", "Thu, Jul 4, 9:00 AM", "What is left."], ["Sam Park", "Weekly sync", "7月4日周四 9:00", "What is left."]),
+    (gm, mail("gmail_message", ""), ["Gmail", "Weekly sync", "What is left.", "Click to read email"], ["Gmail"]),
+    (sf, chat("running", false, "The **build** passed"), ["Running", "still.fail", "Launch prep", "The build passed", "Click to preview in sidebar"], ["进行中"]),
+    (sf, chat("need", true, " "), ["Waiting for you", "still.fail", "Launch prep", "Waiting for you", "Station offline"], ["等你处理"]),
+  ] {
+    let (href, v, en, zh) = c
+    for lang in [(comma_i18n::Locale::En, en), (comma_i18n::Locale::ZhCn, zh)] {
+      set_locale(lang.0)
+      let t = lpc_card(lpc_model(), LinkCardFace::LinkRich(v), href)
+      let said = lpc_said(t)
+      debug_assert(said.length() == en.length(), "\{href}: \{joined(said)}")
+      for i, w in lang.1 {
+        debug_assert(said[i] == w, "\{href} says \{w}: \{joined(said)}")
+      }
+      t.dispose()
+    }
+  }
+  set_locale(comma_i18n::Locale::En)
+}
+
+test "P-166 cards: the state's pill has its own ground and ink, and the diff its two inks, light and dark" {
+  let gh = "https://github.com/acme/web/pull/42"
+  for dark in [false, true] {
+    comma_ui::set_dark(Some(dark))
+    let c = comma_ui::colors()
+    let inks : Array[Int64] = []
+    for state in ["open", "merged", "closed", "draft"] {
+      let t = lpc_card(lpc_model(), LinkCardFace::LinkRich(lpc_pull(gh, "T", state~, add=Some(1L), del=Some(2L))), gh)
+      let word = match state { "open" => "Open"; "merged" => "Merged"; "closed" => "Closed"; _ => "Draft" }
+      match ctc_words(t, word) {
+        Some(d) => inks.push(d.ink)
+        None => debug_assert(false, "\{word} (dark \{dark})")
+      }
+      for d in t.drawn() {
+        if d.runs.length() == 1 && d.runs[0].text.starts_with("+") {
+          debug_assert(d.runs[0].color == c.text_success_primary, "added (dark \{dark})")
+        }
+        if d.runs.length() == 1 && d.runs[0].text.starts_with("-") {
+          debug_assert(d.runs[0].color == c.text_error_primary, "taken out (dark \{dark})")
+        }
+      }
+      t.dispose()
+    }
+    debug_assert(inks == [c.utility_success_700, c.utility_purple_700, c.utility_error_700, c.text_tertiary], "each state's ink (dark \{dark})")
+  }
+  comma_ui::set_dark(Some(false))
+}
+
+test "P-166 cards: a person's picture is asked for once the card shows them, their initials till it is here; what they are to it is said under the pointer" {
+  let gh = "https://github.com/acme/web/pull/42"
+  let m = lpc_model()
+  let fx = effects_of(m)
+  let t = lpc_card(m, LinkCardFace::LinkRich(lpc_pull(gh, "T", author=lpc_who("lin", face="ref_1"))), gh)
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::LoadMedia("link-avatar:ref_1")), "their picture asked for")
+  debug_assert(lpc_image(t, "link-avatar:ref_1") is None && ctc_words(t, "L") is Some(_), "their initials meanwhile")
+  more_fed(m, comma_app_state::MoreFeed::Media("link-avatar:ref_1", comma_app_state::MediaState::MediaHere(pixels::png(2, 2, FixedArray::make(16, b'\xFF')), "image/png")))
+  t.run_for(300.0)
+  debug_assert(lpc_image(t, "link-avatar:ref_1") is Some(_), "then the picture")
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  let (x, y) = clh_at(t, "lin")
+  t.move_to(x, y)
+  t.run_for(1200.0)
+  debug_assert(t.query(view::Role::Tooltip, label="Author: lin") is Some(_), "who they are: \{joined(lpc_said(t))} at \{x} \{y}")
+  ui::set_pointing(None)
+  t.dispose()
+  // (no picture known: none asked for)
+  let m = lpc_model()
+  let fx = effects_of(m)
+  let t = lpc_card(m, LinkCardFace::LinkRich(lpc_pull(gh, "T", author=lpc_who("lin"))), gh)
+  for e in fx {
+    match e {
+      comma_app_state::Effect::More(comma_app_state::MoreCmd::LoadMedia(k)) => debug_assert(false, "nothing to ask: \{k}")
+      _ => ()
+    }
+  }
+  t.dispose()
+}
+
+test "P-166 cards: a web page's picture and icon show once read and usable, and leave no gap where not; its site is named only where that says more" {
+  let href = "https://blog.example.com/posts/a/"
+  let image = "https://blog.example.com/a.png"
+  let icon = "https://blog.example.com/i.png"
+  let p = lpc_page(href, "Link cards", "How a card says it", "Example Blog", image, icon)
+  let m = lpc_model()
+  let fx = effects_of(m)
+  let t = lpc_card(m, LinkCardFace::LinkRich(lpc_web(p)), href)
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::LoadMedia(web_picture_key(image))) && asked_more(fx, comma_app_state::MoreCmd::LoadMedia(web_picture_key(icon))), "both asked for")
+  let said = lpc_said(t)
+  debug_assert(said == ["Example Blog", "Link cards", "How a card says it", "blog.example.com/posts/a"], joined(said))
+  let title_y = clh_at(t, "Link cards").1
+  let feed = fn(url : String, s : comma_app_state::MediaState) { more_fed(m, comma_app_state::MoreFeed::Media(web_picture_key(url), s)); t.run_for(300.0) }
+  // (words where a picture was promised, or a refusal: no picture, the card as it was)
+  feed(image, comma_app_state::MediaState::MediaHere("<html>".to_bytes(), "text/html"))
+  feed(icon, comma_app_state::MediaState::MediaRefused("not_image"))
+  debug_assert(lpc_image(t, web_picture_key(image)) is None && lpc_image(t, web_picture_key(icon)) is None && clh_at(t, "Link cards").1 == title_y, "nothing in their place")
+  t.dispose()
+  more_fed(m, comma_app_state::MoreFeed::Media(web_picture_key(image), comma_app_state::MediaState::MediaHere(pixels::png(60, 40, FixedArray::make(9600, b'\xFF')), "image/png")))
+  more_fed(m, comma_app_state::MoreFeed::Media(web_picture_key(icon), comma_app_state::MediaState::MediaHere(pixels::png(16, 16, FixedArray::make(1024, b'\xFF')), "image/png")))
+  let t = lpc_card(m, LinkCardFace::LinkRich(lpc_web(p)), href)
+  match (lpc_image(t, web_picture_key(image)), lpc_image(t, web_picture_key(icon))) {
+    (Some(a), Some(b)) => {
+      // (`max-height`: half the card's width; the icon beside the site's name)
+      debug_assert((a.h - 192.0).abs() < 0.6 && clh_at(t, "Link cards").1 > a.y + a.h, "the picture over the words: \{a.w} x \{a.h}")
+      debug_assert((b.w - 16.0).abs() < 0.1 && b.x + b.w <= clh_at(t, "Example Blog").0, "the icon: \{b.x} \{b.w}")
+    }
+    _ => debug_assert(false, "both now")
+  }
+  t.dispose()
+  // (the site is the address, or the title: not said over it; a description that is the title: not said twice)
+  debug_assert(link_page_named(p), "named")
+  for site in ["", " ", "blog.example.com", "https://www.blog.example.com/", "LINK cards"] {
+    debug_assert(!link_page_named(lpc_page(href, "Link cards", "", site, "", "")), "not named: \{site}")
+  }
+  let t = lpc_card(lpc_model(), LinkCardFace::LinkRich(lpc_web(lpc_page(href, "Link cards", "link  CARDS", "blog.example.com", "", ""))), href)
+  debug_assert(lpc_said(t) == ["Link cards", "blog.example.com/posts/a"], joined(lpc_said(t)))
+  t.dispose()
+}
+
+test "P-166 cards: long words keep inside the card, the time and the chips whole" {
+  let gh = "https://github.com/acme/web/pull/42"
+  let b = StringBuilder::new()
+  for _ in 0..<40 {
+    b.write_string("very long words ")
+  }
+  let t = lpc_card(lpc_model(), LinkCardFace::LinkRich(lpc_pull(gh, b.to_string(), author=lpc_who(b.to_string()), add=Some(1204L), del=Some(36L), files=Some(8L), repository=b.to_string())), gh)
+  let when = comma_app_state::deck_relative_date(lpc_now - 3L * 3600000L, lpc_now, false)
+  for d in t.drawn() {
+    debug_assert(d.words == "" || d.x + d.w <= link_card_wide + 0.1, "inside: \{d.words} \{d.x} \{d.w}")
+  }
+  match ctc_words(t, "8 files") {
+    Some(d) => debug_assert(link_card_wide - (d.x + d.w) < 16.0, "the chips at the end: \{d.x + d.w}")
+    None => debug_assert(false, "8 files")
+  }
+  match ctc_words(t, when) {
+    Some(d) => debug_assert(d.words == when && link_card_wide - (d.x + d.w) < 16.0, "the time at the end, whole: \{d.words} \{d.x + d.w}")
+    None => debug_assert(false, when)
+  }
+  t.dispose()
+}
+
+test "P-166 cards: a page's description keeps one line, a message's words three" {
+  let long = "How a small card can say where a link goes, what it is about and who wrote it, without making anyone leave the conversation, and a few notes on what we tried before settling on this one, and on what we would do next time around, were there one."
+  let tall = fn(v : comma_app_state::LinkView) {
+    let t = lpc_card(lpc_model(), LinkCardFace::LinkRich(v), "https://example.com/a")
+    let h = match ctc_words(t, "How a small card") { Some(d) => d.h; None => 0.0 }
+    t.dispose()
+    h
+  }
+  let line = lpc_line_of("Link cards")
+  let about = tall(lpc_web(lpc_page("https://example.com/a", "Link cards", long, "", "", "")))
+  let said = tall(comma_app_state::LinkView::LinkPreview(comma_protocol::LinkTabPreview::SlackTab(comma_protocol::SlackMessagePreview::{ href: "", channel_id: "C1", channel: "", text: long, author: None, posted_ms: 0L })))
+  debug_assert(about == line && (said - 3.0 * line).abs() < 0.6, "\{line}: \{about}, \{said}")
+}
+
+test "P-166 cards: read under the pointer, the wait becomes the card; the pointer gone it leaves as it was, never the wait again, and its read is let go" {
+  let href = "https://github.com/acme/web/pull/42"
+  let ask = comma_app_state::Effect::More(comma_app_state::MoreCmd::Work(comma_app_state::WorkCmd::HoverLink(href, "")))
+  let let_go = comma_app_state::Effect::More(comma_app_state::MoreCmd::Work(comma_app_state::WorkCmd::CloseLink(href, "")))
+  let m = clh_model("[the fix](" + href + ")")
+  let fx = cas_effects(m)
+  let t = page(m)
+  t.run_for(600.0)
+  let waits = fn() { t.query(view::Role::Status, label=msg("common_loading")) is Some(_) }
+  let count = fn(e : comma_app_state::Effect) { let mut n = 0; for x in fx { if x == e { n += 1 } }; n }
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  let (x, y) = clh_at(t, "the fix")
+  t.move_to(x, y)
+  t.run_for(450.0)
+  debug_assert(waits() && count(ask) == 1 && count(let_go) == 0, "asked once, waiting")
+  lpc_read(m, [(href, lpc_pull(href, "Keep the redirect"))])
+  t.run_for(40.0)
+  let faint = fn() {
+    let mut a = -1.0
+    for d in t.drawn() {
+      if d.words == "Keep the redirect" { a = d.alpha }
+    }
+    a
+  }
+  debug_assert(!waits() && faint() >= 0.0 && faint() < 0.95, "it settles in: \{faint()}")
+  t.run_for(500.0)
+  debug_assert(faint() > 0.99, "there")
+  // (read again while it stands: there at once)
+  lpc_read(m, [(href, lpc_pull(href, "Keep the redirect", files=Some(3L)))])
+  t.run_for(20.0)
+  debug_assert(faint() > 0.99 && ctc_words(t, "3 files") is Some(_), "refreshed in place: \{faint()}")
+  // (the pointer gone: 180ms on it leaves; the bridge drops what was read the frame after)
+  t.move_to(5.0, 5.0)
+  t.run_for(150.0)
+  debug_assert(count(let_go) == 0, "held 180ms")
+  t.run_for(50.0)
+  debug_assert(count(let_go) == 1, "let go once")
+  lpc_read(m, [])
+  t.run_for(20.0)
+  debug_assert(!waits() && faint() >= 0.0, "the same card on its way out")
+  t.run_for(500.0)
+  debug_assert(faint() < 0.0 && !waits() && count(let_go) == 1, "gone")
+  ui::set_pointing(None)
+  t.dispose()
+}
+
+test "P-166 cards: another page or conversation, Escape and a press each end the card and its read at once, whether read or waiting" {
+  let href = "https://github.com/acme/web/pull/42"
+  let let_go = comma_app_state::Effect::More(comma_app_state::MoreCmd::Work(comma_app_state::WorkCmd::CloseLink(href, "")))
+  for read in [false, true] {
+    for how in 0..<4 {
+      let m = clh_model("[the fix](" + href + ")")
+      let fx = cas_effects(m)
+      let t = page(m)
+      t.run_for(600.0)
+      ui::set_pointing(Some(ui::Pointing::Mouse))
+      let (x, y) = clh_at(t, "the fix")
+      t.move_to(x, y)
+      t.run_for(450.0)
+      if read {
+        lpc_read(m, [(href, lpc_pull(href, "Keep the redirect"))])
+        t.run_for(400.0)
+        debug_assert(ctc_words(t, "Keep the redirect") is Some(_), "read (\{how})")
+      }
+      match how {
+        0 => m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None)))
+        1 => m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Chat("s-other")))
+        2 => { let _ = t.key(ui::key_escape) }
+        _ => t.tap(x, y)
+      }
+      t.run_for(20.0)
+      let mut n = 0
+      for e in fx {
+        if e == let_go { n += 1 }
+      }
+      debug_assert(n == 1, "its read let go once (how \{how}, read \{read}): \{n}")
+      t.run_for(300.0)
+      debug_assert(ctc_words(t, "Keep the redirect") is None && t.query(view::Role::Status, label=msg("common_loading")) is None, "no card left (how \{how}, read \{read})")
+      ui::set_pointing(None)
+      t.dispose()
+    }
+  }
+}
+
+test "P-166 cards: a read that fails is the plain card at once, narrow, and the window closed lets the read go" {
+  let href = "https://github.com/acme/web/pull/42"
+  let let_go = comma_app_state::Effect::More(comma_app_state::MoreCmd::Work(comma_app_state::WorkCmd::CloseLink(href, "")))
+  let m = clh_model("[the fix](" + href + ")")
+  let fx = cas_effects(m)
+  let t = page(m)
+  t.run_for(600.0)
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  let (x, y) = clh_at(t, "the fix")
+  t.move_to(x, y)
+  t.run_for(450.0)
+  debug_assert((t.get(view::Role::Group, label="the fix").rect.2 - link_card_wide).abs() < 1.0, "the wait as wide as the card")
+  lpc_read(m, [(href, comma_app_state::LinkView::LinkGone)])
+  t.run_for(20.0)
+  debug_assert(t.query(view::Role::Status, label=msg("common_loading")) is None && ctc_words(t, "GitHub · github.com/acme/web/pull/42") is Some(_), "the plain card at once")
+  debug_assert((t.get(view::Role::Group, label="the fix").rect.2 - 320.0).abs() < 1.0, "narrow")
+  ui::set_pointing(None)
+  t.dispose()
+  debug_assert(fx.contains(let_go), "let go with the window")
+}
+
+test "P-166 cards: a link whose page is never previewed shows the plain card and asks nothing" {
+  let href = "https://drive.google.com/drive/folders/1AbC_dEf-9"
+  let m = clh_model("[the folder](" + href + ")")
+  let fx = cas_effects(m)
+  let t = page(m)
+  t.run_for(600.0)
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  let (x, y) = clh_at(t, "the folder")
+  t.move_to(x, y)
+  t.run_for(450.0)
+  debug_assert(ctc_words(t, "Google Drive · drive.google.com/drive/folders/1AbC_dEf-9") is Some(_), "the plain card")
+  debug_assert(!fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::Work(comma_app_state::WorkCmd::HoverLink(href, "")))), "nothing asked")
+  ui::set_pointing(None)
+  t.dispose()
+}
+
+test "P-166 cards: the wait's bars shine, crossing them, and stand still with motion reduced" {
+  let bands = fn(t : ui::Tester) {
+    let xs : Array[Double] = []
+    for d in t.drawn() {
+      if d.h == 16.0 && d.words == "" && d.ground != comma_ui::colors().bg_quaternary { xs.push(d.x) }
+    }
+    xs
+  }
+  for reduced in [false, true] {
+    ui::set_reduced_motion(Some(reduced))
+    let t = lpc_card(lpc_model(), LinkCardFace::LinkSkeleton, "https://github.com/acme/web/pull/42")
+    let a = bands(t)
+    t.run_for(200.0)
+    let b = bands(t)
+    if reduced {
+      debug_assert(a == b, "still")
+    } else {
+      debug_assert(a != b, "moving")
+    }
+    let mut bars = 0
+    for d in t.drawn() {
+      if d.ground == comma_ui::colors().bg_quaternary && d.h == 16.0 {
+        bars += 1
+        debug_assert(d.x >= 0.0 && d.x + d.w <= link_card_wide, "inside")
+      }
+    }
+    debug_assert(bars == 6, "six bars: \{bars}")
+    t.dispose()
+  }
+  ui::set_reduced_motion(None)
+}
+
+test "P-166 cards: a still.fail chat's tab whose link reads as another kind says it can't be shown, and waits no more" {
+  let m = clh_model("Check the run.")
+  let href = "https://still.fail/o/acme/station-1/run-1"
+  m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenLink(href)))
+  lpc_read(m, [(href, comma_app_state::LinkView::LinkLoading)])
+  let t = page(m)
+  t.run_for(400.0)
+  let says = msg("stillfail_preview_unavailable")
+  debug_assert(ctc_words(t, says) is None, "waiting first")
+  lpc_read(m, [(href, lpc_web(lpc_page(href, "A page", "", "", "", "")))])
+  t.run_for(400.0)
+  debug_assert(ctc_words(t, says) is Some(_), "said: " + says)
+  t.dispose()
+}

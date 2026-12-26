@@ -55,6 +55,9 @@ test "paste dedup: focused composer consumes ⌘V and attaches image exactly onc
   // With clip=None: returns false so tree_field can handle paste as fallback.
   debug_assert(!desktop_key_down(b, v, cmd, cmd, root~), "clip=None must return false for fallback")
 
+  // The composer's field still the canvas's focused one while a web page has the keyboard: the paste is the page's.
+  debug_assert(!desktop_key_down(b, v, cmd, cmd, root~, clip~, in_page=fn() { true }), "a page has the keyboard, the composer behind it: do not hijack paste")
+
   // With clip=Some: desktop_key_down consumes ⌘V (returns true) and attaches exactly once.
   let taken = desktop_key_down(b, v, cmd, cmd, root~, clip~)
   debug_assert(taken, "focused composer ⌘V must be consumed by desktop_key_down")
@@ -120,6 +123,11 @@ test "paste dedup: unfocused at Home/Chat consumes ⌘V; blocked when palette or
   clip.pump()
   debug_assert(clip.attached == 0, "new_task open: 0 attached")
   b.act(comma_app_state::AppAction::CloseNewTask)
+
+  // A web page beside the chat (a browser tab, a Mini App) has the keyboard -> the paste is the page's.
+  debug_assert(!desktop_key_down(b, v, cmd, cmd, root~, clip~, in_page=fn() { true }), "a page has the keyboard: do not hijack paste")
+  clip.pump()
+  debug_assert(clip.attached == 0, "a page has the keyboard: 0 attached")
 
   // Home with no overlay and no focused editor -> consumes paste and attaches once.
   debug_assert(desktop_key_down(b, v, cmd, cmd, root~, clip~), "Home unfocused: consumes paste")
@@ -225,8 +233,8 @@ test "desktop install_desktop_keys keeps paste intercept and held auto-repeat fi
   b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::Recording("app:new-task"))))
   t.run_shown(200.0)
   t.key(key_g, mods=0)
-  t.key(key_g, mods=0)
-  t.key(key_g, mods=0)
+  t.key(key_g, mods=0, repeat=true)
+  t.key(key_g, mods=0, repeat=true)
   debug_assert(signals::untracked(fn() { m.shortcut_seq() }) == ("app:new-task", ["KeyG"]) && signals::untracked(fn() { m.settings_dialog.get() }) == comma_app_state::SettingsDialog::Recording("app:new-task"), "desktop recording filtered OS auto-repeat")
   t.key_release(key_g, mods=0)
   // Re-enter recording and real triple-tap G G G binds immediately
@@ -241,8 +249,8 @@ test "desktop install_desktop_keys keeps paste intercept and held auto-repeat fi
   b.act(comma_app_state::AppAction::CloseSettings)
   t.run_shown(150.0)
   t.key(key_g, mods=0)
-  t.key(key_g, mods=0)
-  t.key(key_g, mods=0)
+  t.key(key_g, mods=0, repeat=true)
+  t.key(key_g, mods=0, repeat=true)
   debug_assert(signals::untracked(fn() { m.new_task.get() }) is None, "desktop execution filtered OS auto-repeat")
   t.key_release(key_g, mods=0)
   t.run_for(1100.0)
@@ -274,4 +282,176 @@ test "B6 R2 Settings editor keeps its own paste shortcut" {
   clip.pump()
   debug_assert(clip.attached == 0, "no background attachment")
   t.dispose()
+}
+
+// Electron's Escape in a page of the sidebar is the page's (`sidebarTabCommand` takes ⌃Tab and ⌘W alone).
+test "Escape in a web page is the page's, and never closes the task beside it" {
+  comma_app::set_locale(comma_i18n::Locale::En)
+  // (macOS's own keys, on whatever system the test runs)
+  let b = signed_in_bridge(platform=comma_app_state::Platform::MacOS)
+  let page : Array[Bool] = [true]
+  let t = ui::Tester::tree(fn(root : view::View) {
+    comma_bridge::render_app(root, b)
+    install_desktop_keys(root, b, ui::mod_cmd, in_page=fn() { page[0] })
+  }, w=1440.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  let task = comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-1"))
+  b.act(comma_app_state::AppAction::Navigate(task))
+  t.run_shown(300.0)
+  let route = fn() { signals::untracked(fn() { b.model.route.get() }) }
+  debug_assert(route() == task, "the task is open")
+  debug_assert(!t.page_key(ui::key_escape), "Escape is the page's")
+  t.run_shown(100.0)
+  debug_assert(route() == task, "the task stays open")
+  // The page's own ⌘K is still the app's, and the palette open over the page closes by Escape.
+  debug_assert(t.page_key(1000 + 107, mods=ui::mod_cmd), "⌘K is the app's in a page")
+  debug_assert(signals::untracked(fn() { b.model.palette.get() }) is Some(_), "the palette opens")
+  debug_assert(t.page_key(ui::key_escape), "Escape closes the palette over the page")
+  debug_assert(signals::untracked(fn() { b.model.palette.get() }) is None && route() == task, "the palette alone closed")
+  // (the app is told of no release over a page: the next press of the same key is one all the same, a repeat is not)
+  let _ = t.page_key(1000 + 107, mods=ui::mod_cmd, repeat=true)
+  debug_assert(signals::untracked(fn() { b.model.palette.get() }) is None, "⌘K held opens it once")
+  debug_assert(t.page_key(1000 + 107, mods=ui::mod_cmd), "⌘K pressed again")
+  debug_assert(signals::untracked(fn() { b.model.palette.get() }) is Some(_), "the palette opens again")
+  debug_assert(t.page_key(ui::key_escape), "and closes again")
+  // The keyboard back in the app: Escape closes the task.
+  page[0] = false
+  t.key(ui::key_escape)
+  debug_assert(route() == comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None), "Escape closes the task")
+  t.dispose()
+}
+
+// On macOS, Windows and Linux alike: the page's own keys, the app's shortcuts over it, and what opens over it.
+test "Over a web page the paste and Escape are the page's; what the app opens over it takes the keyboard back (P-696)" {
+  comma_app::set_locale(comma_i18n::Locale::En)
+  for system in [
+    (comma_app_state::Platform::MacOS, ui::mod_cmd, 0),
+    (comma_app_state::Platform::Windows, ui::mod_ctrl, 3),
+    (comma_app_state::Platform::Linux, ui::mod_ctrl, 5),
+  ] {
+    let (platform, primary, host) = system
+    let b = signed_in_bridge(platform~)
+    let clip = paste_clip_for(b, 1)
+    let page : Array[Bool] = [true]
+    let taken : Array[Int] = [0]
+    let t = ui::Tester::tree(fn(root : view::View) {
+      comma_bridge::render_app(root, b)
+      install_desktop_keys(root, b, primary, clip~, in_page=fn() { page[0] }, take_keys=fn() {
+        taken[0] += 1
+        page[0] = false
+      })
+    }, w=1440.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=host)
+    let task = comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-1"))
+    b.act(comma_app_state::AppAction::Navigate(task))
+    t.run_shown(300.0)
+    let route = fn() { signals::untracked(fn() { b.model.route.get() }) }
+    debug_assert(!t.page_key(1000 + 118, mods=primary), "the paste is the page's")
+    clip.pump()
+    debug_assert(clip.attached == 0, "nothing attached beside it")
+    debug_assert(!t.page_key(ui::key_escape) && route() == task, "Escape is the page's, the task stays open")
+    debug_assert(taken[0] == 0, "the page keeps the keyboard")
+    // (each opened by its shortcut in the page, closed by Escape, now a key of the window's own)
+    for opens in [(1000 + 44, "Settings"), (1000 + 110, "the New task window"), (1000 + 107, "the palette")] {
+      let (code, what) = opens
+      page[0] = true
+      taken[0] = 0
+      let up = fn() {
+        signals::untracked(fn() { b.model.settings.get() is Some(_) || b.model.new_task.get() is Some(_) || b.model.palette.get() is Some(_) })
+      }
+      debug_assert(t.page_key(code, mods=primary) && up(), "\{what} opens over the page")
+      t.run_shown(400.0)
+      debug_assert(taken[0] == 1, "\{what} takes the keyboard back once: \{taken[0]}")
+      t.key(ui::key_escape)
+      t.run_shown(400.0)
+      debug_assert(!up() && route() == task, "Escape closes \{what} alone")
+    }
+    // (opened with the keyboard in the app, there is nothing to take)
+    taken[0] = 0
+    b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
+    t.run_shown(400.0)
+    debug_assert(taken[0] == 0, "the keyboard was the app's")
+    t.dispose()
+  }
+}
+
+// (Electron: the page has a key first, then the application menu's accelerators; before-input-event takes the sidebar
+// tab's own keys before either. Windows, Linux: Invar asks the app before the page, so there the page never has them)
+test "a web page has the menu's chords first: one it uses is its own, one it leaves runs; the sidebar tab's never reach it" {
+  comma_app::set_locale(comma_i18n::Locale::En)
+  for system in [
+    (comma_app_state::Platform::MacOS, ui::mod_cmd, 0),
+    (comma_app_state::Platform::Windows, ui::mod_ctrl, 3),
+    (comma_app_state::Platform::Linux, ui::mod_ctrl, 5),
+  ] {
+    let (platform, primary, host) = system
+    let mac = host == 0
+    let b = signed_in_bridge(platform~)
+    let taken : Array[Int] = [0]
+    let t = ui::Tester::tree(fn(root : view::View) {
+      comma_bridge::render_app(root, b)
+      install_desktop_keys(root, b, primary, in_page=fn() { true }, take_keys=fn() { taken[0] += 1 })
+    }, w=1440.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=host)
+    b.model.more.abilities.set([comma_app_state::app_menu])
+    b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+    b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+    t.run_shown(300.0)
+    let route = fn() { signals::untracked(fn() { b.model.route.get() }) }
+    let palette = fn() { signals::untracked(fn() { b.model.palette.get() }) is Some(_) }
+    let key = fn(c : Char, takes : Bool) { t.page_key(ui::key_of_char(c), mods=primary, page_takes=takes) }
+    if mac {
+      let _ = key('k', true)
+      debug_assert(!palette(), "a page's editor makes its link with \u{2318}K")
+      let _ = key('[', true)
+      debug_assert(route() == comma_app_state::Route::Home, "and indents with \u{2318}[")
+    }
+    debug_assert(key('[', !mac) && route() == comma_app_state::Route::Place(comma_app_state::Nav::Drive), "Back")
+    debug_assert(taken[0] == 0, "the page keeps the keyboard")
+    debug_assert(key('k', !mac) && palette(), "Search")
+    t.run_shown(400.0)
+    debug_assert(taken[0] == 1, "opened by the menu's chord, it takes the keyboard back: \{taken[0]}")
+    // (the palette open over the page: the window's before the page's)
+    let _ = key('k', true)
+    debug_assert(!palette(), "the palette closes, the page never asked")
+    b.act(comma_app_state::AppAction::SetSidebarTab(comma_app_state::SidebarTab::Files))
+    b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::PreviewOpen("a.pdf")))
+    t.run_shown(400.0)
+    let tabs = fn() { signals::untracked(fn() { b.model.more.preview_tabs.get() }).tabs.length() }
+    debug_assert(tabs() == 1, "a tab of the sidebar")
+    let _ = key('w', true)
+    debug_assert(tabs() == 0, "the tab closes before the page sees the key")
+    t.dispose()
+  }
+}
+
+test "a web page is not asked first for a shortcut given the sidebar tab's keys while there is a tab to close; then it is" {
+  comma_app::set_locale(comma_i18n::Locale::En)
+  for system in [
+    (comma_app_state::Platform::MacOS, ui::mod_cmd, 0, "cmd"),
+    (comma_app_state::Platform::Windows, ui::mod_ctrl, 3, "ctrl"),
+    (comma_app_state::Platform::Linux, ui::mod_ctrl, 5, "ctrl"),
+  ] {
+    let (platform, primary, host, name) = system
+    let mac = host == 0
+    let b = signed_in_bridge(platform~)
+    let t = ui::Tester::tree(fn(root : view::View) {
+      comma_bridge::render_app(root, b)
+      install_desktop_keys(root, b, primary, in_page=fn() { true }, take_keys=fn() { () })
+    }, w=1440.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=host)
+    b.model.more.abilities.set([comma_app_state::app_menu])
+    b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::shortcuts_pref, "go-tasks=chord:" + name + ":KeyW"))))
+    b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+    b.act(comma_app_state::AppAction::SetSidebarTab(comma_app_state::SidebarTab::Files))
+    b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::PreviewOpen("a.pdf")))
+    t.run_shown(400.0)
+    let route = fn() { signals::untracked(fn() { b.model.route.get() }) }
+    let tabs = fn() { signals::untracked(fn() { b.model.more.preview_tabs.get() }).tabs.length() }
+    let key = fn(takes : Bool) { t.page_key(ui::key_of_char('w'), mods=primary, page_takes=takes) }
+    debug_assert(tabs() == 1, "a tab of the sidebar")
+    debug_assert(key(true) && tabs() == 0 && route() == comma_app_state::Route::Home, "\{name}: the tab closes, the page never asked: \{tabs()}")
+    t.run_shown(400.0)
+    if mac {
+      debug_assert(!key(true) && route() == comma_app_state::Route::Home, "no tab: the page's, which uses it")
+    }
+    debug_assert(key(false) && route() is comma_app_state::Route::Tasks(_, _, _), "\{name}: left by the page, the shortcut runs")
+    t.dispose()
+  }
 }

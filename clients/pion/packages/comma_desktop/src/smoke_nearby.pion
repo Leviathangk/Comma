@@ -1,0 +1,361 @@
+// `--smoke-test`'s steps of the local network's own native code (nearby_io.pion, nearby_lan.pion), which only Windows
+// takes as a rule and no other test runs there:
+//
+// - the listener on every interface (`os_listen_any`): connected to over this computer's loop, words both ways, closed,
+//   again and again; then the receiver on it (`lan_serve`) takes an invite and answers it;
+// - mDNS in this process: a packet over the loop through `lan_wire`, two sockets of one port, all closed again; then the
+//   receiver advertised on the real port and found by a browse beside it, both ended by their stops.
+//
+// What the code does wrong is a failure. What this computer or its network does not do (no IPv6, no network to join, a
+// firewall that drops multicast, another program holding 5353 alone) is said with its reason and fails nothing. How many
+// handles the program holds after the rounds is said too, with a warning where it grew by many, and fails nothing: its
+// other threads open some, and how many on Windows is not known yet. Every wait is bounded: about two seconds of mDNS in all when nothing is heard.
+
+import "netwatch"
+import "udp"
+
+/// Listeners opened and closed one after another.
+let SMOKE_LAN_ROUNDS : Int = 32
+/// The longest wait for a word over this computer's own loop.
+let SMOKE_LAN_WORD_MS : Int = 2000
+/// The longest wait for a packet to the group over the loop, each time it is said.
+let SMOKE_LAN_LOOP_MS : Int = 250
+/// The longest wait for the advertised receiver (announced after 750 ms, asked for at 0 and 1000 ms).
+let SMOKE_LAN_FIND_MS : Int64 = 1400L
+/// How soon a stop must have ended both (they look at it every 100 ms).
+let SMOKE_LAN_STOP_MS : Int64 = 3000L
+
+fn smoke_nearby_native(w : World, mark : (String) -> Unit, failures : Array[String], said : Array[(String, String)]) -> Unit {
+  let t0 = clock_monotonic_us()
+  smoke_lan_listener(w, os_listen_any, smoke_has_ipv6(), mark, failures, said)
+  smoke_lan_served(w, mark, failures)
+  match smoke_lan_loop(w, 0x7F000001L, mark, failures, said) {
+    Some(_) => smoke_lan_self(w, 0, mark, failures, said)
+    // (no socket at all: already a failure)
+    None => ()
+  }
+  said.push(("nearby_native_ms", ((clock_monotonic_us() - t0) / 1000L).to_string()))
+}
+
+// (whether this computer has IPv6 on: its loop has ::1)
+fn smoke_has_ipv6() -> Bool {
+  match netwatch::snapshot() {
+    Ok(s) => {
+      for i in s.interfaces {
+        for n in i.addrs {
+          match n.addr {
+            netwatch::IpAddr::V6(0L, 1L) => return true
+            _ => ()
+          }
+        }
+      }
+      false
+    }
+    Err(_) => false
+  }
+}
+
+// (the bytes `fd` says until `want` of them, its end, or the time: what came, and whether it ended)
+fn smoke_lan_read(w : World, fd : Int, want : Int) -> (String, Bool) {
+  let _ = tcp_set_nonblock(w, fd, true)
+  let sb = StringBuilder::new()
+  let until = clock_monotonic_us() + SMOKE_LAN_WORD_MS.to_int64() * 1000L
+  while clock_monotonic_us() < until {
+    let n = tcp_read_nb(w, fd, sb, 4096)
+    if n == 0 || n == -1 {
+      return (sb.to_string(), true)
+    }
+    if n > 0 && sb.to_string().length() >= want {
+      return (sb.to_string(), false)
+    }
+    if n < 0 {
+      sleep_ms(w, 1)
+    }
+  }
+  (sb.to_string(), false)
+}
+
+// (one listener: connected to, words both ways, each side closed; what went wrong, "" nothing)
+fn smoke_lan_round(w : World, lfd : Int, port : Int) -> String {
+  if port <= 0 || port > 65535 {
+    return "its port is " + port.to_string()
+  }
+  let c = tcp_connect(w, "127.0.0.1", port)
+  if c < 0 {
+    return "an IPv4 client could not connect to it"
+  }
+  let mut s = tcp_accept_nb(w, lfd)
+  let until = clock_monotonic_us() + SMOKE_LAN_WORD_MS.to_int64() * 1000L
+  while s == -2 && clock_monotonic_us() < until {
+    sleep_ms(w, 1)
+    s = tcp_accept_nb(w, lfd)
+  }
+  if s < 0 {
+    tcp_close(w, c)
+    return "it took no connection (" + s.to_string() + ")"
+  }
+  let mut why = ""
+  let _ = tcp_write(w, c, "ask")
+  let asked = smoke_lan_read(w, s, 3).0
+  let _ = tcp_write(w, s, "answer")
+  let answered = smoke_lan_read(w, c, 6).0
+  if asked != "ask" || answered != "answer" {
+    why = "words lost on it (\"" + asked + "\", \"" + answered + "\")"
+  }
+  tcp_close(w, s)
+  if why == "" && !smoke_lan_read(w, c, 1).1 {
+    why = "a connection closed on its side did not end on the other"
+  }
+  tcp_close(w, c)
+  why
+}
+
+// (the listener as `listen` opens it, on a computer with IPv6 or without)
+fn smoke_lan_listener(w : World, listen : () -> Option[(Int, Int)], ipv6 : Bool, mark : (String) -> Unit, failures : Array[String], said : Array[(String, String)]) -> Unit {
+  let mut before = 0
+  // (the first round is not counted: the system opens some handles of its own with the first socket)
+  for i in 0..<SMOKE_LAN_ROUNDS + 1 {
+    match listen() {
+      Some((lfd, port)) => {
+        let why = smoke_lan_round(w, lfd, port)
+        tcp_close(w, lfd)
+        if why != "" {
+          failures.push("nearby listener: " + why)
+          return
+        }
+      }
+      None => {
+        if ipv6 {
+          failures.push("nearby listener: none on every interface, though this computer has IPv6")
+        } else {
+          said.push(("nearby_listener", "not run: this computer has no IPv6 (the receiver listens on IPv4 alone)"))
+        }
+        return
+      }
+    }
+    if i == 0 {
+      before = os_open_handles()
+    }
+  }
+  said.push(("nearby_listener_handles", smoke_lan_handles(before, os_open_handles())))
+  mark("nearby_listener")
+}
+
+// (the program's handles `before` and `after` the rounds, in words: a warning where one may be kept each round)
+fn smoke_lan_handles(before : Int, after : Int) -> String {
+  if before <= 0 || after <= 0 {
+    return "warning: not counted"
+  }
+  let more = after - before
+  (if more >= SMOKE_LAN_ROUNDS / 2 { "warning: " } else { "" }) + more.to_string() + " more after " + SMOKE_LAN_ROUNDS.to_string() + " rounds (" + before.to_string() + " before)"
+}
+
+// (the receiver itself on its thread: an invite posted over the loop, held, answered)
+fn smoke_lan_served(w : World, mark : (String) -> Unit, failures : Array[String]) -> Unit {
+  let link = LanLink::new()
+  let port = AtomicInt::new(-1)
+  let mut reply = ""
+  let mut ending = 0L
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      lan_serve(w, link, fn(ev : NearbyEv) {
+        match ev {
+          NearbyEv::Serving(p) => port.store(p)
+          NearbyEv::LanInvite(conn, body) => link.answer(conn, if body == "{\"smoke\":1}" { 200 } else { 400 })
+          _ => ()
+        }
+      })
+    })
+    let until = clock_monotonic_us() + SMOKE_LAN_WORD_MS.to_int64() * 1000L
+    while port.load() < 0 && clock_monotonic_us() < until {
+      sleep_ms(w, 5)
+    }
+    let c = tcp_connect(w, "127.0.0.1", port.load())
+    if c >= 0 {
+      let _ = tcp_write(w, c, "POST /v1/nearby/invite HTTP/1.1\r\nhost: 127.0.0.1\r\ncontent-length: 11\r\n\r\n{\"smoke\":1}")
+      reply = smoke_lan_read(w, c, 4096).0
+      tcp_close(w, c)
+    }
+    ending = clock_monotonic_us()
+    link.end()
+  })
+  let took = (clock_monotonic_us() - ending) / 1000L
+  if !reply.starts_with("HTTP/1.1 200 ") {
+    failures.push("nearby receiver: an invite was not answered (port " + port.load().to_string() + ", \"" + reply + "\")")
+  } else if took > SMOKE_LAN_STOP_MS {
+    failures.push("nearby receiver: ended " + took.to_string() + " ms after its stop")
+  } else {
+    mark("nearby_receiver_served")
+  }
+}
+
+// (mDNS's socket on a free port in the group over the network of `via`, the loop's own; a word straight to it, then
+// one to the group heard by a second socket of that port. The port, None where there is no socket)
+fn smoke_lan_loop(w : World, via : Int64, mark : (String) -> Unit, failures : Array[String], said : Array[(String, String)]) -> Option[Int] {
+  let port = match smoke_lan_port() {
+    Ok(p) => p
+    Err(e) => {
+      failures.push("nearby mDNS: no multicast socket: " + e)
+      return None
+    }
+  }
+  let before = os_open_handles()
+  let open = fn() { lan_wire(port, fn() { Some(([via], LanAddrs::{ v4: [0x7F000001L], v6: [] })) }) }
+  let a = match open() {
+    Ok(x) => x
+    Err(e) => {
+      failures.push("nearby mDNS: no socket on port " + port.to_string() + ": " + e)
+      return None
+    }
+  }
+  let _ = (a.look)()
+  let mut why = if smoke_lan_direct(port) && smoke_lan_heard(a, "direct", SMOKE_LAN_WORD_MS) { "" } else { "a packet straight to its socket was not heard" }
+  let mut group = false
+  match open() {
+    Ok(b) => {
+      let _ = (b.look)()
+      for _ in 0..<2 {
+        if !group {
+          (a.say)("group".to_bytes())
+          group = smoke_lan_heard(b, "group", SMOKE_LAN_LOOP_MS)
+        }
+      }
+      (b.close)()
+      if !((b.hear)(0) is Err(_)) { why = "its socket still hears after its end" }
+    }
+    Err(e) => why = "a second socket could not share its port: " + e
+  }
+  (a.close)()
+  // (each its own socket and what it waits on)
+  for _ in 0..<SMOKE_LAN_ROUNDS {
+    match open() {
+      Ok(x) => {
+        let _ = (x.look)()
+        (x.close)()
+      }
+      Err(e) => why = "its port could not be had again: " + e
+    }
+  }
+  said.push(("nearby_mdns_handles", smoke_lan_handles(before, os_open_handles())))
+  if why != "" {
+    failures.push("nearby mDNS: " + why)
+  } else {
+    mark("nearby_mdns_socket")
+    if group {
+      mark("nearby_mdns_group")
+    } else {
+      said.push(("nearby_mdns_group", "not heard: this computer's own loop does not carry multicast"))
+    }
+  }
+  Some(port)
+}
+
+// (a port two sockets can share, free now)
+fn smoke_lan_port() -> Result[Int, String] {
+  match udp::UdpSocket::bind_multicast_v4(0) {
+    Ok(s) => {
+      let at = s.local_addr()
+      let _ = s.close()
+      match at {
+        Ok(a) => Ok(a.port)
+        Err(e) => Err(e.message())
+      }
+    }
+    Err(e) => Err(e.message())
+  }
+}
+
+// (a word from a socket of its own straight to `port` on this computer)
+fn smoke_lan_direct(port : Int) -> Bool {
+  match udp::UdpSocket::bind(udp::SocketAddr::new(udp::IpAddr::localhost_v4(), 0)) {
+    Ok(s) => {
+      let sent = s.try_send(udp::Transmit::new(udp::SocketAddr::new(udp::IpAddr::localhost_v4(), port), "direct".to_bytes())) is Ok(_)
+      let _ = s.close()
+      sent
+    }
+    Err(_) => false
+  }
+}
+
+fn smoke_lan_heard(x : LanWire, word : String, ms : Int) -> Bool {
+  let until = clock_monotonic_us() + ms.to_int64() * 1000L
+  while true {
+    let left = ((until - clock_monotonic_us()) / 1000L).to_int()
+    if left <= 0 {
+      return false
+    }
+    match (x.hear)(left) {
+      Ok(Some(b)) => if b.to_string() == word { return true }
+      Ok(None) => ()
+      Err(_) => return false
+    }
+  }
+  false
+}
+
+// (the ports of the advertisement and the browse: the real ones, or on `port` over this computer's loop alone)
+fn smoke_lan_ports(w : World, port : Int) -> LanPorts {
+  let real = lan_ports(w)
+  let open = if port == 0 {
+    real.open
+  } else {
+    fn() { lan_wire(port, fn() { Some(([0x7F000001L], LanAddrs::{ v4: [0x7F000001L], v6: [] })) }) }
+  }
+  LanPorts::{ ..real, open, chance: fn(_under : Int) { 0 } }
+}
+
+// (this program's receiver advertised and browsed for at once, found through the network; `port` 0 the real one)
+fn smoke_lan_self(w : World, port : Int, mark : (String) -> Unit, failures : Array[String], said : Array[(String, String)]) -> Unit {
+  match (smoke_lan_ports(w, port).open)() {
+    Ok(x) => {
+      let at = (x.look)()
+      (x.close)()
+      if at.v4.length() == 0 && at.v6.length() == 0 {
+        said.push(("nearby_mdns_self", "not run: this computer is on no network"))
+        return
+      }
+    }
+    // (such a socket was had on another port just before)
+    Err(e) => {
+      said.push(("nearby_mdns_self", "not run: another program holds mDNS's port: " + e))
+      return
+    }
+  }
+  let id = "comma-smoke-" + os_random_hex(8)
+  let stop = AtomicInt::new(0)
+  let found = AtomicInt::new(0)
+  let browsed = AtomicInt::new(0)
+  let mut ending = 0L
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit { lan_advertise(smoke_lan_ports(w, port), stop, name="Comma smoke test", id~, air="", port=9) })
+    spawn(s, fn() -> Unit {
+      let r = lan_browse(smoke_lan_ports(w, port), stop, "", fn(all : Array[NearbyService]) {
+        for x in all {
+          if x.id == id && x.port == 9 { found.store(1) }
+        }
+      })
+      browsed.store(if r is Ok(_) { 1 } else { 2 })
+    })
+    let until = clock_monotonic_us() + SMOKE_LAN_FIND_MS * 1000L
+    while found.load() == 0 && browsed.load() == 0 && clock_monotonic_us() < until {
+      sleep_ms(w, 10)
+    }
+    ending = clock_monotonic_us()
+    stop.store(1)
+  })
+  smoke_lan_verdict(found.load() == 1, (clock_monotonic_us() - ending) / 1000L, mark, failures, said)
+}
+
+// (both threads have ended `took` ms after their stop)
+fn smoke_lan_verdict(found : Bool, took : Int64, mark : (String) -> Unit, failures : Array[String], said : Array[(String, String)]) -> Unit {
+  if took > SMOKE_LAN_STOP_MS {
+    failures.push("nearby mDNS: ended " + took.to_string() + " ms after its stop")
+    return
+  }
+  mark("nearby_mdns_stopped")
+  if found {
+    mark("nearby_mdns_self")
+  } else {
+    said.push(("nearby_mdns_self", "not found in " + SMOKE_LAN_FIND_MS.to_string() + " ms: the network or a firewall drops multicast to this program"))
+  }
+}

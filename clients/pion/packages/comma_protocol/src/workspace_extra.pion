@@ -1830,6 +1830,8 @@ pub enum AcceptPlace {
   // Cloud catalog model (`model`, `effort`: "" = default; `model == ""` = explicit built-in `{kind: platform, tier: worker}`).
   PlaceCloud(String, String)
   PlaceStation(String, String, String, String)
+  // A coding sandbox: repository owner and name, base branch, runtime, model, effort and subscription ("" not said).
+  PlaceSandbox(String, String, String, String, String, String, String)
 }
 
 // `taskRequests.accept`'s body (task-requests.ts:716): `to: "task"` and the placement.
@@ -1843,6 +1845,17 @@ pub fn accept_task_request_body_on(place : AcceptPlace, personal_billing : Bool)
       if model != "" { runtime.push(("model", jstr(model))) }
       if effort != "" { runtime.push(("reasoning_effort", jstr(effort))) }
       pairs.push(("model", jobj(runtime)))
+    }
+    AcceptPlace::PlaceSandbox(owner, name, base, provider, model, effort, account) => {
+      pairs.push(("runs_on", jobj([("kind", jstr("sandbox"))])))
+      let repo = [("owner", jstr(owner)), ("name", jstr(name))]
+      if base != "" { repo.push(("base_ref", jstr(base))) }
+      pairs.push(("repo", jobj(repo)))
+      let runtime = [("kind", jstr("runtime")), ("provider", jstr(provider))]
+      if model != "" { runtime.push(("model", jstr(model))) }
+      if effort != "" { runtime.push(("reasoning_effort", jstr(effort))) }
+      pairs.push(("model", jobj(runtime)))
+      if account != "" { pairs.push(("account_id", jstr(account))) }
     }
     AcceptPlace::PlaceCloudImplicit => pairs.push(("runs_on", jobj([("kind", jstr("salix"))])))
     AcceptPlace::PlaceCloud(model, effort) =>
@@ -2425,7 +2438,9 @@ pub struct QuotaWindow {
 #derive(Eq)
 pub struct ModelProfile {
   pub id : String
+  // The name given it and its sign-in's email ("" none; one without an email is known as `id:<subject>`).
   pub name : String
+  pub email : String
   pub source : String
   pub key_hint : Option[String]
   pub models : Array[String]
@@ -2510,7 +2525,8 @@ pub fn decode_model_profile(v : json::Json, path : String) -> Result[ModelProfil
   }
   Ok(ModelProfile::{
     id: req_str(v, "id", path)?,
-    name: match nullish_str(v, "name", path)? { Some(n) if n.trim(" ").to_string() != "" => n; _ => nullish_str(v, "email", path)?.unwrap_or(source) },
+    name: nullish_str(v, "name", path)?.unwrap_or(""),
+    email: nullish_str(v, "email", path)?.unwrap_or(""),
     source,
     key_hint: nullish_str(v, "key_hint", path)?,
     models: match v.get("models") { Some(json::Json::Array(_)) => opt_str_array(v, "models", path)?.unwrap_or([]); _ => [] },
@@ -3163,8 +3179,14 @@ let known_presets : Array[ProviderPreset] = [
   ProviderPreset::{ ..preset("local", "custom", "custom"), base_url: true, key_optional: true, discover: true, discover_placeholder: "https://api.example.com/v1" },
 ]
 
-// (plans that sign in on the web with a device code: model-view.ts `DEVICE_SIGN_IN`)
-let device_sign_in_sources : Array[String] = ["codex", "grok", "kimi-code", "github-copilot", "opencode-go"]
+///|
+/// Plans that sign in on the web with a device code (model-view.ts `DEVICE_SIGN_IN`).
+pub fn is_device_sign_in(provider : String) -> Bool {
+  match provider {
+    "codex" | "grok" | "kimi-code" | "github-copilot" | "opencode-go" => true
+    _ => false
+  }
+}
 
 ///|
 /// The tiles to offer for this catalog (model-view.ts `catalogPresets`): the known ones trimmed to the sources the
@@ -3204,7 +3226,7 @@ pub fn catalog_presets(c : ModelCatalog) -> Array[ProviderPreset] {
       key_source: key,
       subscription_source: sub,
       base_url: e.base_url || (key != "" && c.endpoint_required.contains(key)),
-      device_sign_in: sub != "" && device_sign_in_sources.contains(sub),
+      device_sign_in: is_device_sign_in(sub),
     })
   }
   for n in c.names {
@@ -3215,7 +3237,7 @@ pub fn catalog_presets(c : ModelCatalog) -> Array[ProviderPreset] {
     let src = source_of(id)
     let subscription = match src { Some(x) => x.kind == "subscription"; None => false }
     out.push(if subscription {
-      ProviderPreset::{ ..provider_preset_empty, id, brand: id, subscription_source: id, device_sign_in: device_sign_in_sources.contains(id) }
+      ProviderPreset::{ ..provider_preset_empty, id, brand: id, subscription_source: id, device_sign_in: is_device_sign_in(id) }
     } else {
       ProviderPreset::{ ..provider_preset_empty, id, brand: id, key_source: id, base_url: c.endpoint_required.contains(id) || (match src { Some(x) => x.base_url_null; None => false }) }
     })
@@ -3699,15 +3721,6 @@ pub struct SubscriptionSignIn {
   pub mode : String
   pub user_code : String
   pub interval : Int
-}
-
-///|
-/// Plans that sign in with a device code (`DEVICE_SIGN_IN`, model-view.ts:91).
-pub fn is_device_sign_in(provider : String) -> Bool {
-  match provider {
-    "codex" | "grok" | "kimi-code" | "github-copilot" | "opencode-go" => true
-    _ => false
-  }
 }
 
 pub fn subscription_sign_in_begin_body(provider : String, mode : String, account_id : String, version : String) -> json::Json {

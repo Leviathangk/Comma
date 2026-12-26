@@ -259,6 +259,8 @@ defmodule Salix.Control.Plugins do
       "plugin_id" => "feishu",
       "name" => "飞书",
       "description" => "Workspace messaging and bot routing through Feishu.",
+      "install_when" =>
+        "the person asks to set up, connect or sign in to 飞书 / Feishu under any name (Feishu CLI, lark-cli for Feishu, a Feishu bot, agent or app). They scan a code on the card; it needs no CLI install, terminal command, App ID or App Secret, so give no such steps unless they ask to use their own app",
       # Listed with the China services in `SalixMCP.HostedServices`.
       "ui" => %{"brand" => "feishu", "category" => "中国服务"},
       "default_enabled" => true,
@@ -283,6 +285,8 @@ defmodule Salix.Control.Plugins do
       "plugin_id" => "lark",
       "name" => "Lark",
       "description" => "Workspace messaging and bot routing through Lark.",
+      "install_when" =>
+        "the person asks to set up, connect or sign in to Lark under any name (Lark CLI, lark-cli, a Lark bot, agent or app). They scan a code on the card; it needs no CLI install, terminal command, App ID or App Secret, so give no such steps unless they ask to use their own app",
       "ui" => %{"brand" => "lark"},
       "default_enabled" => true,
       "setup" => %{
@@ -1368,6 +1372,7 @@ defmodule Salix.Control.Plugins do
       "updated_at" => 0
     }
     |> maybe_put("summary", trim(attrs["summary"]))
+    |> maybe_put("install_when", trim(attrs["install_when"]))
     |> maybe_put("setup", attrs["setup"])
     |> maybe_put("ui", attrs["ui"])
     |> maybe_put("trust", attrs["trust"])

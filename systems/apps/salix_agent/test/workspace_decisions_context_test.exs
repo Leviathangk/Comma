@@ -152,6 +152,35 @@ defmodule SalixAgent.WorkspaceDecisionsContextTest do
     end
   end
 
+  test "cloud digest hashes rendered text so a rendering change re-delivers once then deduplicates" do
+    set_decisions([decision("dec_1", "Standup", "Post before 10:00 JST", 100)])
+
+    # Existing Cloud session whose prior digest came from an older rendering strategy
+    # for the exact same decision entry and count.
+    stale_session = %{
+      context_provider_states: %{
+        WorkspaceDecisionsContext.provider() => %{"digest" => "legacy_raw_digest", "count" => 1},
+        "migration_notice" => %{"version" => MigrationNotice.version()}
+      }
+    }
+
+    assert {:delta, delta} =
+             ContextProviders.prepare_activation_delta(stale_session, router_config())
+
+    assert [msg] = decision_messages(delta)
+
+    expected_digest =
+      :crypto.hash(:sha256, msg["content"])
+      |> Base.url_encode64(padding: false)
+      |> binary_part(0, 16)
+
+    assert delta.provider_state[WorkspaceDecisionsContext.provider()]["digest"] == expected_digest
+
+    # Subsequent activation with unchanged rendered text stays silent.
+    updated_session = adopt(stale_session, delta)
+    assert :none = ContextProviders.prepare_activation_delta(updated_session, router_config())
+  end
+
   test "filters credential-bearing entries and caps output at 4096 UTF-8 bytes with more footer" do
     set_decisions([
       decision("dec_secret", "API key", "Use sk-ant-api03-secretvalue12345678901234567890", 300),
@@ -177,6 +206,14 @@ defmodule SalixAgent.WorkspaceDecisionsContextTest do
     assert String.valid?(big_msg["content"])
     assert big_msg["content"] =~ "- 团队规范35:"
     refute big_msg["content"] =~ "- 团队规范1:"
+    assert big_msg["content"] =~ "additional decisions omitted"
+
+    big_lines =
+      big_msg["content"]
+      |> String.split("\n")
+      |> Enum.filter(&String.starts_with?(&1, "- "))
+
+    assert Enum.all?(big_lines, &(String.valid?(&1) and byte_size(&1) <= 180))
   end
 
   test "worker receives decisions; restricted policies and non-standard scope skip silently; store errors fail-open" do
@@ -230,6 +267,112 @@ defmodule SalixAgent.WorkspaceDecisionsContextTest do
     # All decisions resolved -> nil (omitted).
     set_decisions([])
     assert WorkspaceDecisionsContext.cmft_render(@project_id) == nil
+  end
+
+  test "shares budget dynamically with 180B floor so long progress notes do not evict older short team habits" do
+    long_zh = String.duplicate("阶段进展同步：本轮已完成核心链路压测与灰度回放，指标符合预期。", 14)
+
+    long_en =
+      String.duplicate(
+        "Milestone rollout completed across staging pods with stable latency. ",
+        18
+      )
+
+    long_entries =
+      for i <- 1..14 do
+        if rem(i, 2) == 1 do
+          decision("dec_long_#{i}", "项目进展#{i}", long_zh, 2000 + i)
+        else
+          decision("dec_long_#{i}", "Progress #{i}", long_en, 2000 + i)
+        end
+      end
+
+    habit = decision("dec_habit_15", "Naming", "Use monoid instead of still.fail", 1000)
+    set_decisions(long_entries ++ [habit])
+
+    rendered = WorkspaceDecisionsContext.cmft_render(@project_id)
+    assert is_binary(rendered)
+    assert byte_size(rendered) <= 4_096
+    assert String.valid?(rendered)
+    refute rendered =~ "additional decisions omitted"
+    assert rendered =~ "some decisions truncated"
+
+    for i <- 1..14 do
+      expected_prefix = if rem(i, 2) == 1, do: "- 项目进展#{i}:", else: "- Progress #{i}:"
+      assert rendered =~ expected_prefix
+    end
+
+    assert rendered =~ "- Naming: Use monoid instead of still.fail"
+
+    decision_lines =
+      rendered
+      |> String.split("\n")
+      |> Enum.filter(&String.starts_with?(&1, "- "))
+
+    assert length(decision_lines) == 15
+
+    # 15 entries share (4096 - 172 header - 91 tail) => div(3833, 15) - 1 = 254 bytes per entry.
+    for line <- decision_lines do
+      assert String.valid?(line)
+      assert byte_size(line) <= 254
+    end
+
+    long_lines =
+      Enum.reject(decision_lines, &(&1 == "- Naming: Use monoid instead of still.fail"))
+
+    assert length(long_lines) == 14
+    assert Enum.all?(long_lines, &String.ends_with?(&1, "..."))
+  end
+
+  test "keeps small workspaces verbatim without truncation and enforces exact entry_cap boundary" do
+    # 1. Small workspace (3 x ~400B) fits within 4096B -> verbatim, no truncation, no footer.
+    medium_value = String.duplicate("规则说明：交付前核对全量指标与回滚预案。", 7)
+
+    set_decisions([
+      decision("dec_m1", "Habit 1", medium_value, 300),
+      decision("dec_m2", "Habit 2", medium_value, 200),
+      decision("dec_m3", "Habit 3", medium_value, 100)
+    ])
+
+    small_rendered = WorkspaceDecisionsContext.cmft_render(@project_id)
+    assert byte_size(small_rendered) <= 4_096
+    assert small_rendered =~ "- Habit 1: #{medium_value}"
+    assert small_rendered =~ "- Habit 2: #{medium_value}"
+    assert small_rendered =~ "- Habit 3: #{medium_value}"
+    refute small_rendered =~ "..."
+    refute small_rendered =~ "knowledge.search"
+
+    # 2. Exact entry_cap boundary for 3 entries: div(4096 - 172 - 91, 3) - 1 = 1276 bytes.
+    exact_cap = 1_276
+    exact_val = String.duplicate("a", exact_cap - byte_size("- Exact: "))
+    over_val = String.duplicate("b", exact_cap + 1 - byte_size("- Over: "))
+    long_val = String.duplicate("c", 2_000)
+
+    set_decisions([
+      decision("dec_exact", "Exact", exact_val, 300),
+      decision("dec_over", "Over", over_val, 200),
+      decision("dec_long", "Long", long_val, 100)
+    ])
+
+    boundary_rendered = WorkspaceDecisionsContext.cmft_render(@project_id)
+    assert byte_size(boundary_rendered) <= 4_096
+    assert String.valid?(boundary_rendered)
+    assert boundary_rendered =~ "some decisions truncated"
+    refute boundary_rendered =~ "additional decisions omitted"
+
+    [exact_line, over_line, long_line] =
+      boundary_rendered
+      |> String.split("\n")
+      |> Enum.filter(&String.starts_with?(&1, "- "))
+
+    assert exact_line == "- Exact: #{exact_val}"
+    assert byte_size(exact_line) == exact_cap
+    refute String.ends_with?(exact_line, "...")
+
+    assert byte_size(over_line) <= exact_cap
+    assert String.ends_with?(over_line, "...")
+    assert byte_size(long_line) <= exact_cap
+    assert String.ends_with?(long_line, "...")
   end
 
   defp decision(id, subject, value, updated_at) do

@@ -176,7 +176,11 @@ defmodule SalixIM.Provider.LarkSuite.Messages do
   end
 
   @doc """
-  Send or reply to a Feishu/Lark text message strictly as the signed-in user.
+  Send or reply to a Feishu/Lark message strictly as the signed-in user.
+
+  The message is text, one image (`params["image"]`, a map of `:stream`,
+  `:size` and `:filename`), or both. An image with text is one rich-text
+  message, so the text and its attribution cannot arrive without the image.
 
   Hard gate: requires a non-blank `user_access_token` in `connect` and never
   falls back to an app/tenant access token. Always attaches a deterministic
@@ -185,18 +189,14 @@ defmodule SalixIM.Provider.LarkSuite.Messages do
   """
   def send_as_user(%{"user_access_token" => token} = connect, params, region)
       when is_binary(token) and token != "" and is_map(params) do
+    user_connect = user_only_connect(connect, token)
+
     with {:ok, text} <- require_send_text(params),
          {final_text, attribution_applied?} <- apply_send_attribution(text, params),
          uuid <- idempotency_uuid(params["idempotency_key"]),
-         {:ok, path, body} <- build_send_as_user_request(params, final_text, uuid) do
-      # Pass only user_access_token (and optional test/base URL metadata) so
-      # the API layer can never fall back to tenant/app credentials.
-      user_connect =
-        connect
-        |> Map.drop(["app_id", "app_secret", "tenant_access_token"])
-        |> Map.put("user_access_token", token)
-        |> Map.put("member_only", true)
-
+         {:ok, path, target} <- build_send_as_user_target(params),
+         {:ok, content} <- send_as_user_content(user_connect, params["image"], final_text, region),
+         body = target |> Map.merge(content) |> Map.put("uuid", uuid) do
       case region.api.post(user_connect, path, body) do
         {:ok, data} when is_map(data) ->
           {:ok,
@@ -220,6 +220,37 @@ defmodule SalixIM.Provider.LarkSuite.Messages do
      "#{region.provider} send_as_user requires a signed-in #{region.product} user_access_token; it cannot run as the app"}
   end
 
+  @doc """
+  Joins a public Feishu/Lark group strictly as the signed-in user. A private
+  group refuses this: one of its members must add the person.
+  """
+  def join_chat_as_user(%{"user_access_token" => token} = connect, chat_id, region)
+      when is_binary(token) and token != "" do
+    with :ok <- require_value(chat_id, "chat_id"),
+         {:ok, _data} <-
+           region.api.patch(
+             user_only_connect(connect, token),
+             "/im/v1/chats/#{segment(chat_id)}/members/me_join",
+             %{}
+           ) do
+      {:ok, %{"chat_id" => chat_id}}
+    end
+  end
+
+  def join_chat_as_user(_connect, _chat_id, region) do
+    {:error,
+     "#{region.provider} join_chat_as_user requires a signed-in #{region.product} user_access_token; it cannot run as the app"}
+  end
+
+  # Only the user_access_token (and optional test/base URL metadata), so the
+  # API layer can never fall back to tenant/app credentials.
+  defp user_only_connect(connect, token) do
+    connect
+    |> Map.drop(["app_id", "app_secret", "tenant_access_token"])
+    |> Map.put("user_access_token", token)
+    |> Map.put("member_only", true)
+  end
+
   @doc false
   def idempotency_uuid(key) when is_binary(key) and key != "" do
     <<a::32, b::16, c::12, _::4, d::14, _::2, e::48, _rest::binary>> =
@@ -240,6 +271,9 @@ defmodule SalixIM.Provider.LarkSuite.Messages do
 
   def idempotency_uuid(_other), do: SystemsRuntime.Proc.uuid()
 
+  defp require_send_text(%{"image" => %{}} = params),
+    do: {:ok, if(is_binary(params["text"]), do: String.trim(params["text"]), else: "")}
+
   defp require_send_text(params) do
     case params["text"] do
       text when is_binary(text) ->
@@ -256,7 +290,11 @@ defmodule SalixIM.Provider.LarkSuite.Messages do
       tail = "\n\n— " <> suffix
 
       final_text =
-        if String.ends_with?(text, tail), do: text, else: text <> tail
+        cond do
+          text == "" -> String.trim_leading(tail)
+          String.ends_with?(text, tail) -> text
+          true -> text <> tail
+        end
 
       {final_text, true}
     else
@@ -264,19 +302,40 @@ defmodule SalixIM.Provider.LarkSuite.Messages do
     end
   end
 
-  defp build_send_as_user_request(params, final_text, uuid) do
-    content = Jason.encode!(%{"text" => final_text})
+  defp send_as_user_content(_connect, nil, text, _region),
+    do: {:ok, %{"msg_type" => "text", "content" => Jason.encode!(%{"text" => text})}}
 
+  defp send_as_user_content(connect, %{} = image, text, region) do
+    case region.api.upload_image(connect, image.filename, image.stream, image.size) do
+      {:ok, image_key} -> {:ok, image_content(image_key, text)}
+      # The upload comes before the send, so nothing reached the chat.
+      {:error, reason} -> {:error, {:image_upload_failed, reason}}
+    end
+  end
+
+  defp image_content(image_key, ""),
+    do: %{"msg_type" => "image", "content" => Jason.encode!(%{"image_key" => image_key})}
+
+  defp image_content(image_key, text) do
+    lines = text |> String.split("\n") |> Enum.map(&[%{"tag" => "text", "text" => &1}])
+
+    %{
+      "msg_type" => "post",
+      "content" =>
+        Jason.encode!(%{
+          "zh_cn" => %{
+            "title" => "",
+            "content" => [[%{"tag" => "img", "image_key" => image_key}] | lines]
+          }
+        })
+    }
+  end
+
+  defp build_send_as_user_target(params) do
     case non_blank(params["reply_to_message_id"]) do
       reply_id when is_binary(reply_id) ->
-        body = %{
-          "msg_type" => "text",
-          "content" => content,
-          "reply_in_thread" => params["reply_in_thread"] == true,
-          "uuid" => uuid
-        }
-
-        {:ok, "/im/v1/messages/#{segment(reply_id)}/reply", body}
+        {:ok, "/im/v1/messages/#{segment(reply_id)}/reply",
+         %{"reply_in_thread" => params["reply_in_thread"] == true}}
 
       nil ->
         target_type = non_blank(params["target_type"])
@@ -292,14 +351,7 @@ defmodule SalixIM.Provider.LarkSuite.Messages do
           true ->
             query = URI.encode_query(%{"receive_id_type" => target_type})
 
-            body = %{
-              "receive_id" => target_id,
-              "msg_type" => "text",
-              "content" => content,
-              "uuid" => uuid
-            }
-
-            {:ok, "/im/v1/messages?" <> query, body}
+            {:ok, "/im/v1/messages?" <> query, %{"receive_id" => target_id}}
         end
     end
   end

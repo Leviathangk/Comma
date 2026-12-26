@@ -1281,8 +1281,44 @@ static void checkFillBackEndToEnd(void) {
   simPB = nil;
 }
 
+// Where Comma's window is, from the primary display's top left: the key window's; the main one's while a panel has the
+// keys; the first titled one shown while none is either; nothing where there is none.
+static id simKey, simMain, simOrdered;
+static void checkAppWindowFrame(void) {
+  [NSApplication sharedApplication];
+  Method mKey = class_getInstanceMethod([NSApplication class], @selector(keyWindow));
+  Method mMain = class_getInstanceMethod([NSApplication class], @selector(mainWindow));
+  Method mOrdered = class_getInstanceMethod([NSApplication class], @selector(orderedWindows));
+  IMP k = method_getImplementation(mKey), m = method_getImplementation(mMain), o = method_getImplementation(mOrdered);
+  method_setImplementation(mKey, imp_implementationWithBlock(^id(id self_) { (void)self_; return simKey; }));
+  method_setImplementation(mMain, imp_implementationWithBlock(^id(id self_) { (void)self_; return simMain; }));
+  method_setImplementation(mOrdered, imp_implementationWithBlock(^id(id self_) { (void)self_; return simOrdered; }));
+  CGFloat top = NSMaxY([[NSScreen screens].firstObject frame]);
+  NSWindow *app = [[NSWindow alloc] initWithContentRect:NSMakeRect(120, 200, 640, 400)
+      styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:YES];
+  NSPanel *panel = [[NSPanel alloc] initWithContentRect:NSMakeRect(10, 20, 300, 100)
+      styleMask:NSWindowStyleMaskNonactivatingPanel backing:NSBackingStoreBuffered defer:YES];
+  NSRect f = app.frame;
+  double r[8];
+  simKey = app; simMain = nil; simOrdered = @[];
+  assert(comma_app_window_frame(r));
+  assert(r[0] == f.origin.x && r[1] == top - NSMaxY(f) && r[2] == f.size.width && r[3] == f.size.height);
+  assert(r[4] == 120 && r[5] == top - 600 && r[6] == 640 && r[7] == 400 && r[1] < r[5]);
+  simKey = panel; simMain = app; r[6] = 0;
+  assert(comma_app_window_frame(r) && r[6] == 640);
+  simMain = nil;
+  assert(!comma_app_window_frame(r));
+  simOrdered = @[panel, app];
+  assert(!comma_app_window_frame(r)); // (neither is shown)
+  method_setImplementation(mKey, k); method_setImplementation(mMain, m); method_setImplementation(mOrdered, o);
+#if !__has_feature(objc_arc)
+  [app release]; [panel release];
+#endif
+}
+
 int main(void) {
   @autoreleasepool {
+    checkAppWindowFrame();
     comma_point_generation(7);
     assert(!pt_current(7));
     unlocked = YES;

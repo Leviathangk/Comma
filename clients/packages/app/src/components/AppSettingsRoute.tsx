@@ -3067,6 +3067,26 @@ function AppSettingsPage({ additionalSystemCategories = [] }: AppSettingsRoutePr
                   },
                 ],
               },
+              {
+                id: "debug.whiteboard",
+                title: m.settings_debug_whiteboard_title(),
+                items: [
+                  {
+                    id: "debug.whiteboard.enabled",
+                    title: m.settings_debug_whiteboard(),
+                    description: m.settings_debug_whiteboard_description(),
+                    control: {
+                      type: "toggle",
+                      checked: clientSettings.settings.whiteboardEnabled,
+                      disabled: clientSettingsPending,
+                      onChange: (event) =>
+                        void clientSettings.update({
+                          whiteboardEnabled: event.target.checked,
+                        }),
+                    },
+                  },
+                ],
+              },
               // Quick Control Computer runs beside Quick Chat's helper, on macOS and Windows.
               ...(appPreferences?.quickChatSupported
                 ? [

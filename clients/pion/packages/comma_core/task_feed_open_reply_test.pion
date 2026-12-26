@@ -1,0 +1,432 @@
+// A Task Feed's reply into a conversation held here (open in a view, or closed less than 30 s ago) goes as that
+// conversation's own message (SendIntents.ts `sendDetached` over a live entry): it shows there at once, waits its turn
+// among the messages under way, and leaves the draft, the reply target and what is staged alone. Into one not held it
+// goes as a request alone. However the message ends, the feed says so: its reply never stays "sending".
+
+import "json"
+
+let ofr_path : String = "/v1/comma/groups/g_1/conversations/t1/messages"
+
+fn ofr_detail(rows : Array[String]) -> String {
+  "{\"group_id\":\"g_1\",\"id\":\"t1\",\"kind\":\"agent_task\",\"status\":\"active\",\"title\":\"T t1\",\"updated_at\":1719999990123,\"messages\":[" + rows.join(",") + "]}"
+}
+
+fn ofr_open(h : FakeHost) -> Unit {
+  h.cmd(CoreCmd::OpenChat("g_1", "t1"))
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations/t1", 200, ofr_detail([nt_msg("m1", 1, "agent", "Ready for review")])), "the Task read")
+}
+
+fn ofr_show(h : FakeHost) -> Unit {
+  h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Show(false)))
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/task-feed", 200, "{\"entries\":[" + tf_entry("e1", "t1", "needs_review", 1720000000) + "],\"has_more\":false}"), "the feed read")
+}
+
+fn ofr_host() -> FakeHost {
+  let h = tf_host()
+  ofr_show(h)
+  ofr_open(h)
+  h
+}
+
+fn ofr_reply(h : FakeHost, text : String) -> Unit {
+  h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Reply("g_1", "t1", text)))
+}
+
+fn ofr_status(h : FakeHost) -> String {
+  comma_app_status(tf_feed(h).replies, "t1")
+}
+
+fn ofr_chat(h : FakeHost) -> ChatState {
+  match h.core.chats.get("t1") {
+    Some(c) => c
+    None => abort("t1 is not held")
+  }
+}
+
+// (the POSTs sent into t1 whose words are `text`)
+fn ofr_posts(h : FakeHost, text : String) -> Array[SentRequest] {
+  let out : Array[SentRequest] = []
+  for r in c409_sent_posts(h, ofr_path) {
+    if r.req.body.unwrap_or("").contains("\"text\":\"" + text + "\"") {
+      out.push(r)
+    }
+  }
+  out
+}
+
+fn ofr_crid(h : FakeHost, text : String) -> String {
+  for s in ofr_chat(h).sends {
+    if s.text == text {
+      return s.client_request_id
+    }
+  }
+  ""
+}
+
+// (the POST of `text` answered as taken: the server's message of it, `id`)
+fn ofr_take(h : FakeHost, text : String, id : String, seq : Int) -> Unit {
+  let posts = ofr_posts(h, text)
+  debug_assert(posts.length() > 0, text + ": sent")
+  let crid = ofr_crid(h, text)
+  h.answer_id(posts[posts.length() - 1].id, 200, [], c409_answered_msg("t1", "g_1", id, seq, text, crid).to_bytes())
+}
+
+test "task feed reply, conversation open: its own message at once, the draft and the reply target untouched; taken, the feed says sent and reads again" {
+  let h = ofr_host()
+  h.cmd(CoreCmd::SetComposer("t1", "half a thought"))
+  h.cmd(CoreCmd::SetReplyTo("t1", Some("m1")))
+  ofr_reply(h, "  Ship it  ")
+  debug_assert(ofr_status(h) == "sending", "sending")
+  let rows = c409_outgoing(h, "t1")
+  debug_assert(rows.length() == 1 && rows[0].text == "Ship it" && rows[0].status is SendStatus::Sending, "shown in the conversation as being sent")
+  let posts = c409_sent_posts(h, ofr_path)
+  debug_assert(posts.length() == 1, "sent once: \{posts.length()}")
+  let body = posts[0].req.body.unwrap_or("")
+  debug_assert(body.contains("Ship it") && body.contains(rows[0].client_request_id) && !body.contains("reply_to_message_id"), "its words, the row's request id, replying to nothing: " + body)
+  let c = ofr_chat(h)
+  debug_assert(c.composer == "half a thought" && c.reply_to == Some("m1"), "the draft and the reply target as they were")
+  debug_assert(h.core.drafts().contains(("t1", "half a thought")), "the draft kept on the device")
+  ofr_reply(h, "twice")
+  debug_assert(c409_sent_posts(h, ofr_path).length() == 1 && c409_outgoing(h, "t1").length() == 1, "one at a time")
+  ofr_take(h, "Ship it", "m2", 2)
+  debug_assert(ofr_status(h) == "sent" && h.has_request("GET", "/v1/comma/groups/g_1/task-feed"), "sent; the feed read again: " + ofr_status(h))
+  debug_assert(c409_messages_with_crid(h, "t1", rows[0].client_request_id) == 1 && c409_outgoing(h, "t1").length() == 0, "one message of it")
+  debug_assert(ofr_chat(h).composer == "half a thought", "the draft still there")
+}
+
+test "task feed reply, conversation open: refused, the feed says why and the conversation keeps the failed message; sent again from there, the feed stays as it was told" {
+  let h = ofr_host()
+  ofr_reply(h, "Ship it")
+  let crid = ofr_crid(h, "Ship it")
+  debug_assert(h.respond("POST", ofr_path, 503, "{\"error\":\"unavailable\"}"), "refused")
+  debug_assert(ofr_status(h) == "unavailable" && !h.has_request("GET", "/v1/comma/groups/g_1/task-feed"), "said, nothing read: " + ofr_status(h))
+  debug_assert(c409_is_failed(c409_send_status(h, "t1", crid), "unavailable"), "failed in the conversation")
+  h.cmd(CoreCmd::RetrySend("t1", crid))
+  debug_assert(ofr_status(h) == "unavailable", "the conversation's own now")
+  // (and the feed can be answered again: the new words wait for the ones going)
+  ofr_reply(h, "Ship it please")
+  debug_assert(ofr_status(h) == "sending" && ofr_posts(h, "Ship it please").length() == 0, "waits its turn")
+  ofr_take(h, "Ship it", "m2", 2)
+  debug_assert(ofr_status(h) == "sending" && ofr_posts(h, "Ship it please").length() == 1, "its turn")
+  ofr_take(h, "Ship it please", "m3", 3)
+  debug_assert(ofr_status(h) == "sent", "sent")
+}
+
+test "task feed reply, conversation open: behind a message under way it waits, before one typed after it" {
+  let h = ofr_host()
+  c409_send_composer(h, "t1", "typed first")
+  ofr_reply(h, "from the feed")
+  c409_send_composer(h, "t1", "typed last")
+  let rows = c409_outgoing(h, "t1")
+  debug_assert(rows.length() == 3 && rows[1].text == "from the feed", "in their order")
+  debug_assert(c409_sent_posts(h, ofr_path).length() == 1, "one under way")
+  ofr_take(h, "typed first", "m2", 2)
+  debug_assert(ofr_posts(h, "from the feed").length() == 1 && ofr_posts(h, "typed last").length() == 0 && ofr_status(h) == "sending", "the feed's next")
+  ofr_take(h, "from the feed", "m3", 3)
+  debug_assert(ofr_status(h) == "sent" && ofr_posts(h, "typed last").length() == 1, "sent, then the last")
+}
+
+test "task feed reply: a request alone where the conversation is not held: never opened, or closed 30 s ago; closed just now it still is" {
+  let never = tf_host()
+  ofr_show(never)
+  ofr_reply(never, "direct")
+  debug_assert(ofr_posts(never, "direct").length() == 1 && !never.core.chats.contains("t1") && ofr_status(never) == "sending", "never opened: a request alone")
+  debug_assert(never.respond("POST", ofr_path, 200, tf_task("t1", "active", "1720000002000")) && ofr_status(never) == "sent", "sent")
+
+  let just = ofr_host()
+  just.cmd(CoreCmd::CloseChat("t1"))
+  just.advance(28000L)
+  ofr_reply(just, "just closed")
+  debug_assert(ofr_posts(just, "just closed").length() == 1 && ofr_chat(just).sends.length() == 1, "closed just now: its own message")
+  // (let go while the message is under way: its answer still ends it)
+  just.advance(3000L)
+  debug_assert(!chat_held(ofr_chat(just)) && ofr_status(just) == "sending", "let go, still under way: " + ofr_status(just))
+  ofr_take(just, "just closed", "m2", 2)
+  debug_assert(ofr_status(just) == "sent", "sent: " + ofr_status(just))
+
+  let gone = ofr_host()
+  c409_send_composer(gone, "t1", "keeps it in memory")
+  debug_assert(gone.respond("POST", ofr_path, 503, "{\"error\":\"unavailable\"}"), "refused")
+  gone.cmd(CoreCmd::CloseChat("t1"))
+  gone.advance(31000L)
+  debug_assert(!chat_held(ofr_chat(gone)), "let go")
+  ofr_reply(gone, "after it was let go")
+  debug_assert(ofr_posts(gone, "after it was let go").length() == 1 && ofr_chat(gone).sends.length() == 1, "closed 30 s ago: a request alone")
+  debug_assert(gone.respond("POST", ofr_path, 403, "{\"error\":\"forbidden\"}") && ofr_status(gone) == "forbidden", "its refusal said")
+
+  let other = ofr_host()
+  other.core.chats.set("t1", ChatState::{ ..ofr_chat(other), group_id: "g_9" })
+  ofr_reply(other, "another group")
+  debug_assert(ofr_posts(other, "another group").length() == 1 && ofr_chat(other).sends.length() == 0, "a conversation of another group is not it")
+
+  // (a Task its station hosts: the station's, not a conversation to queue into)
+  let hosted = tf_host()
+  ofr_show(hosted)
+  let conv = "station:st_1:7"
+  let c = new_chat("g_1", conv)
+  c.open = true
+  hosted.core.chats.set(conv, c)
+  hosted.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Reply("g_1", conv, "to a station's")))
+  debug_assert(hosted.core.live.feed_open_replies.length() == 0 && c.sends.length() == 0 && hosted.core.has_active_feed_reply("g_1", conv), "a request alone")
+}
+
+test "task feed reply, conversation open: behind a message whose words are still being prepared it waits; that one failed, it goes" {
+  let h = qc_host()
+  h.cmd(CoreCmd::OpenHomeChat)
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, "{\"id\":\"c_home_1\",\"group_id\":\"g_1\",\"title\":\"Home\",\"status\":\"active\",\"kind\":\"user_chat\",\"messages\":[]}"), "Home ready")
+  let path = "/v1/comma/groups/g_1/conversations/c_home_1/messages"
+  h.cmd(CoreCmd::QuickChatPrepare("ws_1", "qc_prep", "being prepared"))
+  h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Reply("g_1", "c_home_1", "from the feed")))
+  debug_assert(c409_sent_posts(h, path).length() == 0 && h.core.has_active_feed_reply("g_1", "c_home_1"), "waits")
+  h.cmd(CoreCmd::QuickChatFailPreparation("ws_1", "qc_prep"))
+  debug_assert(c409_sent_posts(h, path).length() == 1, "goes")
+}
+
+test "task feed reply, conversation open: a failed file ahead, which only the person can repair, does not hold it, nor what waits behind that file" {
+  let h = ofr_host()
+  h.cmd(CoreCmd::UploadGroupFile("k-spec", "spec.pdf", imm_str("OK")))
+  h.cmd(CoreCmd::SendAfterUploads("t1", "with a file", [("spec.pdf", "k-spec")].to_imm()))
+  c409_send_composer(h, "t1", "typed after the file")
+  ofr_reply(h, "from the feed")
+  debug_assert(c409_sent_posts(h, ofr_path).length() == 0 && ofr_status(h) == "sending", "waits for the file")
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_1/files", 403, "{\"error\":\"forbidden\"}"), "the upload refused")
+  debug_assert(c409_is_failed(c409_send_status(h, "t1", ofr_crid(h, "with a file")), "chat_upload_failed"), "the file failed")
+  debug_assert(ofr_posts(h, "from the feed").length() == 1 && ofr_posts(h, "typed after the file").length() == 0, "the feed's goes; the typed one waits for the repair")
+  ofr_take(h, "from the feed", "m2", 2)
+  debug_assert(ofr_status(h) == "sent", "sent: " + ofr_status(h))
+  // (failed already as the reply is made)
+  ofr_reply(h, "once more")
+  debug_assert(ofr_posts(h, "once more").length() == 1, "goes at once")
+  debug_assert(h.respond("POST", ofr_path, 403, "{\"error\":\"forbidden\"}") && ofr_status(h) == "forbidden", "ended")
+}
+
+test "task feed reply, conversation open: the session read again holds it, then it goes on the new session; one under way as the session changes ends" {
+  let h = ofr_host()
+  h.cmd(CoreCmd::RefreshTasks)
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 409, "{\"error\":\"session_changed\"}"), "probing")
+  ofr_reply(h, "during the probe")
+  debug_assert(c409_sent_posts(h, ofr_path).length() == 0 && ofr_status(h) == "sending" && c409_outgoing(h, "t1").length() == 1, "held, shown")
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, aa_probe("s_2", "u_1")), "the session read")
+  let posts = ofr_posts(h, "during the probe")
+  debug_assert(posts.length() == 1 && c409_sent_session(posts[0]) == "s_2", "goes on the new session, once")
+  c409_change(h, "u_1", "s_3")
+  debug_assert(ofr_status(h) == "session_changed", "under way as it changed: ended: " + ofr_status(h))
+  ofr_reply(h, "again")
+  debug_assert(ofr_posts(h, "again").length() == 1 && ofr_status(h) == "sending", "can be sent again")
+}
+
+test "task feed reply, conversation open: signed out, held or under way, nothing of it is left; the account back, it can be sent again" {
+  for probing in [false, true] {
+    let h = ofr_host()
+    if probing {
+      h.cmd(CoreCmd::RefreshTasks)
+      debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 409, "{\"error\":\"session_changed\"}"), "probing")
+    }
+    ofr_reply(h, "leaving")
+    if probing {
+      debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, aa_probe("s_9", "u_2")), "another account")
+    } else {
+      h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Hide))
+      h.cmd(CoreCmd::SignOut)
+    }
+    debug_assert(tf_feed(h).replies.length() == 0 && h.core.live.feed_open_replies.length() == 0, "nothing left")
+    debug_assert(!h.core.has_active_feed_reply("g_1", "t1") && h.core.live.feed_failed_replies.length() == 0, "nothing under way, nothing left to say")
+    if probing {
+      debug_assert(c409_sent_posts(h, ofr_path).length() == 0, "never sent as another account")
+    }
+  }
+}
+
+test "task feed reply, conversation open: no answer ends it; read back on the stream it is sent; a hidden feed is told all the same" {
+  let h = ofr_host()
+  ofr_reply(h, "no answer")
+  h.advance(130000L)
+  debug_assert(ofr_status(h) != "sending" && ofr_status(h) != "sent" && ofr_status(h) != "", "ended: " + ofr_status(h))
+
+  let back = ofr_host()
+  ofr_reply(back, "read back")
+  let crid = ofr_crid(back, "read back")
+  back.core.merge_canonical(ofr_chat(back), [ofr_message(crid)])
+  back.cmd(CoreCmd::RefreshTasks)
+  debug_assert(ofr_status(back) == "sent", "read back: " + ofr_status(back))
+
+  let hidden = ofr_host()
+  ofr_reply(hidden, "hidden")
+  hidden.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Hide))
+  ofr_take(hidden, "hidden", "m2", 2)
+  debug_assert(ofr_status(hidden) == "sent", "told while hidden: " + ofr_status(hidden))
+}
+
+fn ofr_message(crid : String) -> comma_protocol::SalixMessage {
+  match json::parse(nt_msg("m2", 2, "user", "read back", more=",\"client_request_id\":\"" + crid + "\"")) {
+    Ok(v) =>
+      match comma_protocol::decode_message(v, "$") {
+        Ok(m) => m
+        Err(e) => abort(e.to_string())
+      }
+    Err(_) => abort("bad message")
+  }
+}
+
+test "task feed reply, conversation open: another workspace and back: under way it is sending again until its answer; queued it has failed" {
+  let h = tf2_host_two_ws()
+  ofr_show(h)
+  ofr_open(h)
+  ofr_reply(h, "under way")
+  h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  debug_assert(tf_feed(h).replies.length() == 0, "not the other workspace's")
+  ofr_reply(h, "from elsewhere")
+  debug_assert(ofr_posts(h, "from elsewhere").length() == 0, "still one at a time")
+  h.cmd(CoreCmd::SelectWorkspace("ws_1"))
+  debug_assert(ofr_status(h) == "sending", "back: still under way: " + ofr_status(h))
+  ofr_reply(h, "twice")
+  debug_assert(ofr_posts(h, "twice").length() == 0, "one at a time")
+  ofr_take(h, "under way", "m2", 2)
+  debug_assert(ofr_status(h) == "sent", "ended: " + ofr_status(h))
+
+  let q = tf2_host_two_ws()
+  ofr_show(q)
+  ofr_open(q)
+  c409_send_composer(q, "t1", "typed first")
+  ofr_reply(q, "queued")
+  q.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  debug_assert(q.core.live.feed_open_replies.length() == 0 && tf_feed(q).replies.length() == 0, "ended with the workspace, the other's feed says nothing")
+  q.cmd(CoreCmd::SelectWorkspace("ws_1"))
+  debug_assert(ofr_status(q) == "workspace_switched" && !q.core.has_active_feed_reply("g_1", "t1"), "back: it says why: " + ofr_status(q))
+  debug_assert(q.core.live.feed_failed_replies.length() == 0, "said by the feed now")
+  // (told: not again by the next page, nor on the next way back)
+  q.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Hide))
+  debug_assert(ofr_status(q) == "", "told once: " + ofr_status(q))
+  q.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Show(false)))
+  q.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  q.cmd(CoreCmd::SelectWorkspace("ws_1"))
+  debug_assert(ofr_status(q) == "", "nor after another way round: " + ofr_status(q))
+}
+
+test "task feed reply: refused while another workspace is in front, its feed says so once back; the other's says nothing" {
+  // (held open, its message's own; not held, a request alone)
+  for held in [true, false] {
+    let h = tf2_host_two_ws()
+    ofr_show(h)
+    if held { ofr_open(h) }
+    ofr_reply(h, "refused")
+    let posts = ofr_posts(h, "refused")
+    debug_assert(posts.length() == 1, "sent")
+    h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+    h.answer_id(posts[0].id, 403, [], "{\"error\":\"forbidden\"}".to_bytes())
+    debug_assert(tf_feed(h).replies.length() == 0, "not the other workspace's")
+    h.cmd(CoreCmd::SelectWorkspace("ws_1"))
+    debug_assert(ofr_status(h) != "" && ofr_status(h) != "sending" && ofr_status(h) != "sent", "back: it says it failed: " + ofr_status(h))
+  }
+}
+
+test "task feed reply: failed while no page shows the feed, and another workspace visited since: the next page still says so" {
+  let h = tf2_host_two_ws()
+  ofr_show(h)
+  ofr_reply(h, "refused")
+  let posts = ofr_posts(h, "refused")
+  h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Hide))
+  h.answer_id(posts[0].id, 403, [], "{\"error\":\"forbidden\"}".to_bytes())
+  let why = ofr_status(h)
+  debug_assert(why != "" && why != "sending", "failed: " + why)
+  h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Show(false)))
+  debug_assert(tf_feed(h).replies.length() == 0, "not the other workspace's")
+  h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Hide))
+  h.cmd(CoreCmd::SelectWorkspace("ws_1"))
+  h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Show(false)))
+  debug_assert(ofr_status(h) == why, "the next page says it: " + ofr_status(h))
+  // (sent anew, it is under way again, not failed)
+  ofr_reply(h, "again")
+  debug_assert(ofr_status(h) == "sending", "anew: " + ofr_status(h))
+}
+
+test "task feed reply: told by the page in front, it is not told again after another workspace" {
+  let h = tf2_host_two_ws()
+  ofr_show(h)
+  ofr_reply(h, "refused")
+  h.answer_id(ofr_posts(h, "refused")[0].id, 403, [], "{\"error\":\"forbidden\"}".to_bytes())
+  debug_assert(ofr_status(h) != "" && ofr_status(h) != "sending", "failed: " + ofr_status(h))
+  h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  h.cmd(CoreCmd::SelectWorkspace("ws_1"))
+  debug_assert(ofr_status(h) == "", "told once: " + ofr_status(h))
+}
+
+test "task feed reply: the session renewed while another workspace is in front ends one under way, and its feed says so once back; signed out, nothing is left" {
+  for out in [false, true] {
+    let h = tf2_host_two_ws()
+    ofr_show(h)
+    ofr_reply(h, "under way")
+    h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+    h.cmd(CoreCmd::RefreshTasks)
+    debug_assert(h.respond("GET", "/v1/comma/groups/g_2/conversations?archive=include", 409, "{\"error\":\"session_changed\"}"), "probing")
+    debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, aa_probe("s_9", "u_1")), "the same account, another session")
+    debug_assert(!h.core.has_active_feed_reply("g_1", "t1") && h.core.live.feed_failed_replies.length() == 1, "ended, kept to be said")
+    if out {
+      h.cmd(CoreCmd::SignOut)
+      debug_assert(h.core.live.feed_failed_replies.length() == 0, "nothing left")
+      continue
+    }
+    h.cmd(CoreCmd::SelectWorkspace("ws_1"))
+    debug_assert(ofr_status(h) == "session_changed", "back: it says why: " + ofr_status(h))
+  }
+}
+
+test "task feed reply: failed, and its workspace shown before its group is known: said once the group is" {
+  let h = tf2_host_two_ws()
+  ofr_show(h)
+  ofr_reply(h, "refused")
+  let posts = ofr_posts(h, "refused")
+  h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  h.answer_id(posts[0].id, 403, [], "{\"error\":\"forbidden\"}".to_bytes())
+  debug_assert(h.core.live.feed_failed_replies.length() == 1, "kept to be said")
+  let known = h.core.workspaces
+  h.core.workspaces = []
+  h.core.current_workspace = Some("ws_1")
+  // (any step of the core)
+  h.cmd(CoreCmd::SetPageLocale("en"))
+  debug_assert(h.core.feed.workspace == "ws_1" && h.core.feed.group == "" && tf_feed(h).replies.length() == 0, "followed, its group not known: nothing to say yet")
+  h.core.workspaces = known
+  h.cmd(CoreCmd::SetPageLocale("en"))
+  debug_assert(ofr_status(h) == "forbidden", "its group known: " + ofr_status(h))
+  debug_assert(h.core.live.feed_failed_replies.length() == 0, "said by the feed now")
+}
+
+test "task feed reply: sent while another workspace is in front, its feed says nothing of it" {
+  // (held open, its message's own; not held, a request alone)
+  for held in [true, false] {
+    let h = tf2_host_two_ws()
+    ofr_show(h)
+    if held { ofr_open(h) }
+    ofr_reply(h, "taken")
+    let post = ofr_posts(h, "taken")[0]
+    let answer = if held { c409_answered_msg("t1", "g_1", "m2", 2, "taken", ofr_crid(h, "taken")) } else { tf_task("t1", "active", "1720000002000") }
+    h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+    h.answer_id(post.id, 200, [], answer.to_bytes())
+    debug_assert(!h.core.has_active_feed_reply("g_1", "t1") && tf_feed(h).replies.length() == 0, "held \{held}: ended, the other's says nothing")
+  }
+}
+
+test "task feed reply: ended by another account coming in, or failed before it: nothing kept to be said to that account" {
+  // (held for the session's probe as it changes, its workspace not in front)
+  let h = tf2_host_two_ws()
+  ofr_show(h)
+  h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  h.cmd(CoreCmd::RefreshTasks)
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_2/conversations?archive=include", 409, "{\"error\":\"session_changed\"}"), "probing")
+  ofr_reply(h, "leaving")
+  debug_assert(h.core.live.feed_held_replies.length() == 1, "held")
+  h.core.settle_sends_on_lease_close(false)
+  debug_assert(h.core.live.feed_held_replies.length() == 0 && h.core.live.feed_failed_replies.length() == 0, "ended, not kept")
+
+  // (failed with no page to say so, then the feed followed as another account)
+  let f = tf2_host_two_ws()
+  ofr_show(f)
+  ofr_reply(f, "refused")
+  f.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Hide))
+  f.answer_id(ofr_posts(f, "refused")[0].id, 403, [], "{\"error\":\"forbidden\"}".to_bytes())
+  debug_assert(ofr_status(f) == "forbidden", "failed")
+  f.core.account_key = "u_2"
+  f.core.feed_follow()
+  debug_assert(f.core.live.feed_failed_replies.length() == 0 && tf_feed(f).replies.length() == 0, "not kept for another account")
+}

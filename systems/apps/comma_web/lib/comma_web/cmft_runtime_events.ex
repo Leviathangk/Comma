@@ -85,11 +85,46 @@ defmodule CommaWeb.CmftRuntimeEvents do
             )
           end)
 
+      # Trigger Task-card refresh so cards project the latest reported model from cmft_turn_usages.
+      _ =
+        stored in [:inserted, :duplicate] and identity.role == "worker" and
+          is_binary(identity.session_id) and
+          not CmftSwarmRequests.request_thread?(payload["thread_key"]) and
+          safe(fn -> maybe_refresh_task_card_model(ctx, identity, payload) end)
+
       :ok
     end
   end
 
   def usage(_source, _payload), do: {:error, :invalid_usage}
+
+  defp maybe_refresh_task_card_model(ctx, identity, payload) do
+    label = SalixIM.AgentModelLabel.format_runtime_label(payload["runtime"], payload["model"])
+    group_id = ctx[:group_id] || ctx[:salix_group_id]
+
+    if label != "" and is_binary(group_id) and group_id != "" do
+      thread_key =
+        CommaWeb.ChannelBridge.thread_key(
+          ctx.project_id,
+          "worker",
+          identity.agent_id,
+          identity.session_id
+        )
+
+      with {:ok, {_source_id, %{"conversation_id" => conversation_id}}}
+           when is_binary(conversation_id) and conversation_id != "" <-
+             CmftControl.channel_thread_source(thread_key, ctx.project_id) do
+        SalixIM.TaskCardProjection.refresh_model_label(
+          group_id,
+          conversation_id,
+          payload["id"],
+          session_id: identity.session_id
+        )
+      end
+    end
+
+    :ok
+  end
 
   defp turn_started_at_ms(%{"at_ms" => at, "duration_ms" => duration})
        when is_integer(at) and is_integer(duration) and duration >= 0,

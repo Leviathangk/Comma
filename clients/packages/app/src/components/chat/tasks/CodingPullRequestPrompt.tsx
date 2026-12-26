@@ -93,11 +93,13 @@ export function CodingPullRequestPrompt({
   const blocked = pullRequestBlock(messages, { busy: pullRequest.busy, working });
   return (
     <output className="comma-chat-pr-prompt" data-testid="coding-pr-prompt">
-      <PullRequestIcon aria-hidden className="comma-chat-pr-prompt-glyph" />
-      <span className="comma-chat-pr-prompt-text">
-        {branch
-          ? messages.coding_pr_prompt({ branch })
-          : messages.coding_pr_prompt_no_branch()}
+      <span className="comma-chat-pr-prompt-lead">
+        <PullRequestIcon aria-hidden className="comma-chat-pr-prompt-glyph" />
+        <span className="comma-chat-pr-prompt-text">
+          {branch
+            ? messages.coding_pr_prompt({ branch })
+            : messages.coding_pr_prompt_no_branch()}
+        </span>
       </span>
       <span className="comma-chat-pr-prompt-actions">
         <span className="comma-chat-pr-prompt-split">

@@ -44,6 +44,8 @@ export type MediaMenuSource = {
   parts?: ResolveFileBytes | undefined;
   /** The message attachment this is, which Add to Context attaches by reference instead of its bytes. */
   attachment?: ConversationFileSource | undefined;
+  /** The attachment is of an agent's message: what a Task made, which its board may open. */
+  fromAgent?: boolean | undefined;
   /** The picture Copy Image puts on the clipboard, when it is not the file itself (a TIFF's decoded PNG). */
   copyImage?: ResolveFileBytes | undefined;
   video?: HTMLVideoElement;
@@ -113,7 +115,10 @@ function mediaFileName(fileName: string, blob: Blob) {
 
 export function useMediaContextMenu(
   onAttachFiles?: ((files: AttachmentUploadInput[]) => unknown) | undefined,
-  onAttachConversationFiles?: ((files: ChatConversationFile[]) => unknown) | undefined
+  onAttachConversationFiles?: ((files: ChatConversationFile[]) => unknown) | undefined,
+  onAddToWhiteboard?:
+    | ((source: MediaMenuSource, resolvedBlob?: Blob) => unknown)
+    | undefined
 ) {
   const locale = useCommaLocale();
   const messages = useCommaMessages();
@@ -123,6 +128,7 @@ export function useMediaContextMenu(
   >(null);
   const [menuKind, setMenuKind] = useState<"image" | "video">("image");
   const [canCopy, setCanCopy] = useState(true);
+  const [canOpenInWhiteboard, setCanOpenInWhiteboard] = useState(false);
   const lifetimeRef = useRef<AbortController | null>(null);
   useEffect(() => {
     const controller = new AbortController();
@@ -140,6 +146,9 @@ export function useMediaContextMenu(
       sourceRef.current = { ...source, ...(copyFrame ? { copyFrame } : {}) };
       setMenuKind(source.video ? "video" : "image");
       setCanCopy(!source.video || Boolean(copyFrame));
+      setCanOpenInWhiteboard(
+        !source.video && source.fromAgent === true && !!source.attachment
+      );
       openAtPointer(
         event.currentTarget,
         event.clientX,
@@ -181,6 +190,11 @@ export function useMediaContextMenu(
             testId: source.video ? "video-frame-copy" : "image-copy",
           }
         );
+        return;
+      }
+      if (action === "add-to-whiteboard" && onAddToWhiteboard) {
+        const blob = source.attachment ? undefined : await resolve();
+        await onAddToWhiteboard(source, blob);
         return;
       }
       if (
@@ -284,6 +298,9 @@ export function useMediaContextMenu(
           ? messages.video_context_menu()
           : messages.image_context_menu(),
       addToContext: messages.image_context_add(),
+      ...(menuKind === "image" && onAddToWhiteboard && canOpenInWhiteboard
+        ? { addToWhiteboard: messages.image_context_add_to_whiteboard() }
+        : {}),
       copy:
         menuKind === "video"
           ? messages.common_copy()
@@ -304,7 +321,7 @@ export function useMediaContextMenu(
           ? messages.video_context_save()
           : messages.image_context_save(),
     }),
-    [menuKind, messages]
+    [canOpenInWhiteboard, menuKind, messages, onAddToWhiteboard]
   );
   return {
     open,
@@ -316,6 +333,9 @@ export function useMediaContextMenu(
         pointerOffsets={state.pointerOffsets}
         labels={labels}
         canAttach={Boolean(onAttachFiles)}
+        canAddToWhiteboard={
+          Boolean(onAddToWhiteboard) && menuKind === "image" && canOpenInWhiteboard
+        }
         canCopy={menuKind === "video" ? canCopyFile() : canCopy}
         canCopyFrame={canCopy}
         onAction={onAction}

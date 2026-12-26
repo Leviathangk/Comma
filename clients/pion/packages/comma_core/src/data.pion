@@ -39,6 +39,7 @@ fn Core::put_kept(self : Core, what : String, v : json::Json) -> Unit {
 // The lease opened, closed or moved to another session (from `publish`).
 fn Core::on_lease_changed(self : Core, before : Option[comma_protocol::SessionLease], after : Option[comma_protocol::SessionLease]) -> Unit {
   self.stop_ahead()
+  self.kept_stop()
   self.ahead.until_ms = 0L
   self.ahead.idled = false
   let after_user = match after {
@@ -142,6 +143,7 @@ fn Core::close_streams(self : Core, same_account~ : Bool = false) -> Unit {
   self.tasks.station_loading = false
   self.tasks.station_dirty = false
   self.cancel_station_task_list_retry()
+  self.background_lease_closed()
   self.close_live_streams(same_account~)
   self.ver_chats = self.ver_chats + 1
   self.ver_tasks = self.ver_tasks + 1
@@ -179,12 +181,15 @@ fn Core::forget_account_state(self : Core) -> Unit {
   self.run_memory = []
   self.tasks.items = []
   self.tasks.summaries = new_summary_cache()
+  self.forget_task_refs()
+  self.task_archives.clear()
   self.tasks.read_at = 0L
   self.tasks.kept = false
   self.reset_station_tasks()
   self.tasks.participants.clear()
   self.tasks.bound_workers.clear()
   self.stop_tasks_stream(reset_backoff=true)
+  self.forget_background_tasks()
   self.invalidate_task_list_reads()
   self.tasks.next_cursor = None
   self.tasks.loading_more = false
@@ -323,6 +328,7 @@ fn Core::on_workspaces(self : Core, v : json::Json, request~ : Int = 0) -> Unit 
       self.put_kept("workspaces", cacheable_workspaces(v))
       self.pick_default_workspace()
       self.prune_removed_task_previews()
+      self.kept_sync()
       let next_group = self.current_group()
       if restored {
         self.refresh_tasks()
@@ -333,6 +339,7 @@ fn Core::on_workspaces(self : Core, v : json::Json, request~ : Int = 0) -> Unit 
       } else if self.tasks.stream_id.is_some() {
         self.ensure_tasks_stream(next_group)
       }
+      self.background_follow()
       // The account stream can deliver its snapshot before the group of the active workspace is known.
       self.live.locations.version = self.live.locations.version + 1
       self.ver_account = self.ver_account + 1
@@ -533,12 +540,13 @@ fn Core::select_workspace(self : Core, id : String) -> Unit {
     self.forget_recommendations()
     self.forget_upcoming_meetings()
     self.clear_task_previews()
-    self.fail_all_held("workspace_switched")
+    // (a Quick Chat goes to the workspace it was said to, whichever is shown when its turn comes)
+    self.fail_all_held("workspace_switched", keep_quick=true)
     self.abort_all_group_uploads(clear=true)
     self.forget_team_files()
-    self.clear_session_history(self.chatx.history)
-    self.clear_session_history(self.chatx.cu_history)
-    self.clear_session_history(self.chatx.preview_history)
+    self.clear_session_history(HistorySlot::HistoryPanel)
+    self.clear_session_history(HistorySlot::HistoryCard)
+    self.clear_session_history(HistorySlot::HistoryPreview)
     self.clear_worker_steps()
     self.devices.workspace = ""
     self.close_repo_picker(true)
@@ -564,6 +572,7 @@ fn Core::select_workspace(self : Core, id : String) -> Unit {
     self.restore_tasks(id)
   }
   self.refresh_tasks()
+  self.background_follow()
 }
 
 fn Core::workspace(self : Core, id : String) -> Option[comma_protocol::Workspace] {

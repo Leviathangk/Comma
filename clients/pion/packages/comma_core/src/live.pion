@@ -108,8 +108,8 @@ enum LiveReq {
   // Workspace-level Always-On keepalive (`workspace_keepalive.pion`): (workspace, keepalive_gen).
   WorkspaceKeepaliveRead(String, Int)
   WorkspaceKeepaliveRelease(String)
-  // (workspace, catalog | profiles | agents)
-  TaskModels(String, String)
+  // (workspace, catalog | profiles | agents, read)
+  TaskModels(String, String, Int)
   // (the Task request's key)
   SwarmRead(String, String, Bool, Int)
   TaskRequest(String, Bool)
@@ -143,6 +143,8 @@ enum LiveTimer {
   BriefingPoll(String, String)
   // The models' reads again while the workspace is being set up (workspace_extra.pion): (workspace epoch).
   ModelsWait(Int)
+  // The New task window's models read again while the workspace is being set up (task_places.pion): (workspace).
+  TaskModelsWait(String)
   // (workspace, plugin, poll generation)
   StationsPoll(String, String, Int)
   // (the sign-in's number)
@@ -275,6 +277,8 @@ struct DriveState {
   // System Files as last listed whole, and the Group they are of ("" none yet).
   mut system : Array[DriveFile]
   mut system_group : String
+  // Whether the Group's Task Files were read, or kept from before (drive/index.ts `#taskFiles`, null till then).
+  mut tasks_read : Bool
   mut tasks : Array[DriveFile]
   mut task_rows : Array[comma_protocol::TaskFile]
   mut truncated : Bool
@@ -411,10 +415,12 @@ struct LiveState {
   mut push : PushState
   // Dictation's transcriptions by key (dictation.pion).
   dictations : Map[String, DictationTranscript]
-  dictation_queue : Array[(String, Bytes)]
+  dictation_queue : Array[QueuedDictation]
   // Quick Chat sends and live dictation tickets (`quick_chat.pion`).
   qc_sends : Map[String, QuickChatSendStatus]
   qc_send_files : Map[String, Array[QuickChatSendFile]]
+  // Quick Chat's messages not settled yet, as they were asked for: the first one's turn it is (`Core::quick_chat_turn`).
+  mut qc_order : Array[String]
   qc_point_bindings : Map[String, PointAskBinding]
   // The message each Quick Chat send became, by its request, oldest first: kept past the send's status (the Notch
   // binds a row to the Task of that message, `quick-chat.ts` #followTasks), at most 64.
@@ -422,6 +428,12 @@ struct LiveState {
   qc_tickets : Map[String, QuickChatTicketStatus]
   // Task Feed replies paused during a session probe, decoupled from workspace-scoped TaskFeedState rebuilds.
   mut feed_held_replies : Array[(String, String, String, String)]
+  // Task Feed replies that went as messages of conversations held here and have not ended yet, each with its group
+  // (`settle_open_feed_replies`); kept here for the same reason.
+  mut feed_open_replies : Array[(String, DirectSend)]
+  // Task Feed replies that failed with no feed of their workspace to say so: each its group, its conversation and why,
+  // till that workspace's feed is followed again (`feed_take_replies`).
+  mut feed_failed_replies : Array[(String, String, String)]
   mut ver_qc : Int
   // The Router's messages to notify of, each read's together (`ChatAppended`), oldest first, until taken
   // (`Core::take_chat_notices`; the newest 50 reads' should nobody take them, index.ts `RING`).
@@ -524,6 +536,7 @@ fn new_drive() -> DriveState {
     hosted: [],
     system: [],
     system_group: "",
+    tasks_read: false,
     tasks: [],
     task_rows: [],
     truncated: false,
@@ -610,11 +623,14 @@ fn new_live_state() -> LiveState {
     dictations: Map::new(),
     dictation_queue: [],
     qc_sends: Map::new(),
+    qc_order: [],
     qc_send_files: Map::new(),
     qc_point_bindings: Map::new(),
     qc_message_ids: [],
     qc_tickets: Map::new(),
     feed_held_replies: [],
+    feed_open_replies: [],
+    feed_failed_replies: [],
     ver_qc: 0,
     chat_notices: [],
     call_file_deliveries: [],
@@ -723,6 +739,8 @@ fn Core::forget_live(self : Core) -> Unit {
   l.qc_message_ids.clear()
   l.qc_tickets.clear()
   l.feed_held_replies = []
+  l.feed_open_replies = []
+  l.feed_failed_replies = []
   l.chat_notices = []
   l.call_file_deliveries = []
   l.bump_all()
@@ -779,6 +797,7 @@ fn Core::close_live_streams(self : Core, same_account~ : Bool = false) -> Unit {
   l.plugins.stations_busy.clear()
   self.cancel_all_stations_polls()
   l.plugins.tool_groups_busy.clear()
+  self.release_plugin_waits()
   self.hold_sign_in()
   // Clear in-flight Loading previews when the session lease closes so cards never get stuck on Loading.
   // Keep `task_preview_active` across same-account 409 refresh so `reopen_streams` re-issues it; clear on sign-out.
@@ -893,6 +912,10 @@ fn Core::reopen_live(self : Core) -> Unit {
   if l.plugins.open {
     self.open_plugins()
   }
+  // (the plugin page shown: what it read, and what it was asked under the closed lease, as the server has it)
+  if l.plugins.detail_open != "" {
+    self.load_plugin_detail(l.plugins.detail_open)
+  }
   // (the lease closed under a sign-in waited on, and opened again)
   self.follow_sign_in()
   self.reopen_mini_apps()
@@ -990,14 +1013,15 @@ fn Core::on_live_cmd(self : Core, cmd : CoreCmd) -> Unit {
     CoreCmd::RegisterPushToken(service, device) => self.register_push(service, device)
     CoreCmd::UnregisterPushToken => self.unregister_push()
     CoreCmd::UploadStationFile(key, owner, station, name, path, size, data) => self.station_upload(key, owner, station, name, path, size, data)
-    CoreCmd::StartStationWithFiles(key, text, station, runtime, profile, model, keys) => {
+    CoreCmd::StartStationWithFiles(key, text, station, runtime, profile, model, effort, keys) => {
       let upload_keys = keys.to_array()
       match self.station_receipts("new-task", station, upload_keys) {
-        Some(files) => self.start_station_task_cmd(key, "", text, station, runtime, profile, model, "", files~, upload_keys~)
+        Some(files) => self.start_station_task_cmd(key, "", text, station, runtime, profile, model, effort, files~, upload_keys~)
         None => self.station_start_failed(key, "chat_upload_failed", "")
       }
     }
     CoreCmd::UploadGroupFile(key, name, data) => self.upload_group_file(key, name, data)
+    CoreCmd::HaveGroupFile(key, path) => self.have_group_file(key, path)
     CoreCmd::UploadGroupFileIn(key, ws, name, data) => self.upload_group_file_in(key, ws, name, data)
     CoreCmd::UploadTaskFile(key, group, task, name, path, size, data) => self.upload_task_file(key, group, task, name, path, size, data)
     CoreCmd::UploadGroupFilePath(key, ws, name, path, size) => self.upload_group_file_path(key, ws, name, path, size)
@@ -1070,13 +1094,17 @@ fn Core::on_live_cmd(self : Core, cmd : CoreCmd) -> Unit {
     CoreCmd::ReadRuntimeUpdate(key, ws, station, runtime, lang) => self.read_runtime_update(key, if ws != "" { ws } else { self.current_workspace.unwrap_or("") }, station, runtime, lang)
     CoreCmd::ListTaskDevices(plugin) => self.list_task_devices(plugin)
     CoreCmd::ReadTaskModels => self.read_task_models()
+    CoreCmd::HoldTaskModels(ws) => self.hold_task_models(ws)
     CoreCmd::SendSwarm(key, org, swarm, text) => self.send_task_request(key, swarm, text, org=Some(org))
     CoreCmd::SwarmDetail(id) => self.read_swarm(id, false)
     CoreCmd::MoreSwarmSent(cursor) => self.read_swarm(cursor, true)
     CoreCmd::SendTaskRequest(key, grant, text) => self.send_task_request(key, grant, text)
     CoreCmd::KeepNewTaskChoice(ws, place, model) => self.keep_new_task_choice(ws, place, model)
     CoreCmd::KeepNewTaskStillfailRun(ws, dev, provider, model) => self.keep_new_task_stillfail_run(ws, dev, provider, model)
+    CoreCmd::KeepNewTaskStationRun(ws, station, run, effort) => self.keep_new_task_station_run(ws, station, run, effort)
+    CoreCmd::KeepNewTaskSandboxRun(ws, place, run, effort) => self.keep_new_task_sandbox_run(ws, place, run, effort)
     CoreCmd::ReadCodingRepos => self.read_coding_repos()
+    CoreCmd::PrefetchCodingRepos => self.prefetch_coding_repos()
     CoreCmd::MoreCodingRepos => self.more_coding_repos()
     CoreCmd::OpenRepoPicker => self.open_repo_picker()
     CoreCmd::CloseRepoPicker => self.close_repo_picker(false)
@@ -1104,6 +1132,7 @@ fn Core::on_live_timer(self : Core, t : LiveTimer) -> Unit {
     LiveTimer::RecPoll(epoch) => self.on_rec_timer(epoch)
     LiveTimer::BriefingPoll(ws, live) => self.on_briefing_timer(ws, live)
     LiveTimer::ModelsWait(epoch) => self.on_models_wait(epoch)
+    LiveTimer::TaskModelsWait(ws) => self.on_task_models_wait(ws)
     LiveTimer::UpcomingMeetingsPoll(epoch) => self.on_upcoming_meetings_timer(epoch)
     LiveTimer::StationsPoll(ws, plugin, gen) => self.on_stations_poll(ws, plugin, gen)
     LiveTimer::PluginCheck(number) => self.on_sign_in_timer(number)
@@ -1112,7 +1141,7 @@ fn Core::on_live_timer(self : Core, t : LiveTimer) -> Unit {
       match self.live.qc_sends.get(crid) {
         Some(QuickChatSendStatus::QuickChatSending(_, _)) =>
           if self.session_probe_in_flight() {
-            self.hold_qc_during_probe(ws_id, crid, text, qc_retry=Some((group_id, conv, 1)))
+            self.hold_qc(ws_id, crid, text, qc_retry=Some((group_id, conv, 1)))
           } else {
             self.quick_chat_post_message(crid, ws_id, group_id, conv, text, 1)
           }
@@ -1204,7 +1233,7 @@ fn Core::on_live_http(self : Core, gen : Int, req : LiveReq, r : HttpResult, tim
     LiveReq::TaskOrderRead(group, drops, in_flight) => self.on_task_order_read(gen, group, drops, in_flight, r, timed_out)
     LiveReq::TaskOrderWrite(group, bucket, lane_gen, seq) => self.on_task_order_write(gen, group, bucket, lane_gen, seq, r, timed_out)
     LiveReq::TaskDevices(ws, catalog_gen) => self.on_task_devices(gen, ws, catalog_gen, r, timed_out)
-    LiveReq::TaskModels(ws, which) => self.on_task_models(gen, ws, which, r, timed_out)
+    LiveReq::TaskModels(ws, which, epoch) => self.on_task_models(gen, ws, which, epoch, r, timed_out)
     LiveReq::SwarmRead(ws, value, more, seq) => self.swarm_answer(gen, ws, value, more, seq, r, timed_out)
     LiveReq::TaskRequest(key, swarm) => self.on_task_request(gen, key, r, timed_out, swarm)
     LiveReq::CodingRepos(ws, page, epoch) => self.on_coding_repos(gen, ws, page, epoch, r, timed_out)

@@ -1,0 +1,304 @@
+// What a person names in their own message, in its bubble (UserMessageMentions.tsx `userMessageMentionNodes` and its
+// `MentionChip`; chat-messages.css `.comma-chat-user-mention`): a model, a person asked or shared with, a Slack channel
+// or person, a tool or a skill, each its icon and its name among the words. The words hold the name, semibold, with
+// room for the icon at its start, and wrap as words do; the icon is drawn over that room, on the name's first line. A
+// mention is read, not pressed: it has no hover, press or focus of its own, and its icon is not read out.
+//
+// The message keeps what it was written with (`Part::CopyBody`), which says what each name stands for; what is copied
+// and read back of a message is that and `Part::Said`, as before.
+
+import "comma_app_state"
+import "comma_icons"
+import "comma_protocol"
+import "comma_tokens"
+import "comma_ui"
+import "text"
+import "ui"
+import "ui_svg"
+import "utf16"
+import "view"
+
+// (`.comma-chat-user-mention-icon`: 16 by 16, and its svg)
+let mention_icon_side : Double = comma_ui::tw(4.0)
+
+// A piece of a person's words: words as any other, or a mention as it is drawn.
+#derive(Eq)
+enum SaidPiece {
+  SaidWords(String)
+  SaidMention(comma_protocol::UserMention)
+}
+
+// Whether what a message was written with names anything its bubble may draw as a mention
+// (`hasUserMessageMentionCandidates`).
+fn names_anyone(raw : Option[String]) -> Bool {
+  match raw {
+    Some(w) => !comma_protocol::user_mentions(w).is_empty()
+    None => false
+  }
+}
+
+// `written`'s words and mentions in their order, into `out`. What it names in a way no bubble draws reads as its words.
+fn push_said_pieces(out : Array[SaidPiece], written : String) -> Unit {
+  let words = fn(w : String) {
+    if w != "" {
+      out.push(SaidPiece::SaidWords(comma_protocol::format_user_mentions(w)))
+    }
+  }
+  let mut at = 0
+  for m in comma_protocol::user_mentions(written) {
+    words(written.slice(at, m.from).to_string())
+    out.push(SaidPiece::SaidMention(m))
+    at = m.to
+  }
+  words(written.slice(at, written.length()).to_string())
+}
+
+// The pieces of a message written `raw` (a screen it is about as its name): those before the first Task it names, and
+// those after it (none where it names none), a later Task by its title.
+fn said_pieces(raw : String) -> (Array[SaidPiece], Array[SaidPiece]) {
+  let before : Array[SaidPiece] = []
+  let after : Array[SaidPiece] = []
+  let mut past = false
+  for s in comma_protocol::split_user_task_mentions(without_screen_links(raw)) {
+    let out = if past { after } else { before }
+    match s {
+      comma_protocol::UserTextSegment::Plain(w) => push_said_pieces(out, w)
+      comma_protocol::UserTextSegment::TaskRef(title, _) => if past { out.push(SaidPiece::SaidWords(title)) } else { past = true }
+    }
+  }
+  (before, after)
+}
+
+// (toolCommands.tsx: the built-in skills shown as tools, each by its own name and icon)
+fn tool_mention(skill : String) -> Option[(String, String)] {
+  match skill {
+    "computer-use" => Some(("Computer use", "WindowCursorIcon"))
+    "browser-use" => Some(("Browser use", "WindowAppIcon"))
+    "new-task" => Some(("New task", "ListChecksIcon"))
+    _ => None
+  }
+}
+
+// `pieces` as they show now (`SkillMention`): a `/word` that is a tool by the tool's name, one that is a skill of the
+// workspace by the skill's (its id the skill's own), any other the word as written.
+fn pieces_shown(pieces : Array[SaidPiece], model : Option[comma_app_state::AppModel]) -> Array[SaidPiece] {
+  let out : Array[SaidPiece] = []
+  for p in pieces {
+    match p {
+      SaidPiece::SaidMention(m) if m.kind == comma_protocol::UserMentionKind::NamedSkill => {
+        let mut id = m.id
+        let mut name = ""
+        match model {
+          Some(mdl) => {
+            let want = lower_ascii(m.id)
+            for k in mdl.more.skill_catalog.get() {
+              if lower_ascii(k.id) == want {
+                id = k.id
+                name = k.name
+                break
+              }
+            }
+          }
+          None => ()
+        }
+        match tool_mention(id) {
+          Some((label, _)) => name = label
+          None => ()
+        }
+        out.push(if name == "" { SaidPiece::SaidWords(m.label) } else { SaidPiece::SaidMention(comma_protocol::UserMention::{ ..m, id, label: name }) })
+      }
+      _ => out.push(p)
+    }
+  }
+  out
+}
+
+// (the room an icon takes before its name, `padding-inline-start: calc(16px + var(--spacing-xxs))`, on the name's first
+// line alone and never parted from it: a ground of no colour, its room taken back at the name's end)
+fn mention_ground() -> text::Ground {
+  let room = (mention_icon_side + comma_tokens::space_xxs) / comma_tokens::type_small.size
+  text::ground(room~, after=-room, wrap=true)
+}
+
+// (white at no opacity: a ground of no colour at all has no room)
+let mention_no_colour : Int64 = 0xFFFFFF00L
+
+// The runs of `pieces` as they show: words with their plain addresses links, a mention its name
+// (`.comma-chat-user-mention-label`: semibold).
+fn said_runs(pieces : Array[SaidPiece]) -> Array[text::Run] {
+  let out : Array[text::Run] = []
+  for p in pieces {
+    match p {
+      SaidPiece::SaidWords(w) => { for r in plain_url_runs(w) { out.push(r) } }
+      SaidPiece::SaidMention(m) => out.push(text::span(m.label, weight=comma_tokens::weight_semibold, bg=mention_no_colour, ground=Some(mention_ground())))
+    }
+  }
+  out
+}
+
+// A message's words as they read where they are picked (`message_plain_words`), its mentions by the names shown.
+fn message_shown_words(m : comma_app_state::AppModel, msg_ : comma_app_state::Message) -> String {
+  match msg_.copy_body() {
+    Some(raw) if names_anyone(Some(raw)) => {
+      let parts : Array[comma_app_state::Part] = []
+      for p in msg_.parts {
+        match p {
+          comma_app_state::Part::Said(_) => {
+            let b = StringBuilder::new()
+            for r in said_runs(pieces_shown(said_pieces(raw).0, Some(m))) {
+              b.write_string(r.text)
+            }
+            parts.push(comma_app_state::Part::Said(b.to_string()))
+          }
+          _ => parts.push(p)
+        }
+      }
+      message_plain_words(comma_app_state::Message::{ ..msg_, parts })
+    }
+    _ => message_plain_words(msg_)
+  }
+}
+
+// Where the first letter of each mention's name is in the text of `runs`.
+fn mention_starts(runs : Array[text::Run]) -> Array[(Int, Int)] {
+  let ground = Some(mention_ground())
+  let out : Array[(Int, Int)] = []
+  let mut at = 0
+  for r in runs {
+    if r.ground == ground {
+      out.push((at, at + 1))
+    }
+    at += utf16::len(r.text)
+  }
+  out
+}
+
+///|
+/// What draws the icons of the mentions `shown` (as `pieces_shown` gives them, in the order of the words) over the
+/// bubble's words `words`, a child of `parent` as they are, whose runs are `runs`; `ink` the bubble's.
+fn mention_icons(parent : view::View, words : view::View, shown : () -> Array[SaidPiece], runs : () -> Array[text::Run], model : Option[comma_app_state::AppModel], ink : () -> Int64) -> Unit {
+  let named = parent.memo_by(fn() {
+    let out : Array[comma_protocol::UserMention] = []
+    for p in shown() {
+      match p {
+        SaidPiece::SaidMention(m) => out.push(m)
+        _ => ()
+      }
+    }
+    out
+  }, fn(a, b) { a == b })
+  // (each name's first letter as the words are laid out)
+  let places = parent.memo_by(fn() -> Array[Option[(Double, Double, Double, Double)]] {
+    let at = mention_starts(runs())
+    match words.laid_size_told() {
+      Some((w, h)) => ui::runs_pieces(words, at)(w, h)
+      None => []
+    }
+  }, fn(a, b) { a == b })
+  let _ = parent.box(fn(over : view::View) -> Unit {
+    let _ = over.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None)).hides(view::Live::Is(true))
+    over.switch_by(named, fn(slot : view::View, ms : Array[comma_protocol::UserMention]) -> Unit {
+      for i, m in ms {
+        let place = fn() { let ps = places(); if i < ps.length() { ps[i] } else { None } }
+        let _ = slot.box(fn(v : view::View) -> Unit {
+          let _ = v
+          .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+          .width(view::Live::Is(Some(mention_icon_side)))
+          .height(view::Live::Is(Some(mention_icon_side)))
+          .offset(view::Live::By(fn() {
+            match place() {
+              Some((x, y, _, h)) => (x, y + (h - mention_icon_side) / 2.0)
+              None => (0.0, 0.0)
+            }
+          }))
+          // (not seen before its line is laid out)
+          .alpha(view::Live::By(fn() { if place() is Some(_) { 1.0 } else { 0.0 } }))
+          mention_icon(v, m, model, ink)
+        })
+      }
+    })
+  })
+}
+
+// One mention's icon in `v`, in the words' ink (chat-messages.css: "Brand marks take the text color too").
+fn mention_icon(v : view::View, m : comma_protocol::UserMention, model : Option[comma_app_state::AppModel], ink : () -> Int64) -> Unit {
+  let side = mention_icon_side
+  match m.kind {
+    comma_protocol::UserMentionKind::NamedModel =>
+      // (`ModelMention`: the vendor the catalog names, the sparkles until it does or where it does not)
+      v.switch_by(fn() { mention_vendor(model, m.id) }, fn(slot : view::View, vendor : String) -> Unit {
+        match comma_icons::model_vendor_mark(vendor) {
+          // (`ModelVendorIcon tint`: the artwork's shape alone)
+          Some(comma_icons::ModelVendorMark::AssetInvertBw(svg)) => { let _ = ui_svg::svg_node(slot, view::Live::Is(svg), size=side, tint=view::Live::By(ink)) }
+          _ => { let _ = comma_ui::model_vendor_icon_node(slot, vendor, side~, ink~, tint=true) }
+        }
+      })
+    comma_protocol::UserMentionKind::NamedRequest | comma_protocol::UserMentionKind::NamedShare => {
+      // (`RequestPersonAvatar`: `size-4`, its initials 8 high)
+      let name = fn() { m.label }
+      let size = comma_ui::AvatarSize::Avatar2xs
+      match model {
+        Some(mdl) => { let _ = keyed_face(v, mdl, name, fn() { mention_avatar(mdl, m) }, size~) }
+        None => { let _ = comma_ui::avatar_node(v, name, size~) }
+      }
+    }
+    comma_protocol::UserMentionKind::NamedSlack =>
+      match comma_icons::brand_logo("SlackProviderLogo") {
+        Some(svg) => { let _ = ui_svg::svg_node(v, view::Live::Is(svg), size=side, tint=view::Live::By(ink)) }
+        None => ()
+      }
+    comma_protocol::UserMentionKind::NamedSkill => {
+      let icon = match tool_mention(m.id) { Some((_, icon)) => icon; None => "CubeIcon" }
+      let _ = comma_ui::icon_node(v, ic(icon), side, ink)
+    }
+  }
+}
+
+// (the vendor of the model `id` in the catalog; "" where it is not there or not read)
+fn mention_vendor(model : Option[comma_app_state::AppModel], id : String) -> String {
+  match model {
+    Some(m) =>
+      match m.settings_feed.get().models {
+        Some(mv) => {
+          for pm in mv.models {
+            if pm.id == id {
+              return pm.vendor
+            }
+          }
+          ""
+        }
+        None => ""
+      }
+    None => ""
+  }
+}
+
+// (the media key of the avatar of the person mentioned: one of People by who they are (`ShareMention`), or whose grant
+// was asked through (`RequestMention`); "" where they are not there: their initials)
+fn mention_avatar(m : comma_app_state::AppModel, named : comma_protocol::UserMention) -> String {
+  for p in menu_people(m) {
+    if (if named.kind == comma_protocol::UserMentionKind::NamedRequest { p.receives == named.id } else { p.id == named.id }) {
+      return p.avatar
+    }
+  }
+  ""
+}
+
+// The workspace's skills read while a bubble in `at` names what may be one (`useWorkspaceSkills`): once for as long as
+// they are not read, again in another workspace; failed, the word stays as written.
+fn read_mentioned_skills(at : view::View, m : comma_app_state::AppModel, pieces : Array[SaidPiece]) -> Unit {
+  let mut may = false
+  for p in pieces {
+    match p {
+      SaidPiece::SaidMention(n) if n.kind == comma_protocol::UserMentionKind::NamedSkill && tool_mention(n.id) is None => may = true
+      _ => ()
+    }
+  }
+  if may {
+    at.reacts(fn() { (m.more.workspace_generation.get(), m.more.skills_status.get() == comma_app_state::SkillsStatus::SkillsReady) }, fn(now : (Int, Bool)) {
+      if !now.1 {
+        more_do(m, comma_app_state::MoreCmd::OpenSkills)
+      }
+    })
+  }
+}

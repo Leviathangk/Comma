@@ -66,6 +66,7 @@ import { registerSystemFiles } from "./system-files.ts";
 import { registerTaskFiles } from "./task-files.ts";
 import { registerRepoSnapshots } from "./repo-snapshots.ts";
 import { registerDocSnapshots } from "./doc-imports.ts";
+import { registerWhiteboards } from "./whiteboards.ts";
 import { CORE_LIMITS, type CoreLimits } from "./limits.ts";
 import { Marks } from "./marks.ts";
 import { MeetingRecorder, registerNoMeetingRecorder } from "./meeting/recorder.ts";
@@ -451,6 +452,7 @@ export class Core {
     );
     registerRepoSnapshots(ctx);
     registerDocSnapshots(ctx);
+    registerWhiteboards(ctx);
     registerCoding(ctx);
     this.driveCatalog = new DriveCatalog(ctx, this.workspaces);
     this.marks = new Marks(ctx);

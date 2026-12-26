@@ -36,11 +36,12 @@ pub enum MeetingCmd {
   // "" unchanged).
   Change(String, String, String)
   // The meeting's saved audio (key, its file's path, the file's name, its bytes, its length in ms, channels, sample
-  // rate, whether to summarize it).
-  Finalize(String, String, String, Int64, Int64, Int, Int, Bool)
+  // rate, whether to summarize it, the Drive space it is saved in: "" none, kept on this device alone).
+  Finalize(String, String, String, Int64, Int64, Int, Int, Bool, String)
   // A recording a restart found interrupted, its file repaired (its path, the file's name, its bytes, its length in
-  // ms, channels, sample rate, whether to summarize it): finalized when it kept sound, else closed.
-  Recover(String, String, Int64, Int64, Int, Int, Bool)
+  // ms, channels, sample rate, whether to summarize it, its Drive space as `Finalize`'s, the file it was captured to
+  // where it is saved elsewhere now, "" the same): finalized when it kept sound, else closed.
+  Recover(String, String, Int64, Int64, Int, Int, Bool, String, String)
   // The account's saved commands sent again (a person's Retry when true; one meeting's occurrence, "" all; moved to
   // the current workspace).
   Retry(Bool, String, Bool)
@@ -49,6 +50,11 @@ pub enum MeetingCmd {
   // The meetings present now: the manual meeting still captured ("" none), whether the capture's state is known, and
   // any interrupted capture paths whose inspection failed transiently (kept untouched for a later retry).
   Settle(String, Bool, ImmArray[String])
+  // The detected meetings present now (each its presence key and its app's name), as the detector could see them all:
+  // one entered before, never recorded and gone since is dismissed (tasks.ts `#settle`).
+  Present(ImmArray[(String, String)])
+  // The person's answer to `Core::meeting_ask` (its id; the meeting before the restart resumed, or a new one).
+  Continue(Int, Bool)
   // An archive write the host carried out (its id, whether it was saved).
   OutputWritten(Int, Bool)
   // Sync personal cloud meeting assistant settings and active sessions for the desktop local-recorder subscriber.
@@ -88,6 +94,9 @@ pub struct MeetingPendingItem {
   pub total_parts : Int
   pub file_name : String
   pub source_path : String
+  // Where the recording is in the person's Drive (its space, its path there); "" both where it is on this device alone.
+  pub space : String
+  pub path : String
   pub task : Option[(String, String, String)]
   pub workspace_id : String
   pub workspace_name : String
@@ -102,6 +111,27 @@ pub struct MeetingWrite {
   pub source_path : String
   pub extension : String
   pub bytes : Bytes
+  // The Drive space the output goes to with its recording ("" none: on this device), the recording's path in its space,
+  // and whether the output is kept apart from the recording, on this device alone (a recording in the person's Drive
+  // sent on to a workspace that has none).
+  pub space : String
+  pub path : String
+  pub apart : Bool
+}
+
+///|
+/// What a recording captured now is saved as (tasks.ts `#startTargetFor`).
+#derive(Eq)
+pub struct MeetingKeepAs {
+  pub key : String
+  // Its app's name ("" one started by hand), when it was entered, the day it is archived under.
+  pub app : String
+  pub started_at : Int64
+  pub archive_date : String
+  // Whether it goes to the person's Drive: its workspace is known to have a local one; and whether the account's
+  // workspaces are listed yet (just after a sign-in they may not be, and none is known then).
+  pub drive : Bool
+  pub listed : Bool
 }
 
 // Why a send failed: the server's or the network's code, its HTTP status, billing exhaustion scope, or the host's
@@ -118,10 +148,26 @@ struct MeetingFail {
 // subsequent commands and sync responses must see its result before making another.
 enum MeetingSaved {
   Publish(comma_protocol::MeetingEntry)
+  // (a new occurrence saved, and the earlier one it does not go on with, dismissed)
+  Instead(comma_protocol::MeetingEntry, comma_protocol::MeetingEntry)
   Discard(comma_protocol::MeetingEntry)
   Settle(Array[comma_protocol::MeetingEntry])
   Checkpoint
   Quiet
+}
+
+// A detected meeting of an app whose meeting before a restart was never finished: whether it is the same one is the
+// person's to say (tasks.ts `#enter`, `recover`). What is said of it waits for the answer
+// (`meeting_waits`).
+struct MeetingAsking {
+  id : Int
+  prior : String
+  key : String
+  app : String
+  offset : Int
+  zh : Bool
+  // The recording last noted in `prior` (`meeting_note_capture`), "" none.
+  mut noted : String
 }
 
 struct MeetingKeep {
@@ -170,23 +216,15 @@ struct MeetingRetry {
 }
 
 ///|
-/// Personal cloud meeting assistant suppression gate for local desktop detection:
-/// - `Unknown`: initial settings/list fetch for the signed-in personal workspace has not settled yet; defer auto-start.
-/// - `Allowed`: safe to allow local desktop detection (`prefer_local_when_desktop_active == true`, no active bot, or no personal workspace).
-/// - `Suppressed`: `prefer_local_when_desktop_active == false` and a personal cloud bot is `joining | waiting_room | in_meeting`.
-#derive(Eq)
-pub enum CloudBotGate {
-  Unknown
-  Allowed
-  Suppressed
-}
-
-///|
 /// The lane's state (the core's own; only `Core::meeting_*` touch it).
 pub struct MeetingLane {
   mut entries : Array[comma_protocol::MeetingEntry]
   mut keep : Option[MeetingKeep]
+  mut ask : Option[MeetingAsking]
+  mut ask_seq : Int
+  // The session the lane works in: its lease's generation, and its account (`meeting_account`).
   mut generation : Int
+  mut account : String
   later : Array[MeetingLater]
   mut dirty : Bool
   // A failed finalize can be retried by the person. Never include it in an unrelated write or automatic send.
@@ -207,20 +245,15 @@ pub struct MeetingLane {
   // Archive jobs (meeting_outputs.pion).
   mut outputs : MeetingOutputs
   // Cloud meeting assistant suppression state (1:1 with `PersonalMeetings.suppressesLocalDetection()`):
-  // tracks the signed-in account's personal workspace across personal <-> team switches, distinguishes
-  // `Unknown` / `Allowed` / `Suppressed` while initial requests are in flight, and runs a bounded
+  // tracks the signed-in account's personal workspace across personal <-> team switches, and runs a bounded
   // 5 s (active bot) / 30 s (idle) refresh while signed in.
   mut cloud_bot_group : String
   mut cloud_bot_gen : Int
   mut cloud_bot_prefer_local : Bool
   mut cloud_bot_suppressing : Bool
   mut cloud_bot_any_active : Bool
-  mut cloud_bot_settings_loaded : Bool
-  mut cloud_bot_list_loaded : Bool
   mut cloud_bot_settings_ok : Bool
   mut cloud_bot_list_ok : Bool
-  mut cloud_bot_settings_at : Int64
-  mut cloud_bot_list_at : Int64
   mut cloud_bot_retry_ms : Int64
   mut cloud_bot_settings_gen : Int
   mut cloud_bot_settings_inflight_gen : Int
@@ -245,7 +278,10 @@ pub fn new_meeting_lane() -> MeetingLane {
   MeetingLane::{
     entries: [],
     keep: None,
+    ask: None,
+    ask_seq: 0,
     generation: -1,
+    account: "",
     later: [],
     dirty: false,
     unsaved: Map::new(),
@@ -265,12 +301,8 @@ pub fn new_meeting_lane() -> MeetingLane {
     cloud_bot_prefer_local: true,
     cloud_bot_suppressing: false,
     cloud_bot_any_active: false,
-    cloud_bot_settings_loaded: false,
-    cloud_bot_list_loaded: false,
     cloud_bot_settings_ok: false,
     cloud_bot_list_ok: false,
-    cloud_bot_settings_at: 0L,
-    cloud_bot_list_at: 0L,
     cloud_bot_retry_ms: 0L,
     cloud_bot_settings_gen: 0,
     cloud_bot_settings_inflight_gen: 0,
@@ -306,10 +338,6 @@ fn Core::meeting_personal_group(self : Core) -> String {
   ""
 }
 
-// Maximum age of a previously fetched cloud meeting assistant snapshot before consecutive refresh failures
-// downgrade the gate back to `Unknown` (2 minutes = 4x the 30 s idle refresh cadence).
-let CLOUD_BOT_SNAPSHOT_TTL_MS : Int64 = 120000L
-
 fn next_cloud_bot_retry_ms(prev : Int64) -> Int64 {
   if prev <= 0L {
     5000L
@@ -321,40 +349,16 @@ fn next_cloud_bot_retry_ms(prev : Int64) -> Int64 {
 }
 
 ///|
-/// Explicit 3-state cloud meeting assistant suppression gate (`Unknown` / `Allowed` / `Suppressed`).
-/// Uses the signed-in account's personal workspace across personal <-> team switches. Keeps `Unknown`
-/// while workspace metadata is unloaded, while initial requests are in flight or failing (e.g. HTTP 503),
-/// or when a prior successful snapshot has exceeded `CLOUD_BOT_SNAPSHOT_TTL_MS`.
-pub fn Core::meeting_cloud_bot_gate(self : Core) -> CloudBotGate {
-  let gen = self.lease_gen()
-  if gen < 0 {
-    return CloudBotGate::Allowed
-  }
-  let group = self.meeting_personal_group()
-  if group == "" {
-    return if self.workspaces.length() == 0 { CloudBotGate::Unknown } else { CloudBotGate::Allowed }
-  }
-  if self.meeting.cloud_bot_gen != gen || self.meeting.cloud_bot_group != group {
-    return CloudBotGate::Unknown
-  }
-  let settings_fresh = self.meeting.cloud_bot_settings_loaded &&
-    (self.meeting.cloud_bot_settings_at <= 0L || self.now - self.meeting.cloud_bot_settings_at <= CLOUD_BOT_SNAPSHOT_TTL_MS)
-  let list_fresh = self.meeting.cloud_bot_list_loaded &&
-    (self.meeting.cloud_bot_list_at <= 0L || self.now - self.meeting.cloud_bot_list_at <= CLOUD_BOT_SNAPSHOT_TTL_MS)
-  if settings_fresh && self.meeting.cloud_bot_prefer_local {
-    return CloudBotGate::Allowed
-  }
-  if settings_fresh && !self.meeting.cloud_bot_prefer_local && list_fresh {
-    return if self.meeting.cloud_bot_suppressing { CloudBotGate::Suppressed } else { CloudBotGate::Allowed }
-  }
-  CloudBotGate::Unknown
-}
-
-///|
-/// True when the user's personal cloud meeting assistant should suppress local desktop detection
-/// (`prefer_local_when_desktop_active == false` and a cloud bot session is `joining`, `waiting_room`, or `in_meeting`).
+/// Whether the account's cloud meeting assistant takes local detection's place (personal-meetings.ts
+/// `suppressesLocalDetection`): only where the person prefers it (`prefer_local_when_desktop_active == false`) and it is
+/// joining, waiting to be let in or in the meeting, as last read for the account: in another session of it too, until
+/// that one's answers. A setting or a list never read, or not read again, keeps nothing from being offered.
 pub fn Core::meeting_cloud_bot_suppresses(self : Core) -> Bool {
-  self.meeting_cloud_bot_gate() == CloudBotGate::Suppressed
+  self.lease_gen() >= 0 &&
+    self.meeting.cloud_bot_account == self.account_open &&
+    self.meeting.cloud_bot_group == self.meeting_personal_group() &&
+    !self.meeting.cloud_bot_prefer_local &&
+    self.meeting.cloud_bot_suppressing
 }
 
 ///|
@@ -373,6 +377,48 @@ pub fn Core::meeting_state(self : Core, key : String) -> Option[MeetingTaskState
 /// The occurrence that owns `key` now ("" none).
 pub fn Core::meeting_occurrence(self : Core, key : String) -> String {
   self.meeting.current.get(self.meeting_account() + ":" + key).unwrap_or("")
+}
+
+///|
+/// The question the lane waits on: its id, and the app whose earlier meeting the one present now may be (None: none).
+/// Answered by `MeetingCmd::Continue`.
+pub fn Core::meeting_ask(self : Core) -> Option[(Int, String)] {
+  match self.meeting.ask {
+    Some(a) => Some((a.id, a.app))
+    None => None
+  }
+}
+
+///|
+/// Whether `key` has its occurrence, or is on its way to one: being saved, waiting its turn, or asked about.
+pub fn Core::meeting_entered(self : Core, key : String) -> Bool {
+  if self.meeting_occurrence(key) != "" || (match self.meeting.ask { Some(a) => a.key == key; None => false }) {
+    return true
+  }
+  match self.meeting.keep {
+    Some(k) =>
+      match k.then {
+        MeetingSaved::Publish(e) | MeetingSaved::Instead(e, _) if e.key == key => return true
+        _ => ()
+      }
+    None => ()
+  }
+  for l in self.meeting.later {
+    match l {
+      MeetingLater::Command(MeetingCmd::Enter(k, _, _, _)) if k == key => return true
+      _ => ()
+    }
+  }
+  false
+}
+
+///|
+/// Whether the occurrence that owns `key` has a recording already, captured or kept.
+pub fn Core::meeting_recorded(self : Core, key : String) -> Bool {
+  match self.meeting_get(key) {
+    Some(e) => e.final_.is_some() || e.capture_path != ""
+    None => false
+  }
 }
 
 ///|
@@ -409,6 +455,36 @@ pub fn Core::meeting_account(self : Core) -> String {
 }
 
 ///|
+/// What the signed-in account's recording captured to `path` (the meeting `key`'s) is saved as; None once it is, or
+/// where nothing here owns it.
+pub fn Core::meeting_keep_as(self : Core, key : String, path : String) -> Option[MeetingKeepAs] {
+  let account = self.meeting_account()
+  if account == "" {
+    return None
+  }
+  let own = self.meeting_occurrence(key)
+  for e in self.meeting.entries {
+    if e.account == account && e.final_.is_none() && (e.capture_path == path || (key != "" && e.occurrence_id == own)) {
+      return Some(MeetingKeepAs::{ key: e.key, app: e.app, started_at: e.started_at, archive_date: e.archive_date, drive: self.meeting_in_drive(e.workspace), listed: self.workspaces.length() > 0 })
+    }
+  }
+  None
+}
+
+// Whether a recording bound to `workspace` goes to the person's Drive (tasks.ts `localStorageWorkspaceIdFor`): only where
+// that workspace is known here and has a local Drive. One that is lost, or not listed yet, keeps it on this device: it
+// never spills into the person's Drive.
+fn Core::meeting_in_drive(self : Core, workspace : Option[(String, String)]) -> Bool {
+  let id = match (workspace, self.lost_workspace(), self.current_ws()) {
+    (Some((id, _)), Some(lost), _) => if lost.id == id { return false } else { id }
+    (Some((id, _)), None, _) => id
+    (None, Some(_), _) | (None, None, None) => return false
+    (None, None, Some(w)) => w.id
+  }
+  self.workspace(id).is_some() && comma_workspace::workspace_grants(self.workspace_kind(id)).local_drive
+}
+
+///|
 /// The signed-in account's recordings a restart left being captured: (key, the recording's file).
 pub fn Core::meeting_interrupted(self : Core) -> Array[(String, String)] {
   let account = self.meeting_account()
@@ -418,7 +494,7 @@ pub fn Core::meeting_interrupted(self : Core) -> Array[(String, String)] {
   }
   for e in self.meeting.entries {
     if e.account == account && e.final_.is_none() && e.capture_path != "" && !closed_without_audio(e) &&
-      (e.action == "recording" || e.action == "paused") {
+      (e.action == "" || e.action == "recording" || e.action == "paused") {
       out.push((e.key, e.capture_path))
     }
   }
@@ -553,16 +629,23 @@ fn Core::meeting_persist_settle(self : Core) -> Unit {
   let m = self.meeting
   let gen = self.lease_gen()
   if gen != m.generation {
+    let account = self.meeting_account()
+    let same = account != "" && account == m.account
     m.generation = gen
-    m.later.clear()
-    m.queue.clear()
-    m.states.clear()
+    m.account = account
     for id in m.retries.keys() { self.meeting_stop_retry(id) }
     self.meeting_bump()
     self.meeting_reap()
-    // Drop the former session's continuation. Only the device snapshot survives:
-    // a successful deletion must not be undone by the next account's first write.
-    match m.keep { Some(k) => k.then = MeetingSaved::Quiet; None => () }
+    // (the same account in another session: what waits to be saved or sent goes on in this one, tasks.ts `#sync`)
+    if !same {
+      m.later.clear()
+      m.ask = None
+      m.queue.clear()
+      m.states.clear()
+      // Drop the former session's continuation. Only the device snapshot survives:
+      // a successful deletion must not be undone by the next account's first write.
+      match m.keep { Some(k) => k.then = MeetingSaved::Quiet; None => () }
+    }
   }
   let k = match m.keep { Some(k) => k; None => return }
   let ok = match self.take_kept(k.batch) { Some(ok) => ok; None => return }
@@ -596,6 +679,15 @@ fn Core::meeting_persist_settle(self : Core) -> Unit {
       } else {
         self.meeting_save_error(e)
       }
+    MeetingSaved::Instead(e, gone) =>
+      if ok {
+        m.current.set(e.account + ":" + e.key, e.occurrence_id)
+        self.meeting_show(e, "pending", "")
+        self.meeting_enqueue(gone.occurrence_id, true)
+        self.meeting_enqueue(e.occurrence_id, true)
+      } else {
+        self.meeting_save_error(e)
+      }
     MeetingSaved::Discard(e) =>
       if ok {
         if self.meeting_occurrence(e.key) == "" { m.states.remove(e.key) }
@@ -621,13 +713,85 @@ fn Core::meeting_persist_settle(self : Core) -> Unit {
     MeetingSaved::Quiet => ()
   }
   self.meeting_bump()
-  while m.keep.is_none() && m.later.length() > 0 {
-    match m.later.remove(0) {
+  self.meeting_go_on()
+}
+
+// Whether `c`, told after the first `n` of `later`, waits for the question's answer: what is said of the meeting asked
+// about, or of one with a question of its own to come, and who is present. Another meeting's own go on: it is saved, and
+// so is its recording, however long nobody answers.
+fn Core::meeting_waits(self : Core, c : MeetingCmd, n : Int) -> Bool {
+  let a = match self.meeting.ask { Some(a) => a; None => return false }
+  match c {
+    MeetingCmd::Continue(_, _) => false
+    MeetingCmd::Enter(k, app, _, _) => k == a.key || self.meeting_prior(k, app) is Some(_)
+    MeetingCmd::Change(k, _, _) | MeetingCmd::Finalize(k, _, _, _, _, _, _, _, _) => {
+      if k == a.key {
+        return true
+      }
+      for i in 0..<n {
+        match self.meeting.later[i] {
+          MeetingLater::Command(MeetingCmd::Enter(e, _, _, _)) if e == k => return true
+          _ => ()
+        }
+      }
+      false
+    }
+    _ => true
+  }
+}
+
+// Where in `later` the first is that waits for no answer (what the server or a timer said never does), -1 none.
+fn Core::meeting_ready_at(self : Core) -> Int {
+  for i in 0..<self.meeting.later.length() {
+    let waits = match self.meeting.later[i] {
+      MeetingLater::Command(c) => self.meeting_waits(c, i)
+      _ => false
+    }
+    if !waits {
+      return i
+    }
+  }
+  -1
+}
+
+// The recording made while its question stands, noted in the earlier meeting: were the app to end before the answer, it is
+// recovered into that one's Task (as the question's default has it) and not left on disk with none. Once.
+fn Core::meeting_note_capture(self : Core) -> Unit {
+  let a = match self.meeting.ask { Some(a) if self.meeting.keep.is_none() => a; _ => return }
+  let mut path = ""
+  for l in self.meeting.later {
+    match l {
+      MeetingLater::Command(MeetingCmd::Change(k, action, capture)) if k == a.key =>
+        if action == "dismiss" || action == "discard" { path = "" } else if capture != "" { path = capture }
+      _ => ()
+    }
+  }
+  if path == a.noted {
+    return
+  }
+  a.noted = path
+  let next = self.meeting.entries.copy()
+  for i in 0..<next.length() {
+    if next[i].occurrence_id == a.prior && next[i].action == "" && next[i].final_.is_none() {
+      next[i] = comma_protocol::MeetingEntry::{ ..next[i], capture_path: path }
+      return self.meeting_write(next, MeetingSaved::Quiet)
+    }
+  }
+}
+
+// What waited for the journal, or for an answer, in its turn; then what is to be sent.
+fn Core::meeting_go_on(self : Core) -> Unit {
+  let m = self.meeting
+  while m.keep.is_none() {
+    let i = self.meeting_ready_at()
+    if i < 0 { break }
+    match m.later.remove(i) {
       MeetingLater::Command(cmd) => self.on_meeting_cmd(cmd)
       MeetingLater::Answer(g, req, r, timeout) => self.on_meeting_http(g, req, r, timeout)
       MeetingLater::Retry(t) => self.on_meeting_timer(t)
     }
   }
+  self.meeting_note_capture()
   if m.keep.is_some() { return }
   if m.dirty {
     m.dirty = false
@@ -686,18 +850,28 @@ fn Core::meeting_unready(self : Core) -> String {
 
 fn Core::on_meeting_cmd(self : Core, c : MeetingCmd) -> Unit {
   self.meeting_reap()
-  if self.meeting.keep.is_some() {
+  if self.meeting.keep.is_some() || self.meeting_waits(c, self.meeting.later.length()) {
     match c {
       MeetingCmd::SyncCloudBot | MeetingCmd::SubscribeCloudBotReminder | MeetingCmd::UnsubscribeCloudBotReminder => ()
       _ => {
         match c {
-          MeetingCmd::Finalize(key, _, _, _, _, _, _, _) => {
+          MeetingCmd::Finalize(key, _, _, _, _, _, _, _, _) => {
             self.meeting.states.set(key, MeetingTaskState::{ status: "saving", error: "", task: None, archive: "" })
             self.meeting_bump()
+          }
+          // (the last says it all: one waits at most)
+          MeetingCmd::Present(_) => {
+            for i in 0..<self.meeting.later.length() {
+              if self.meeting.later[i] is MeetingLater::Command(MeetingCmd::Present(_)) {
+                let _ = self.meeting.later.remove(i)
+                break
+              }
+            }
           }
           _ => ()
         }
         self.meeting.later.push(MeetingLater::Command(c))
+        self.meeting_note_capture()
         return
       }
     }
@@ -707,11 +881,13 @@ fn Core::on_meeting_cmd(self : Core, c : MeetingCmd) -> Unit {
       self.meeting_enter(key, app, offset, zh, None, None)
     }
     MeetingCmd::Change(key, action, capture) => self.meeting_change(key, action, capture)
-    MeetingCmd::Finalize(key, path, name, size, ms, ch, rate, smart) => self.meeting_finalize(key, path, name, size, ms, ch, rate, smart)
-    MeetingCmd::Recover(path, name, size, ms, ch, rate, smart) => self.meeting_recover(path, name, size, ms, ch, rate, smart)
+    MeetingCmd::Finalize(key, path, name, size, ms, ch, rate, smart, space) => self.meeting_finalize(key, path, name, size, ms, ch, rate, smart, space)
+    MeetingCmd::Recover(path, name, size, ms, ch, rate, smart, space, captured) => self.meeting_recover(path, name, size, ms, ch, rate, smart, space, if captured == "" { path } else { captured })
     MeetingCmd::Retry(person, id, rebind) => self.meeting_retry(person, id, rebind)
     MeetingCmd::DiscardPending(id) => self.meeting_discard_pending(id)
     MeetingCmd::Settle(live, known, deferred) => self.meeting_settle(live, known, deferred)
+    MeetingCmd::Present(meetings) => self.meeting_present(meetings)
+    MeetingCmd::Continue(id, same) => self.meeting_continue(id, same)
     MeetingCmd::OutputWritten(id, ok) => self.meeting_output_written(id, ok)
     MeetingCmd::SyncCloudBot => {
       self.meeting.cloud_bot_sub_recorder = true
@@ -882,12 +1058,8 @@ fn Core::meeting_sync_cloud_bot(self : Core, include_settings : Bool, force_list
     self.meeting.cloud_bot_prefer_local = true
     self.meeting.cloud_bot_suppressing = false
     self.meeting.cloud_bot_any_active = false
-    self.meeting.cloud_bot_settings_loaded = false
-    self.meeting.cloud_bot_list_loaded = false
     self.meeting.cloud_bot_settings_ok = false
     self.meeting.cloud_bot_list_ok = false
-    self.meeting.cloud_bot_settings_at = 0L
-    self.meeting.cloud_bot_list_at = 0L
     self.meeting.cloud_bot_retry_ms = 0L
     self.meeting.cloud_bot_settings_inflight_gen = 0
     self.meeting.cloud_bot_list_inflight_gen = 0
@@ -903,12 +1075,8 @@ fn Core::meeting_sync_cloud_bot(self : Core, include_settings : Bool, force_list
     self.meeting.cloud_bot_prefer_local = true
     self.meeting.cloud_bot_suppressing = false
     self.meeting.cloud_bot_any_active = false
-    self.meeting.cloud_bot_settings_loaded = has_ws
-    self.meeting.cloud_bot_list_loaded = has_ws
     self.meeting.cloud_bot_settings_ok = has_ws
     self.meeting.cloud_bot_list_ok = has_ws
-    self.meeting.cloud_bot_settings_at = if has_ws { self.now } else { 0L }
-    self.meeting.cloud_bot_list_at = if has_ws { self.now } else { 0L }
     self.meeting.cloud_bot_retry_ms = 0L
     self.meeting.cloud_bot_settings_inflight_gen = 0
     self.meeting.cloud_bot_list_inflight_gen = 0
@@ -916,17 +1084,18 @@ fn Core::meeting_sync_cloud_bot(self : Core, include_settings : Bool, force_list
   }
   if self.meeting.cloud_bot_gen != gen || self.meeting.cloud_bot_group != group {
     self.meeting_stop_cloud_bot_poll()
+    // (what was read is the account's (personal-meetings.ts: cleared as `accountKey` changes): its next session goes on
+    // with it, and reads it again)
+    if self.meeting.cloud_bot_account != self.account_open || self.meeting.cloud_bot_group != group {
+      self.meeting.cloud_bot_prefer_local = true
+      self.meeting.cloud_bot_suppressing = false
+      self.meeting.cloud_bot_any_active = false
+    }
+    self.cloud_bot_for_account()
     self.meeting.cloud_bot_gen = gen
     self.meeting.cloud_bot_group = group
-    self.meeting.cloud_bot_prefer_local = true
-    self.meeting.cloud_bot_suppressing = false
-    self.meeting.cloud_bot_any_active = false
-    self.meeting.cloud_bot_settings_loaded = false
-    self.meeting.cloud_bot_list_loaded = false
     self.meeting.cloud_bot_settings_ok = false
     self.meeting.cloud_bot_list_ok = false
-    self.meeting.cloud_bot_settings_at = 0L
-    self.meeting.cloud_bot_list_at = 0L
     self.meeting.cloud_bot_retry_ms = 0L
     self.meeting.cloud_bot_settings_inflight_gen = 0
     self.meeting.cloud_bot_list_inflight_gen = 0
@@ -1036,7 +1205,9 @@ fn Core::meeting_say(self : Core, key : String, error : String) -> Unit {
 }
 
 // Saves a new occurrence for the meeting `key` (tasks.ts `#enter`; a manual key a restarted core still owns keeps
-// its occurrence). `replaced`: the occurrence it replaces (its start and archive day kept).
+// its occurrence). `replaced`: the occurrence it replaces (its start and archive day kept). A detected meeting of an
+// app whose earlier one is unfinished and owned by no key now is asked about first (a restarted detector cannot prove it
+// is the same); `answer`: that one's occurrence, and whether it goes on.
 fn Core::meeting_enter(
   self : Core,
   key : String,
@@ -1045,6 +1216,7 @@ fn Core::meeting_enter(
   zh : Bool,
   replaced : Option[comma_protocol::MeetingEntry],
   change : Option[(String, String)],
+  answer~ : Option[(String, Bool)] = None,
 ) -> Unit {
   let why = self.meeting_unready()
   if why != "" {
@@ -1062,13 +1234,7 @@ fn Core::meeting_enter(
       }
     None => ()
   }
-  let owned : Array[String] = []
-  for k in self.meeting.current.keys() {
-    match self.meeting.current.get(k) {
-      Some(v) => owned.push(v)
-      None => ()
-    }
-  }
+  let owned = self.meeting_owned()
   let mut entry : Option[comma_protocol::MeetingEntry] = None
   if replaced.is_none() && comma_protocol::is_manual_meeting_key(key) {
     for e in self.meeting.entries {
@@ -1078,15 +1244,48 @@ fn Core::meeting_enter(
       }
     }
   }
+  let mut gone : Option[comma_protocol::MeetingEntry] = None
+  match answer {
+    Some((id, same)) =>
+      match self.meeting_find(id) {
+        Some(found) => {
+          // (a recording noted in it while the question stood is the answer's: `later` says it again)
+          let e = if found.action == "" { comma_protocol::MeetingEntry::{ ..found, capture_path: "" } } else { found }
+          if meeting_unfinished(e, account, app) && !owned.contains(id) {
+            if same {
+              entry = Some(comma_protocol::MeetingEntry::{ ..found, key })
+            } else if e.action == "" {
+              gone = Some(meeting_changed(e, "dismiss", ""))
+            }
+          }
+        }
+        None => ()
+      }
+    None =>
+      if replaced.is_none() && change.is_none() {
+        match self.meeting_prior(key, app) {
+          Some(prior) => {
+            self.meeting.ask_seq = self.meeting.ask_seq + 1
+            self.meeting.ask = Some(MeetingAsking::{ id: self.meeting.ask_seq, prior, key, app, offset, zh, noted: "" })
+            self.meeting_bump()
+            return
+          }
+          None => ()
+        }
+      }
+  }
   let mut next : Array[comma_protocol::MeetingEntry] = []
   let saved = match entry {
     Some(e) => {
-      next = self.meeting.entries.copy()
+      for x in self.meeting.entries {
+        next.push(if x.occurrence_id == e.occurrence_id { e } else { x })
+      }
       e
     }
     None => {
       // The prior occurrence keeps its key until the replacement is saved.
-      for e in self.meeting.entries {
+      for old in self.meeting.entries {
+        let e = match gone { Some(g) if g.occurrence_id == old.occurrence_id => g; _ => old }
         let settled = match e.receipt {
           Some(r) =>
             r.version == e.version &&
@@ -1113,18 +1312,7 @@ fn Core::meeting_enter(
         comma_i18n::format(loc, comma_i18n::require_key("meeting_task_title_app"), [("app", app), ("time", time)])
       }
       // (the intended workspace is kept even while it is provisioning or lost, so the audio stays bound to it)
-      let workspace = match self.lost_workspace() {
-        Some(l) =>
-          match self.workspace(l.id) {
-            Some(w) => Some((w.id, w.group_id))
-            None => None
-          }
-        None =>
-          match self.current_ws() {
-            Some(w) => Some((w.id, w.group_id))
-            None => None
-          }
-      }
+      let workspace = self.meeting_target()
       let e = comma_protocol::MeetingEntry::{
         account,
         key,
@@ -1157,7 +1345,70 @@ fn Core::meeting_enter(
       }
       self.meeting_write(next, MeetingSaved::Publish(changed))
     }
-    None => self.meeting_write(next, MeetingSaved::Publish(saved))
+    None =>
+      self.meeting_write(next, match gone { Some(g) => MeetingSaved::Instead(saved, g); None => MeetingSaved::Publish(saved) })
+  }
+}
+
+// The unfinished meeting of `app` no key owns now, which the detected meeting `key` may be going on with (never
+// the one the question that stands is about: another meeting of its app since is a new one).
+fn Core::meeting_prior(self : Core, key : String, app : String) -> Option[String] {
+  if app == "" || comma_protocol::is_manual_meeting_key(key) || self.meeting_occurrence(key) != "" {
+    return None
+  }
+  let account = self.meeting_account()
+  let owned = self.meeting_owned()
+  let asked = match self.meeting.ask { Some(a) => a.prior; None => "" }
+  let here = self.meeting_target()
+  for e in self.meeting.entries {
+    let its = match (here, e.workspace) { (Some((id, _)), Some((of, _))) => id == of; (Some(_), None) => false; (None, _) => true }
+    if meeting_unfinished(e, account, app) && !owned.contains(e.occurrence_id) && e.occurrence_id != asked && its {
+      return Some(e.occurrence_id)
+    }
+  }
+  None
+}
+
+// The workspace a meeting entered now is bound to.
+fn Core::meeting_target(self : Core) -> Option[(String, String)] {
+  let w = match self.lost_workspace() {
+    Some(l) => self.workspace(l.id)
+    None => self.current_ws()
+  }
+  match w {
+    Some(w) => Some((w.id, w.group_id))
+    None => None
+  }
+}
+
+// The occurrences a key owns now.
+fn Core::meeting_owned(self : Core) -> Array[String] {
+  let owned : Array[String] = []
+  for k in self.meeting.current.keys() {
+    match self.meeting.current.get(k) {
+      Some(v) => owned.push(v)
+      None => ()
+    }
+  }
+  owned
+}
+
+// Whether `e` is the account's detected meeting of `app` with neither its audio nor its end. (One whose recording a
+// restart interrupted is the recovery's: it ends in its own Task, `meeting_recover`.)
+fn meeting_unfinished(e : comma_protocol::MeetingEntry, account : String, app : String) -> Bool {
+  e.account == account && e.app == app && !comma_protocol::is_manual_meeting_key(e.key) && e.final_.is_none() &&
+    !closed_without_audio(e) && e.action != "dismiss" && e.action != "discard" && e.capture_path == ""
+}
+
+fn Core::meeting_continue(self : Core, id : Int, same : Bool) -> Unit {
+  match self.meeting.ask {
+    Some(a) if a.id == id => {
+      self.meeting.ask = None
+      self.meeting_bump()
+      self.meeting_enter(a.key, a.app, a.offset, a.zh, None, None, answer=Some((a.prior, same)))
+      self.meeting_go_on()
+    }
+    _ => ()
   }
 }
 
@@ -1200,17 +1451,20 @@ fn Core::meeting_final_of(
   ch : Int,
   rate : Int,
   smart : Bool,
+  space : String,
 ) -> Unit {
   let ws = match e.workspace { Some((id, _)) => id; None => "device" }
+  // (drive-recordings.ts `save`: by the saved file's name)
+  let media_type = if name.ends_with(".m4a") { "audio/mp4" } else { "audio/wav" }
   e.final_ = Some(comma_protocol::MeetingFinal::{
     recording: comma_protocol::MeetingRecording::{
       channels: ch,
       duration_ms: ms,
-      // (the recording stays on this device, in its local recordings folder, as Electron's `local:<workspace>`
-      // space; its Drive path names its archive day)
-      space: "local:" + ws,
+      // (in the person's Drive, or on this device alone, in its local recordings folder, as Electron's
+      // `local:<workspace>` space; its path names its archive day in both)
+      space: if space == "" { "local:" + ws } else { space },
       path: "recording/" + e.archive_date + "/" + name,
-      media_type: "audio/wav",
+      media_type,
       file_name: name,
       size,
       sample_rate: rate,
@@ -1219,12 +1473,12 @@ fn Core::meeting_final_of(
     recording_id: self.meeting_uuid(),
     smart_summary: smart,
   })
-  e.file = Some(comma_protocol::MeetingFile::{ local_file_ref: path, media_type: "audio/wav", name, size })
+  e.file = Some(comma_protocol::MeetingFile::{ local_file_ref: path, media_type, name, size })
   e.action = "finalize"
   e.version = e.version + 1
 }
 
-fn Core::meeting_finalize(self : Core, key : String, path : String, name : String, size : Int64, ms : Int64, ch : Int, rate : Int, smart : Bool) -> Unit {
+fn Core::meeting_finalize(self : Core, key : String, path : String, name : String, size : Int64, ms : Int64, ch : Int, rate : Int, smart : Bool, space : String) -> Unit {
   let entry = match self.meeting_get(key) {
     Some(e) => e
     None => {
@@ -1234,7 +1488,7 @@ fn Core::meeting_finalize(self : Core, key : String, path : String, name : Strin
   }
   if entry.final_.is_none() {
     let saved = comma_protocol::MeetingEntry::{ ..entry, capture_path: "" }
-    self.meeting_final_of(saved, path, name, size, ms, ch, rate, smart)
+    self.meeting_final_of(saved, path, name, size, ms, ch, rate, smart, space)
     return self.meeting_save_entry(saved, MeetingSaved::Publish(saved))
   }
   self.meeting_show(entry, "pending", "")
@@ -1243,19 +1497,19 @@ fn Core::meeting_finalize(self : Core, key : String, path : String, name : Strin
 
 // A recording a restart found interrupted: finalized when its repaired file kept sound, discarded only when
 // confirmed empty (size >= 0 && <= 44); a negative size (transient read failure) leaves the entry untouched.
-fn Core::meeting_recover(self : Core, path : String, name : String, size : Int64, ms : Int64, ch : Int, rate : Int, smart : Bool) -> Unit {
+fn Core::meeting_recover(self : Core, path : String, name : String, size : Int64, ms : Int64, ch : Int, rate : Int, smart : Bool, space : String, captured : String) -> Unit {
   let account = self.meeting_account()
   if account == "" || self.meeting.load_error != "" || size < 0L {
     return
   }
   for e in self.meeting.entries {
-    if e.account != account || e.final_.is_some() || e.capture_path != path || closed_without_audio(e) ||
+    if e.account != account || e.final_.is_some() || e.capture_path != captured || closed_without_audio(e) ||
       e.action == "dismiss" || e.action == "discard" {
       continue
     }
     let e = comma_protocol::MeetingEntry::{ ..e, capture_path: "" }
     if size > 44L {
-      self.meeting_final_of(e, path, name, size, ms, ch, rate, smart)
+      self.meeting_final_of(e, path, name, size, ms, ch, rate, smart, space)
     } else {
       e.action = close_action(e)
       e.version = e.version + 1
@@ -1301,6 +1555,36 @@ fn Core::meeting_settle(self : Core, live : String, capture_known : Bool, deferr
     return
   }
   self.meeting_write(next, MeetingSaved::Settle(stale))
+}
+
+// (`#settle`'s detected meetings: one of the same app stands for an entry no key owns, until the person says which it is)
+fn Core::meeting_present(self : Core, meetings : ImmArray[(String, String)]) -> Unit {
+  if self.meeting_unready() != "" {
+    return
+  }
+  let account = self.meeting_account()
+  let owned = self.meeting_owned()
+  let stale : Array[comma_protocol::MeetingEntry] = []
+  let next = self.meeting.entries.copy()
+  for i in 0..<next.length() {
+    let e = next[i]
+    if e.account != account || e.final_.is_some() || closed_without_audio(e) || comma_protocol::is_manual_meeting_key(e.key) || e.action != "" || e.capture_path != "" ||
+      self.meeting.unsaved.contains(e.occurrence_id) {
+      continue
+    }
+    let mut here = false
+    for m in meetings {
+      here = here || m.0 == e.key || (m.1 == e.app && !owned.contains(e.occurrence_id))
+    }
+    if !here {
+      let changed = meeting_changed(e, "dismiss", "")
+      stale.push(changed)
+      next[i] = changed
+    }
+  }
+  if stale.length() > 0 {
+    self.meeting_write(next, MeetingSaved::Settle(stale))
+  }
 }
 
 fn Core::meeting_discard_pending(self : Core, id : String) -> Unit {
@@ -1415,14 +1699,8 @@ fn Core::meeting_retry(self : Core, person : Bool, only : String, rebind : Bool)
             let new_id = self.meeting_uuid()
             e.occurrence_id = new_id
             e.workspace = Some((target.id, target.group_id))
-            match e.final_ {
-              Some(f) =>
-                e.final_ = Some(comma_protocol::MeetingFinal::{
-                  ..f,
-                  recording: comma_protocol::MeetingRecording::{ ..f.recording, space: "local:" + target.id },
-                })
-              None => ()
-            }
+            // (its recording stays named where its file is; what is written from now on is kept out of the person's
+            // Drive where the new workspace has none: `meeting_watch_outputs`)
             e.receipt = None
             e.upload = None
             e.uploaded = None
@@ -1480,9 +1758,9 @@ fn Core::meeting_stop_retry(self : Core, id : String) -> Unit {
   }
 }
 
-// Starts the next queued send when none is under way.
+// Starts the next queued send when none is under way (what waits for an answer holds up no send).
 fn Core::meeting_drive(self : Core) -> Unit {
-  while self.meeting.keep.is_none() && self.meeting.later.length() == 0 &&
+  while self.meeting.keep.is_none() && self.meeting_ready_at() < 0 &&
     self.meeting.op.is_none() && self.meeting.queue.length() > 0 {
     let (id, schedule, resend) = self.meeting.queue[0]
     let rest : Array[(String, Bool, Bool)] = []
@@ -1769,31 +2047,26 @@ fn Core::on_meeting_http(self : Core, gen : Int, req : MeetingReq, r : HttpResul
         self.ensure_cloud_bot_poll_timer()
         return
       }
-      let prev_gate = self.meeting_cloud_bot_gate()
-      let was_loaded = self.meeting.cloud_bot_settings_loaded
+      let was = self.meeting_cloud_bot_suppresses()
       self.on_product(gen, r, timed_out, fn(v : json::Json) {
         if !self.accept_cloud_bot_settings(group, v) {
           self.ensure_cloud_bot_poll_timer()
           return
         }
         let prefer = self.meeting.cloud_bot_prefer_local
-        self.meeting.cloud_bot_settings_loaded = true
         self.meeting.cloud_bot_settings_ok = true
-        self.meeting.cloud_bot_settings_at = self.now
         if prefer || self.meeting.cloud_bot_list_ok {
           self.meeting.cloud_bot_retry_ms = 0L
         }
         self.ensure_cloud_bot_poll_timer()
-        if !was_loaded || self.meeting_cloud_bot_gate() != prev_gate {
+        if self.meeting_cloud_bot_suppresses() != was {
           self.meeting_bump()
         }
       }, fn(_e : comma_protocol::ApiError) {
-        // Never mark an unverified settings field as loaded/Allowed on HTTP error (e.g. 503): keep `Unknown`
-        // (pausing `auto` while keeping manual recording available) and retry with bounded backoff.
+        // (what was read before stands, as personal-meetings.ts `#load` keeps it; read again with bounded backoff)
         self.meeting.cloud_bot_settings_ok = false
         self.meeting.cloud_bot_retry_ms = next_cloud_bot_retry_ms(self.meeting.cloud_bot_retry_ms)
         self.ensure_cloud_bot_poll_timer()
-        self.meeting_bump()
       })
     }
     MeetingReq::CloudBotList(group, list_gen) => {
@@ -1804,8 +2077,6 @@ fn Core::on_meeting_http(self : Core, gen : Int, req : MeetingReq, r : HttpResul
         self.ensure_cloud_bot_poll_timer()
         return
       }
-      let prev_gate = self.meeting_cloud_bot_gate()
-      let was_loaded = self.meeting.cloud_bot_list_loaded
       self.on_product(gen, r, timed_out, fn(v : json::Json) {
         let mut sup = false
         let mut any = false
@@ -1839,22 +2110,19 @@ fn Core::on_meeting_http(self : Core, gen : Int, req : MeetingReq, r : HttpResul
           self.extra.personal_meeting_sessions = active_sessions
           self.bump_extra()
         }
-        let changed = !was_loaded || sup != self.meeting.cloud_bot_suppressing || any != self.meeting.cloud_bot_any_active
-        self.meeting.cloud_bot_list_loaded = true
+        let changed = sup != self.meeting.cloud_bot_suppressing || any != self.meeting.cloud_bot_any_active
         self.meeting.cloud_bot_list_ok = true
-        self.meeting.cloud_bot_list_at = self.now
         self.meeting.cloud_bot_suppressing = sup
         self.meeting.cloud_bot_any_active = any
         if self.meeting.cloud_bot_settings_ok {
           self.meeting.cloud_bot_retry_ms = 0L
         }
         self.ensure_cloud_bot_poll_timer()
-        if changed || self.meeting_cloud_bot_gate() != prev_gate {
+        if changed {
           self.meeting_bump()
         }
       }, fn(_e : comma_protocol::ApiError) {
-        // Never mark an unverified sessions list as loaded/Allowed on HTTP error (e.g. 503): keep `Unknown`
-        // when cloud bot priority is enabled and retry with bounded backoff.
+        // (the meetings read before stand, as `#refreshListOnly` keeps them; read again with bounded backoff)
         self.meeting.cloud_bot_list_ok = false
         if !self.meeting.cloud_bot_list_failed {
           self.meeting.cloud_bot_list_failed = true
@@ -1862,7 +2130,6 @@ fn Core::on_meeting_http(self : Core, gen : Int, req : MeetingReq, r : HttpResul
         }
         self.meeting.cloud_bot_retry_ms = next_cloud_bot_retry_ms(self.meeting.cloud_bot_retry_ms)
         self.ensure_cloud_bot_poll_timer()
-        self.meeting_bump()
       })
     }
     _ => self.on_meeting_output_http(gen, req, r, timed_out)
@@ -2243,6 +2510,8 @@ pub fn Core::meeting_pending(self : Core) -> Array[MeetingPendingItem] {
       total_parts: total,
       file_name: f.recording.file_name,
       source_path: f.source_path,
+      space: if f.recording.space.starts_with("local:") { "" } else { f.recording.space },
+      path: if f.recording.space.starts_with("local:") { "" } else { f.recording.path },
       task: task_ref(e),
       workspace_id: ws_id,
       workspace_name: ws_name,

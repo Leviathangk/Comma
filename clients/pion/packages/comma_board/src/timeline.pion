@@ -1,0 +1,148 @@
+// The video editor's timeline as numbers alone (video-editor-spec §6.2): where the ruler's labels stand, where the
+// playhead's timecode pill stands, and what a held trim handle or playhead makes of the clip. Pure and total: a clip of
+// no length, a track of no width or a NaN gives an empty ruler, a pill at 0 and a trim left as it was, never a NaN.
+
+///|
+/// The ruler's label steps in seconds, the shortest that keeps its labels apart chosen (then whole minutes, doubling).
+pub let video_ruler_steps_s : Array[Int] = [1, 2, 5, 10, 15, 30, 60]
+
+///|
+/// How far apart the ruler's labels stand at least (pt).
+pub let video_ruler_min_gap : Double = 64.0
+
+// (`v` within `[lo, hi]`; a NaN goes to `lo`)
+fn clamp_or_lo(v : Double, lo : Double, hi : Double) -> Double {
+  if !(v >= lo) {
+    lo
+  } else if v > hi {
+    hi
+  } else {
+    v
+  }
+}
+
+///|
+/// The ruler's step (ms) for a clip of `duration_ms` across `track_w` pt: the shortest of `video_ruler_steps_s` whose
+/// labels stand at least `min_gap` apart; 0 where there is nothing to rule (no length, no width).
+pub fn video_ruler_step_ms(duration_ms : Int, track_w : Double, min_gap~ : Double = video_ruler_min_gap) -> Int {
+  if duration_ms <= 0 || !(track_w > 0.0) || !is_finite(track_w) {
+    return 0
+  }
+  let gap = if min_gap > 0.0 { min_gap } else { 1.0 }
+  let px_per_ms = track_w / duration_ms.to_double()
+  for s in video_ruler_steps_s {
+    if (s * 1000).to_double() * px_per_ms >= gap {
+      return s * 1000
+    }
+  }
+  let mut step = 120000
+  while step.to_double() * px_per_ms < gap && step < duration_ms {
+    step = step * 2
+  }
+  step
+}
+
+///|
+/// The ruler's labelled times (ms): every step from the clip's start to its end; none where there is nothing to rule.
+pub fn compute_ruler_ticks(duration_ms : Int, track_w : Double, min_gap~ : Double = video_ruler_min_gap) -> Array[Int] {
+  let out : Array[Int] = []
+  let step = video_ruler_step_ms(duration_ms, track_w, min_gap~)
+  if step <= 0 {
+    return out
+  }
+  let mut t = 0
+  while t <= duration_ms {
+    out.push(t)
+    t = t + step
+  }
+  out
+}
+
+///|
+/// Where the timecode pill (`pill_w` wide) stands over a track `track_w` wide for the playhead at `frac` of the clip:
+/// centred on it, kept within `[0, max(0, track_w - pill_w)]`.
+pub fn clamp_timecode_pill_x(frac : Double, track_w : Double, pill_w : Double) -> Double {
+  let tw = if track_w > 0.0 && is_finite(track_w) { track_w } else { 0.0 }
+  let pw = if pill_w > 0.0 && is_finite(pill_w) { pill_w } else { 0.0 }
+  let room = if tw > pw { tw - pw } else { 0.0 }
+  clamp_or_lo(clamp_or_lo(frac, 0.0, 1.0) * tw - pw * 0.5, 0.0, room)
+}
+
+///|
+/// What a press on the filmstrip holds: the trim's in handle, its out handle, or the playhead.
+#derive(Eq)
+pub enum TrimPart {
+  TrimIn
+  TrimOut
+  TrimHead
+}
+
+///|
+/// The clip's `(start, end, playhead)` (ms) as the held `part` is at `frac` of a clip of `duration_ms`, from the
+/// trim `[cur_start_ms, cur_end_ms]`: the in handle within `[0, end - min_span]`, the out one within
+/// `[start + min_span, duration]` (the playhead on the handle held), the playhead within the trim. A clip of no length
+/// is `(0, 0, 0)`; one shorter than `min_span_ms` keeps all of itself.
+pub fn resolve_trim_drag(part : TrimPart, frac : Double, cur_start_ms : Int, cur_end_ms : Int, duration_ms : Int, min_span_ms~ : Int = board_min_video_trim_ms) -> (Int, Int, Int) {
+  if duration_ms <= 0 {
+    return (0, 0, 0)
+  }
+  let dur = duration_ms
+  let span = if min_span_ms < 0 { 0 } else if min_span_ms > dur { dur } else { min_span_ms }
+  let s = if cur_start_ms < 0 { 0 } else if cur_start_ms > dur - span { dur - span } else { cur_start_ms }
+  let e = if cur_end_ms > dur { dur } else if cur_end_ms < s + span { s + span } else { cur_end_ms }
+  let ms = (clamp_or_lo(frac, 0.0, 1.0) * dur.to_double() + 0.5).to_int()
+  match part {
+    TrimPart::TrimIn => {
+      let ns = if ms > e - span { e - span } else { ms }
+      (ns, e, ns)
+    }
+    TrimPart::TrimOut => {
+      let ne = if ms < s + span { s + span } else { ms }
+      (s, ne, ne)
+    }
+    TrimPart::TrimHead => (s, e, if ms < s { s } else if ms > e { e } else { ms })
+  }
+}
+
+///|
+/// Computes the target `BoardCamera` that frames a video node inside the safe stage above the bottom floating Video
+/// Editor Bar (clearing top crumb + Video Toolbar at `safe_top` and the Editor Bar at `viewport_h - (editor_bar_h + 28)`).
+/// Returns `None` for invalid/tiny viewports or non-positive/non-finite node geometry (zero `NaN`).
+pub fn compute_video_editor_focus_camera(
+  node_x : Double,
+  node_y : Double,
+  node_w : Double,
+  node_h : Double,
+  viewport_w : Double,
+  viewport_h : Double,
+  editor_bar_h~ : Double = 138.0,
+  min_zoom~ : Double = board_min_zoom,
+  max_zoom~ : Double = board_max_zoom,
+) -> Option[BoardCamera] {
+  if !is_finite(node_x) || !is_finite(node_y) || !is_finite(node_w) || !is_finite(node_h) ||
+     !is_finite(viewport_w) || !is_finite(viewport_h) || !is_finite(editor_bar_h) ||
+     !is_finite(min_zoom) || !is_finite(max_zoom) ||
+     node_w <= 0.0 || node_h <= 0.0 || viewport_w <= 0.0 || viewport_h <= 0.0 {
+    return None
+  }
+  let safe_top = if viewport_w < 480.0 { 84.0 } else { 96.0 }
+  let safe_bottom = viewport_h - (editor_bar_h + 28.0)
+  let safe_left = if viewport_w < 480.0 { 20.0 } else { 40.0 }
+  let safe_right = viewport_w - safe_left
+  let avail_w = safe_right - safe_left
+  let avail_h = safe_bottom - safe_top
+  if avail_w <= 32.0 || avail_h <= 32.0 {
+    return None
+  }
+  let fit_w = avail_w / node_w
+  let fit_h = avail_h / node_h
+  let raw_zoom = (if fit_w < fit_h { fit_w } else { fit_h }) * 0.92
+  let cap_zoom = if max_zoom < 1.5 { max_zoom } else { 1.5 }
+  let hi = if cap_zoom < min_zoom { min_zoom } else { cap_zoom }
+  let zoom = clamp_or_lo(raw_zoom, min_zoom, hi)
+  let stage_cx = safe_left + avail_w * 0.5
+  let stage_cy = safe_top + avail_h * 0.5
+  let node_cx = node_x + node_w * 0.5
+  let node_cy = node_y + node_h * 0.5
+  Some(BoardCamera::{ x: stage_cx - node_cx * zoom, y: stage_cy - node_cy * zoom, zoom })
+}

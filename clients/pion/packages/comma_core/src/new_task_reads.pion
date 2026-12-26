@@ -4,10 +4,15 @@
 // - `ReadCodingRepos`: the first page of the repositories the workspace's GitHub account reaches (coding.ts
 //   `coding.repos`), recently pushed first as the server sends them; read when the window's place becomes a coding
 //   session. `MoreCodingRepos`: the next page, while the last one was full (100) and none is on its way; the window
-//   asks for it as its list is scrolled to its end. A first page already kept for the workspace is shown while it is
-//   read again; a refusal (`github_not_connected` above all) is kept with its words.
-// - `ReadCodingBranches(owner, name)`: a repository's first page of branches (`coding.branches`), once per repository
-//   chosen; another repository's answer coming late is dropped.
+//   asks for it as its list is scrolled to its end. The first page last read, kept on the device, is shown while it is
+//   read again; a refusal (`github_not_connected` above all) is said with its words and leaves what is shown.
+// - `PrefetchCodingRepos` (`coding.prefetchRepos`): the same read as the app comes to a workspace whose last Task was a
+//   coding session's; nothing when its first page is under a minute old, or a read ahead failed there under 30 s ago.
+// - `ReadCodingBranches(owner, name)`: a repository's first page of branches (`coding.branches`), each time it is
+//   chosen; the page kept is shown meanwhile, and stays when the read is refused. Another repository's answer coming
+//   late is kept for it, and not shown.
+// - What is kept are the account's documents (`codingRepos:<workspace>`, `codingBranches:<workspace>/<owner>/<name>`),
+//   40 at most, the least recently read let go; signing out deletes them with the account's.
 // - `ReadTaskMachines`: the account's own computers in the workspace, once when the window opens
 //   (`GET /devices?limit=50`, each one's station and `tasks_readiness`), as NewStationTaskDialog's `devices` topic reads
 //   them (#6696); a read still out is not asked again. Its enrolled stations are the workspace's held list
@@ -116,6 +121,82 @@ pub fn Core::sandbox_runs(self : Core) -> SandboxRunsView {
   }
 }
 
+// coding.ts `KEPT_DOCS`, `PREFETCH_FRESH_MS`, `PREFETCH_BACKOFF_MS`.
+let CODING_KEPT : Int = 40
+let CODING_AHEAD_FRESH_MS : Int64 = 60000L
+let CODING_AHEAD_BACKOFF_MS : Int64 = 30000L
+
+// (coding.ts `remember`: a first page kept as the account's document, the least recently read beyond 40 let go)
+fn Core::remember_coding(self : Core, what : String, doc : json::Json) -> Unit {
+  self.put_kept(what, doc)
+  let names : Array[String] = []
+  match self.kept_json("codingKept") {
+    Some(json::Json::Array(xs)) => {
+      for x in xs {
+        match x {
+          json::Json::Str(n) => if n != what { names.push(n) }
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  names.push(what)
+  let kept : Array[json::Json] = []
+  for i, n in names {
+    if i < names.length() - CODING_KEPT {
+      self.kept_drop(n)
+    } else {
+      kept.push(comma_protocol::jstr(n))
+    }
+  }
+  self.put_kept("codingKept", json::Json::Array(kept))
+}
+
+fn Core::kept_coding_repos(self : Core, ws : String) -> Option[Array[comma_protocol::CodingRepo]] {
+  match self.kept_json("codingRepos:" + ws) {
+    Some(v) =>
+      match comma_protocol::decode_coding_repos(v, "$") {
+        Ok(rs) => Some(rs)
+        Err(_) => None
+      }
+    None => None
+  }
+}
+
+fn Core::kept_coding_branches(self : Core, ws : String, key : String) -> Option[Array[String]] {
+  match self.kept_json("codingBranches:" + ws + "/" + key) {
+    Some(v) =>
+      match comma_protocol::decode_coding_branches(v, "$") {
+        Ok(bs) => Some(bs)
+        Err(_) => None
+      }
+    None => None
+  }
+}
+
+fn Core::prefetch_coding_repos(self : Core) -> Unit {
+  let ws = self.current_workspace.unwrap_or("")
+  let d = self.devices
+  if ws == "" || self.is_guest() || !self.new_task_choice_of(ws).place.starts_with("sandbox:") {
+    return
+  }
+  match self.kept_json("codingRepos:" + ws) {
+    Some(v) =>
+      match v.get("read_at") {
+        Some(json::Json::Int(at)) => if self.now - at < CODING_AHEAD_FRESH_MS { return }
+        _ => ()
+      }
+    None => ()
+  }
+  match d.repos_ahead_failed.get(ws) {
+    Some(at) => if self.now - at < CODING_AHEAD_BACKOFF_MS { return }
+    None => ()
+  }
+  self.read_coding_repos()
+  d.repos_ahead = d.repos_epoch
+}
+
 fn Core::read_coding_repos(self : Core) -> Unit {
   let ws = match self.current_workspace {
     Some(ws) => ws
@@ -125,12 +206,12 @@ fn Core::read_coding_repos(self : Core) -> Unit {
   if d.repos_ws == ws && d.repos_loading {
     return
   }
-  if d.repos_ws != ws {
-    d.repos = None
-    d.branches_for = ""
-    d.branches = None
+  self.coding_workspace(ws)
+  if d.repos is None {
+    d.repos = self.kept_coding_repos(ws)
   }
-  d.repos_ws = ws
+  // (why an earlier read was refused is not this one's to say)
+  d.repos_error = None
   d.repos_epoch = d.repos_epoch + 1
   d.repos_more_loading = false
   d.repos_more_failed = false
@@ -138,6 +219,23 @@ fn Core::read_coding_repos(self : Core) -> Unit {
     d.repos_loading = true
   }
   d.ver = d.ver + 1
+}
+
+// (another workspace's repositories and branches are not this one's)
+fn Core::coding_workspace(self : Core, ws : String) -> Unit {
+  let d = self.devices
+  if d.repos_ws == ws {
+    return
+  }
+  d.repos_ws = ws
+  d.repos = None
+  d.repos_page = 0
+  d.repos_more = false
+  d.repos_loading = false
+  d.repos_error = None
+  d.branches_for = ""
+  d.branches = None
+  d.branches_loading = false
 }
 
 fn Core::more_coding_repos(self : Core) -> Unit {
@@ -156,17 +254,27 @@ fn Core::more_coding_repos(self : Core) -> Unit {
 
 fn Core::on_coding_repos(self : Core, gen : Int, ws : String, page : Int, epoch : Int, r : HttpResult, timed_out : Bool) -> Unit {
   let d = self.devices
-  if ws != d.repos_ws || epoch != d.repos_epoch {
+  // (a first page read for a workspace since left is kept for it, and changes nothing shown)
+  let shown = ws == d.repos_ws && epoch == d.repos_epoch
+  if !shown && page != 1 {
     return
   }
-  if page == 1 {
-    d.repos_loading = false
-  } else {
-    d.repos_more_loading = false
+  if shown {
+    if page == 1 {
+      d.repos_loading = false
+    } else {
+      d.repos_more_loading = false
+    }
   }
   self.on_product(gen, r, timed_out, fn(v : json::Json) {
     match comma_protocol::decode_coding_repos(v, "$") {
       Ok(list) => {
+        if page == 1 {
+          self.remember_coding("codingRepos:" + ws, comma_protocol::coding_repos_doc(list, self.now))
+        }
+        if !shown {
+          return
+        }
         if page == 1 {
           d.repos = Some(comma_protocol::merge_coding_repos([], list))
           d.repos_error = None
@@ -176,9 +284,22 @@ fn Core::on_coding_repos(self : Core, gen : Int, ws : String, page : Int, epoch 
         d.repos_page = page
         d.repos_more = list.length() == comma_protocol::CODING_PAGE
       }
-      Err(_) => if page == 1 { d.repos_error = Some(("bad_response", "bad_response")) } else { d.repos_more = false }
+      Err(_) => {
+        if page == 1 && epoch == d.repos_ahead {
+          d.repos_ahead_failed.set(ws, self.now)
+        }
+        if shown {
+          if page == 1 { d.repos_error = Some(("bad_response", "bad_response")) } else { d.repos_more = false }
+        }
+      }
     }
   }, fn(e : comma_protocol::ApiError) {
+    if page == 1 && epoch == d.repos_ahead {
+      d.repos_ahead_failed.set(ws, self.now)
+    }
+    if !shown {
+      return
+    }
     if page == 1 {
       d.repos_error = Some((e.code, e.message))
     } else {
@@ -198,29 +319,36 @@ fn Core::read_coding_branches(self : Core, owner : String, name : String) -> Uni
   }
   let d = self.devices
   let key = owner + "/" + name
-  if d.repos_ws == ws && d.branches_for == key {
+  self.coding_workspace(ws)
+  if d.branches_for == key && d.branches_loading {
     return
   }
-  if d.repos_ws != ws {
-    d.repos_ws = ws
-    d.repos = None
+  if d.branches_for != key {
+    d.branches_for = key
+    d.branches = self.kept_coding_branches(ws, key)
   }
-  d.branches_for = key
-  d.branches = None
   d.branches_epoch = d.branches_epoch + 1
-  let _ = self.live_request("GET", comma_protocol::coding_branches_path(ws, owner, name), None, LiveReq::CodingBranches(ws, key, d.branches_epoch))
+  d.branches_loading = self.live_request("GET", comma_protocol::coding_branches_path(ws, owner, name), None, LiveReq::CodingBranches(ws, key, d.branches_epoch))
   d.ver = d.ver + 1
 }
 
 fn Core::on_coding_branches(self : Core, gen : Int, ws : String, key : String, epoch : Int, r : HttpResult, timed_out : Bool) -> Unit {
   let d = self.devices
-  if ws != d.repos_ws || key != d.branches_for || epoch != d.branches_epoch {
-    return
+  let shown = ws == d.repos_ws && key == d.branches_for && epoch == d.branches_epoch
+  if shown {
+    d.branches_loading = false
   }
-  // (a refused read leaves the chip with no branch to choose: `setBranches((shown) => shown ?? [])`)
+  // (a refused read leaves the branches shown, or none to choose: `setBranches((shown) => shown ?? [])`)
+  let refused = fn() { if shown { d.branches = Some(d.branches.unwrap_or([])) } }
   self.on_product(gen, r, timed_out, fn(v : json::Json) {
-    d.branches = Some(comma_protocol::decode_coding_branches(v, "$").unwrap_or([]))
-  }, fn(_e : comma_protocol::ApiError) { d.branches = Some([]) })
+    match comma_protocol::decode_coding_branches(v, "$") {
+      Ok(list) => {
+        self.remember_coding("codingBranches:" + ws + "/" + key, comma_protocol::coding_branches_doc(list))
+        if shown { d.branches = Some(list) }
+      }
+      Err(_) => refused()
+    }
+  }, fn(_e : comma_protocol::ApiError) { refused() })
   d.ver = d.ver + 1
 }
 

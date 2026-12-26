@@ -3,6 +3,7 @@
 // no upload and is said once.
 
 import "comma_app_state"
+import "comma_protocol"
 
 let dub_put : String = "/v1/comma/groups/g_demo/drive/file?path="
 
@@ -82,5 +83,43 @@ test "Drive upload: a file past 50 MB begins no upload: no row, said once; the o
     Some(n) => debug_assert(n.said == "drive_upload_failed_publish" && n.tone == comma_app_state::NoticeTone::NoticeFailed && n.key == "comma-drive-upload-failed", "said: " + n.said)
     None => debug_assert(false, "said")
   }
+  b.assert_current()
+}
+
+// (the server refused the file; the bridge hears of it)
+fn dub_refused(app : DemoApp, b : Bridge, path : String) -> Unit {
+  debug_assert(app.host.respond("PUT", path, 503, "{\"error\":\"unavailable\"}"), "asked: " + path)
+  let _ = app.signals.apply(app.host.core)
+  b.sync()
+}
+
+fn dub_retry(b : Bridge, id : Int) -> Unit {
+  debug_assert(match comma_app_state::find_transfer(b.model.ui.transfers.get(), id) { Some(t) => t.stage is comma_app_state::TransferStage::Refused(_); None => false }, "refused, to be tried again")
+  b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RetryTransfer(id)))
+}
+
+test "P-679 Drive upload retry: it goes to the folder it was begun for, whatever folder or space Drive shows now, again and again" {
+  let (app, b) = dub_signed_in()
+  b.act(comma_app_state::AppAction::OpenDrivePath(["docs"]))
+  b.picked(comma_app_state::PickFor::PickUpload, [("plan.md", "# plan".to_bytes())])
+  b.act(comma_app_state::AppAction::OpenDrivePath(["photos"]))
+  b.picked(comma_app_state::PickFor::PickUploadFolder, [("Trip/a.txt", "a".to_bytes())])
+  dub_refused(app, b, dub_put + "docs%2Fplan.md")
+  dub_refused(app, b, dub_put + "photos%2FTrip%2Fa.txt")
+  let rows = b.model.ui.transfers.get()
+  debug_assert(rows.length() == 2, "two rows: \{rows.length()}")
+  // (Drive on the root of the space)
+  b.act(comma_app_state::AppAction::OpenDrivePath([]))
+  dub_retry(b, rows[0].id)
+  debug_assert(dub_waiting(app) == [dub_put + "docs%2Fplan.md"], "to its own folder: " + dub_waiting(app).join(","))
+  dub_refused(app, b, dub_put + "docs%2Fplan.md")
+  // (Drive on a space nothing is uploaded to)
+  b.act(comma_app_state::AppAction::OpenDriveSpace(comma_protocol::DRIVE_TASK_FILES_SPACE))
+  dub_retry(b, rows[0].id)
+  dub_refused(app, b, dub_put + "docs%2Fplan.md")
+  dub_retry(b, rows[1].id)
+  debug_assert(dub_waiting(app) == [dub_put + "photos%2FTrip%2Fa.txt"], "the other to its own: " + dub_waiting(app).join(","))
+  dub_stored(app, b, dub_put + "photos%2FTrip%2Fa.txt")
+  debug_assert(b.surf.uploads_kept.length() == 1 && b.surf.uploads_kept[0].name == "plan.md", "the stored one let go, the other kept")
   b.assert_current()
 }

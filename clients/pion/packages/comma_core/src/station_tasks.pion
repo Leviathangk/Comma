@@ -6,11 +6,19 @@ import "json"
 /// What a taken change makes of its Task's row in the index, in the station's own words (`keepStatus`, `keepLabels`,
 /// `keepRun`); empty: refused, or nothing the index says.
 fn station_answer_fields(change : StationTaskChange, r : Result[json::Json, (String, String)]) -> Array[(String, json::Json)] {
-  let v = match r { Ok(v) => v; Err(_) => return [] }
+  let v = match r {
+    Ok(v) => v
+    Err((code, _)) =>
+    match change {
+      // (not archived: its station says it is at work after all, `archive`'s `tapError`)
+      StationTaskChange::Archived(_, true, _) if code == "http_409" => return [("status", comma_protocol::jstr("in_progress"))]
+      _ => return []
+    }
+  }
   match change {
     StationTaskChange::Ended(_, asked) => [("status", comma_protocol::jstr(v.get_str("status").unwrap_or(asked)))]
     StationTaskChange::Accepted(_, _) => [("status", comma_protocol::jstr(v.get_str("status").unwrap_or("done")))]
-    StationTaskChange::Archived(_, archived) => [("status", comma_protocol::jstr(if archived { "archived" } else { "in_progress" }))]
+    StationTaskChange::Archived(_, archived, _) => [("status", comma_protocol::jstr(if archived { "archived" } else { "in_progress" }))]
     StationTaskChange::Labelled(_, asked) => [("labels", choice_strings(station_labels_said(v, asked)))]
     StationTaskChange::RanOn => []
     StationTaskChange::RunSet(runtime, model) => {
@@ -46,6 +54,22 @@ fn Core::keep_station_row(self : Core, at : StationTaskAt, fields : Array[(Strin
   }
 }
 
+/// How the index keeps a Task: its station's status word and the row's revision; None: not kept. A refused archive says
+/// something of the row only while it is the one it was asked of (`stations/tasks.ts` `archive`: `current`, `beforeRev`).
+fn Core::station_row_mark(self : Core, at : StationTaskAt) -> Option[(String, Option[Int64])] {
+  match self.kept_json("station_tasks:" + at.ws)?.get("tasks") {
+    Some(json::Json::Array(rows)) => {
+      for row in rows {
+        if row.get_str("station_id") == Some(at.station) && row.get_str("thread") == Some(at.thread) {
+          return Some((row.get_str("status").unwrap_or(""), row.get_i64("rev")))
+        }
+      }
+      None
+    }
+    _ => None
+  }
+}
+
 // (`t` with what a taken change's `fields` say of it)
 fn station_task_with(t : comma_protocol::TaskConversation, fields : Array[(String, json::Json)]) -> comma_protocol::TaskConversation {
   let said = comma_protocol::jobj(fields)
@@ -62,7 +86,8 @@ fn station_task_with(t : comma_protocol::TaskConversation, fields : Array[(Strin
 }
 
 /// A taken change kept and shown at once (`station-tasks.ts:197` `#patch`), where its workspace is the one shown.
-/// (A field a newer change under way writes is settled by that one's own answer.)
+/// (A field a newer change under way writes shows that one's until its answer; refused, it goes back to what this one
+/// made it, not to what was read before.)
 fn Core::take_station_change(self : Core, at : StationTaskAt, fields : Array[(String, json::Json)]) -> Unit {
   if fields.length() == 0 {
     return
@@ -71,12 +96,26 @@ fn Core::take_station_change(self : Core, at : StationTaskAt, fields : Array[(St
   let writes = self.task_edits.station_writes
   let shown : Array[(String, json::Json)] = []
   for f in fields {
-    let busy = match f.0 {
-      "status" => writes.contains(station_write_key(at, StationField::Status))
-      "labels" => writes.contains(station_write_key(at, StationField::Labels))
-      _ => false
+    let (field, said) = match f.0 {
+      "status" => (StationField::Status, station_status_value(f.1.as_str().unwrap_or("")))
+      "labels" => (StationField::Labels, station_labels_said(comma_protocol::jobj([f]), []))
+      _ => {
+        shown.push(f)
+        continue
+      }
     }
-    if !busy { shown.push(f) }
+    match writes.get(station_write_key(at, field)) {
+      Some(w) => {
+        match self.kept_station_task(at) {
+          Some(t) => w.follow(t, field)
+          None => ()
+        }
+        w.kept = said
+        w.shown = w.standing()
+        self.show_station_field(at, field, w.shown)
+      }
+      None => shown.push(f)
+    }
   }
   self.patch_station_task(at, fn(t) { station_task_with(t, shown) })
 }

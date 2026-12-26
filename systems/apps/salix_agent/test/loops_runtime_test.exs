@@ -147,6 +147,68 @@ defmodule SalixAgent.LoopsRuntimeTest do
      ctx: %{agent_id: agent_id, session_id: session_id, role: role}}
   end
 
+  defmodule ReflectionOwner do
+    def loop_worker(_),
+      do: {:ok, SystemsRuntime.fetch_env!(:salix_agent, :reflection_test_session)}
+
+    def loop_wake(_, _, _), do: {:ok, :skipped}
+    def loop_ended(_, _), do: :ok
+  end
+
+  test "a pending preset gets a real read-only program once and stays paused or ended", %{
+    ctx: ctx
+  } do
+    for key <- [:reflection_test_session, :loop_task_owner_mod] do
+      old = SystemsRuntime.get_env(:salix_agent, key)
+      on_exit(fn -> restore(:salix_agent, key, old) end)
+    end
+
+    SystemsRuntime.put_env(:salix_agent, :reflection_test_session, ctx.session_id)
+    SystemsRuntime.put_env(:salix_agent, :loop_task_owner_mod, ReflectionOwner)
+    {:ok, agent} = SalixAgent.Control.get(ctx.agent_id)
+    group = agent["group_id"]
+    task = "cnv_reflection"
+
+    assert {:ok, %{"loop_id" => id}} =
+             Loops.request_task_loop(%{
+               "agent_id" => ctx.agent_id,
+               "group_id" => group,
+               "tenant_id" => agent["tenant_id"],
+               "task_conversation_id" => task,
+               "trigger" => %{"every_minutes" => 120}
+             })
+
+    install = fn -> Loops.install_preset_task_loop(group, task, "2h", "Reflection") end
+    previous = SystemsRuntime.get_env(:salix_agent, :loops_max_active_per_agent)
+
+    try do
+      SystemsRuntime.put_env(:salix_agent, :loops_max_active_per_agent, 0)
+      assert {:error, :quota} = install.()
+      assert {:ok, %{"status" => "pending"} = pending} = Store.get(id)
+      refute pending["elf_path"]
+    after
+      restore(:salix_agent, :loops_max_active_per_agent, previous)
+    end
+
+    assert {:ok, :installed} = install.()
+    assert is_binary(await(fn -> Host.object_for_loop(id) end, &is_binary/1))
+
+    assert {:ok,
+            %{"status" => "active", "elf_path" => "/loops/cft-preset-reflection-2h.elf"} = row} =
+             Store.get(id)
+
+    assert Loops.read_only?(row)
+    assert Loops.creator(row) == "system"
+    assert {:ok, :unchanged} = install.()
+    assert {:ok, _} = Loops.pause(ctx.agent_id, id)
+    assert {:ok, :unchanged} = install.()
+    assert {:ok, %{"status" => "paused"}} = Store.get(id)
+    assert {:ok, _} = Loops.resume(ctx.agent_id, id)
+    assert {:ok, _} = Loops.end_owned(ctx.agent_id, id)
+    assert {:ok, :unchanged} = install.()
+    assert {:ok, %{"status" => "ended"}} = Store.get(id)
+  end
+
   test "a compiled Loop selects and checkpoints a source without requesting a model decision", %{
     ctx: ctx
   } do

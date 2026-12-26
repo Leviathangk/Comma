@@ -60,6 +60,7 @@ defmodule Comma.Plugins do
           plugin
           |> Map.put("device_local", device_local?(definition))
           |> Map.put("mcp_ids", mcp_ids(definition, plugin))
+          |> Map.put("install_when", definition["install_when"])
         end)
 
       {:ok, plugins}

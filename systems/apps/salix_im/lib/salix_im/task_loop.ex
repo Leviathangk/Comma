@@ -234,6 +234,25 @@ defmodule SalixIM.TaskLoop do
 
   def get(_group_id, _conversation_id), do: {:ok, nil}
 
+  @doc "The Tasks' Loops (`SalixIM.Ports.TaskLoops` views) keyed by conversation_id. One indexed read for up to 50 Tasks."
+  @spec get_many(String.t(), [String.t()]) :: {:ok, %{String.t() => map()}} | {:error, term()}
+  def get_many(group_id, conversation_ids)
+      when is_binary(group_id) and is_list(conversation_ids) do
+    ids =
+      conversation_ids
+      |> Enum.filter(&(is_binary(&1) and &1 != ""))
+      |> Enum.uniq()
+      |> Enum.take(50)
+
+    if ids == [] do
+      {:ok, %{}}
+    else
+      TaskLoops.task_loops(group_id, ids)
+    end
+  end
+
+  def get_many(_group_id, _conversation_ids), do: {:ok, %{}}
+
   @doc "Whether `view` is a Task's requested Loop that has not ended."
   def running?(%{"trigger" => %{}, "status" => status}), do: status != "ended"
   def running?(_view), do: false

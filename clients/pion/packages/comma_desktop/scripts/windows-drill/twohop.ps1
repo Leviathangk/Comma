@@ -184,6 +184,7 @@ $Canary = "LEAK" + "CANARY"
 . (Join-Path $PSScriptRoot "hop2-faults.ps1")
 . (Join-Path $PSScriptRoot "restart-now.ps1")
 . (Join-Path $PSScriptRoot "settings-check.ps1")
+. (Join-Path $PSScriptRoot "core-check.ps1")
 $Results = [System.Collections.Generic.List[object]]::new()
 $WorkspaceId = "ws-drill"
 $Synch = $env:COMMA_SYNCH_BIN
@@ -1067,7 +1068,7 @@ try {
   }
   }
   # (realhop: the seed that writes the drill's settings is not run (signed out, as it ships): nothing to follow)
-  if ($Real) { Verdict "T4" "realhop: the drill's settings are not written (no seed), so the settings import is not followed" $true } else { Settings-Record "T4" }
+  if ($Real) { Verdict "T4" "realhop: the drill's settings are not written (no seed), so the settings import is not followed" $true } else { Settings-Record "T4"; Core-Record "T4" }
   # (the connectors' device id, as connector-runtime writes it, and a real Drive node: the bundled synch, offline,
   # publishing a folder with one known file, its daemon left running as the Electron app leaves it)
   New-Item -ItemType Directory -Force -Path (Join-Path $ElectronData "connectors\$WsDir") | Out-Null
@@ -1218,6 +1219,7 @@ try {
     while ((Get-Date) -lt $d -and -not (Test-Path -LiteralPath (Join-Path $Logs "T5-hold.txt"))) { Start-Sleep -Milliseconds 100 }
   }
   Settings-Rebase "T5"
+  Core-Rebase "T5"
   Log-Mark "T6"
   $Hop1At = Get-Date
   Add-Content -LiteralPath $WatchLog -Value "hop 1 restart (the stub started) at $($Hop1At.ToString('HH:mm:ss.fff'))"
@@ -1288,7 +1290,7 @@ try {
   Check-Shortcuts "T6"
   Check-Station "T6" $Hop1At
   Check-CacheOpened "T6" (Cache-LogRequired "T6")
-  if (-not $Real) { Check-Settings "T6" }
+  if (-not $Real) { Check-Settings "T6"; Check-Core "T6" }
   $TakeoverPid = if ($HoldSeconds -gt 0) { $r = Hop2-Json "running.json"; if ($r) { "$($r.pid)" } else { "" } } else { "" }
   if ($Lent) { Check-Lent "L" }
   if ($RestMinutes -gt 0) { Measure-Rest "R" $RestMinutes }
@@ -1353,6 +1355,7 @@ try {
     foreach ($p in @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path -ieq (Join-Path $InstallRoot "current\$ExeName") })) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
     Start-Sleep -Seconds 2
     $Hops.hop2.before = Sq-Version
+    if (-not $Real) { Core-Own "T7" }
     Log-Mark "T7"
     $Hop2At = Get-Date
     $null = Start-Process -FilePath (Join-Path $InstallRoot $ExeName) -PassThru
@@ -1376,7 +1379,7 @@ try {
     Check-Shortcuts "T7"
     Check-Station "T7" $Hop2At
     Check-CacheOpened "T7" (Cache-LogRequired "T7")
-    if (-not $Real) { Check-Settings "T7" }
+    if (-not $Real) { Check-Settings "T7"; Check-Core "T7" }
     # (the final version told the same by the install, the running process and the build itself)
     $bj = Join-Path $InstallRoot "current\resources\build.json"
     $built = if (Test-Path -LiteralPath $bj) { try { (Read-Shared $bj | ConvertFrom-Json).version } catch { "" } } else { "" }
@@ -1479,6 +1482,7 @@ try {
   $Summary["not_shown"] = @(
     $(if ($Hop1Override) { "hop 1 over the released app's own https address and the release host's real certificate (its address was overridden)" })
     $(if ($RestartNow) { "the button in a build with an identity of its own, which installs through Invar's updater as it quits (UpdateAtQuit): the drill's packages update through Velopack" })
+    $(Core-NotShown)
     "the released app's local service (station launcher, Node) running while it is replaced: offline with a made-up account it starts none, so that timing is shown only on a person's machine"
   ) | Where-Object { $_ }
   Write-Host ""

@@ -7,11 +7,14 @@
 import "json"
 
 // The Workspace's Task model and the models its cloud Tasks may use (a Team Workspace's `cloud_task_model_ids`; None
-// for any other).
+// for any other), and how a Task names its Cloud VM (`task_place`, schemas.ts `taskPlaceSchema`): as the station of
+// `cloud_vm_station` where it is on an Agent VMM Host ("" not), no place any more where `cloud_vm_retired`.
 #derive(Eq)
 pub struct TaskAgents {
   pub selection : ModelChoice
   pub platform_ids : Option[Array[String]]
+  pub cloud_vm_station : String
+  pub cloud_vm_retired : Bool
 }
 
 pub fn decode_task_agents(v : json::Json, path : String) -> Result[TaskAgents, DecodeError] {
@@ -20,7 +23,12 @@ pub fn decode_task_agents(v : json::Json, path : String) -> Result[TaskAgents, D
     Some(json::Json::Array(_)) => opt_str_array(v, "cloud_task_model_ids", path)?
     _ => None
   }
-  Ok(TaskAgents::{ selection: agents.task, platform_ids })
+  // (a server older than the place leaves it out, and a flag this client cannot read is none)
+  let (cloud_vm_station, cloud_vm_retired) = match v.get("task_place") {
+    Some(p) => (p.get_str("cloud_vm_station").unwrap_or(""), p.get_bool("cloud_vm_retired").unwrap_or(false))
+    None => ("", false)
+  }
+  Ok(TaskAgents::{ selection: agents.task, platform_ids, cloud_vm_station, cloud_vm_retired })
 }
 
 // A model a cloud Task can run on (`CloudTaskModel`): a catalog model (`id`), or Comma's built-in one (`id` "", sent
@@ -60,13 +68,7 @@ pub fn cloud_task_models(catalog : ModelCatalog, profiles : Array[ModelProfile],
         if !m.listed && !(catalog_chosen && m.id == preferred) {
           continue
         }
-        let mut served = false
-        for p in profiles {
-          if profile_usable(p) && !p.disabled_models.contains(m.id) && servable(m, p, catalog) {
-            served = true
-          }
-        }
-        if served {
+        if model_served(m, catalog, profiles) {
           models.push(m)
         }
       }
@@ -100,6 +102,29 @@ pub fn cloud_task_models(catalog : ModelCatalog, profiles : Array[ModelProfile],
   }
   if team && catalog_chosen && !builtin_first {
     out.push(builtin)
+  }
+  out
+}
+
+// (whether a usable profile serves it: modelsView `serving`)
+fn model_served(m : CatalogModel, catalog : ModelCatalog, profiles : Array[ModelProfile]) -> Bool {
+  for p in profiles {
+    if profile_usable(p) && !p.disabled_models.contains(m.id) && servable(m, p, catalog) {
+      return true
+    }
+  }
+  false
+}
+
+///|
+/// The catalog models a Task already made can be switched to inside Comma (taskRunOptions.ts over modelsView): those a
+/// usable profile serves and the catalog lists, in its order; the same in every kind of workspace.
+pub fn task_switch_models(catalog : ModelCatalog, profiles : Array[ModelProfile]) -> Array[CloudTaskModel] {
+  let out : Array[CloudTaskModel] = []
+  for m in choosable(catalog, profiles) {
+    if m.listed && model_served(m, catalog, profiles) {
+      out.push(CloudTaskModel::{ id: m.id, name: m.name, vendor: m.vendor, family: m.family, efforts: m.efforts, explicit: false, default: false })
+    }
   }
   out
 }

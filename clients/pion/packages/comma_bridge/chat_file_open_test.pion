@@ -18,14 +18,30 @@ fn of_host(b : Bridge, takes : signals::Ref[Bool]) -> Array[(String, String)] {
   let got : Array[(String, String)] = []
   b.on_shell(fn(e : comma_app_state::Effect) {
     match e {
-      comma_app_state::Effect::More(comma_app_state::MoreCmd::OpenSavedFile(key, path, app)) => {
+      comma_app_state::Effect::More(comma_app_state::MoreCmd::OpenSavedFile(ask, path, app)) => {
         got.push((path, app))
-        b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::FileOpen(key, if takes.v { comma_app_state::FileOpen::OpenIdle } else { comma_app_state::FileOpen::OpenFailed }))))
+        b.saved_file_opened(ask, takes.v)
       }
       _ => ()
     }
   })
   got
+}
+
+// (one whose system takes its time, as macOS does while the application starts: the asks it was handed, by number)
+fn of_slow_host(b : Bridge) -> Array[(Int, String)] {
+  let got : Array[(Int, String)] = []
+  b.on_shell(fn(e : comma_app_state::Effect) {
+    match e {
+      comma_app_state::Effect::More(comma_app_state::MoreCmd::OpenSavedFile(ask, _, app)) => got.push((ask, app))
+      _ => ()
+    }
+  })
+  got
+}
+
+fn of_notice(b : Bridge) -> String {
+  match b.model.ui.notice.get() { Some(n) => n.said; None => "" }
 }
 
 fn of_asked(host : comma_core::FakeHost) -> Int {
@@ -113,4 +129,71 @@ test "a Download and an Open in of one file share its save, each told as it is" 
   b.sign_out()
   settle()
   debug_assert(b.model.file_open_of(none) == comma_app_state::FileOpen::OpenIdle && b.model.file_open_of(OF_KEY) == comma_app_state::FileOpen::OpenIdle && b.wire.copies.get(OF_KEY) is None, "let go of at the sign-out")
+}
+
+test "a chat file's card is Opening… until the system answers, however late; taken, the saved file is kept for the next time" {
+  let (host, b, settle) = dl_synced_fake(comma_app_state::Platform::MacOS)
+  let got = of_slow_host(b)
+  let card = fn() { b.model.file_open_of(OF_KEY) }
+  of_press(b, OF_KEY, "app.slow")
+  debug_assert(host.respond_bytes("GET", OF_AT, 200, Bytes::new(64)), "the file asked for")
+  settle()
+  debug_assert(got.length() == 1 && card() == comma_app_state::FileOpen::OpenBusy && of_notice(b) == "", "handed over, nothing said yet")
+  of_press(b, OF_KEY, "app.slow")
+  debug_assert(got.length() == 1, "no press while it opens")
+  b.saved_file_opened(got[0].0, true)
+  debug_assert(card() == comma_app_state::FileOpen::OpenIdle, "opened")
+  of_press(b, OF_KEY, "app.slow")
+  debug_assert(got.length() == 2 && of_asked(host) == 1 && got[1].0 != got[0].0, "the same saved file, an ask of its own")
+  // (an answer that comes twice, or to an ask long over, ends no other)
+  b.saved_file_opened(got[0].0, false)
+  debug_assert(card() == comma_app_state::FileOpen::OpenBusy, "the second still opens")
+  b.saved_file_opened(got[1].0, false)
+  debug_assert(card() == comma_app_state::FileOpen::OpenFailed, "refused")
+  of_press(b, OF_KEY, "app.slow")
+  debug_assert(of_asked(host) == 2, "saved anew")
+}
+
+test "a Task's file and a message's card of the same file opening at once: each answer is its own" {
+  let (host, b, settle) = dl_synced_fake(comma_app_state::Platform::MacOS)
+  let got = of_slow_host(b)
+  let card = fn() { b.model.file_open_of(OF_KEY) }
+  of_press(b, OF_KEY, "app.task", said=true)
+  debug_assert(host.respond_bytes("GET", OF_AT, 200, Bytes::new(64)), "the file asked for")
+  settle()
+  debug_assert(got.length() == 1 && card() == comma_app_state::FileOpen::OpenIdle, "the card is not Opening… for the Task's")
+  of_press(b, OF_KEY, "app.card")
+  debug_assert(got.length() == 2 && card() == comma_app_state::FileOpen::OpenBusy, "the card's own")
+  b.saved_file_opened(got[0].0, true)
+  debug_assert(card() == comma_app_state::FileOpen::OpenBusy && of_notice(b) == "", "the Task's taken: the card still opens")
+  of_press(b, OF_KEY, "app.task", said=true)
+  b.saved_file_opened(got[2].0, false)
+  debug_assert(card() == comma_app_state::FileOpen::OpenBusy && of_notice(b) == "file_download_open_failed_title", "the Task's refused: said in its notice alone")
+  b.saved_file_opened(got[1].0, true)
+  debug_assert(card() == comma_app_state::FileOpen::OpenIdle, "the card's taken")
+}
+
+test "an open answered after its Task's panel closed, or after the sign-out, says nothing" {
+  let (host, b, settle) = dl_synced_fake(comma_app_state::Platform::MacOS)
+  let got = of_slow_host(b)
+  of_press(b, OF_KEY, "app.task", said=true)
+  debug_assert(host.respond_bytes("GET", OF_AT, 200, Bytes::new(64)), "the file asked for")
+  settle()
+  of_press(b, OF_KEY, "app.card")
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::StopTaskFile(OF_KEY))))
+  b.saved_file_opened(got[0].0, false)
+  debug_assert(of_notice(b) == "" && b.model.file_open_of(OF_KEY) == comma_app_state::FileOpen::OpenBusy, "the panel is gone, the card's goes on")
+  b.sign_out()
+  settle()
+  let before = of_notice(b)
+  b.saved_file_opened(got[1].0, false)
+  debug_assert(b.model.file_open_of(OF_KEY) == comma_app_state::FileOpen::OpenIdle && of_notice(b) == before, "another account's: \{of_notice(b)}")
+}
+
+test "a file no host shell can open is told failed, never left Opening…" {
+  let (host, b, settle) = dl_synced_fake(comma_app_state::Platform::MacOS)
+  of_press(b, OF_KEY, "app.words")
+  debug_assert(host.respond_bytes("GET", OF_AT, 200, Bytes::new(64)), "the file asked for")
+  settle()
+  debug_assert(b.model.file_open_of(OF_KEY) == comma_app_state::FileOpen::OpenFailed, "told")
 }

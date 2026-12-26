@@ -18,6 +18,8 @@ export interface InputFieldProps extends Omit<
   hintAction?: ReactNode;
   errorMessage?: string;
   fieldSize?: InputFieldSize;
+  /** Flush borderless row (menu filter fields): keeps 36/40px height, 12/14px inset and 16px icons. */
+  flat?: boolean;
   destructive?: boolean;
   leadingIcon?: ReactNode;
   /** Fixed text before the value, inside the field (a URL's `comma.surf/`). */
@@ -37,6 +39,7 @@ export const InputField = ({
   hintAction,
   errorMessage,
   fieldSize = "md",
+  flat = false,
   destructive = false,
   leadingIcon,
   leadingText,
@@ -79,7 +82,7 @@ export const InputField = ({
   };
 
   return (
-    <TextFieldContext.Provider value={{ size: fieldSize }}>
+    <TextFieldContext.Provider value={{ size: fieldSize, flat }}>
       <AriaTextField
         id={inputId}
         // Let React Aria focus after the overlay focus scope mounts. Native
@@ -104,6 +107,7 @@ export const InputField = ({
             )}
             <InputBase
               size={fieldSize}
+              flat={flat}
               isInvalid={isInvalid}
               suppressFocusRing={suppressFocusRing}
               {...(wrapperClassName !== undefined ? { wrapperClassName } : {})}

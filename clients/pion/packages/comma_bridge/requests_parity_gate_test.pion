@@ -142,6 +142,43 @@ test "Requests e2e: Add on a plugin request's card is the plugin's install (the 
   r.b.assert_current()
 }
 
+test "P-578 Requests e2e: a plugin's card in the chat follows its sign-in by itself: Reopen, Add held while it is checked, Reopen again" {
+  let r = rp_home(demo_msg("u-1", 1, "user", "File the issue on GitHub", ""))
+  let request = "{\"id\":\"rq-gh-plugin\",\"type\":\"plugin_install\",\"status\":\"pending\",\"source_message_id\":\"u-1\",\"plugin\":{\"id\":\"github\",\"name\":\"GitHub\",\"reason\":\"To file the issue\",\"workspace_id\":\"ws_demo\"}}"
+  debug_assert(r.app.host.stream_push(RP_HOME_REQUESTS, "event: snapshot\ndata: {\"data\":[" + request + "]}\n\n"), "streamed")
+  r.app.settle()
+  let card = fn() -> comma_app_state::AgentAsk {
+    match rp_ask(r.b.model.chat.get(), "rq:rq-gh-plugin") {
+      Some((a, _)) => a
+      None => { debug_assert(false, "the plugin request's card"); comma_app_state::agent_ask("", comma_app_state::AskKind::AskLocation, "") }
+    }
+  }
+  let at = comma_protocol::plugin_install_path("ws_demo", "github")
+  // (the scripted API kept from answering: what the host does alone, then a frame)
+  let h = r.app.host
+  let frame = fn() {
+    let _ = r.app.signals.apply(h.core)
+    r.b.sync()
+  }
+  let answer = fn(authorization : String) {
+    debug_assert(h.respond("POST", at, 200, "{\"plugin\":{\"id\":\"github\",\"name\":\"GitHub\",\"summary\":\"s\",\"category\":\"dev\",\"installed\":false,\"locked\":false,\"mcps\":[],\"skills\":[]},\"authorization\":" + authorization + "}"), "the install answered")
+    frame()
+  }
+  h.cmd(comma_core::CoreCmd::InstallPlugin(comma_core::plugin_ask("ws_demo", "github")))
+  frame()
+  debug_assert(card().activity == "installing", card().activity)
+  answer("{\"authorizationUrl\":\"https://github.example/auth\",\"state\":\"st_1\"}")
+  debug_assert(card().activity == "authorizing", card().activity)
+  for wait in [2000L, 3000L] {
+    h.advance(wait)
+    frame()
+    debug_assert(card().activity == "verifying", "checked: " + card().activity)
+    answer("{\"state\":\"st_1\"}")
+    debug_assert(card().activity == "authorizing", "answered: " + card().activity)
+  }
+  r.b.assert_current()
+}
+
 test "Questions e2e: three questions in a row in Home fold the first two as replaced; the person's words in the chat fold an unanswered one as replied" {
   let question = fn(id : String, seq : Int) -> String {
     demo_msg(id, seq, "agent", "One thing.", "", more=",{\"type\":\"question\",\"prompt\":\"Ship " + id + "?\",\"choices\":[{\"id\":\"yes\",\"label\":\"Yes\"},{\"id\":\"no\",\"label\":\"No\"}]}")

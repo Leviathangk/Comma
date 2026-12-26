@@ -627,6 +627,64 @@ test "chat: the kept snapshots of up to six Tasks are peeked with no request, an
   debug_assert(peeked.length() == 1 && peeked[0].conversation_id == "t1" && peeked[0].count == 1, "the kept one only")
 }
 
+fn pk_msg(id : String, actor : String, meta : String) -> String {
+  "{\"message_id\":\"" + id + "\",\"kind\":\"text\",\"actor_type\":\"" + actor + "\",\"content\":[{\"type\":\"text\",\"text\":\"" + id + "\"}],\"metadata\":{" + meta + "},\"created_at\":1}"
+}
+
+test "chat: a peek reads a Task asked twice once, says the newest message its transcript shows, skips one that shows none, and reads six at most" {
+  let note = "\"message_type\":\"task_worker_nudge\""
+  let h = wx_host()
+  for t in [("t1", pk_msg("m1", "user", "") + "," + pk_msg("m2", "agent", "") + "," + pk_msg("m3", "system", note)), ("t2", pk_msg("n1", "system", note))] {
+    h.cmd(CoreCmd::OpenChat("g_1", t.0))
+    debug_assert(h.answer_detail("g_1", t.0, "{\"data\":[" + t.1 + "],\"has_more\":false}", kind="agent_task"), "history")
+  }
+  // (open, then as the device kept them)
+  for open in [true, false] {
+    if !open { for t in ["t1", "t2"] { h.cmd(CoreCmd::CloseChat(t)) } }
+    let host = if open { h } else { ahead_restart(h) }
+    let got = host.core.peek_kept([("g_2", "t1"), ("g_1", "t1"), ("g_1", "t2"), ("g_1", "t1")])
+    debug_assert(got.length() == 1 && got[0].conversation_id == "t1" && got[0].count == 2, "open \{open}: once, its two shown: \{got.length()}")
+    debug_assert(got[0].last is Some(m) && m.message_id == "m2", "open \{open}: never the runtime's note")
+    for sixth in ["none0", "none5"] {
+      let asked : Array[(String, String)] = []
+      for i in 0..<5 { asked.push(("g_1", "none\{i}")) }
+      asked.push(("g_1", sixth))
+      asked.push(("g_1", "t1"))
+      debug_assert((host.core.peek_kept(asked).length() == 1) == (sixth == "none0"), "open \{open}: six at most, one asked twice counted once: " + sixth)
+    }
+  }
+}
+
+test "chat: a kept chat that is no Task is peeked only for the Group it was kept for; a Task's title is its own Group's" {
+  let h = wx_host()
+  h.cmd(CoreCmd::OpenChat("g_1", "c1"))
+  debug_assert(h.answer_detail("g_1", "c1", "{\"data\":[" + pk_msg("m1", "user", "") + "],\"has_more\":false}", kind="user_chat"), "history")
+  h.cmd(CoreCmd::CloseChat("c1"))
+  let r = ahead_restart(h)
+  debug_assert(r.store.get("acct:u_1:chat:c1") is Some(_), "kept as a chat")
+  let own = r.core.peek_kept([("g_1", "c1")])
+  debug_assert(own.length() == 1 && own[0].count == 1, "its own Group's: \{own.length()}")
+  debug_assert(r.core.peek_kept([("g_2", "c1")]).length() == 0, "never another Group's")
+  // (kept by a core that did not say for which Group: not known, so not said)
+  r.store.remove("acct:u_1:chats:v1")
+  let old = ahead_restart(r)
+  debug_assert(old.store.get("acct:u_1:chat:c1") is Some(_) && old.core.peek_kept([("g_1", "c1")]).length() == 0, "no Group known")
+  // (the list's Task of the same id titles it only while it is of the same Group)
+  let l = lv_host()
+  l.cmd(CoreCmd::OpenChat("g_1", "t_run"))
+  debug_assert(l.answer_detail("g_1", "t_run", "{\"data\":[" + pk_msg("m1", "user", "") + "],\"has_more\":false}", kind="agent_task"), "its history")
+  let titled = fn() {
+    let now = l.core.peek_kept([("g_1", "t_run")])
+    debug_assert(now.length() == 1, "kept")
+    now[0].title is Some(_)
+  }
+  debug_assert(titled(), "titled by its own")
+  for i, t in l.core.tasks.items {
+    if t.id == "t_run" { l.core.tasks.items[i] = comma_protocol::TaskConversation::{ ..t, group_id: "g_2" } }
+  }
+  debug_assert(!titled(), "never by another Group's")
+}
+
 test "chat: a kept send keeps the message it replies to, and goes from the device once the thread shows it" {
   let h = wx_host()
   h.cmd(CoreCmd::OpenChat("g_1", "t1"))

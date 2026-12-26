@@ -1,0 +1,82 @@
+// The bridge's own bound on a message's files (`Bridge::admit_uploads`), for the paths no host counts first: eight
+// uploads, a conversation's files from this computer on their own, a new Task's and a question card's each an upload,
+// sent up and never held back as one a conversation registers with the message.
+
+import "comma_app_state"
+import "signals"
+
+fn lim_paths(from : Int, to : Int) -> Array[(String, String, String, Int64)] {
+  let out : Array[(String, String, String, Int64)] = []
+  for i in from..<to { let n = "f" + i.to_string() + ".zip"; out.push(("k" + i.to_string(), n, "/fixture/" + n, 5L)) }
+  out
+}
+
+fn lim_failed(r : Run, thread : String) -> Array[String] {
+  let out : Array[String] = []
+  for d in r.b.attachments().of(thread).items { if d.status is comma_app_state::AttachmentStatus::AttachFailed(why) { out.push(why) } }
+  out
+}
+
+fn lim_notices(r : Run) -> Array[String] {
+  let out : Array[String] = []
+  for x in signals::untracked(fn() { r.b.model.ui.notice_queue.get() }) { out.push(x.title) }
+  out
+}
+
+test "attachment limits: the bridge keeps eight uploads and fifty files from this computer apart, and says which is full" {
+  let r = signed_in()
+  let pasted : Array[(String, String, Bytes)] = []
+  for i in 0..<9 { pasted.push(("u" + i.to_string(), "u" + i.to_string() + ".txt", "x".to_bytes())) }
+  r.b.attach("home", pasted, true)
+  debug_assert(r.b.attachments().of("home").attachment_count() == 8 && lim_failed(r, "home") == ["A message can include up to 8 attachments"], "the ninth")
+  debug_assert(lim_notices(r).contains("Skipped 1 file (up to 8 files per message)"), lim_notices(r).join("; "))
+  r.b.attach_paths("home", lim_paths(0, 51))
+  let d = r.b.attachments().of("home")
+  debug_assert(d.local_files().0 == 50 && d.attachment_count(include_local=false) == 8, "fifty beside them")
+  debug_assert(lim_failed(r, "home").contains("A message can include up to 50 files from this computer") && lim_notices(r).contains("A message can include up to 50 files from this computer"), "the fifty-first: " + lim_notices(r).join("; "))
+  // (picked beside them: the ninth upload again)
+  r.b.picked_for("home", comma_app_state::PickFor::PickAttach, [("late.txt", "x".to_bytes())])
+  debug_assert(lim_failed(r, "home").length() == 3 && lim_failed(r, "home")[2] == "A message can include up to 8 attachments", "said as an upload")
+  r.b.assert_current()
+}
+
+test "attachment limits: a new Task's and a card's files from this computer are uploads, eight, and none waits for good" {
+  for thread in [comma_app_state::new_task_thread, comma_app_state::card_thread("q")] {
+    let (r, _) = attach_run()
+    // (this computer registers a conversation's files with its message)
+    let asked : Array[Int] = []
+    r.b.on_local_files_send(fn(_ws : String) { true }, fn(id : Int, _ws : String, _conv : String, _words : String, _files : Array[(String, String, String)]) { asked.push(id) })
+    r.b.attach_paths("home", lim_paths(100, 101))
+    debug_assert(r.b.attachments().of("home").items[0].status is comma_app_state::AttachmentStatus::LocalStaged, "a conversation's is")
+    for f in lim_paths(0, 9) { r.app.host.files.set(f.2, f.3) }
+    r.b.attach_paths(thread, lim_paths(0, 9))
+    debug_assert(sent(r, "UploadGroupFilePath") == 8, thread + ": eight sent up: " + sent(r, "UploadGroupFilePath").to_string())
+    // (each in its one part)
+    let base = "/v1/comma/groups/g_demo/uploads"
+    for i in 0..<8 {
+      let id = "up_" + i.to_string()
+      let host = r.app.host
+      debug_assert(host.respond("POST", base, 201, "{\"upload_id\":\"" + id + "\",\"part_size\":5242880}"), "begins")
+      debug_assert(host.respond("PUT", base + "/" + id + "/parts/1", 200, "{\"etag\":\"e\"}"), "its bytes")
+      debug_assert(host.respond("POST", base + "/" + id + "/complete", 201, "{\"path\":\"/uploads/f" + i.to_string() + ".zip\",\"name\":\"f.zip\",\"size\":5}"), "it ends")
+      let _ = r.app.signals.apply(host.core)
+      r.b.sync()
+    }
+    let items = r.b.attachments().of(thread).items
+    let mut up = 0
+    for d in items {
+      debug_assert(!d.is_local(), thread + ": " + d.name + " an upload")
+      if d.status is comma_app_state::AttachmentStatus::Uploaded(_) { up = up + 1 }
+    }
+    debug_assert(up == 8, thread + ": eight there: " + up.to_string())
+    if thread == comma_app_state::new_task_thread {
+      debug_assert(lim_failed(r, thread) == ["A message can include up to 8 attachments"], "the ninth said")
+      // (the ninth taken off, the window waits for nothing)
+      debug_assert(r.b.model.new_task_files().1, "held while the ninth stands")
+      attach_do(r, comma_app_state::MoreCmd::RemoveAttachment(items[8].key))
+      let (files, waiting) = r.b.model.new_task_files()
+      debug_assert(files.length() == 8 && !waiting, "ready: " + files.length().to_string())
+    }
+    r.b.assert_current()
+  }
+}

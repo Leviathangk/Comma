@@ -66,6 +66,7 @@ pub struct Bridge {
   mut challenge_seen : Int
   mut in_flight_seen : Bool
   mut cooldown_seen : Option[(String, Int64)]
+  mut resend_seen : Option[Int64]
   mut google_current : Bool
   mut gate_seen : (comma_app_state::SessionGate, Bool)
   mut kept_accounts_seen : Array[(String, String)]
@@ -107,6 +108,12 @@ pub struct Bridge {
   // The core's dismissals as last told, and the Task list the runs were last read from.
   mut panel_dismissals_seen : Int
   mut task_runs_from : Array[comma_protocol::TaskConversation]
+  // What the chat Task panel's facts were last made of (`dock_facts_from_core`): the Tasks and summaries read, and the
+  // reader's marks of the reviews seen.
+  mut dock_seen : (Int, Int)
+  mut dock_marks_seen : Option[comma_protocol::RevisionMarks]
+  // The last summary read of each Task messages name, kept while it is read again.
+  dock_known : Map[String, comma_protocol::TaskConversation]
   mut filter_seen : Option[comma_app_state::TaskState]
   mut studio_seen : comma_app_state::Studio
   mut busy : Bool
@@ -186,6 +193,7 @@ pub struct Bridge {
   task_ref_snapshots : Map[String, comma_app_state::TaskItem]
   // Of those snapshots, the ones their message says are archived.
   task_ref_archived : Map[String, Bool]
+  task_refs : TaskRefsBridge
   mut home_marks_seen : Array[comma_app_state::CardMark]
   mut home_watching : (String, String)
   // Drive: opened this session, the listing last given, the files read (their text), the file previewed.
@@ -232,6 +240,7 @@ pub struct Bridge {
   mut new_task_draft_key : String
   mut task_models_seen : Array[comma_protocol::CloudTaskModel]
   mut task_models_loading_seen : Bool
+  mut task_switch_seen : (comma_core::TaskSwitchChoices, Bool)
   // Quick Chat sends, live dictation tickets, and clip transcriptions (quick_chat.pion).
   qc : QuickChatBridge
   // Router Chat threads (router_threads.pion).
@@ -271,6 +280,7 @@ pub fn Bridge::new(ports : BridgePorts, w~ : Double = 1280.0, h~ : Double = 820.
     challenge_seen: 0,
     in_flight_seen: false,
     cooldown_seen: None,
+    resend_seen: None,
     google_current: false,
     gate_seen: (comma_app_state::SessionGate::GateOpen, false),
     kept_accounts_seen: [],
@@ -304,6 +314,9 @@ pub fn Bridge::new(ports : BridgePorts, w~ : Double = 1280.0, h~ : Double = 820.
     runtime_updates_seen: Map::new(),
     panel_dismissals_seen: -1,
     task_runs_from: [],
+    dock_seen: (-1, -1),
+    dock_marks_seen: None,
+    dock_known: Map::new(),
     filter_seen: None,
     studio_seen: signals::untracked(fn() { m.studio.get() }),
     busy: false,
@@ -354,6 +367,7 @@ pub fn Bridge::new(ports : BridgePorts, w~ : Double = 1280.0, h~ : Double = 820.
     task_ref_groups: Map::new(),
     task_ref_snapshots: Map::new(),
     task_ref_archived: Map::new(),
+    task_refs: TaskRefsBridge::new(),
     home_marks_seen: [],
     home_watching: ("", ""),
     uis_asked: Map::new(),
@@ -387,6 +401,7 @@ pub fn Bridge::new(ports : BridgePorts, w~ : Double = 1280.0, h~ : Double = 820.
     new_task_draft_key: "",
     task_models_seen: [],
     task_models_loading_seen: false,
+    task_switch_seen: task_switch_unseen(),
     qc: QuickChatBridge::new(),
     rt: RtLink::new(),
   }
@@ -460,7 +475,7 @@ pub fn Bridge::effect(self : Bridge, e : comma_app_state::Effect) -> Unit {
     }
     comma_app_state::Effect::RetrySession => send(comma_core::CoreCmd::RetrySession)
     comma_app_state::Effect::RenameAssistant(req_id, name) => send(comma_core::CoreCmd::RenameRouter(req_id, name))
-    comma_app_state::Effect::RequestHostPermission(_) | comma_app_state::Effect::LocalComputeRefresh => (self.shell)(e)
+    comma_app_state::Effect::RequestHostPermission(_) | comma_app_state::Effect::ReadHostPermissions | comma_app_state::Effect::LocalComputeRefresh => (self.shell)(e)
     comma_app_state::Effect::SetLocationSharing(on) =>
     if !on {
       let (acct, ws) = self.location_context()
@@ -547,19 +562,22 @@ pub fn Bridge::effect(self : Bridge, e : comma_app_state::Effect) -> Unit {
     comma_app_state::Effect::StartTogether(key, ws, people, emails, words) => send(comma_core::CoreCmd::StartTogether(key, ws, people.to_imm(), emails.to_imm(), words))
     comma_app_state::Effect::StartCloudTask(key, words, model, effort) => send(comma_core::CoreCmd::StartTaskAt(key, "", words, comma_protocol::TaskPlace::CloudModelPlace(model, effort)))
     comma_app_state::Effect::StartWorkDeviceTask(key, words, device, model, effort) => send(comma_core::CoreCmd::StartTaskAt(key, "", words, comma_protocol::TaskPlace::WorkDevicePlace(model, effort, device)))
-    comma_app_state::Effect::StartComputerTask(key, words, station, runtime, profile, model) => {
+    comma_app_state::Effect::StartComputerTask(key, words, station, runtime, profile, model, effort) => {
       let keys : Array[String] = []
       for a in signals::untracked(fn() { self.model.pasted_for(comma_app_state::new_task_thread) }).items { keys.push(a.key) }
       if keys.length() == 0 {
-        send(comma_core::CoreCmd::StartStationTask(key, "", words, station, runtime, profile, model, "", ""))
+        send(comma_core::CoreCmd::StartStationTask(key, "", words, station, runtime, profile, model, effort, ""))
       } else {
-        send(comma_core::CoreCmd::StartStationWithFiles(key, words, station, runtime, profile, model, keys.to_imm()))
+        send(comma_core::CoreCmd::StartStationWithFiles(key, words, station, runtime, profile, model, effort, keys.to_imm()))
       }
     }
     comma_app_state::Effect::SendSwarm(key, org, swarm, words) => send(comma_core::CoreCmd::SendSwarm(key, org, swarm, words))
     comma_app_state::Effect::SendTaskRequest(key, grant, words) => send(comma_core::CoreCmd::SendTaskRequest(key, grant, words))
     comma_app_state::Effect::KeepNewTaskChoice(place, model) => send(comma_core::CoreCmd::KeepNewTaskChoice("", place, model))
     comma_app_state::Effect::KeepNewTaskStillfailRun(dev, provider, model) => send(comma_core::CoreCmd::KeepNewTaskStillfailRun("", dev, provider, model))
+    comma_app_state::Effect::KeepNewTaskStationRun(station, run, effort) => send(comma_core::CoreCmd::KeepNewTaskStationRun("", station, run, effort))
+    comma_app_state::Effect::KeepNewTaskSandboxRun(place, run, effort) => send(comma_core::CoreCmd::KeepNewTaskSandboxRun("", place, run, effort))
+    comma_app_state::Effect::KeepNewTaskSandboxNow(target) => self.keep_sandbox_now(target)
     comma_app_state::Effect::SignOut => {
       // (this device's push registration goes with the session that made it, while that session can still end it:
       // CommaStore+Session.swift signOut)
@@ -825,7 +843,10 @@ fn Bridge::forget_session(self : Bridge) -> Unit {
   self.home_refs.clear()
   self.task_ref_snapshots.clear()
   self.task_ref_archived.clear()
+  self.task_refs.forget()
   self.task_ref_groups.clear()
+  self.dock_known.clear()
+  self.dock_seen = (-1, -1)
   self.summary_version = -1
   self.home_marks_seen = []
   self.home_watching = ("", "")
@@ -861,6 +882,7 @@ fn Bridge::forget_session(self : Bridge) -> Unit {
   self.drop_transcription()
   self.more.forget()
   self.wire.forget()
+  self.drop_local_drive_reads()
   self.forget_quick_chat()
 }
 
@@ -919,7 +941,8 @@ fn Bridge::from_core(self : Bridge) -> Unit {
     (self.ports.dispatch)(comma_core::CoreCmd::SetTaskFilter(None))
     self.filter_seen = None
   } else if on && self.session_gen_seen > 0 && session.generation != self.session_gen_seen {
-    // (the same account in another session, 409 `session_changed`: the dictation was the old one's; the rest stays)
+    // (the same account in another session, 409 `session_changed`: the dictation was the old one's; a meeting is the
+    // account's and goes on, as the rest does)
     self.give_up_dictation()
   }
   self.session_gen_seen = if on { session.generation } else { 0 }
@@ -1030,6 +1053,18 @@ fn Bridge::from_core(self : Bridge) -> Unit {
         self.verified = ""
         // (the answer to the person's Continue: the code step crosses in as their act's)
         comma_ui::cause(fn() { self.model_do(comma_app_state::AppAction::CodeSent(auth.email)) })
+        self.resend_seen = None
+      }
+    }
+    // (the wait till another code: the server's, else a minute, counted from when the code was sent, not from now)
+    if auth.resend_at != self.resend_seen {
+      self.resend_seen = auth.resend_at
+      match auth.resend_at {
+        Some(at) => {
+          let left = at - self.ports.core.now_ms()
+          self.model_do(comma_app_state::AppAction::LoginResendIn(if left > 0L { ((left + 999L) / 1000L).to_int() } else { 0 }))
+        }
+        None => ()
       }
     }
     if auth.error != self.auth_error || auth.error_rev != self.auth_error_rev {
@@ -1042,7 +1077,7 @@ fn Bridge::from_core(self : Bridge) -> Unit {
             comma_app_state::LoginStage::Code(_, _) => {
               // (the same code is not sent twice: a new one is typed)
               self.verified = ""
-              self.model_do(comma_app_state::AppAction::LoginRefused(comma_app_state::LoginTrouble::CodeRejected(words)))
+              self.model_do(comma_app_state::AppAction::LoginRefused(if auth.retry_same_code { comma_app_state::LoginTrouble::CodeUnchecked(words) } else { comma_app_state::LoginTrouble::CodeRejected(words) }))
             }
             // (Google's refusal is said under its button: LoginScreen.tsx `googleErrorMessage`)
             _ =>
@@ -1131,7 +1166,10 @@ fn Bridge::from_core(self : Bridge) -> Unit {
       self.home_refs.clear()
       self.task_ref_snapshots.clear()
       self.task_ref_archived.clear()
+      self.task_refs.forget()
       self.task_ref_groups.clear()
+      self.dock_known.clear()
+      self.dock_seen = (-1, -1)
       self.summary_version = -1
       self.home_marks_seen = []
       self.home_opened = false
@@ -1180,12 +1218,14 @@ fn Bridge::from_core(self : Bridge) -> Unit {
       self.new_task_draft_key = ""
       self.task_models_seen = []
       self.task_models_loading_seen = false
+      self.task_switch_seen = task_switch_unseen()
       if switched {
         // (the composer's attachments went to the workspace before's files)
         self.more.attachments = comma_app_state::ThreadAttachments::new()
         // (the Tasks beside the route's close with the workspace they are of)
         self.close_sides([], "")
         self.wire.forget()
+        self.drop_local_drive_reads()
         if self.open_conv != "" {
           (self.ports.dispatch)(comma_core::CoreCmd::CloseChat(self.open_conv))
           self.open_conv = ""
@@ -1214,6 +1254,7 @@ fn Bridge::from_core(self : Bridge) -> Unit {
       if sf_runs.length() > 0 {
         self.model_do(comma_app_state::AppAction::NewTaskStillfailRunsRestore(sf_runs))
       }
+      self.restore_new_task_runs()
       // (the composers' unsent words this account kept on the device, Home's this workspace's)
       self.fed(comma_app_state::MoreFeed::Drafts(self.drafts_from_core()))
       // (the Router's name: "Comma" until this workspace's is read, read once for it (RouterIdentityProvider.tsx))
@@ -1263,6 +1304,7 @@ fn Bridge::from_core(self : Bridge) -> Unit {
     }
   }
   self.summary_updates()
+  self.task_ref_previews_from_core()
   self.analytics_prefs_from_core()
   self.analytics_follow()
   if on {
@@ -1525,7 +1567,8 @@ fn user_parts_of_decoded(decoded : comma_protocol::DecodedUserMessage) -> Array[
       parts.push(comma_app_state::Part::TaskMention(before.to_string(), task_id, after.to_string()))
     }
   }
-  if decoded.command is None && decoded.body.trim().to_string() != "" && (decoded.body != body || first_task >= 0) {
+  // (kept too where it names a `/skill`: what the bubble draws as mentions is read out of it, never out of the words)
+  if decoded.command is None && decoded.body.trim().to_string() != "" && (decoded.body != body || first_task >= 0 || !comma_protocol::skill_mention_matches(decoded.body).is_empty()) {
     parts.push(comma_app_state::Part::CopyBody(decoded.body))
   }
   parts
@@ -1642,6 +1685,7 @@ fn assistant_parts_of(
   review_version~ : Int64 = 0L,
   collab_group~ : String = "",
   collab_task~ : String = "",
+  offers~ : Map[String, comma_protocol::DeviceSetupOffer] = Map::new(),
 ) -> Array[comma_app_state::Part] {
   match comma_protocol::parse_salix_turn_failure(msg) {
     Some(tf) => return [comma_app_state::Part::TurnFailed(comma_app_state::TurnFailure::{ reason: tf.reason, error: tf.error, code: tf.code })]
@@ -1656,10 +1700,32 @@ fn assistant_parts_of(
     Some(json::Json::Null) | None => false
     Some(_) => true
   }
-  let visible_raw = msg.visible_text()
-  let stripped = if has_platform { visible_raw } else { comma_protocol::strip_comma_protocol_markers(visible_raw) }
+  let clean = fn(words : String) -> String { if has_platform { words } else { comma_protocol::strip_comma_protocol_markers(words) } }
+  // (a device setup offer is the device's name where it stands among the words (MessageInlineElements.tsx
+  // `"device-setup-offer"`), as its latest update says it)
+  let visible_raw = StringBuilder::new()
+  let pieces : Array[(String, Bool)] = []
+  let mut offered = false
+  for p in msg.visible_pieces() {
+    match p {
+      comma_protocol::MessagePiece::Words(t) => {
+        visible_raw.write_string(t)
+        pieces.push((clean(t), false))
+      }
+      comma_protocol::MessagePiece::SetupOffer(made) => {
+        let name = match offers.get(made.offer_id) { Some(now) if now.replaces(made) => now.name; _ => made.name }
+        visible_raw.write_string(comma_protocol::setup_offer_name_markdown(name))
+        pieces.push((name, true))
+        offered = true
+      }
+    }
+  }
+  let stripped = clean(visible_raw.to_string())
   if stripped.trim().to_string() != "" {
     parts.push(comma_app_state::Part::Markdown(stripped))
+    if offered {
+      parts.push(comma_app_state::Part::Pieces(clean(msg.visible_text()), pieces))
+    }
   }
   let from_agent = match msg.agent_id {
     Some(id) => id != ""
@@ -1769,6 +1835,11 @@ fn thread_rows_of(
   collab_task~ : String = "",
 ) -> Array[comma_app_state::Message] {
   let out : Array[comma_app_state::Message] = []
+  let held : Array[comma_protocol::SalixMessage] = []
+  for r in rows {
+    match r { comma_core::ChatRow::Message(msg) => held.push(msg); _ => () }
+  }
+  let offers = comma_protocol::latest_setup_offers(held)
   for r in rows {
     match r {
       comma_core::ChatRow::Message(msg) => {
@@ -1836,7 +1907,7 @@ fn thread_rows_of(
             out.push(comma_app_state::Message::{ id: msg.message_id, from: "", at_ms: at, parts })
           }
         } else {
-          let parts = assistant_parts_of(msg, conv_id~, group_id~, review_version~, collab_group~, collab_task~)
+          let parts = assistant_parts_of(msg, conv_id~, group_id~, review_version~, collab_group~, collab_task~, offers~)
           let shows = parts.length() > 1 || (parts.length() == 1 && !(parts[0] is comma_app_state::Part::Proactive(_)))
           if shows || has_attachment_block(msg) {
             // (the Router is never "delegator" to the reader (AssistantResponseRow `actorSourceLabel`): its name, Comma's)
@@ -2009,6 +2080,27 @@ pub fn chat_sources_of(rows : Array[comma_core::ChatRow]) -> Array[comma_app_sta
   out
 }
 
+// The Tasks to read ahead: `want`'s next, its previous, then those a step further each way; the first ones where `want`
+// is not among them. The core reads four of them at most (`ahead_plan`).
+fn steps_around(ids : Array[String], want : String) -> Array[String] {
+  let mut at = -1
+  for i, id in ids {
+    if id == want {
+      at = i
+      break
+    }
+  }
+  let out : Array[String] = []
+  let mut off = 1
+  while off <= ids.length() && out.length() < 4 {
+    for i in [at + off, at - off] {
+      if i >= 0 && i < ids.length() { out.push(ids[i]) }
+    }
+    off = off + 1
+  }
+  out
+}
+
 // --- Model → core ------------------------------------------------------------------------------------------------------
 
 fn Bridge::from_model(self : Bridge) -> Unit {
@@ -2100,22 +2192,17 @@ fn Bridge::from_model(self : Bridge) -> Unit {
     let was = self.ahead_seen.1
     self.ahead_seen = hint
     if surface != "" || was != "" {
+      // (a Task open: those M and K would open, in the order it steps through (TaskSequenceNavigator.tsx
+      // `usePrepareNeighbours`), none where it has no steps; else the first ones listed)
       let ids : Array[String] = []
-      if surface != "" {
-        let rows = if surface == "inbox" { m.inbox_sequence(Some(want)) } else { m.tasks.get() }
-        for i, row in rows {
-          if row.id == want {
-            if i + 1 < rows.length() { ids.push(rows[i + 1].id) }
-            if i > 0 { ids.push(rows[i - 1].id) }
-            break
-          }
-        }
-        for row in rows {
-          if ids.length() == 4 { break }
-          if row.id != want && !ids.contains(row.id) { ids.push(row.id) }
-        }
+      if surface == "inbox" {
+        for row in m.inbox_sequence(Some(want)) { ids.push(row.id) }
+      } else if surface == "tasks" && want != "" {
+        for id in m.task_sequence() { ids.push(id) }
+      } else if surface == "tasks" {
+        for row in m.tasks.get() { ids.push(row.id) }
       }
-      send(comma_core::CoreCmd::AheadTasks(ids.to_imm()))
+      send(comma_core::CoreCmd::AheadTasks(steps_around(ids, want).to_imm()))
     }
   }
   self.watch_requests()

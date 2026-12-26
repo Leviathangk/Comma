@@ -392,6 +392,35 @@ pub fn parse_synch_versions(text : String) -> Array[SynchParsedVersion] {
 }
 
 ///|
+/// The copies of a path in the order Drive shows them (node-files.ts `versionsToDrive`): the one `listed` (the listed
+/// file's origin) stands behind first, then the others newest first; copies of one number stay as the node said them.
+/// A version names its attestors by a prefix (`attestedBy`).
+pub fn versions_as_shown(versions : Array[SynchParsedVersion], listed : String) -> Array[SynchParsedVersion] {
+  let is_listed = fn(v : SynchParsedVersion) -> Bool {
+    for a in v.attestors {
+      if listed.starts_with(a) {
+        return true
+      }
+    }
+    false
+  }
+  let out : Array[SynchParsedVersion] = []
+  for v in versions {
+    let mut at = out.length()
+    let first = is_listed(v)
+    while at > 0 {
+      let before = is_listed(out[at - 1])
+      if before == first && out[at - 1].seq >= v.seq || before && !first {
+        break
+      }
+      at = at - 1
+    }
+    out.insert(at, v)
+  }
+  out
+}
+
+///|
 /// Parses `synch pin ls` operator pins (`index.ts` `parseSynchPins`).
 pub fn parse_synch_pins(text : String) -> Array[String] {
   let out : Array[String] = []
@@ -900,28 +929,11 @@ pub fn split_name_ext(name : String) -> (String, String) {
 }
 
 ///|
-/// Atomically creates and writes a unique non-colliding file under `root/folder` without TOCTOU overwrite:
-/// 1. Validates every path segment, walks parent folders rejecting symlinks, and verifies OS-level root containment.
-/// 2. Rejects if the exact requested path is a symlink (even dangling).
-/// 3. Stages bytes into a hidden unique temp file in the verified parent directory, then atomically links
-///    (`ln <tmp> <candidate>` on POSIX, kernel `link(2)` EEXIST guarantee) trying `name`, `stem (1)ext`, ...
-///    so concurrent drops can never overwrite an existing file or follow a symlink.
-/// Returns `Ok((abs_dest, final_rel, final_name))`.
-pub fn write_bytes_exclusive_unique(
-  w : World,
-  root : String,
-  folder : Array[String],
-  name : String,
-  raw : Bytes,
-  os : DesktopOs,
-  seq : Int,
-) -> Result[(String, String, String), String] {
+/// The folder `folder` under `root`, made where it is missing: rejects a parent that is a symlink, and verifies on POSIX
+/// that it is inside `root`.
+pub fn drive_folder_under(w : World, root : String, folder : Array[String], os : DesktopOs) -> Result[String, String] {
   if root == "" || !fs_exists(w, root) || !fs_is_dir(w, root) {
     return Err("Local Drive root is unavailable")
-  }
-  let clean_name = name.trim(" ").to_string()
-  if safe_drive_rel_path(folder, clean_name) is None {
-    return Err("Unsafe file path")
   }
   let sep = if os == DesktopOs::Windows { "\\" } else { "/" }
   let base = if root.ends_with("/") || root.ends_with("\\") { root.slice(0, root.length() - 1) } else { root }
@@ -952,6 +964,32 @@ pub fn write_bytes_exclusive_unique(
       _ => return Err("Could not verify canonical Drive root boundary")
     }
   }
+  Ok(cur)
+}
+
+///|
+/// Atomically creates and writes a unique non-colliding file under `root/folder` without TOCTOU overwrite:
+/// 1. Validates every path segment, walks parent folders rejecting symlinks, and verifies OS-level root containment.
+/// 2. Rejects if the exact requested path is a symlink (even dangling).
+/// 3. Stages bytes into a hidden unique temp file in the verified parent directory, then atomically links
+///    (`ln <tmp> <candidate>` on POSIX, kernel `link(2)` EEXIST guarantee) trying `name`, `stem (1)ext`, ...
+///    so concurrent drops can never overwrite an existing file or follow a symlink.
+/// Returns `Ok((abs_dest, final_rel, final_name))`.
+pub fn write_bytes_exclusive_unique(
+  w : World,
+  root : String,
+  folder : Array[String],
+  name : String,
+  raw : Bytes,
+  os : DesktopOs,
+  seq : Int,
+) -> Result[(String, String, String), String] {
+  let clean_name = name.trim(" ").to_string()
+  if safe_drive_rel_path(folder, clean_name) is None {
+    return Err("Unsafe file path")
+  }
+  let sep = if os == DesktopOs::Windows { "\\" } else { "/" }
+  let cur = drive_folder_under(w, root, folder, os)?
   let initial_abs = cur + sep + clean_name
   if is_symlink_path(w, initial_abs) {
     return Err("Refusing to write through symlink: " + clean_name)
@@ -959,13 +997,13 @@ pub fn write_bytes_exclusive_unique(
   let _ = seq
   let raw_len = raw.length()
   let buf = if raw_len > 0 {
-    let b = ptr_alloc(raw_len.to_int64())
+    let b = unsafe { ptr_alloc(raw_len.to_int64()) }
     for i in 0..<raw_len {
-      ptr_write_u8(b, i.to_int64(), raw[i].to_int())
+      unsafe { ptr_write_u8(b, i.to_int64(), raw[i].to_int()) }
     }
     b
   } else {
-    ptr_alloc(1L)
+    unsafe { ptr_alloc(1L) }
   }
   let (stem, ext) = split_name_ext(clean_name)
   for idx in 0..<1001 {
@@ -973,17 +1011,17 @@ pub fn write_bytes_exclusive_unique(
     let cand_abs = cur + sep + cand_name
     if is_symlink_path(w, cand_abs) {
       if idx == 0 {
-        ptr_free(buf)
+        unsafe { ptr_free(buf) }
         return Err("Refusing to write through symlink: " + cand_name)
       }
       continue
     }
     // Single-handle atomic exclusive create + write (`O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW` on POSIX,
     // `CREATE_NEW|FILE_FLAG_OPEN_REPARSE_POINT` on Windows): returns 0 on success, 1 if target exists, <0 on IO error.
-    let rc = comma_fs_write_exclusive_file(cand_abs.as_cstr(), buf, raw_len.to_int64())
+    let rc = unsafe { comma_fs_write_exclusive_file(cand_abs.as_cstr(), buf, raw_len.to_int64()) }
     let _ = cand_abs.length()
     if rc == 0 {
-      ptr_free(buf)
+      unsafe { ptr_free(buf) }
       let final_rel = match safe_drive_rel_path(folder, cand_name) {
         Some(r) => r
         None => return Err("Unsafe resolved path")
@@ -991,11 +1029,11 @@ pub fn write_bytes_exclusive_unique(
       return Ok((cand_abs, final_rel, cand_name))
     }
     if rc != 1 {
-      ptr_free(buf)
+      unsafe { ptr_free(buf) }
       return Err("Could not exclusively write local Drive file: " + cand_name)
     }
   }
-  ptr_free(buf)
+  unsafe { ptr_free(buf) }
   Err("Too many duplicate files for " + clean_name)
 }
 

@@ -6,14 +6,15 @@
 //
 // write: one signed-in account, then reads it back; and the person's own settings, none of them a default (dark theme,
 // Chinese, one in-app shortcut turned off, Tasks first in the rail, usage analytics off), written by the Electron app's
-// own AppPreferencesService into its app-preferences.json; verify (a second, fresh process): reads the account back
-// only. The result file says what matched, never the token.
+// own AppPreferencesService into its app-preferences.json; and what it keeps in files of its own (core-seed.ts); verify
+// (a second, fresh process): reads the account and those files back. The result file says what matched, never the token.
 import { join } from "node:path";
 import { readFileSync, writeFileSync } from "node:fs";
 import { app, safeStorage } from "electron";
 import { defaultCommaClientSettings } from "@comma/native-bridge";
 import { AppPreferencesService } from "../../../../../apps/electron/src/main/app-preferences";
 import { SecureSessionStore } from "../../../../../apps/electron/src/main/secure-store";
+import { DRILL_DESKTOP, readCore, writeCore } from "./core-seed";
 
 // (the settings the drill gives the Electron app: twohop.ps1 checks the inheriting build took these)
 export const DRILL_SETTINGS = {
@@ -39,10 +40,11 @@ async function writeSettings(): Promise<boolean> {
     },
   });
   await prefs.initializeClientSettings(defaultCommaClientSettings);
-  const after = await prefs.update({ clientSettings: DRILL_SETTINGS });
+  const after = await prefs.update({ ...DRILL_DESKTOP, clientSettings: DRILL_SETTINGS });
   await prefs.close();
   const c = after.clientSettings;
   const matches = (
+    (Object.keys(DRILL_DESKTOP) as (keyof typeof DRILL_DESKTOP)[]).every((key) => after[key] === DRILL_DESKTOP[key]) &&
     c?.appearance.theme === "dark" &&
     c.localePreference === "zh-CN" &&
     c.usageAnalyticsEnabled === false &&
@@ -98,13 +100,16 @@ app.whenReady().then(
           ...DRILL_ACCOUNT,
           expiresAtEpochSeconds: Math.floor(Date.now() / 1000) + 30 * 24 * 3600,
         });
+        await writeCore(userData, DRILL_ACCOUNT, resultPath);
       }
+      const core = await readCore(userData, DRILL_ACCOUNT, resultPath);
       const snap = store.getVaultSnapshot();
       const active = snap.status === "readable" ? snap.active : undefined;
       finish({
         ok:
           settingsWritten !== false &&
           encryption &&
+          core.ok &&
           snap.status === "readable" &&
           snap.storageVersion === 3 &&
           active?.email === DRILL_ACCOUNT.email &&
@@ -112,6 +117,7 @@ app.whenReady().then(
           active?.audience === DRILL_ACCOUNT.audience,
         mode,
         settingsWritten,
+        core,
         electron: process.versions.electron,
         encryptionAvailable: encryption,
         status: snap.status,

@@ -1,0 +1,135 @@
+// The Tasks messages mention, for their capsules' hover cards and menus (MessageInlineElements.tsx): what the account's
+// summaries say each wears, and the previews their open cards read from the core (comma_core/ref_previews.pion).
+
+import "comma_app_state"
+import "comma_core"
+import "comma_protocol"
+
+struct TaskRefsBridge {
+  // What each one's message said when it was recorded: when it changed (ms), its activity.
+  said : Map[String, (Int64, String)]
+  // What the account's summary last said of each, kept while it is read again.
+  known : Map[String, comma_protocol::TaskConversation]
+  // The ones whose cards show: the Group each was asked in, how many cards.
+  shown : Map[String, (String, Int)]
+  // (the versions the previews were last given at: the core's previews, its summaries, its Tasks)
+  mut seen : (Int, Int, Int)
+}
+
+fn TaskRefsBridge::new() -> TaskRefsBridge {
+  TaskRefsBridge::{ said: Map::new(), known: Map::new(), shown: Map::new(), seen: (-1, -1, -1) }
+}
+
+// Another account or workspace: its messages mention other Tasks. The cards still open are the core's to let go
+// (`LeaveTaskRef`), told as each closes.
+fn TaskRefsBridge::forget(self : TaskRefsBridge) -> Unit {
+  self.said.clear()
+  self.known.clear()
+  self.seen = (-1, -1, -1)
+}
+
+// Task `id`'s Group as its reference is read (`resolveTaskRef`): its summary's, else the one its message was in.
+fn Bridge::task_ref_group(self : Bridge, id : String) -> String {
+  match self.task_refs.known.get(id) {
+    Some(t) if t.group_id != "" => return t.group_id
+    _ => ()
+  }
+  match self.task_ref_groups.get(id) {
+    Some(g) if g != "" => g
+    _ => self.group_of(id)
+  }
+}
+
+// A card of Task `id` opened.
+fn Bridge::show_task_ref(self : Bridge, id : String) -> Unit {
+  let r = self.task_refs
+  let (group, cards) = match r.shown.get(id) { Some(x) => x; None => (self.task_ref_group(id), 0) }
+  if group == "" || id == "" { return }
+  r.shown.set(id, (group, cards + 1))
+  (self.ports.dispatch)(comma_core::CoreCmd::ShowTaskRef(group, id))
+}
+
+// A card of Task `id` closed.
+fn Bridge::leave_task_ref(self : Bridge, id : String) -> Unit {
+  let r = self.task_refs
+  match r.shown.get(id) {
+    Some((group, cards)) => {
+      if cards > 1 { r.shown.set(id, (group, cards - 1)) } else { r.shown.remove(id) }
+      (self.ports.dispatch)(comma_core::CoreCmd::LeaveTaskRef(group, id))
+    }
+    None => ()
+  }
+}
+
+// What each mentioned Task's capsule needs beside its title and status, given again as the summaries move.
+fn Bridge::publish_task_mention_facts(self : Bridge) -> Unit {
+  let core = self.ports.core
+  let r = self.task_refs
+  let ids = self.task_ref_groups.keys()
+  for id in r.said.keys() {
+    if !self.task_ref_groups.contains(id) { ids.push(id) }
+  }
+  ids.sort()
+  let out : Array[comma_app_state::TaskMentionFacts] = []
+  for id in ids {
+    let group = self.task_ref_groups.get(id).unwrap_or("")
+    match core.task_summary(group, id) {
+      Some(t) => r.known.set(id, t)
+      // (answered without it: this account no longer has it; not answered yet: what was known stands)
+      None => if core.task_summary_answered(group, id) { r.known.remove(id) }
+    }
+    let (said_ms, said_activity) = r.said.get(id).unwrap_or((0L, ""))
+    let known = r.known.get(id)
+    out.push(comma_app_state::TaskMentionFacts::{
+      id,
+      said_ms,
+      said_activity,
+      meta: match known { Some(t) => Some(task_meta(t)); None => None },
+      can_archive: match known {
+        Some(t) => t.updated_at.unwrap_or(0.0) > 0.0 && !task_ref_ended(t.status) && comma_protocol::task_archive_availability(t).0
+        None => false
+      },
+    })
+  }
+  self.fed(comma_app_state::MoreFeed::TaskMentionFacts(out))
+}
+
+// The previews of the cards that show, as the core has them. A preview says no Loop: the Task's own, as the list or its
+// summary has it, stands (`canonical?.loop ?? projectedTask?.loop`).
+fn Bridge::task_ref_previews_from_core(self : Bridge) -> Unit {
+  let core = self.ports.core
+  let r = self.task_refs
+  let now = (core.task_ref_preview_version(), core.task_summary_version(), self.tasks_ver)
+  if now == r.seen { return }
+  r.seen = now
+  let out : Array[(String, comma_app_state::TaskRefPreview)] = []
+  for x in core.task_ref_previews() {
+    let id = x.1
+    out.push((id, match x.2 {
+      comma_core::RefPreview::Loading => comma_app_state::TaskRefPreview::RefLoading
+      comma_core::RefPreview::Failed => comma_app_state::TaskRefPreview::RefFailed
+      comma_core::RefPreview::Revoked => comma_app_state::TaskRefPreview::RefRevoked
+      comma_core::RefPreview::Ready(p) => {
+        let canonical = match self.listed_task(id) { Some(t) => Some(t); None => r.known.get(id) }
+        let t = match canonical {
+          Some(c) => comma_protocol::TaskConversation::{ ..p, loop_state: c.loop_state, task_loop: c.task_loop }
+          None => p
+        }
+        let state = state_of(t)
+        comma_app_state::TaskRefPreview::RefReady(
+          task_item(t, state.unwrap_or(comma_app_state::TaskState::Done)),
+          comma_app_state::TaskMeta::{ ..task_meta(t), activity: t.activity_status.unwrap_or("") },
+          state is None,
+        )
+      }
+    }))
+  }
+  self.fed(comma_app_state::MoreFeed::TaskRefPreviews(out))
+}
+
+fn Bridge::listed_task(self : Bridge, id : String) -> Option[comma_protocol::TaskConversation] {
+  for t in self.tasks_seen {
+    if t.id == id { return Some(t) }
+  }
+  None
+}

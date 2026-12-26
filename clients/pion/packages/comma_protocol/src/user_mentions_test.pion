@@ -1,0 +1,57 @@
+// What a person's message names, read from its wire text (packages/core mentionSerialization.test.ts and
+// UserMessageMentions.tsx): each kind, the shapes that are none, their limits, and a `/word` within another mention.
+
+fn umt_read(text : String) -> String {
+  let out : Array[String] = []
+  for m in user_mentions(text) {
+    let kind = match m.kind {
+      UserMentionKind::NamedModel => "model"
+      UserMentionKind::NamedRequest => "request"
+      UserMentionKind::NamedShare => "share"
+      UserMentionKind::NamedSlack => "slack"
+      UserMentionKind::NamedSkill => "skill"
+    }
+    out.push("\{kind}:\{m.id}:\{m.label}:\{text.slice(m.from, m.to).to_string().length()}")
+  }
+  out.join(" | ")
+}
+
+fn umt_long(c : String, n : Int) -> String {
+  let sb = StringBuilder::new()
+  for _i in 0..<n {
+    sb.write_string(c)
+  }
+  sb.to_string()
+}
+
+test "mentions: a model, a request, a share, Slack's channel, person and message, and a `/word`, in the order written" {
+  let text = "/go [Opus](comma:model/anthropic/claude-opus.4:1@x+y?effort=x_high) [Lin](comma:request/g-1_a) [Mia](comma:share/u-1) [Slack #ops](https://app.slack.com/client/T1/C1) [Slack DM @Amy](https://app.slack.com/team/U1) 用 /release-notes"
+  debug_assert(umt_read(text) == "skill:go:/go:3 | model:anthropic/claude-opus.4:1@x+y:Opus:63 | request:g-1_a:Lin:26 | share:u-1:Mia:22 | slack::#ops:48 | slack::Amy:46 | skill:release-notes:/release-notes:14", "\{umt_read(text)}")
+  debug_assert(umt_read("[Slack #ops](https://app.slack.com/client/T1/C1) [Slack @Amy](https://app.slack.com/team/U1)") == "slack::#ops · Amy:92", "a person in a channel is one mention: \{umt_read("[Slack #ops](https://app.slack.com/client/T1/C1) [Slack @Amy](https://app.slack.com/team/U1)")}")
+  debug_assert(user_mentions("").is_empty() && user_mentions("no names, a/b, https://x.io/go and [Docs](https://x.io)").is_empty(), "words alone")
+}
+
+test "mentions: what is not written as one stays words" {
+  for bad in [
+    "[Opus](comma:model/)", "[Opus](comma:model/-a)", "[Opus](comma:model/a b)", "[Opus](comma:model/a?effort=)", "[Opus](comma:model/a?effort=High)", "[Opus](comma:model/a",
+    "[Opus](comma:model/a?effort=" + umt_long("a", 33) + ")",
+    "[Lin](comma:request/a.b)", "[Lin](comma:share/a/b)", "[Lin](comma:share/a?effort=low)", "[Lin](comma:task/t-1)", "[](comma:share/u-1)", "[a\nb](comma:share/u-1)",
+  ] {
+    debug_assert(user_mentions(bad).is_empty(), "\{bad}: \{umt_read(bad)}")
+  }
+}
+
+test "mentions: an id, a level and a name as long as they may be, and one longer" {
+  let model = fn(n : Int) { user_mentions("[O](comma:model/" + umt_long("a", n) + ")").length() }
+  let person = fn(kind : String, n : Int) { user_mentions("[O](comma:" + kind + "/" + umt_long("a", n) + ")").length() }
+  let name = fn(c : String, n : Int) { user_mentions("[" + umt_long(c, n) + "](comma:share/u-1)").length() }
+  debug_assert(model(256) == 1 && model(257) == 0, "a model's id: 256")
+  debug_assert(person("request", 128) == 1 && person("request", 129) == 0 && person("share", 128) == 1 && person("share", 129) == 0, "a person's id: 128")
+  debug_assert(user_mentions("[O](comma:model/a?effort=" + umt_long("a", 32) + ")").length() == 1, "a level: 32")
+  debug_assert(name("a", 200) == 1 && name("a", 201) == 0 && name("😀", 200) == 1 && name("😀", 201) == 0, "a name: 200 characters, an emoji one of them")
+}
+
+test "mentions: a `/word` inside another mention is that mention's; those beside it are their own" {
+  let text = "/a [x /b y](comma:share/u-1) /c"
+  debug_assert(umt_read(text) == "skill:a:/a:2 | share:u-1:x /b y:25 | skill:c:/c:2", "\{umt_read(text)}")
+}

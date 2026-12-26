@@ -132,8 +132,12 @@ test "a chat's text, picture and workbook in the sidebar stand `xl` in from the 
   debug_assert(dpg_near(tx, xl) && dpg_near(ty, xl), "text: \{tx} \{ty}")
   let (px, _) = inset("wide.png", "image/png", png_of(800, 600, fn(_x : Int, _y : Int) { 0x3366CC }))
   debug_assert(dpg_near(px, xl), "a picture, in the middle of the panel's height: \{px}")
-  let (wx, wy) = inset("revenue.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", sample_xlsx())
-  debug_assert(dpg_near(wx, xl) && dpg_near(wy, xl), "a workbook: \{wx} \{wy}")
+  // (a workbook's grid reaches the panel's edges, its tabs at the panel's foot)
+  let (_, wt) = cfp_open("revenue.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", sample_xlsx())
+  let grid = cfp_area(wt, "office-sheet-grid")
+  let tabs = wt.get(view::Role::TabList, label=msg("file_preview_sheet_tabs")).rect
+  debug_assert(dpg_near(grid.1 + grid.3, tabs.1) && dpg_near(tabs.0, 0.0) && dpg_near(tabs.2, cfp_wide) && tabs.1 > 400.0, "a workbook: \{grid.1} \{grid.3}, tabs \{tabs.1}")
+  wt.dispose()
   debug_assert(sidebar_picture_width(cfp_wide, 1600.0) == cfp_wide - 2.0 * xl, "a wide picture across what is left")
 }
 
@@ -164,4 +168,200 @@ test "a tree closed in the sidebar is open again when its file is opened anew, a
   debug_assert(shows(t, "name:"), "a Drive file's tab come back to")
   t.dispose()
   set_file_reader(None)
+}
+
+test "a chat's notebook in the sidebar is its cells, a TIFF its picture, a table a Windows typed as a workbook a table" {
+  let nb = "{\"cells\":[{\"cell_type\":\"raw\",\"source\":\"kept as it is\"}],\"nbformat\":4}"
+  let (_, t) = cfp_open("analysis.ipynb", "application/json", nb.to_bytes())
+  debug_assert(t.query(view::Role::Group, label="notebook:analysis.ipynb") is Some(_) && shows(t, "kept as it is"), "its cells")
+  t.dispose()
+  let pixels : Array[Int] = []
+  for _i in 0..<(40 * 30 * 3) { pixels.push(128) }
+  for mime in ["image/tiff", ""] {
+    let (m, t) = cfp_open("scan.tif", mime, tf_make(true, 40, 30, 8, 3, 2, 1, pixels))
+    let label = msg("ui_file_preview", args=[("fileName", "scan.tif")])
+    let r = t.get(view::Role::Button, label~).rect
+    debug_assert(dpg_near(r.2, 40.0) && dpg_near(r.3, 30.0), "drawn at its own size: \{r.2} by \{r.3}")
+    let _ = m
+    t.dispose()
+  }
+  let (_, t) = cfp_open("scan.tif", "image/tiff", "II*\u{0}broken".to_bytes())
+  debug_assert(t.query(view::Role::Alert, label=msg("file_preview_failed")) is Some(_), "one that cannot be decoded says so")
+  t.dispose()
+  let (_, t) = cfp_open("teams.csv", "application/vnd.ms-excel", "name,team\nLin,desktop".to_bytes())
+  debug_assert(t.query(view::Role::Table, label="teams.csv") is Some(_), "a table by its name")
+  t.dispose()
+}
+
+test "a chat file its preview cannot read says why in its kind's own words" {
+  let says = fn(name : String, mime : String, why : String) -> String {
+    let (m, t) = cfp_open(name, mime, Bytes::new(0))
+    more_fed(m, comma_app_state::MoreFeed::Media("att:a1:0", comma_app_state::MediaState::MediaRefused(why)))
+    t.run_for(300.0)
+    let said = match t.query(view::Role::Alert) { Some(n) => n.label; None => "" }
+    t.dispose()
+    said
+  }
+  let most = fn(mb : String) -> String { msg("file_preview_office_too_large", args=[("limit", mb)]) }
+  for x in [("a.docx", "64"), ("a.xlsx", "32"), ("scan.tiff", "32"), ("a.ipynb", "16"), ("a.zip", "64"), ("a.tar", "64")] {
+    let said = says(x.0, "", "too_large")
+    debug_assert(said == most(x.1), "\{x.0}: \{said}")
+  }
+  debug_assert(says("a.pptx", "", "too_large") == msg("file_preview_slides_too_large"), "a deck")
+  debug_assert(says("a.docx", "", "network") == msg("file_preview_failed"), "a document that could not be read")
+  debug_assert(says("a.csv", "text/csv", "network") == msg("file_preview_failed"), "a table that could not be read")
+}
+
+test "a chat's PDF its reader cannot take says so and offers the download" {
+  for x in [("too_large", msg("file_preview_office_too_large", args=[("limit", "64")])), ("network", msg("file_preview_failed"))] {
+    let (m, t) = cfp_open("plan.pdf", "application/pdf", Bytes::new(0))
+    let fx = effects_of(m)
+    more_fed(m, comma_app_state::MoreFeed::Media("att:a1:0", comma_app_state::MediaState::MediaRefused(x.0)))
+    t.run_for(300.0)
+    debug_assert(shows(t, x.1), "\{x.0}: said")
+    t.click(view::Role::Button, label=msg("ui_file_download"))
+    t.run_for(100.0)
+    debug_assert(asked_more(fx, comma_app_state::MoreCmd::DownloadChatFile("att:a1:0", "plan.pdf")), "\{x.0}: its download")
+    t.dispose()
+  }
+}
+
+test "a chat file's read stops as its tab closes, another file shows or the sidebar closes, and starts anew as it is shown" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Home))
+  let file = fn(i : Int, name : String) -> comma_app_state::ChatFile {
+    comma_app_state::ChatFile::{ message: "a1", index: i, name, mime: "", kind: "file", path: "", size: 20000000L, local: false, hosted: false }
+  }
+  more_fed(m, comma_app_state::MoreFeed::ChatFiles([file(0, "plan.pdf"), file(1, "deck.pptx")]))
+  let (pdf, deck) = ("att:a1:0", "att:a1:1")
+  let fx = effects_of(m)
+  let t = page(m)
+  let does = fn(a : comma_app_state::AppAction) -> (Int, Int, Int) {
+    fx.clear()
+    m.act(a)
+    t.run_for(600.0)
+    let n = fn(c : comma_app_state::MoreCmd) -> Int {
+      let mut n = 0
+      for e in fx { if e == comma_app_state::Effect::More(c) { n += 1 } }
+      n
+    }
+    (n(comma_app_state::MoreCmd::LoadMedia(pdf)), n(comma_app_state::MoreCmd::CancelPreview(pdf)), n(comma_app_state::MoreCmd::LoadMedia(deck)))
+  }
+  let opens = fn(key : String) -> comma_app_state::AppAction { comma_app_state::AppAction::More(comma_app_state::MoreAct::PreviewOpen(key)) }
+  let _ = does(comma_app_state::AppAction::ToggleRightSidebar)
+  debug_assert(does(opens(pdf)) == (1, 0, 0), "asked once as it is shown")
+  debug_assert(does(opens(deck)) == (0, 1, 1) && m.media_of(pdf) is None, "another file: stopped")
+  debug_assert(does(opens(pdf)) == (1, 0, 0), "back: asked anew")
+  let was = does(comma_app_state::AppAction::ToggleRightSidebar)
+  debug_assert(was == (0, 1, 0), "the sidebar closed: stopped: \{was.0} \{was.1}")
+  let was = does(comma_app_state::AppAction::ToggleRightSidebar)
+  debug_assert(was == (1, 0, 0), "open again: asked anew: \{was.0} \{was.1}")
+  // (stopped by another view of it: asked again by the one that still shows it)
+  let was = does(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::CancelPreview(pdf))))
+  debug_assert(was == (1, 1, 0), "still shown: \{was.0} \{was.1}")
+  let was = does(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::CloseTab("file:" + pdf)))
+  debug_assert(was.0 == 0 && was.1 == 1, "its tab closed: stopped: \{was.0} \{was.1}")
+  // (one that is here is kept)
+  let _ = does(opens(pdf))
+  more_fed(m, comma_app_state::MoreFeed::Media(pdf, comma_app_state::MediaState::MediaRefused("network")))
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("file_preview_failed")), "a failed read is said")
+  debug_assert(does(opens(deck)).1 == 1 && does(opens(pdf)) == (1, 0, 0), "and tried again as it is opened again")
+  t.dispose()
+}
+
+// (`n` document windows of one model, each on a file of `size` bytes, each read answered at once; how many reads were
+// asked in `rounds` rounds, and how many files are here at the end)
+fn cfp_windows(n : Int, size : Int, rounds~ : Int = 30, lost~ : Bool = false) -> (Int, Int) {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Home))
+  let files : Array[comma_app_state::ChatFile] = []
+  for i in 0..<n {
+    files.push(comma_app_state::ChatFile::{ message: "a1", index: i, name: "d\{i}.docx", mime: "", kind: "file", path: "", size: size.to_int64(), local: false, hosted: false })
+  }
+  more_fed(m, comma_app_state::MoreFeed::ChatFiles(files))
+  let fx = effects_of(m)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    for i in 0..<n {
+      let _ = root.box(fn(slot : view::View) -> Unit { desktop_document_page(slot, m, "att:a1:\{i}", "") })
+    }
+  }, w=600.0, h=680.0, theme=comma_ui::ui_theme, platform=0)
+  let bytes = Bytes::new(size)
+  let mut asked = 0
+  for _round in 0..<rounds {
+    t.run_for(100.0)
+    let now = fx.copy()
+    fx.clear()
+    for e in now {
+      if e is comma_app_state::Effect::More(comma_app_state::MoreCmd::LoadMedia(k)) {
+        asked += 1
+        more_fed(m, comma_app_state::MoreFeed::Media(k, comma_app_state::MediaState::MediaHere(bytes, "")))
+      }
+    }
+    // (another picture read meanwhile; `lost`: every file let go of under its preview)
+    more_fed(m, comma_app_state::MoreFeed::Media("att:other:0", comma_app_state::MediaState::MediaHere(Bytes::new(1000), "")))
+    if lost { m.more.media.set([]) }
+  }
+  let mut here = 0
+  for i in 0..<n {
+    if m.media_of("att:a1:\{i}") is Some(comma_app_state::MediaState::MediaHere(_, _)) { here += 1 }
+  }
+  t.dispose()
+  debug_assert(m.more.previews_shown.length() == 0, "none shown once their windows closed")
+  (asked, here)
+}
+
+test "previews shown together past what is kept are each read once, as is one larger than all that is kept" {
+  let (asked, here) = cfp_windows(5, 10000000)
+  debug_assert(asked == 5 && here == 5, "five windows of 10 MB: \{asked} reads, \{here} here")
+  let (asked, here) = cfp_windows(1, 60000000)
+  debug_assert(asked == 1 && here == 1, "one of 60 MB: \{asked} reads, \{here} here")
+  let (asked, _) = cfp_windows(2, 1000, lost=true)
+  debug_assert(asked == 4, "let go of each time: each read once more, never without end: \{asked}")
+}
+
+test "a chat file's preview gone before its read is asked asks nothing, one closed and opened in one breath reads on" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Home))
+  let file = fn(i : Int, name : String) -> comma_app_state::ChatFile {
+    comma_app_state::ChatFile::{ message: "a1", index: i, name, mime: "", kind: "file", path: "", size: 20000000L, local: false, hosted: false }
+  }
+  more_fed(m, comma_app_state::MoreFeed::ChatFiles([file(0, "plan.pdf"), file(1, "deck.pptx")]))
+  let fx = effects_of(m)
+  let t = page(m)
+  let asks = fn(key : String) -> Int {
+    let mut n = 0
+    for e in fx { if e == comma_app_state::Effect::More(comma_app_state::MoreCmd::LoadMedia(key)) { n += 1 } }
+    n
+  }
+  let opens = fn(key : String) { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::PreviewOpen(key))) }
+  m.act(comma_app_state::AppAction::ToggleRightSidebar)
+  t.run_for(600.0)
+  opens("att:a1:0")
+  opens("att:a1:1")
+  t.run_for(600.0)
+  debug_assert(asks("att:a1:0") == 0 && asks("att:a1:1") == 1, "only the one shown: \{asks("att:a1:0")} \{asks("att:a1:1")}")
+  m.act(comma_app_state::AppAction::ToggleRightSidebar)
+  t.run_for(40.0)
+  m.act(comma_app_state::AppAction::ToggleRightSidebar)
+  t.run_for(600.0)
+  debug_assert(asks("att:a1:1") == 2 && m.media_of("att:a1:1") == Some(comma_app_state::MediaState::MediaAsked), "read again: \{asks("att:a1:1")}")
+  debug_assert(m.more.previews_shown == ["att:a1:1"], "shown once")
+  t.dispose()
+}
+
+test "a table's row in the Chat Sidebar is lit under the pointer, that row alone" {
+  let (_, t) = cfp_open("teams.csv", "text/csv", "name,team\nLin,desktop\nAna,web".to_bytes())
+  let lit = fn(words : String) -> Bool {
+    let at = dpg_at(t, words)
+    for d in t.drawn() {
+      if d.ground == comma_ui::colors().bg_secondary_hover && d.x <= at.0 && d.x + d.w > at.0 && d.y <= at.1 && d.y + d.h > at.1 {
+        return true
+      }
+    }
+    false
+  }
+  debug_assert(!lit("Lin") && !lit("Ana"), "none at first")
+  let at = dpg_at(t, "Lin")
+  t.move_to(at.0 + 2.0, at.1 + 2.0)
+  t.run_for(300.0)
+  debug_assert(lit("Lin") && lit("desktop") && !lit("Ana") && !lit("web"), "the row under the pointer")
+  t.dispose()
 }

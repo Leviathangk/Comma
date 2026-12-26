@@ -9,11 +9,37 @@ import "comma_net"
 import "comma_protocol"
 import "signals"
 
-// (a fake `synch`: `source resume|pause` answered, anything else (its `mcp` listing too) refused; every call logged in
-// `$DATA_DIR/cli.log`)
-let ss_fake_synch : String = "#!/bin/sh\nset -eu\nDATA_DIR=\"$2\"; shift 2\necho \"$*\" >> \"$DATA_DIR/cli.log\"\n" +
-  "case \"$1 $2\" in\n" +
-  "  'source resume'|'source pause') if [ -f \"$DATA_DIR/refuse\" ]; then echo 'no such source' >&2; exit 1; fi; echo ok ;;\n" +
+// (a fake `synch`: `source resume|pause` answered; `replica add|set|rm` kept in `$DATA_DIR/copies/<id>`, as the real
+// one refuses an `add` of one there and a `set` or `rm` of none; `mcp` the node's spaces, `spaces` (this device's and the
+// others') with their copies, and of each the one file `day.md` of `key:peer`; no `mcp` with `no-list`, its spaces refused with `no-spaces`, one that never
+// answers with `hang`, an `add` that never ends with `stuck`; every call logged in `cli.log`)
+let ss_fake_synch : String = "#!/bin/sh\nset -eu\nDATA_DIR=\"$2\"; shift 2\necho \"$*\" >> \"$DATA_DIR/cli.log\"\nmkdir -p \"$DATA_DIR/copies\"\n" +
+  "last=''; at=''; prev=''; for a in \"$@\"; do [ \"$prev\" = --checkout ] && at=\"$a\"; prev=\"$a\"; last=\"$a\"; done\n" +
+  "no() { echo \"$1\" >&2; exit 1; }\n" +
+  "case \"$1 ${2:-}\" in\n" +
+  "  'daemon status') echo 'daemon running (pid 999)' ;;\n" +
+  "  'id ') printf 'origin: key:own\\nnamed by: own.comma\\n' ;;\n" +
+  "  'peer ls'|'pin ls') : ;;\n" +
+  "  'source ls') while IFS='|' read -r sp src; do [ -z \"$src\" ] || printf '%s  fs  %s\\n' \"$sp\" \"$src\"; done < \"$DATA_DIR/spaces\" ;;\n" +
+  "  'source scan') : ;;\n" +
+  "  'source resume'|'source pause'|'source rm') [ ! -f \"$DATA_DIR/refuse\" ] || no 'no such source'; echo ok ;;\n" +
+  "  'replica add') if [ -f \"$DATA_DIR/stuck\" ]; then exec sleep 20; fi; [ ! -f \"$DATA_DIR/refuse\" ] || no 'no such source'; [ ! -f \"$DATA_DIR/copies/$last\" ] || no \"replica $last already exists\"; printf '%s' \"$at\" > \"$DATA_DIR/copies/$last\" ;;\n" +
+  "  'replica set') [ -f \"$DATA_DIR/copies/$last\" ] || no \"no replica $last\"; printf '%s' \"$at\" > \"$DATA_DIR/copies/$last\" ;;\n" +
+  "  'replica rm') [ -f \"$DATA_DIR/copies/$last\" ] || no \"no replica $last\"; rm \"$DATA_DIR/copies/$last\" ;;\n" +
+  "  'mcp ') [ ! -f \"$DATA_DIR/no-list\" ] || no 'no list'; if [ -f \"$DATA_DIR/hang\" ]; then exec sleep 60; fi\n" +
+  "    while IFS= read -r line; do\n" +
+  "      id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9][0-9]*\\).*/\\1/p'); [ -n \"$id\" ] || continue\n" +
+  "      case \"$line\" in\n" +
+  "      *initialize*) r='{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{}}' ;;\n" +
+  "      *synch_spaces*) xs=''; while IFS='|' read -r sp src; do [ -n \"$sp\" ] || continue\n" +
+  "          x=\"{\\\"id\\\":\\\"$sp\\\",\\\"source_path\\\":null,\\\"source_kind\\\":null\"; [ -z \"$src\" ] || x=\"{\\\"id\\\":\\\"$sp\\\",\\\"source_path\\\":\\\"$src\\\",\\\"source_kind\\\":\\\"filesystem\\\"\"\n" +
+  "          if [ -f \"$DATA_DIR/copies/$sp\" ]; then x=\"$x,\\\"retention\\\":\\\"current\\\",\\\"checkout_path\\\":\\\"$(cat \"$DATA_DIR/copies/$sp\")\\\"}\"; else x=\"$x,\\\"retention\\\":null,\\\"checkout_path\\\":null}\"; fi\n" +
+  "          xs=\"${xs:+$xs,}$x\"; done < \"$DATA_DIR/spaces\"\n" +
+  "        r=\"{\\\"content\\\":[],\\\"isError\\\":false,\\\"structuredContent\\\":{\\\"spaces\\\":[$xs]}}\"; [ ! -f \"$DATA_DIR/no-spaces\" ] || r='{\"content\":[],\"isError\":true,\"structuredContent\":{\"code\":\"unavailable\"}}' ;;\n" +
+  "      *) r='{\"content\":[],\"isError\":false,\"structuredContent\":{\"entries\":[{\"path\":\"day.md\",\"kind\":\"file\",\"size\":3,\"origin\":\"key:peer\",\"versions\":1}],\"next_cursor\":null}}' ;;\n" +
+  "      esac\n" +
+  "      printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":%s}\\n' \"$id\" \"$r\"\n" +
+  "    done ;;\n" +
   "  *) echo \"error: unrecognized subcommand '$1'\" >&2; exit 2 ;;\n" +
   "esac\n"
 
@@ -25,23 +51,25 @@ struct SsRig {
 }
 
 fn ss_rig(w : World) -> SsRig {
-  let dir = "/tmp/comma-space-sync-" + comma_net::os_random_i64().abs().to_string()
+  let dir = px_dir(w, "space-sync")
   let _ = fs_mkdir_p(w, dir + "/root")
   let _ = fs_write(w, dir + "/control.token", "0123456789abcdef0123456789abcdef")
   let _ = fs_write(w, dir + "/control.sock", "sock")
-  let _ = fs_write(w, dir + "/synch", ss_fake_synch)
-  let _ = proc_exec_capture(w, ["/bin/chmod", "+x", dir + "/synch"])
+  let _ = fs_write(w, dir + "/spaces", "comma-drive|" + dir + "/root\ndocs|\nnotes|" + dir + "/root/notes\nteam|\n")
+  let bin = px_program(w, dir + "/synch", ss_fake_synch)
   let st = SynchWorkerState::new()
   st.data_dir = dir
   st.local_root = dir + "/root"
-  st.synch_bin = dir + "/synch"
+  st.synch_bin = bin
   st.node_status = "ready"
   // (one this device publishes, from its folder here, and one it replicates)
   st.spaces.push(("notes", "Notes", dir + "/root/notes", false))
   st.spaces.push(("team", "Team", "", false))
   let demo = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 7L), comma_bridge::apply_settings)
   let bridge = comma_bridge::Bridge::new(demo.ports(fn(_u : String) { () }, platform_now(), false))
-  SsRig::{ dir, st, host: SynchHost::{ bridge, worker: SynchLink::new(), local_root: dir + "/root" }, m: bridge.model }
+  // (a person's own workspace, which may use this computer's Drive)
+  let _ = bridge.model.dispatch(comma_app_state::AppAction::WorkspaceKind(false, true))
+  SsRig::{ dir, st, host: SynchHost::{ bridge, worker: SynchLink::new(), local_root: dir + "/root", node: "", recordings_root: "", recordings: [] }, m: bridge.model }
 }
 
 // (the space's sync set as the Drive page asks it; the notice it left)
@@ -55,7 +83,7 @@ fn ss_set(w : World, r : SsRig, space : String, on : Bool) -> comma_app_state::N
 }
 
 fn ss_done(w : World, r : SsRig) -> Unit {
-  let _ = proc_exec_capture(w, ["/bin/rm", "-rf", r.dir])
+  px_done(w, r.dir)
 }
 
 // (a listed path: a file of one version from `origin`)
@@ -121,6 +149,7 @@ test "Drive space sync: what a published space turned on says, none included, ap
 
 test "Drive space sync: a published space whose listing fails is said as the sync failing, nothing adopted" (w : World) {
   let r = ss_rig(w)
+  let _ = fs_write(w, r.dir + "/no-list", "1")
   let n = ss_set(w, r, "notes", true)
   debug_assert(n.said == "drive_sync_failed_title" && n.tone == comma_app_state::NoticeTone::NoticeFailed, "failed: " + n.said)
   debug_assert(!fs_read(w, r.dir + "/cli.log").unwrap_or("").contains("adopt"), "nothing adopted")
@@ -195,8 +224,424 @@ test "D-10 Drive space sync: every folder turned off by the master switch says n
   let r = ss_rig(w)
   r.st.spaces.push(("docs", "Docs", "", true))
   r.st.spaces[1] = ("team", "Team", "", true)
+  let _ = fs_mkdir_p(w, r.dir + "/copies")
+  for id in ["team", "docs"] {
+    let _ = fs_write(w, r.dir + "/copies/" + id, r.dir + "/Comma Spaces/" + id)
+  }
   r.m.ui.notice.set(None)
   synch_worker_step(w, r.st, SynchCmd::SetSpacesSynced([("team", false), ("docs", false)].to_imm(), false, None), fn(ev : SynchEv) { r.host.on_event(ev) })
-  debug_assert(signals::untracked(fn() { r.m.ui.notice.get() }) is None && !r.st.spaces[1].3 && !r.st.spaces[2].3, "off, nothing said")
+  debug_assert(signals::untracked(fn() { r.m.ui.notice.get() }) is None && !ss_space(r, "team").synced && !ss_space(r, "docs").synced, "off, nothing said")
+  ss_done(w, r)
+}
+
+// ---- the spaces other devices publish (P-512; drive/index.ts `#listNode`, `#setSpaceSynced`, node-files.ts `spaceToDrive`)
+
+fn ss_space(r : SsRig, id : String) -> comma_app_state::DriveSpace {
+  for sp in signals::untracked(fn() { r.m.drive_spaces.get() }) {
+    if sp.id == id { return sp }
+  }
+  abort("not listed: " + id)
+}
+
+fn ss_ids(r : SsRig) -> Array[String] {
+  let out : Array[String] = []
+  for sp in signals::untracked(fn() { r.m.drive_spaces.get() }) {
+    if !sp.remote { out.push(sp.id) }
+  }
+  out
+}
+
+// (one command run through the worker, its events taken; the calls it made that change something)
+fn ss_run(w : World, r : SsRig, cmd : SynchCmd) -> Array[String] {
+  let _ = fs_write(w, r.dir + "/cli.log", "")
+  r.m.ui.notice.set(None)
+  synch_worker_step(w, r.st, cmd, fn(ev : SynchEv) { r.host.on_event(ev) })
+  let out : Array[String] = []
+  for line in fs_read(w, r.dir + "/cli.log").unwrap_or("").split("\n") {
+    if line.starts_with("replica ") || (line.starts_with("source ") && line != "source ls" && !line.starts_with("source scan")) { out.push(line.to_string()) }
+  }
+  out
+}
+
+fn ss_notice(r : SsRig) -> (String, String) {
+  match signals::untracked(fn() { r.m.ui.notice.get() }) { Some(n) => (n.said, n.detail); None => ("", "") }
+}
+
+// (a node as the app finds it: nothing of this launch's yet)
+fn ss_fresh(w : World) -> SsRig {
+  let r = ss_rig(w)
+  r.st.spaces.clear()
+  r.st.spaces.push(("comma-drive", "", r.dir + "/root", true))
+  let _ = ss_run(w, r, SynchCmd::Refresh)
+  debug_assert(r.st.node_status == "ready", "read: " + r.st.node_reason)
+  r
+}
+
+test "P-512 Drive spaces: what other devices publish is listed with its files, not synced, read-only here" (w : World) {
+  if desktop_os() == DesktopOs::Windows { return }
+  let r = ss_fresh(w)
+  debug_assert(ss_ids(r) == ["comma-drive", "docs", "notes", "team"], "every space, in the node's order: " + ss_ids(r).join(","))
+  let team = ss_space(r, "team")
+  debug_assert(team.name == "team" && !team.synced && !team.writable && !team.remote, "by its id, not synced, read-only")
+  let notes = ss_space(r, "notes")
+  debug_assert(notes.synced && notes.writable, "one published here that the settings do not mention: synced, written here")
+  debug_assert(r.m.ui.drive_local.get().space_path("team") == "" && r.m.ui.drive_local.get().space_path("notes") == r.dir + "/root/notes", "a folder only for what is published here")
+  let mut listed = false
+  for f in signals::untracked(fn() { r.m.files.get() }) {
+    if f.id == "synch:team:day.md" { listed = true }
+  }
+  debug_assert(listed, "its files")
+  // (gone from the node once that device stops publishing it)
+  let _ = fs_write(w, r.dir + "/spaces", "comma-drive|" + r.dir + "/root\n")
+  let _ = ss_run(w, r, SynchCmd::Refresh)
+  debug_assert(ss_ids(r) == ["comma-drive"], "no longer published: " + ss_ids(r).join(","))
+  ss_done(w, r)
+}
+
+test "P-512 Drive spaces: a listing that fails, and one that never answers, leave the spaces shown and say the node failed" (w : World) {
+  if desktop_os() == DesktopOs::Windows { return }
+  let r = ss_fresh(w)
+  let _ = fs_write(w, r.dir + "/no-list", "1")
+  let _ = ss_run(w, r, SynchCmd::Refresh)
+  debug_assert(r.st.node_status == "error" && ss_ids(r).length() == 4, "failed: kept")
+  let _ = fs_remove(w, r.dir + "/no-list")
+  // (the node there, its spaces refused: not an empty list)
+  let _ = fs_write(w, r.dir + "/no-spaces", "1")
+  let _ = ss_run(w, r, SynchCmd::Refresh)
+  debug_assert(r.st.node_status == "error" && ss_ids(r).length() == 4, "refused: kept")
+  let _ = fs_remove(w, r.dir + "/no-spaces")
+  // (the node's spaces asked for and no answer: given up at its deadline)
+  let _ = fs_write(w, r.dir + "/hang", "1")
+  let got = synch_mcp_spaces(w, r.st.synch_bin, r.dir, 200L, AtomicInt::new(0))
+  debug_assert(got == Err("timed out"), "spaces: timed out")
+  let read = synch_mcp_read(w, r.st.synch_bin, r.dir, fn(_x : Array[SynchSpace]) { [] }, "newest", false, 200L, AtomicInt::new(0))
+  debug_assert(read is Err("list failed: timed out"), "the refresh's read: timed out")
+  let _ = fs_remove(w, r.dir + "/hang")
+  let _ = ss_run(w, r, SynchCmd::Refresh)
+  debug_assert(r.st.node_status == "ready", "read again")
+  ss_done(w, r)
+}
+
+test "P-512 Drive spaces: one another device publishes turned on is copied into Comma Spaces, off let go; the node's word shown after" (w : World) {
+  if desktop_os() == DesktopOs::Windows { return }
+  let r = ss_fresh(w)
+  let at = r.dir + "/Comma Spaces/team"
+  let on = ss_run(w, r, SynchCmd::SetSpacesSynced([("team", true)].to_imm(), true, None))
+  debug_assert(on == ["replica add --retention current --checkout " + at + " team"], "a copy, no source touched: " + on.join(" | "))
+  debug_assert(fs_is_dir(w, at) && ss_space(r, "team").synced && !ss_space(r, "team").writable, "its checkout made, synced, still read-only")
+  debug_assert(ss_notice(r) == ("drive_sync_space_on_title", comma_app::msg("drive_sync_space_on_replica_description", args=[("path", at)])), "said where: " + ss_notice(r).1)
+  let h = r.m.ui.drive_local.get().sync_history[0]
+  debug_assert(h.name == "team" && h.folder && h.operation == comma_app_state::DriveSyncOperation::SyncAdded && h.direction == comma_app_state::DriveSyncDirection::SyncDownload, "in the history")
+  let off = ss_run(w, r, SynchCmd::SetSpacesSynced([("team", false)].to_imm(), true, None))
+  debug_assert(off == ["replica rm team"] && !ss_space(r, "team").synced && fs_is_dir(w, at), "let go, what is here stays: " + off.join(" | "))
+  debug_assert(ss_notice(r) == ("drive_sync_space_off_title", comma_app::msg("drive_sync_space_off_description")), "said")
+  // (a copy the node keeps already without this checkout: given one, not made twice)
+  let _ = fs_write(w, r.dir + "/copies/team", "")
+  let _ = ss_run(w, r, SynchCmd::Refresh)
+  debug_assert(!ss_space(r, "team").synced, "a copy with no checkout is not synced")
+  let again = ss_run(w, r, SynchCmd::SetSpacesSynced([("team", true)].to_imm(), true, None))
+  debug_assert(again == ["replica set --checkout " + at + " team"] && ss_space(r, "team").synced, "set: " + again.join(" | "))
+  // (let go elsewhere: the next read says so)
+  let _ = fs_remove(w, r.dir + "/copies/team")
+  let _ = ss_run(w, r, SynchCmd::Refresh)
+  debug_assert(!ss_space(r, "team").synced, "as the node says")
+  ss_done(w, r)
+}
+
+test "P-512 Drive spaces: a copy refused, or the node silent, ends as the sync failing, the switch as it was" (w : World) {
+  if desktop_os() == DesktopOs::Windows { return }
+  let r = ss_fresh(w)
+  let _ = fs_write(w, r.dir + "/refuse", "1")
+  let _ = ss_run(w, r, SynchCmd::SetSpacesSynced([("team", true)].to_imm(), true, None))
+  debug_assert(ss_notice(r).0 == "drive_sync_failed_title" && ss_notice(r).1.contains("no such source") && !ss_space(r, "team").synced, "refused: " + ss_notice(r).1)
+  debug_assert(r.st.node_status == "ready", "the node itself is well")
+  let _ = fs_remove(w, r.dir + "/refuse")
+  let _ = fs_write(w, r.dir + "/no-list", "1")
+  let calls = ss_run(w, r, SynchCmd::SetSpacesSynced([("team", true)].to_imm(), true, None))
+  debug_assert(calls.is_empty() && ss_notice(r).0 == "drive_sync_failed_title", "not known whether there is a copy: nothing asked")
+  let _ = ss_run(w, r, SynchCmd::SetSpacesSynced([("gone", true)].to_imm(), true, None))
+  debug_assert(ss_notice(r) == ("drive_sync_failed_title", "No such space."), "none of that id: " + ss_notice(r).1)
+  // (the command itself never ending: given up at its deadline)
+  let _ = fs_remove(w, r.dir + "/no-list")
+  let _ = fs_write(w, r.dir + "/stuck", "1")
+  debug_assert(r.st.run_timeout_ms == SYNCH_RUN_TIMEOUT_MS && SYNCH_RUN_TIMEOUT_MS > 0L, "every command has a deadline")
+  r.st.run_timeout_ms = 500L
+  let _ = ss_run(w, r, SynchCmd::SetSpacesSynced([("team", true)].to_imm(), true, None))
+  debug_assert(ss_notice(r).0 == "drive_sync_failed_title" && ss_notice(r).1.contains("timed out") && !ss_space(r, "team").synced, "never ending: " + ss_notice(r).1)
+  ss_done(w, r)
+}
+
+test "P-512 Drive spaces: an id another device chose never leads out of Comma Spaces nor reads as an option" (w : World) {
+  if desktop_os() == DesktopOs::Windows { return }
+  for id in ["..", ".", ". .", "a/b", "a\\b", "C:x", ""] {
+    debug_assert(space_checkout("/Users/lin/Comma Drive", id) is None, "refused: " + id)
+  }
+  debug_assert(space_checkout("/Users/lin/Comma Drive", "Field notes") == Some("/Users/lin/Comma Spaces/Field notes"), "a name")
+  debug_assert(space_checkout("", "team") is None, "no Drive folder here: nowhere to put it")
+  debug_assert(synch_words(["pin", "add"], "--budget/a.md") == ["pin", "add", "--", "--budget/a.md"] && synch_words(["pin", "add"], "team/a.md") == ["pin", "add", "team/a.md"], "after the options' end")
+  let r = ss_fresh(w)
+  let _ = fs_write(w, r.dir + "/spaces", "..|\n-x|\ncomma-drive|" + r.dir + "/root\n")
+  let _ = ss_run(w, r, SynchCmd::Refresh)
+  let calls = ss_run(w, r, SynchCmd::SetSpacesSynced([("..", true)].to_imm(), true, None))
+  debug_assert(calls.is_empty() && ss_notice(r).0 == "drive_sync_failed_title" && !ss_space(r, "..").synced, "nothing asked: " + calls.join(" | "))
+  let dash = ss_run(w, r, SynchCmd::SetSpacesSynced([("-x", true)].to_imm(), true, None))
+  debug_assert(dash == ["replica add --retention current --checkout " + r.dir + "/Comma Spaces/-x -- -x"], "a name, not an option: " + dash.join(" | "))
+  ss_done(w, r)
+}
+
+test "P-512 Drive spaces: deleted, a copy here is let go and the space stays listed while its device publishes it; one only seen asks the node nothing" (w : World) {
+  if desktop_os() == DesktopOs::Windows { return }
+  let r = ss_fresh(w)
+  let _ = ss_run(w, r, SynchCmd::SetSpacesSynced([("team", true)].to_imm(), true, None))
+  let _ = ss_run(w, r, SynchCmd::RenameSpace("team", "Our team"))
+  let _ = ss_run(w, r, SynchCmd::RenameSpace("notes", "Our notes"))
+  let copied = ss_run(w, r, SynchCmd::RemoveSpace("team"))
+  debug_assert(copied == ["replica rm team"] && ss_notice(r).0 == "drive_stop_sharing_done_title" && !ss_space(r, "team").synced, "the copy let go: " + copied.join(" | "))
+  debug_assert(ss_space(r, "team").name == "Our team", "still by the name given here: " + ss_space(r, "team").name)
+  let seen = ss_run(w, r, SynchCmd::RemoveSpace("docs"))
+  debug_assert(seen.is_empty() && ss_notice(r).0 == "drive_stop_sharing_done_title" && ss_ids(r).contains("docs"), "nothing here to stop: " + seen.join(" | "))
+  let own = ss_run(w, r, SynchCmd::RemoveSpace("notes"))
+  debug_assert(own == ["source rm notes"], "one published here: its source: " + own.join(" | "))
+  debug_assert(ss_space(r, "notes").name == "Our notes", "listed again, by the name given here: " + ss_space(r, "notes").name)
+  // (both: the copy, then the source)
+  let _ = fs_mkdir_p(w, r.dir + "/copies")
+  let _ = fs_write(w, r.dir + "/copies/notes", r.dir + "/Comma Spaces/notes")
+  let _ = ss_run(w, r, SynchCmd::Refresh)
+  let both = ss_run(w, r, SynchCmd::RemoveSpace("notes"))
+  debug_assert(both == ["replica rm notes", "source rm notes"], "both: " + both.join(" | "))
+  ss_done(w, r)
+}
+
+test "P-512 Drive spaces: a name given here to another device's space is kept through a restart and while that device is not seen" (w : World) {
+  if desktop_os() == DesktopOs::Windows { return }
+  let r = ss_fresh(w)
+  let _ = ss_run(w, r, SynchCmd::RenameSpace("team", "Our team"))
+  debug_assert(ss_space(r, "team").name == "Our team", "named")
+  let restart = fn() {
+    synch_worker_step(w, r.st, SynchCmd::Configure(r.dir, r.dir + "/root", r.dir + "/synch"), fn(_ev : SynchEv) { () })
+    r.st.own_origin = "key:own"
+  }
+  // (a launch before that device was seen again: the name still kept, whatever else is saved)
+  let all = fs_read(w, r.dir + "/spaces").unwrap_or("")
+  restart()
+  let _ = fs_write(w, r.dir + "/spaces", "comma-drive|" + r.dir + "/root\n")
+  let _ = ss_run(w, r, SynchCmd::Refresh)
+  let _ = ss_run(w, r, SynchCmd::SetSpacesSynced([("comma-drive", true)].to_imm(), false, None))
+  restart()
+  let _ = fs_write(w, r.dir + "/spaces", all)
+  let _ = ss_run(w, r, SynchCmd::Refresh)
+  debug_assert(ss_space(r, "team").name == "Our team" && !ss_space(r, "team").synced, "kept: " + ss_space(r, "team").name)
+  ss_done(w, r)
+}
+
+test "P-512 Drive spaces: a folder published here whose switch was never turned takes nothing in by itself after a restart either, whatever was saved between" (w : World) {
+  if desktop_os() == DesktopOs::Windows { return }
+  let r = ss_fresh(w)
+  // (the default space alone may)
+  let takes = fn() -> Array[String] {
+    let out : Array[String] = []
+    match r.st.pending_adoption {
+      Some(a) => { for x in a.plans.to_array() { out.push(x.0) } }
+      None => ()
+    }
+    out
+  }
+  let restart = fn() {
+    synch_worker_step(w, r.st, SynchCmd::Configure(r.dir, r.dir + "/root", r.dir + "/synch"), fn(_ev : SynchEv) { () })
+    let _ = ss_run(w, r, SynchCmd::Refresh)
+  }
+  debug_assert(takes() == ["comma-drive"], "first listed: " + takes().join(","))
+  // (another space named: every space's settings are written)
+  let _ = ss_run(w, r, SynchCmd::RenameSpace("team", "Our team"))
+  let _ = ss_run(w, r, SynchCmd::RenameSpace("notes", "Our notes"))
+  for time in ["once", "twice"] {
+    restart()
+    debug_assert(ss_space(r, "notes").name == "Our notes" && ss_space(r, "notes").synced, "listed as before, " + time)
+    debug_assert(takes() == ["comma-drive"], "started again " + time + ": " + takes().join(","))
+    let _ = ss_run(w, r, SynchCmd::RenameSpace("team", "Our team " + time))
+  }
+  // (its switch turned: said so from then on, off as on)
+  let _ = ss_run(w, r, SynchCmd::SetSpacesSynced([("notes", false)].to_imm(), true, None))
+  restart()
+  debug_assert(takes() == ["comma-drive"] && !ss_space(r, "notes").synced, "off: " + takes().join(","))
+  let _ = ss_run(w, r, SynchCmd::SetSpacesSynced([("notes", true)].to_imm(), true, None))
+  restart()
+  debug_assert(takes().contains("notes") && ss_space(r, "notes").synced, "on: " + takes().join(","))
+  ss_done(w, r)
+}
+
+test "P-512 Drive spaces: a copy is not put in the folder of another's copy, their ids told apart by case alone" (w : World) {
+  if desktop_os() == DesktopOs::Windows { return }
+  let r = ss_fresh(w)
+  let _ = fs_write(w, r.dir + "/spaces", "Team|\ncomma-drive|" + r.dir + "/root\nteam|\n")
+  let _ = ss_run(w, r, SynchCmd::Refresh)
+  let first = ss_run(w, r, SynchCmd::SetSpacesSynced([("team", true)].to_imm(), true, None))
+  debug_assert(first.length() == 1 && ss_space(r, "team").synced, "one: " + first.join(" | "))
+  let second = ss_run(w, r, SynchCmd::SetSpacesSynced([("Team", true)].to_imm(), true, None))
+  if desktop_os() == DesktopOs::Linux {
+    debug_assert(second.length() == 1, "two folders there: " + second.join(" | "))
+  } else {
+    debug_assert(second.is_empty() && ss_notice(r).0 == "drive_sync_failed_title" && ss_notice(r).1.contains("team"), "refused, and said: " + second.join(" | ") + ss_notice(r).1)
+  }
+  ss_done(w, r)
+}
+
+test "P-512 Drive spaces: a file kept offline is asked for by its name, never read as an option" (w : World) {
+  if desktop_os() == DesktopOs::Windows { return }
+  let r = ss_fresh(w)
+  let _ = ss_run(w, r, SynchCmd::KeepOffline(["synch:-x:day.md", "synch:team:day.md"].to_imm(), true))
+  let kept = fs_read(w, r.dir + "/cli.log").unwrap_or("")
+  let _ = ss_run(w, r, SynchCmd::KeepOffline(["synch:-x:day.md"].to_imm(), false))
+  let let_go = fs_read(w, r.dir + "/cli.log").unwrap_or("")
+  debug_assert(kept.contains("pin add -- -x/day.md\n") && kept.contains("pin add team/day.md\n") && let_go.contains("pin rm -- -x/day.md\n"), "its name: " + kept + let_go)
+  ss_done(w, r)
+}
+
+test "P-512 Drive spaces: a folder published here that the settings say nothing of, turned off, is still off once read again" (w : World) {
+  if desktop_os() == DesktopOs::Windows { return }
+  let r = ss_fresh(w)
+  debug_assert(ss_space(r, "notes").synced, "synced before")
+  let off = ss_run(w, r, SynchCmd::SetSpacesSynced([("notes", false)].to_imm(), true, None))
+  let h = r.m.ui.drive_local.get().sync_history
+  debug_assert(!h.is_empty() && h[0].name == "notes" && h[0].folder && h[0].operation == comma_app_state::DriveSyncOperation::SyncRemoved, "in the history")
+  let _ = ss_run(w, r, SynchCmd::Refresh)
+  debug_assert(off == ["source pause notes"] && !ss_space(r, "notes").synced, "off, and still off: " + off.join(" | "))
+  ss_done(w, r)
+}
+
+test "P-512 Drive spaces: a folder published here that the settings say nothing of takes nothing in by itself until its switch is turned" {
+  let row = fn(id : String, path : String) { SynchSpace::{ id, source_path: path, api: false, replica: false, checkout: "" } }
+  let node = [row("notes", "/x/notes")]
+  let first = listed_spaces(node, [("comma-drive", "", "/x/Drive", true)], [], [])
+  debug_assert(first.spaces == [("comma-drive", "", "/x/Drive", true), ("notes", "", "/x/notes", true)] && first.unset_adopt == ["notes"], "the default first while the node has it not; notes shown synced, not adopting")
+  debug_assert(listed_spaces(node, first.spaces, [], first.unset_adopt).unset_adopt == ["notes"], "read again: the same")
+  debug_assert(listed_spaces(node, first.spaces, [], []).unset_adopt.is_empty(), "turned here: as its switch says")
+  let saved = listed_spaces(node, [], [SpaceLocalSetting::{ space_id: "notes", auto_adopt: Some(false), label: Some("Notes"), root_path: None }], [])
+  debug_assert(saved.spaces[1] == ("notes", "Notes", "/x/notes", false) && saved.unset_adopt.is_empty() && saved.unlisted.is_empty(), "as saved: off, by its label")
+  // (gone from the node: what was said of each here is kept for when it is back)
+  let gone = listed_spaces([], [("notes", "Notes", "/x/notes", false), ("team", "Our team", "", true), ("docs", "", "", true)], [], []).unlisted
+  debug_assert(gone.length() == 2, "one nothing was said of is not kept: \{gone.length()}")
+  debug_assert(gone[0].space_id == "notes" && gone[0].auto_adopt == Some(false) && gone[0].label == Some("Notes"), "its switch and its name")
+  debug_assert(gone[1].space_id == "team" && gone[1].auto_adopt is None && gone[1].label == Some("Our team"), "another device's: its name alone")
+  // (and what the worker plans to take in by itself)
+  let st = SynchWorkerState::new()
+  st.own_origin = "key:own"
+  st.spaces.push(("notes", "", "/x/notes", true))
+  st.unset_adopt = ["notes"]
+  st.plan_adoption([], false)
+  debug_assert(st.pending_adoption is None, "nothing taken in by itself")
+  debug_assert(st.settings().spaces[0].auto_adopt is None, "nor saved as if its switch had been turned")
+  st.set_adopt("notes")
+  st.plan_adoption([], false)
+  debug_assert(st.pending_adoption is Some(_), "its switch turned: taken in")
+}
+
+test "P-512 Drive spaces, on two real nodes (COMMA_REAL_SYNCH_BIN): the other's space listed, copied here with its files, let go" (w : World) {
+  let real = env_get(w, "COMMA_REAL_SYNCH_BIN").unwrap_or("")
+  if real == "" || desktop_os() == DesktopOs::Windows { return }
+  let r = ss_rig(w)
+  r.st.synch_bin = real
+  let (own, peer) = (r.dir + "/own", r.dir + "/peer")
+  let port = 20000 + (comma_net::os_random_i64().abs() % 20000L).to_int()
+  let cli = fn(dir : String, args : Array[String]) -> String {
+    match synch_cli_exec(w, real, dir, args) { Ok(out) => out; Err(e) => abort(args.join(" ") + ": " + e) }
+  }
+  let key = fn(dir : String) -> String {
+    let _ = fs_mkdir_p(w, dir)
+    for line in cli(dir, ["init"]).split("\n") {
+      if line.starts_with("device key:") { return line.slice(11, line.length()).trim(" ").to_string() }
+    }
+    abort("no key")
+  }
+  let (a, b) = (key(own), key(peer))
+  // (this computer alone: no relay, no discovery)
+  let _ = cli(own, ["daemon", "start", "--offline", "--bind", "127.0.0.1:\{port}"])
+  let _ = cli(peer, ["daemon", "start", "--offline", "--bind", "127.0.0.1:\{port + 1}"])
+  let _ = cli(own, ["trust", "add", b, "--addr", "127.0.0.1:\{port + 1}"])
+  let _ = cli(peer, ["trust", "add", a, "--addr", "127.0.0.1:\{port}"])
+  let _ = fs_mkdir_p(w, r.dir + "/theirs")
+  let _ = fs_write(w, r.dir + "/theirs/day.md", "day")
+  let _ = cli(peer, ["source", "add", "team", r.dir + "/theirs"])
+  let _ = cli(peer, ["source", "scan", "team"])
+  let _ = cli(own, ["source", "add", "comma-drive", r.dir + "/root"])
+  let _ = cli(own, ["peer", "sync"])
+  r.st.data_dir = own
+  r.st.spaces.clear()
+  r.st.spaces.push(("comma-drive", "", r.dir + "/root", true))
+  let on = fn(ev : SynchEv) { r.host.on_event(ev) }
+  synch_worker_step(w, r.st, SynchCmd::Refresh, on)
+  debug_assert(r.st.node_status == "ready" && !ss_space(r, "team").synced, "listed: " + r.st.node_reason)
+  synch_worker_step(w, r.st, SynchCmd::SetSpacesSynced([("team", true)].to_imm(), true, None), on)
+  debug_assert(ss_space(r, "team").synced, "copied: " + ss_notice(r).1)
+  let copy = r.dir + "/Comma Spaces/team/day.md"
+  let mut tries = 0
+  while !fs_exists(w, copy) && tries < 150 {
+    tries = tries + 1
+    sleep_ms(w, 100)
+  }
+  debug_assert(fs_read(w, copy).unwrap_or("") == "day", "its file here")
+  synch_worker_step(w, r.st, SynchCmd::SetSpacesSynced([("team", false)].to_imm(), true, None), on)
+  debug_assert(!ss_space(r, "team").synced && fs_exists(w, copy), "let go, the file left: " + ss_notice(r).1)
+  let _ = cli(own, ["daemon", "stop"])
+  let _ = cli(peer, ["daemon", "stop"])
+  ss_done(w, r)
+}
+
+test "Drive space sync: the recorder's Drive is the default space once its node is ready, whatever workspace is shown" {
+  let link = SynchLink::new()
+  let demo = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 7L), comma_bridge::apply_settings)
+  let bridge = comma_bridge::Bridge::new(demo.ports(fn(_u : String) { () }, platform_now(), false))
+  let host = SynchHost::{ bridge, worker: link, local_root: "", node: "", recordings_root: "", recordings: [] }
+  let d = host.recording_drive()
+  // (a Team workspace shown: its own Drive page has no node)
+  let _ = bridge.model.dispatch(comma_app_state::AppAction::WorkspaceKind(true, false))
+  debug_assert((d.at)() == RecordingDriveAt::DriveStarting, "nothing heard yet: it may still come")
+  let said = fn(status : String, root : String) {
+    let file = fn(space : String, folder : String, name : String) -> String {
+      "{\"id\":\"synch:\{space}:\{folder}/\{name}\",\"space\":\"\{space}\",\"path\":[\"recording\",\"\{folder}\"],\"name\":\"\{name}\",\"size\":1}"
+    }
+    host.on_event(SynchEv::Snapshot("{\"status\":\"\{status}\",\"local_sync_root\":\"/s\",\"space_paths\":[{\"id\":\"comma-drive\",\"path\":\"\{root}\"},{\"id\":\"notes\",\"path\":\"/s/notes\"}],\"files\":[" +
+      file("comma-drive", "2026-10-09", "a.m4a") + "," + file("comma-drive", "2026-10-08", "b.m4a") + "," + file("notes", "2026-10-09", "c.m4a") + "]}"))
+  }
+  said("starting", "/s/drive")
+  debug_assert((d.at)() == RecordingDriveAt::DriveStarting, "starting")
+  said("ready", "/s/drive")
+  debug_assert((d.at)() == RecordingDriveAt::DriveAt("comma-drive", "/s/drive"), "ready: the default space's folder")
+  debug_assert((d.names)("2026-10-09") == ["a.m4a"], "that day's, in that space: " + (d.names)("2026-10-09").join(","))
+  said("ready", "")
+  debug_assert((d.at)() == RecordingDriveAt::DriveAway, "no folder of it here")
+  said("ready", "/s/drive")
+  host.on_event(SynchEv::Snapshot("{\"status\":\"ready\",\"local_sync_root\":\"/s\",\"space_paths\":[{\"id\":\"notes\",\"path\":\"/s/notes\"}]}"))
+  debug_assert((d.at)() == RecordingDriveAt::DriveAway, "the space gone from this device")
+  said("error", "/s/drive")
+  debug_assert((d.at)() == RecordingDriveAt::DriveAway, "a node that cannot run")
+}
+
+test "Drive space sync: a file the recorder put in Drive is read in at once and listed; one the node refuses is in the history, to try again" (w : World) {
+  let r = ss_rig(w)
+  let snaps : Array[String] = []
+  let took = fn() {
+    synch_worker_step(w, r.st, SynchCmd::Took("comma-drive", "recording/2026-10-09/Zoom.m4a", "Zoom.m4a", 7L), fn(ev : SynchEv) {
+      match ev {
+        SynchEv::Snapshot(raw) => snaps.push(raw)
+        _ => ()
+      }
+    })
+  }
+  r.st.spaces.push(("comma-drive", "", r.dir + "/root", true))
+  took()
+  debug_assert(fs_read(w, r.dir + "/cli.log").unwrap_or("").contains("source scan comma-drive"), "the node reads it in: " + fs_read(w, r.dir + "/cli.log").unwrap_or(""))
+  let last = r.st.history[0]
+  debug_assert(last.name == "Zoom.m4a" && last.status == comma_app_state::DriveSyncStatus::SyncSuccess && snaps.length() >= 1, "in the history, the page told")
+  // (a node gone)
+  let _ = fs_write(w, r.dir + "/synch", "#!/bin/sh\necho 'no node' >&2\nexit 1\n")
+  took()
+  let mut failed = 0
+  for h in r.st.history {
+    if h.name == "Zoom.m4a" && h.status == comma_app_state::DriveSyncStatus::SyncFailed {
+      failed = failed + 1
+    }
+  }
+  debug_assert(failed == 1, "said as not sent")
   ss_done(w, r)
 }

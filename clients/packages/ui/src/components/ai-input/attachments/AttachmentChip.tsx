@@ -1,7 +1,13 @@
 import { useCommaMessages } from "@comma/i18n/react";
 import { Button as AriaButton } from "react-aria-components";
 import { HoverCard } from "../../hover-card";
-import { ChevronRightSmallIcon, FileIcon, FileTextIcon, ImageIcon } from "../../icons";
+import {
+  ChevronRightSmallIcon,
+  CrossLargeIcon,
+  FileIcon,
+  FileTextIcon,
+  ImageIcon,
+} from "../../icons";
 import { cx } from "../../utils";
 import {
   aiInputAttachment,
@@ -25,6 +31,9 @@ import {
   aiInputSelectionAttachment,
   aiInputSelectionNote,
   aiInputSelectionPicture,
+  aiInputWhiteboardAttachment,
+  aiInputWhiteboardPicture,
+  aiInputWhiteboardTitle,
   aiInputSnippetAttachment,
   aiInputSnippetExpand,
   aiInputSnippetIconSurface,
@@ -199,6 +208,41 @@ const SelectionAttachment = ({ attachment, onRemove }: AttachmentTileProps) => (
   </div>
 );
 
+const WhiteboardAttachment = ({ attachment, onRemove }: AttachmentTileProps) => {
+  const messages = useCommaMessages();
+  const canRemove = Boolean(attachment.onRemove || onRemove);
+  const handleRemove = () => {
+    attachment.onRemove?.();
+    onRemove?.(attachment);
+  };
+  return (
+    <div
+      className={cx(aiInputAttachment, aiInputWhiteboardAttachment)}
+      data-slot="whiteboard-attachment"
+    >
+      <div className={aiInputWhiteboardPicture} data-slot="whiteboard-picture">
+        {attachment.thumbnailSrc ? (
+          <img alt={attachment.alt ?? ""} src={attachment.thumbnailSrc} />
+        ) : (
+          <ImageIcon />
+        )}
+      </div>
+      <span className={aiInputWhiteboardTitle} title={attachment.name}>
+        {attachment.name}
+      </span>
+      {canRemove ? (
+        <AriaButton
+          aria-label={messages.ui_ai_remove_attachment({ name: attachment.name })}
+          className="inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-full text-neutral-400 transition-colors hover:bg-black/6 hover:text-neutral-700 focus-visible:shadow-focus-gray dark:text-neutral-400 dark:hover:bg-white/10 dark:hover:text-neutral-100"
+          onPress={handleRemove}
+        >
+          <CrossLargeIcon className="size-2.5" />
+        </AriaButton>
+      ) : null}
+    </div>
+  );
+};
+
 export const AttachmentChip = ({
   attachment,
   onPreview,
@@ -206,6 +250,8 @@ export const AttachmentChip = ({
 }: ImageAttachmentProps) =>
   attachment.type === "quote" ? (
     <QuoteAttachment attachment={attachment} onRemove={onRemove} />
+  ) : attachment.type === "whiteboard" ? (
+    <WhiteboardAttachment attachment={attachment} onRemove={onRemove} />
   ) : attachment.type === "selection" ? (
     <SelectionAttachment attachment={attachment} onRemove={onRemove} />
   ) : attachment.type === "snippet" ? (

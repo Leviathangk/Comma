@@ -302,15 +302,18 @@ test "more wire: a large video attachment streams by parts as its player asks, n
 }
 
 // (signed in over the test host with `workspaces` listed (the first the one worked in), Home's Router chat `r_1` made)
-fn signed_in_host(workspaces : String) -> (comma_core::FakeHost, Bridge, () -> Unit) {
+// (`within`: once signed in the bridge syncs inside each command too, as a host's `on_step` may)
+fn signed_in_host(workspaces : String, within~ : Bool = false) -> (comma_core::FakeHost, Bridge, () -> Unit) {
   let host = comma_core::FakeHost::new(test_info())
   let sig = comma_core::CoreSignals::new(host.core)
+  let syncs : Array[Bridge] = []
   let ports = BridgePorts::{
     core: host.core,
     signals: sig,
     dispatch: fn(c : comma_core::CoreCmd) {
       host.cmd(c)
       let _ = sig.apply(host.core)
+      for b in syncs { b.sync() }
     },
     open_url: fn(_u : String) { () },
     platform: comma_app_state::Platform::Linux,
@@ -336,6 +339,7 @@ fn signed_in_host(workspaces : String) -> (comma_core::FakeHost, Bridge, () -> U
   settle()
   debug_assert(host.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, "{\"group_id\":\"g_1\",\"id\":\"r_1\",\"title\":\"Comma\",\"status\":\"active\",\"kind\":\"user_chat\"}"), "the Router chat")
   settle()
+  if within { syncs.push(b) }
   (host, b, settle)
 }
 
@@ -668,7 +672,7 @@ test "more wire: cold start opening a historical task names a departed member fr
   b.assert_current()
 }
 
-test "more wire: preview history clears Core stream, dedup cache, and backoff timer across thread switches, and SSE 403 enters error state" {
+test "more wire: preview history clears Core stream, dedup cache, and backoff timer across thread switches, and a refused page enters error state" {
   let (host, b, settle) = signed_in_host("{\"data\":[{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"Mine\",\"kind\":\"standard\",\"status\":\"ready\"}]}")
   debug_assert(home_history(host, "g_1", "r_1", "{\"data\":[]}"), "home messages")
   settle()
@@ -702,6 +706,10 @@ test "more wire: preview history clears Core stream, dedup cache, and backoff ti
   settle()
   b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::LoadSessionHistoryPreview("t_a", "w_1"))))
   settle()
+  match b.model.more.session_history_preview.get() {
+    Some(h) => debug_assert(h.records.length() == 1, "what was read shown at once, before any answer")
+    None => debug_assert(false, "re-hover shows nothing")
+  }
   debug_assert(host.stream_accept(a_stream, 200, ""), "reopened t_a stream accepted")
   debug_assert(host.stream_push(a_stream, "event: history\ndata: " + frame_a + "\n\n"), "identical frame pushed")
   settle()
@@ -720,11 +728,12 @@ test "more wire: preview history clears Core stream, dedup cache, and backoff ti
   host.advance(30000L)
   settle()
   debug_assert(!host.stream_open(b_stream), "t_b backoff timer cancelled on thread switch")
-  // 5) SSE 403 first with empty records: Core clears loading and preview UI enters error state, not loading.
+  // 5) The stream refused, then the page, with nothing read: the preview says it failed, not that it loads.
   b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::LoadSessionHistoryPreview("t_a", "w_2"))))
   settle()
   let a2_stream = "/v1/comma/groups/g_1/conversations/t_a/participants/w_2/history/events"
   debug_assert(host.stream_accept(a2_stream, 403, "{}"), "SSE 403")
+  debug_assert(host.respond("GET", "/v1/comma/groups/g_1/conversations/t_a/participants/w_2/history?limit=3", 403, "{\"error\":\"forbidden\"}"), "page 403")
   settle()
   let t = ui::Tester::tree(fn(root : view::View) {
     let _ = root.width(view::Live::Is(Some(comma_tokens::width_xs + comma_tokens::space_xl)))
@@ -737,7 +746,7 @@ test "more wire: preview history clears Core stream, dedup cache, and backoff ti
     if d.words.contains(comma_i18n::text(comma_i18n::Locale::En, comma_i18n::require_key("session_history_failed"))) { saw_err = true }
     if d.words.contains(comma_i18n::text(comma_i18n::Locale::En, comma_i18n::require_key("session_history_loading"))) { saw_load = true }
   }
-  debug_assert(saw_err && !saw_load, "SSE 403 preview shows error not loading: err=\{saw_err} load=\{saw_load}")
+  debug_assert(saw_err && !saw_load, "a refused preview shows error not loading: err=\{saw_err} load=\{saw_load}")
   t.dispose()
   b.assert_current()
 }

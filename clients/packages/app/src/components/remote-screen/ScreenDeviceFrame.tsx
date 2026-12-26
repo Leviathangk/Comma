@@ -8,11 +8,11 @@ import {
   PhoneDynamicIslandIcon,
   ReloadIcon,
   TabletIcon,
+  TentPostureIcon,
   VolumeDownIcon,
   VolumeOffIcon,
   VolumeUpIcon,
 } from "@comma/ui/components/icons";
-import { TentPostureIcon } from "./devices/TentPostureIcon";
 import type { TooltipPlacement } from "@comma/ui/components/tooltip";
 import { isReducedMotionEnabled } from "@comma/ui/tokens";
 import {

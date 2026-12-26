@@ -29,7 +29,10 @@ import {
 import { StrictMode, act, useEffect, useState } from "react";
 import { describe, expect, it, vi } from "vitest";
 import { CommaAppShortcutsProvider } from "../../shortcuts/commaAppShortcuts";
-import { CommaWebClientSettingsProvider } from "../../commaClientSettings";
+import {
+  CommaWebClientSettingsProvider,
+  useCommaClientSettings,
+} from "../../commaClientSettings";
 import {
   DraftSelectionsProvider,
   useConversationDraftSelections,
@@ -133,6 +136,12 @@ vi.mock("../../chat/useWorkspaceSkills", () => ({
   useWorkspaceSkills: () => [],
 }));
 
+vi.mock("../../whiteboard/WhiteboardPanel", () => ({
+  WhiteboardPanel: ({ boardId }: { boardId: string }) => (
+    <div data-testid={`mock-whiteboard-panel-${boardId}`}>Whiteboard {boardId}</div>
+  ),
+}));
+
 vi.mock("../../chat/conversation/useConversation", () => {
   return {
     useConversation: (
@@ -151,6 +160,8 @@ vi.mock("../../chat/conversation/useConversation", () => {
       setDraft: noop,
       state: {
         conversation: {
+          id: conversationId,
+          kind: conversationId?.startsWith("task-") ? "agent_task" : "user_chat",
           title: `Task ${conversationId}`,
         },
         testConversationId: conversationId,
@@ -2992,6 +3003,85 @@ describe("ChatSidebar", () => {
       bounds.mockRestore();
       nativeBridge.platform = "web";
     }
+  });
+
+  it("gates the whiteboard button, tab, and panel behind whiteboardEnabled", async () => {
+    const taskHost: ChatSidebarHost = {
+      conversationId: "task-wb-flag",
+      groupId: "grp_test",
+      workspaceId: "workspace-1",
+    };
+    let toggleFlag!: (enabled: boolean) => void;
+    let sidebarApi!: ReturnType<typeof useChatSidebar>;
+
+    function WhiteboardFlagHarness() {
+      const { update } = useCommaClientSettings();
+      sidebarApi = useChatSidebar();
+      toggleFlag = (enabled) => {
+        void update({ whiteboardEnabled: enabled });
+      };
+      useRegisterChatSidebarHost(taskHost);
+      return <ChatSidebar />;
+    }
+
+    const rootRoute = createRootRoute({ component: WhiteboardFlagHarness });
+    const router = createRouter({
+      history: createMemoryHistory({ initialEntries: ["/"] }),
+      routeTree: rootRoute,
+    });
+
+    render(
+      <CommaWebClientSettingsProvider>
+        <CommaAppShortcutsProvider>
+          <ChatSidebarProvider>
+            <DraftSelectionsProvider>
+              <RouterProvider router={router} />
+            </DraftSelectionsProvider>
+          </ChatSidebarProvider>
+        </CommaAppShortcutsProvider>
+      </CommaWebClientSettingsProvider>
+    );
+
+    await waitFor(() => expect(sidebarApi).toBeDefined());
+    act(() => {
+      sidebarApi.openBrowser(taskHost, { url: "https://example.com/docs" });
+    });
+
+    // Default (whiteboardEnabled: false): header button is hidden.
+    await screen.findByTestId("chat-sidebar");
+    expect(
+      screen.queryByTestId("chat-sidebar-open-whiteboard")
+    ).not.toBeInTheDocument();
+
+    // Even if a whiteboard page is opened directly in context, no tab or panel renders while off.
+    act(() => {
+      sidebarApi.openWhiteboard(taskHost, {
+        boardId: "wb_hidden",
+        title: "Hidden Board",
+        ...taskHost,
+      });
+    });
+    expect(
+      screen.queryByTestId("mock-whiteboard-panel-wb_hidden")
+    ).not.toBeInTheDocument();
+    expect(screen.queryByRole("tab", { name: "Hidden Board" })).not.toBeInTheDocument();
+
+    // Turning whiteboardEnabled on reveals the header button and whiteboard tab/panel.
+    act(() => toggleFlag(true));
+    expect(await screen.findByTestId("chat-sidebar-open-whiteboard")).toBeVisible();
+    expect(await screen.findByTestId("mock-whiteboard-panel-wb_hidden")).toBeVisible();
+    expect(screen.getByRole("tab", { name: "Hidden Board" })).toBeVisible();
+
+    // Turning whiteboardEnabled off hides both again gracefully.
+    act(() => toggleFlag(false));
+    await waitFor(() => {
+      expect(
+        screen.queryByTestId("chat-sidebar-open-whiteboard")
+      ).not.toBeInTheDocument();
+      expect(
+        screen.queryByTestId("mock-whiteboard-panel-wb_hidden")
+      ).not.toBeInTheDocument();
+    });
   });
 });
 

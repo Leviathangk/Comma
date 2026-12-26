@@ -253,6 +253,16 @@ defmodule Comma.CollaborationGuests do
          |> Repo.update_all(set: [status: "left", decided_at: current, updated_at: current]) do
       {1, [updated]} ->
         revoke_sessions(updated.id)
+
+        if SystemsRuntime.Proc.whereis(SalixWeb.PubSub) != nil do
+          Phoenix.PubSub.broadcast(
+            SalixWeb.PubSub,
+            Comma.Whiteboards.revocation_topic(updated.group_id, updated.conversation_id),
+            {:collaboration_revoked,
+             %{user_id: "guest:" <> updated.id, collaborator_id: updated.id}}
+          )
+        end
+
         {:ok, %{"id" => updated.id, "status" => updated.status}}
 
       _ ->

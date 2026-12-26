@@ -1,0 +1,343 @@
+// A coding Task's sandbox's screen, live over its conversation while something is on it (chat/tasks/CodingScreenInline.tsx,
+// useCodingScreenLive.ts, ConversationView.tsx `sandboxScreen`), in stream_card.pion's card: for the Task's owner
+// alone, only looking, nothing asked for it by itself. Each conversation of a Task (the route's, the Chat Sidebar's, a
+// Feed column's) says while it is in front and its Worker is on that screen; the window's cards are drawn from what they
+// say, each in its conversation's top end corner, over the Task's details where they are docked there (task-details.css:
+// they take none of its width).
+//
+// The card goes, and its view with it (its stream, its decoder and what waits for it), as any of it ends: another Task or
+// page, the Worker's result, the screen empty or the sandbox stopped, signed out, closed by the person, its tab open in the
+// Chat Sidebar, the window hidden for `coding_screen_hide_ms` (not while a screen fills the display).
+//
+// And the deck a window's floating screens make (screenDeck.ts). Deviations: a
+// card behind takes the deck's place at once, not on a spring slower than the one before it.
+
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+// (`HIDE_RELEASE_MS`: a window on its way into its own Space or back is told hidden for some 500 ms)
+let coding_screen_hide_ms : Double = 1500.0
+
+// --- The deck -----------------------------------------------------------------------------------------------------------
+
+// A card that played: its key, its name, the rectangle it rests in the corner of.
+struct DeckCard {
+  key : String
+  title : () -> String
+  area : () -> (Double, Double, Double, Double)
+}
+
+// A conversation whose Task's sandbox's screen shows now: its Task, where it is in the window, and the card the person
+// closed while it goes on ("" none).
+struct CodingAsk {
+  id : Int
+  task : String
+  area : () -> (Double, Double, Double, Double)
+  closed : signals::Signal[String]
+}
+
+// A window's floating screens: those that played, the front one first, and how far from its corner it rests; the
+// conversations that show one.
+struct ScreenDeck {
+  cards : signals::Signal[Array[DeckCard]]
+  place : signals::Signal[(Double, Double)]
+  asks : signals::Signal[Array[CodingAsk]]
+  mut serial : Int
+}
+
+let screen_deck : ui::Context[Option[ScreenDeck]] = ui::Context::new(fn() { None })
+
+// (the one of `layer`'s window, made as it is first asked for)
+fn screen_deck_of(layer : comma_ui::Layer) -> ScreenDeck {
+  match screen_deck.untracked(layer.node()) {
+    Some(d) => d
+    None => {
+      let d = ScreenDeck::{ cards: signals::signal_ref([]), place: signals::signal((0.0, 0.0)), asks: signals::signal_ref([]), serial: 0 }
+      screen_deck.provide_is(layer.node(), Some(d))
+      d
+    }
+  }
+}
+
+// (how far behind the front card `key`'s is: 0 in front, or not in the deck yet)
+fn ScreenDeck::depth(self : ScreenDeck, key : String) -> Int {
+  for i, c in self.cards.get() {
+    if c.key == key { return i }
+  }
+  0
+}
+
+fn ScreenDeck::holds(self : ScreenDeck, key : String) -> Bool {
+  for c in self.cards.untracked() {
+    if c.key == key { return true }
+  }
+  false
+}
+
+// (`useScreenDeck`: a card joins as its first picture plays, at the front: it is the one the person has not seen)
+fn ScreenDeck::join(self : ScreenDeck, card : DeckCard) -> Unit {
+  let next : Array[DeckCard] = [card]
+  for c in self.cards.untracked() {
+    if c.key != card.key { next.push(c) }
+  }
+  self.cards.set(next)
+}
+
+fn ScreenDeck::leave(self : ScreenDeck, key : String) -> Unit {
+  if !self.holds(key) { return }
+  let next : Array[DeckCard] = []
+  for c in self.cards.untracked() {
+    if c.key != key { next.push(c) }
+  }
+  self.cards.set(next)
+}
+
+fn ScreenDeck::front(self : ScreenDeck, key : String) -> Unit {
+  for c in self.cards.untracked() {
+    if c.key == key { return self.join(c) }
+  }
+}
+
+// `card` in `slot` while it is the deck's front one, or has not played yet; behind, its edge alone is drawn
+// (`screen_deck_edges`) and it holds no stream. It leaves the deck with `slot`.
+fn deck_slot(slot : view::View, deck : ScreenDeck, key : String, card : (view::View) -> Unit) -> Unit {
+  let behind = slot.memo_by(fn() { deck.depth(key) > 0 }, fn(a, b) { a == b })
+  slot.switch_by(behind, fn(at : view::View, away : Bool) -> Unit {
+    let _ = at.fill().points(view::Live::Is(false))
+    if !away { card(at) }
+  })
+  let _ = slot.owns(fn() { deck.leave(key) })
+}
+
+// The edges of the cards behind the front one, under it (`.comma-remote-screen[data-depth]`: `spacing-6xl` high, md
+// further up and 0.06 smaller each, to the third); pressed, one comes to the front.
+fn screen_deck_edges(f : Frame, deck : ScreenDeck) -> Unit {
+  let m = f.model
+  let _ = f.layer.node().box(fn(area : view::View) -> Unit {
+    screen_full_hides(area)
+    let _ = area.over(view::Live::Is(true)).points(view::Live::Is(false))
+    let _ = area.box(fn(room : view::View) -> Unit {
+      let _ = room.fill().points(view::Live::Is(false)).laid_nowhere(view::Live::By(fn() { router_covered(m) }))
+      // (the last first: the nearer over the further)
+      room.each(fn() -> Array[String] {
+        let cards = deck.cards.get()
+        let out : Array[String] = []
+        let mut i = cards.length() - 1
+        while i > 0 {
+          out.push(cards[i].key)
+          i -= 1
+        }
+        out
+      }, fn(k : String) { k }, fn(slot : view::View, item : signals::Signal[String]) -> Unit {
+        let key = item.untracked()
+        let _ = slot.over(view::Live::Is(true)).points(view::Live::Is(false))
+        for c in deck.cards.untracked() {
+          if c.key == key {
+            deck_edge(slot, deck, c)
+            break
+          }
+        }
+      }, at_once=true)
+    })
+  })
+}
+
+fn deck_edge(slot : view::View, deck : ScreenDeck, c : DeckCard) -> Unit {
+  let depth = fn() { let d = deck.depth(c.key); (if d > 3 { 3 } else if d < 1 { 1 } else { d }).to_double() }
+  let width = fn() { let (_x, _y, w, _h) = (c.area)(); let most = w - 2.0 * comma_tokens::space_xl; if most < stream_card_width { most } else { stream_card_width } }
+  let _ = plain_button(slot, c.title, fn() { comma_ui::cause(fn() { deck.front(c.key) }) }, fn(b : view::View) {
+    let _ = b
+    .over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), None))
+    .width(view::Live::By(fn() { Some(width()) }))
+    .height(view::Live::Is(Some(comma_tokens::space_6xl)))
+    .offset(view::Live::By(fn() {
+      let (x, y, w, _h) = (c.area)()
+      let (dx, dy) = deck.place.get()
+      (x + w - comma_tokens::space_xl - width() + dx, y + comma_tokens::space_xl + dy - comma_tokens::space_md * depth())
+    }))
+    .scale(view::Live::By(fn() { 1.0 - 0.06 * depth() }), about=view::Pivot::At(0.5, 0.0))
+    comma_ui::face(b, fn() { comma_tokens::radius_2xl }, fn() {
+      if b.pointed() && ui::pointing() == ui::Pointing::Mouse { comma_ui::colors().bg_tertiary } else { comma_ui::colors().bg_secondary }
+    }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_md, comma_tokens::shadow_dark_md) })
+  }, hover_ground=false)
+}
+
+// --- A conversation's part ------------------------------------------------------------------------------------------------
+
+// (ConversationView.tsx `sandboxScreen`: whom Task `task`'s running sandbox shows its screen and the Device it runs as,
+// while something is on it)
+fn sandbox_screen(m : comma_app_state::AppModel, task : String) -> Option[(String, String)] {
+  match m.coding_task(task) {
+    Some(c) => match c.sandbox {
+      Some(s) if s.state == "ready" && s.screen_active && s.screen_owner != "" && s.screen_device != "" => Some((s.screen_owner, s.screen_device))
+      _ => None
+    }
+    None => None
+  }
+}
+
+///|
+/// Task `id`'s conversation in `pane` (its foot `foot`'s: the composer's zone goes with it) shows its sandbox's screen
+/// while the page is in front, its messages are there (`loading` not) and its Worker's turn goes on: from the station's
+/// word that something is on it to the message that ends the turn, for the station says the screen ended only after that
+/// message; from then on not till the station says so, or a person writes again (`useCodingScreenLive`).
+pub fn coding_screen_inline(pane : view::View, foot : view::View, f : Frame, id : String, thread : () -> Array[comma_app_state::Message], loading : () -> Bool) -> Unit {
+  let m = f.model
+  if screen_port.v is None {
+    return
+  }
+  let deck = screen_deck_of(f.layer)
+  deck.serial += 1
+  let serial = deck.serial
+  let place = signals::signal((0.0, 0.0, 0.0, 0.0))
+  let bottom = signals::signal(0.0)
+  let _ = pane.owns(pane.on_layout(fn(x : Double, y : Double, w : Double, h : Double) { place.set((x, y, w, h)) }))
+  let _ = pane.owns(foot.on_layout(fn(_x : Double, y : Double, _w : Double, h : Double) { bottom.set(y + h) }))
+  let active = pane.memo_by(fn() { sandbox_screen(m, id) is Some(_) }, fn(a, b) { a == b })
+  // (the last message shown: the one that ends the turn, or a person's)
+  let last = pane.memo_by(fn() -> (String, Bool) {
+    if !active() { return ("", false) }
+    let ms = thread()
+    if ms.length() == 0 { return ("", false) }
+    let x = ms[ms.length() - 1]
+    let ending = match m.coding_task(id) { Some(c) if c.turn_end == x.id => x.id; _ => "" }
+    (ending, x.from == "" && !(x.parts.length() > 0 && x.parts[0] is comma_app_state::Part::MemberChange(_, _)))
+  }, fn(a, b) { a == b })
+  let closed_by = signals::signal("")
+  pane.reacts(fn() { (active(), last()) }, fn(k : (Bool, (String, Bool))) {
+    if !k.0 || k.1.1 { closed_by.set("") } else if k.1.0 != "" { closed_by.set(k.1.0) }
+  })
+  let live = fn() { active() && !loading() && closed_by.get() == "" }
+  let ask = CodingAsk::{ id: serial, task: id, closed: signals::signal(""), area: fn() {
+    let (x, y, w, h) = place.get()
+    let to = bottom.get()
+    (x, y, w, if to - y > h { to - y } else { h })
+  } }
+  watch_while_seen(pane, live, fn(on : Bool) {
+    let next : Array[CodingAsk] = []
+    for a in deck.asks.untracked() {
+      if a.id != serial { next.push(a) }
+    }
+    if on {
+      ask.closed.set("")
+      next.push(ask)
+    }
+    comma_ui::cause(fn() { deck.asks.set(next) })
+  })
+}
+
+// --- The window's cards ---------------------------------------------------------------------------------------------------
+
+///|
+/// The cards of the conversations' sandboxes, in `f`'s layer (made once, with the status bars).
+pub fn coding_screens(f : Frame) -> Unit {
+  let m = f.model
+  let deck = screen_deck_of(f.layer)
+  screen_deck_edges(f, deck)
+  let _ = f.layer.node().box(fn(area : view::View) -> Unit {
+    let whole = screen_full_of(area, f.layer)
+    let _ = area.over(view::Live::Is(true)).points(view::Live::Is(false))
+    // (`useDocumentVisible`)
+    let visible = signals::signal(signals::untracked(fn() { ui::window_visible_here() }))
+    let cancel : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
+    area.reacts(fn() { (ui::window_visible_here(), whole.on.get()) }, fn(k : (Bool, Bool)) {
+      (cancel.v)()
+      cancel.v = fn() { () }
+      if k.0 {
+        visible.set(true)
+      } else if visible.untracked() && !k.1 {
+        cancel.v = ui::after(area, coding_screen_hide_ms, fn() { visible.set(false) })
+      }
+    })
+    area.each(fn() -> Array[(String, String, Int)] {
+      let out : Array[(String, String, Int)] = []
+      if !visible.get() || !screens_enabled(m) { return out }
+      for a in deck.asks.get() {
+        match sandbox_screen(m, a.task) {
+          Some((owner, device)) => {
+            let key = "sandbox\n" + a.task + "\n" + device
+            // (one card a screen, the first conversation's that shows it (`duplicate`): `each` makes one row a key, its first)
+            if owner == m.user_id() && a.closed.get() != key && !m.display_in_sidebar(device) { out.push((key, device, a.id)) }
+          }
+          None => ()
+        }
+      }
+      out
+    }, fn(x : (String, String, Int)) { x.0 }, fn(slot : view::View, item : signals::Signal[(String, String, Int)]) -> Unit {
+      let (key, device, _id) = item.untracked()
+      // (whose it is now; the last, as it goes)
+      let mine : signals::Ref[Option[CodingAsk]] = signals::ref_new(None)
+      let ask = fn() -> Option[CodingAsk] {
+        let id = item.get().2
+        for a in deck.asks.get() { if a.id == id { mine.v = Some(a) } }
+        mine.v
+      }
+      screen_panel_serial.v = screen_panel_serial.v + 1
+      let panel = screen_panel_serial.v
+      // (a host whose window does not fill the display: over the route)
+      let filled = signals::signal(false)
+      let fill = fn(on : Bool) { comma_ui::cause(fn() { filled.set(on) }) }
+      let full = fn() { filled.get() || (whole.on.get() && whole.panel == panel) }
+      let rect = fn() -> (Double, Double, Double, Double) {
+        if filled.get() {
+          route_area(m)
+        } else if full() {
+          let (w, h) = m.window.get()
+          (0.0, 0.0, w, h)
+        } else {
+          match ask() { Some(a) => (a.area)(); None => (0.0, 0.0, 0.0, 0.0) }
+        }
+      }
+      // (it steps aside, its view kept, while another screen fills the window or something modal covers the page)
+      let _ = slot.over(view::Live::Is(true)).points(view::Live::Is(false)).laid_nowhere(view::Live::By(fn() { router_covered(m) || (whole.on.get() && !full()) }))
+      .padding(view::Live::By(fn() {
+        let (ww, wh) = m.window.get()
+        let (x, y, w, h) = rect()
+        let right = ww - x - w
+        let low = wh - y - h
+        (x, y, if right < 0.0 { 0.0 } else { right }, if low < 0.0 { 0.0 } else { low })
+      }))
+      let _ = slot.box(fn(room : view::View) -> Unit {
+        let _ = room.fill().points(view::Live::Is(false))
+        deck_slot(room, deck, key, fn(at : view::View) {
+          let _ = at.owns(fn() {
+            filled.set(false)
+            whole.gone(panel)
+          })
+          let task = match signals::untracked(ask) { Some(a) => a.task; None => "" }
+          stream_card(at, f, CardOf::{
+            deck, key, device, task, title: fn() { msg("coding_screen_live") }, area: rect, full,
+            toggle: fn() {
+              if !filled.untracked() && (whole.on.untracked() || m.can(comma_app_state::full_screen)) {
+                whole.toggle(panel, fn() { false })
+              } else {
+                fill(!filled.untracked())
+              }
+            },
+            on_key: fn(k : view::Key) {
+              if filled.untracked() && k.code == ui::key_escape {
+                fill(false)
+                return true
+              }
+              signals::untracked(full) && whole.escape(k, driven=false)
+            },
+            expand: fn() { m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenSandboxScreen(device, task))) },
+            close: fn() { match signals::untracked(ask) { Some(a) => comma_ui::cause(fn() { a.closed.set(key) }); None => () } },
+          })
+        })
+      })
+    }, at_once=true)
+  })
+}
+
+// (the route outlet's rectangle in the window)
+fn route_area(m : comma_app_state::AppModel) -> (Double, Double, Double, Double) {
+  let (w, _h) = m.window.get()
+  let (rw, rh) = router_room(m)
+  let left = w - router_corner_right(m) - rw
+  (if left < 0.0 { 0.0 } else { left }, comma_app_state::window_bar_height, rw, rh)
+}

@@ -106,7 +106,7 @@ fn mt_record(h : FakeHost) -> Unit {
 }
 
 // Parts `from`..`to` answered, each checked as the slice of the file it must be.
-fn mt_parts(h : FakeHost, upload : String, from : Int, to : Int) -> Unit {
+fn mt_parts(h : FakeHost, upload : String, from : Int, to : Int, file~ : String = MT_WAV) -> Unit {
   for part in from..=to {
     let prefix = "/v1/comma/groups/g_1/uploads/" + upload + "/parts/" + part.to_string()
     let r = match h.find("PUT", prefix) {
@@ -121,7 +121,7 @@ fn mt_parts(h : FakeHost, upload : String, from : Int, to : Int) -> Unit {
       Some(s) => {
         let offset = (part - 1).to_int64() * MT_PART
         let len = if MT_SIZE - offset < MT_PART { MT_SIZE - offset } else { MT_PART }
-        debug_assert(s.path == MT_WAV && s.offset == offset && s.length.to_int64() == len && s.size == MT_SIZE, "part " + part.to_string() + "'s slice")
+        debug_assert(s.path == file && s.offset == offset && s.length.to_int64() == len && s.size == MT_SIZE, "part " + part.to_string() + "'s slice")
       }
       None => debug_assert(false, "a slice")
     }
@@ -129,25 +129,25 @@ fn mt_parts(h : FakeHost, upload : String, from : Int, to : Int) -> Unit {
   }
 }
 
-fn mt_upload_all(h : FakeHost) -> Unit {
+fn mt_upload_all(h : FakeHost, file~ : String = MT_WAV, name~ : String = MT_NAME) -> Unit {
   debug_assert(mt_last_body(h, "POST", "/v1/comma/groups/g_1/uploads").get_i64("size") == Some(MT_SIZE), "the upload's size")
   debug_assert(h.respond("POST", "/v1/comma/groups/g_1/uploads", 201, "{\"upload_id\":\"up_1\",\"part_size\":8388608}"), "upload begun")
-  mt_parts(h, "up_1", 1, 8)
-  mt_complete(h)
+  mt_parts(h, "up_1", 1, 8, file~)
+  mt_complete(h, name~)
 }
 
-fn mt_complete(h : FakeHost) -> Unit {
+fn mt_complete(h : FakeHost, name~ : String = MT_NAME) -> Unit {
   let done = mt_last_body(h, "POST", "/v1/comma/groups/g_1/uploads/up_1/complete")
-  debug_assert(done.get_str("name") == Some(MT_NAME), "completed under its name")
+  debug_assert(done.get_str("name") == Some(name), "completed under its name")
   match done.get_array("etags") {
     Some(xs) => debug_assert(xs.length() == 8 && xs[0].as_str() == Some("e1") && xs[7].as_str() == Some("e8"), "every etag in order")
     None => debug_assert(false, "etags")
   }
-  debug_assert(h.respond("POST", "/v1/comma/groups/g_1/uploads/up_1/complete", 201, "{\"path\":\"/uploads/AbCdEfGhIjKlMnOpQrStUv-" + MT_NAME + "\",\"name\":\"" + MT_NAME + "\",\"size\":" + MT_SIZE.to_string() + "}"), "completed")
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_1/uploads/up_1/complete", 201, "{\"path\":\"/uploads/AbCdEfGhIjKlMnOpQrStUv-" + MT_NAME + "\",\"name\":\"" + name + "\",\"size\":" + MT_SIZE.to_string() + "}"), "completed")
 }
 
 fn mt_finalize(h : FakeHost, smart : Bool) -> Unit {
-  h.cmd(CoreCmd::Meeting(MeetingCmd::Finalize(MT_KEY, MT_WAV, MT_NAME, MT_SIZE, MT_MS, 1, 16000, smart)))
+  h.cmd(CoreCmd::Meeting(MeetingCmd::Finalize(MT_KEY, MT_WAV, MT_NAME, MT_SIZE, MT_MS, 1, 16000, smart, "")))
 }
 
 fn mt_pending(h : FakeHost) -> String {
@@ -296,7 +296,7 @@ test "meeting e2e: a recording a crash left (data_size 0, repaired at restart) i
   h2.start()
   mt_sign_in(h2, "u_1")
   debug_assert(h2.core.meeting_interrupted() == [(MT_KEY, MT_WAV)], "the interrupted recording found")
-  h2.cmd(CoreCmd::Meeting(MeetingCmd::Recover(MT_WAV, MT_NAME, MT_SIZE, MT_MS, 1, 16000, true)))
+  h2.cmd(CoreCmd::Meeting(MeetingCmd::Recover(MT_WAV, MT_NAME, MT_SIZE, MT_MS, 1, 16000, true, "", "")))
   debug_assert(h2.core.meeting_interrupted().length() == 0, "taken")
   h2.cmd(CoreCmd::Meeting(MeetingCmd::Settle("", true, ImmArray::new())))
   mt_upload_all(h2)
@@ -309,7 +309,7 @@ test "meeting e2e: a recording a crash left (data_size 0, repaired at restart) i
   let h3 = mt_host()
   mt_record(h3)
   let occ3 = mt_occ(h3)
-  h3.cmd(CoreCmd::Meeting(MeetingCmd::Recover(MT_WAV, MT_NAME, 44L, 0L, 1, 16000, true)))
+  h3.cmd(CoreCmd::Meeting(MeetingCmd::Recover(MT_WAV, MT_NAME, 44L, 0L, 1, 16000, true, "", "")))
   debug_assert(mt_last_body(h3, "POST", "/v1/comma/groups/g_1/meeting-tasks/" + occ3).get_str("action") == Some("discard"), "an empty one is discarded")
 }
 
@@ -428,7 +428,7 @@ test "meeting e2e: a recording larger than the server takes is failed as such, n
   mt_record(h)
   let big = comma_protocol::MEETING_UPLOAD_MAX + 1L
   h.files.set(MT_WAV, big)
-  h.cmd(CoreCmd::Meeting(MeetingCmd::Finalize(MT_KEY, MT_WAV, MT_NAME, big, MT_MS, 1, 16000, true)))
+  h.cmd(CoreCmd::Meeting(MeetingCmd::Finalize(MT_KEY, MT_WAV, MT_NAME, big, MT_MS, 1, 16000, true, "")))
   debug_assert(mt_count(h, "POST", "/v1/comma/groups/g_1/uploads") == 0, "no upload begun")
   match h.core.meeting_state(MT_KEY) {
     Some(s) => debug_assert(s.status == "error" && s.error.contains("larger than the 512 MiB"), "said: " + s.status + " " + s.error)
@@ -452,10 +452,10 @@ test "meeting e2e: a transient read failure during recovery keeps the entry and 
   debug_assert(mt_count(h2, "POST", "/v1/comma/groups/g_1/meeting-tasks/" + occ) == 0, "no discard sent")
   debug_assert(h2.core.meeting_interrupted() == [(MT_KEY, MT_WAV)], "capture_path preserved for later retry")
   // (negative size guardrail in Recover also never discards)
-  h2.cmd(CoreCmd::Meeting(MeetingCmd::Recover(MT_WAV, MT_NAME, -1L, 0L, 0, 0, true)))
+  h2.cmd(CoreCmd::Meeting(MeetingCmd::Recover(MT_WAV, MT_NAME, -1L, 0L, 0, 0, true, "", "")))
   debug_assert(h2.core.meeting_interrupted() == [(MT_KEY, MT_WAV)], "still preserved")
   // (second attempt succeeds: same occurrence finalized)
-  h2.cmd(CoreCmd::Meeting(MeetingCmd::Recover(MT_WAV, MT_NAME, MT_SIZE, MT_MS, 1, 16000, true)))
+  h2.cmd(CoreCmd::Meeting(MeetingCmd::Recover(MT_WAV, MT_NAME, MT_SIZE, MT_MS, 1, 16000, true, "", "")))
   h2.cmd(CoreCmd::Meeting(MeetingCmd::Settle("", true, ImmArray::new())))
   mt_upload_all(h2)
   let fin = mt_last_body(h2, "POST", "/v1/comma/groups/g_1/meeting-tasks/" + occ)
@@ -559,6 +559,65 @@ test "meeting journal: a late failed discard cannot erase another session's comm
   debug_assert(mt_count(h, "POST", MT_UPLOADS) == 1 && h.core.meeting_pending().length() == 0, "no old session retry or failure")
 }
 
+// A request of the session answered 409, the session read again under another id, `user`'s.
+fn mt_session_changed(h : FakeHost, user~ : String = "u_1") -> Unit {
+  h.cmd(CoreCmd::RefreshTasks)
+  let mut refused = false
+  for q in h.waiting() {
+    if !refused && q.req.method == "GET" && q.req.path.contains("/conversations?") && q.req.lease.is_some() {
+      refused = true
+      h.answer_id(q.id, 409, [], "{\"error\":\"session_changed\"}".to_bytes())
+    }
+  }
+  debug_assert(refused, "a request of the session refused")
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_again\",\"user\":{\"id\":\"" + user + "\",\"email\":\"" + user + "@example.com\",\"name\":\"Lin\"}}"), "the session read again")
+}
+
+test "meeting journal: a finalize being saved, or waiting behind another save, goes on in the same account's next session" {
+  for behind in [false, true] {
+    let h = mt_host()
+    mt_record(h)
+    h.store_keep_held = true
+    if behind {
+      h.cmd(CoreCmd::Meeting(MeetingCmd::Change(MT_KEY, "paused", "")))
+    }
+    mt_finalize(h, true)
+    debug_assert(mt_state(h) == "saving/", "waiting, behind=\{behind}: " + mt_state(h))
+    mt_session_changed(h)
+    debug_assert(mt_state(h) == "saving/", "still told so, behind=\{behind}: " + mt_state(h))
+    h.store_keep_held = false
+    h.answer_kept()
+    h.cmd(CoreCmd::Meeting(MeetingCmd::Retry(false, "", false)))
+    debug_assert(h.core.meeting_pending().length() == 1 && mt_count(h, "POST", MT_UPLOADS) == 1, "sent once, behind=\{behind}: " + mt_pending(h))
+  }
+}
+
+test "meeting journal: a finalize waiting behind another save is not another account's, signed in after this one or in its place" {
+  for direct in [false, true] {
+    let h = mt_host()
+    mt_record(h)
+    h.store_keep_held = true
+    h.cmd(CoreCmd::Meeting(MeetingCmd::Change(MT_KEY, "paused", "")))
+    mt_finalize(h, true)
+    if direct {
+      mt_session_changed(h, user="u_2")
+    } else {
+      h.cmd(CoreCmd::SignOut)
+      let _ = h.respond("POST", "/v1/comma/auth/logout", 200, "{\"signed_out\":true}")
+      mt_sign_in(h, "u_2")
+    }
+    debug_assert(h.core.meeting_account().ends_with(":u_2"), "the other account, direct=\{direct}")
+    debug_assert(mt_state(h) == "none", "nothing told of it, direct=\{direct}: " + mt_state(h))
+    h.store_keep_held = false
+    h.answer_kept()
+    h.cmd(CoreCmd::Meeting(MeetingCmd::Retry(false, "", false)))
+    for e in h.core.meeting_entries() {
+      debug_assert(e.account.ends_with(":u_1") && e.final_.is_none(), "the finalize dropped with its session, direct=\{direct}")
+    }
+    debug_assert(mt_state(h) == "none" && mt_count(h, "POST", MT_UPLOADS) == 0, "nor any of it sent, direct=\{direct}: " + mt_state(h))
+  }
+}
+
 test "meeting journal: failed enter, change and recovery remain retryable without sending unsaved actions" {
   let h = mt_host()
   h.store_fails = true
@@ -569,7 +628,7 @@ test "meeting journal: failed enter, change and recovery remain retryable withou
   h.store_fails = true
   h.cmd(CoreCmd::Meeting(MeetingCmd::Change(MT_KEY, "paused", "")))
   debug_assert(mt_journal_error(h) && mt_count(h, "POST", "/v1/comma/groups/g_1/meeting-tasks/") == 1, "no pause sent")
-  h.cmd(CoreCmd::Meeting(MeetingCmd::Recover(MT_WAV, MT_NAME, MT_SIZE, MT_MS, 1, 16000, true)))
+  h.cmd(CoreCmd::Meeting(MeetingCmd::Recover(MT_WAV, MT_NAME, MT_SIZE, MT_MS, 1, 16000, true, "", "")))
   h.store_fails = false
   h.cmd(CoreCmd::Meeting(MeetingCmd::Settle("", true, ImmArray::new())))
   h.cmd(CoreCmd::Meeting(MeetingCmd::Retry(false, "", false)))
@@ -602,4 +661,171 @@ test "meeting journal: stale and unrelated answers cannot release a queued disca
   debug_assert(mt_occ(h) == id, "duplicate finalize answer has no effect")
   h.answer_kept()
   debug_assert(mt_occ(h) == "" && mt_count(h, "POST", MT_UPLOADS) == 0, "discarded before any upload")
+}
+
+// Old: the lane waited for the store for the rest of the run, every later command queued behind it.
+test "P-540 meeting journal: a store that never answers fails the save after 30 s; what waited goes on, and saving again works" {
+  let h = mt_host()
+  mt_record(h)
+  let id = mt_occ(h)
+  h.store_keep_held = true
+  mt_finalize(h, true)
+  h.cmd(CoreCmd::Meeting(MeetingCmd::Enter("manual:2:1", "", 0, false)))
+  h.advance(KEEP_ANSWER_MS - 1L)
+  debug_assert(mt_state(h) == "saving/" && h.core.meeting_occurrence("manual:2:1") == "", "both waiting: " + mt_state(h))
+  // (the store answers what is asked from now on; the first batch's answer never comes)
+  h.held_keeps.clear()
+  h.store_keep_held = false
+  h.advance(1L)
+  debug_assert(mt_journal_error(h) && mt_count(h, "POST", MT_UPLOADS) == 0, "said, nothing uploaded: " + mt_state(h))
+  debug_assert(h.core.meeting_occurrence("manual:2:1") != "" && h.core.meeting.later.length() == 0 && h.core.meeting.keep is None, "the next meeting goes on")
+  // (one action at a time: the next meeting's Task is made, then the recording saved again goes)
+  mt_finalize(h, true)
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_1/meeting-tasks", 200, mt_receipt(h.core.meeting_occurrence("manual:2:1"), "awaiting_recording", 0)), "its Task asked")
+  debug_assert(mt_occ(h) == id && mt_count(h, "POST", MT_UPLOADS) == 1, "saved again, its own occurrence, uploaded once: \{mt_occ(h) == id} \{mt_count(h, "POST", MT_UPLOADS)} " + mt_state(h))
+}
+
+test "P-540 meeting journal: a write that lands after its time was up is replaced by the next one, never taken as this run's" {
+  let h = mt_host()
+  mt_record(h)
+  mt_finalize(h, true)
+  debug_assert(h.respond("POST", MT_UPLOADS, 403, "{}"), "upload refused")
+  let id = mt_occ(h)
+  h.store_keep_held = true
+  h.cmd(CoreCmd::Meeting(MeetingCmd::DiscardPending(id)))
+  h.advance(KEEP_ANSWER_MS)
+  debug_assert(mt_occ(h) == id && mt_journal_error(h) && h.core.meeting_pending().length() == 1, "not discarded, said: " + mt_state(h))
+  h.answer_kept()
+  debug_assert(mt_occ(h) == id && h.core.meeting_pending().length() == 1, "the late answer changes nothing")
+  h.cmd(CoreCmd::Meeting(MeetingCmd::DiscardPending(id)))
+  debug_assert(mt_occ(h) == "" && h.core.meeting_pending().length() == 0, "discarded when asked again")
+  debug_assert(!h.store.get(comma_protocol::MEETING_JOURNAL_KEY).unwrap_or("").contains(id), "and on the device")
+}
+
+// (the same recording kept as the M4A `MT_M4A` in the person's Drive)
+let MT_M4A : String = "/drive/recording/2023-11-15/Meeting 2023-11-15 06.13-06.47.m4a"
+let MT_M4A_NAME : String = "Meeting 2023-11-15 06.13-06.47.m4a"
+
+fn mt_keep(h : FakeHost, key : String, path : String) -> String {
+  match h.core.meeting_keep_as(key, path) {
+    Some(k) => "\{k.key}|\{k.app}|\{k.archive_date}|drive=\{k.drive}|listed=\{k.listed}"
+    None => "none"
+  }
+}
+
+fn mt_final(e : comma_protocol::MeetingEntry) -> comma_protocol::MeetingFinal {
+  match e.final_ {
+    Some(f) => f
+    None => abort("not finalized")
+  }
+}
+
+test "meeting Drive: what a recording is saved as: in Drive only where its own workspace is known to have one" {
+  let h = mt_host()
+  mt_record(h)
+  debug_assert(mt_keep(h, MT_KEY, "") == MT_KEY + "||2023-11-15|drive=true|listed=true", "a personal workspace: " + mt_keep(h, MT_KEY, ""))
+  debug_assert(mt_keep(h, "", MT_WAV) == mt_keep(h, MT_KEY, ""), "found by its capture's file too")
+  debug_assert(mt_keep(h, "", "/data/recordings/other.wav") == "none" && mt_keep(h, "manual:2:2", "") == "none", "none that nothing here owns")
+  let journal = h.store.get(comma_protocol::MEETING_JOURNAL_KEY).unwrap_or("")
+  // (recovered at a restart: its workspace a Team one, no longer listed, or none listed yet)
+  let row = "{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Lab\",\"status\":\"ready\""
+  for c in [
+    ("team", "{\"data\":[" + row + ",\"kind\":\"team\"}]}", "drive=false|listed=true"),
+    ("gone", "{\"data\":[{\"group_id\":\"g_9\",\"id\":\"ws_9\",\"name\":\"Mine\",\"status\":\"ready\"}]}", "drive=false|listed=true"),
+    ("personal", "{\"data\":[" + row + "}]}", "drive=true|listed=true"),
+  ] {
+    let h2 = FakeHost::new(test_host_info())
+    h2.store.set(comma_protocol::MEETING_JOURNAL_KEY, journal)
+    h2.start()
+    mt_sign_in(h2, "u_1", workspaces=c.1)
+    debug_assert(mt_keep(h2, "", MT_WAV).ends_with(c.2), c.0 + ": " + mt_keep(h2, "", MT_WAV))
+  }
+  // (once it is finalized, or signed out: nothing to keep)
+  mt_finalize(h, true)
+  debug_assert(mt_keep(h, MT_KEY, MT_WAV) == "none", "finalized")
+}
+
+test "meeting Drive: a recording kept in Drive is finalized there by its name and type, its outputs written beside it" {
+  let h = mt_host()
+  mt_record(h)
+  let occ = mt_occ(h)
+  h.files.set(MT_M4A, MT_SIZE)
+  h.cmd(CoreCmd::Meeting(MeetingCmd::Finalize(MT_KEY, MT_M4A, MT_M4A_NAME, MT_SIZE, MT_MS, 1, 16000, true, "comma-drive")))
+  let e = h.core.meeting_entries()[0]
+  match (e.final_, e.file) {
+    (Some(f), Some(x)) => {
+      debug_assert(f.recording.space == "comma-drive" && f.recording.path == "recording/2023-11-15/" + MT_M4A_NAME && f.recording.media_type == "audio/mp4", "its Drive file: " + f.recording.space + " " + f.recording.path)
+      debug_assert(x.media_type == "audio/mp4" && x.local_file_ref == MT_M4A && e.capture_path == "", "its bytes from there: " + x.local_file_ref)
+    }
+    _ => debug_assert(false, "finalized")
+  }
+  let p = h.core.meeting_pending()
+  debug_assert(p.length() == 1 && p[0].space == "comma-drive" && p[0].path == "recording/2023-11-15/" + MT_M4A_NAME, "Settings told where")
+  mt_upload_all(h, file=MT_M4A, name=MT_M4A_NAME)
+  let fin = match h.find("POST", "/v1/comma/groups/g_1/meeting-tasks/" + occ) {
+    Some(q) => q.req.body.unwrap_or("")
+    None => ""
+  }
+  debug_assert(fin.contains("audio/mp4") && fin.contains(MT_M4A_NAME), "sent as such: " + fin)
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_1/meeting-tasks/" + occ, 200, mt_receipt(occ, "processing", 2)), "accepted")
+  let task = "{\"status\":\"active\",\"title\":\"x\",\"messages\":[" + mt_agent_files("m_1", 5, ["Meeting 2023-11-15 06.13-06.47.summary.md"]) + "]}"
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations/t_m", 200, task), "the Task read")
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations/t_m/messages/m_1/attachments/0", 200, "Notes"), "its summary read")
+  let ws = h.core.meeting_take_writes()
+  debug_assert(ws.length() == 1 && ws[0].source_path == MT_M4A && ws[0].space == "comma-drive" && ws[0].path == "recording/2023-11-15/" + MT_M4A_NAME && !ws[0].apart, "beside it in Drive")
+}
+
+test "meeting Drive: a WAV on this device alone is no Drive file" {
+  let h = mt_host()
+  mt_record(h)
+  mt_finalize(h, true)
+  let f = mt_final(h.core.meeting_entries()[0])
+  let p = h.core.meeting_pending()[0]
+  debug_assert(f.recording.space == "local:ws_1" && f.recording.media_type == "audio/wav" && p.space == "" && p.path == "", "on this device: " + f.recording.space + " " + p.path)
+}
+
+test "meeting Drive: one a crash left is recovered as the file it was kept as, found by the file it was captured to" {
+  let h = mt_host()
+  mt_record(h)
+  let occ = mt_occ(h)
+  h.files.set(MT_M4A, MT_SIZE)
+  h.cmd(CoreCmd::Meeting(MeetingCmd::Recover(MT_M4A, MT_M4A_NAME, MT_SIZE, MT_MS, 1, 16000, true, "comma-drive", "/data/recordings/other.wav")))
+  debug_assert(h.core.meeting_entries()[0].final_.is_none(), "another capture's is not this one")
+  h.cmd(CoreCmd::Meeting(MeetingCmd::Recover(MT_M4A, MT_M4A_NAME, MT_SIZE, MT_MS, 1, 16000, true, "comma-drive", MT_WAV)))
+  let e = h.core.meeting_entries()[0]
+  let f = mt_final(e)
+  debug_assert(e.occurrence_id == occ && f.source_path == MT_M4A && f.recording.space == "comma-drive" && e.capture_path == "", "the same Task's: " + f.source_path)
+}
+
+test "meeting Drive: moved to a workspace without a Drive, its recording stays named where it is and its outputs are kept apart, on this device" {
+  let h = mt_host()
+  mt_record(h)
+  h.files.set(MT_M4A, MT_SIZE)
+  h.cmd(CoreCmd::Meeting(MeetingCmd::Finalize(MT_KEY, MT_M4A, MT_M4A_NAME, MT_SIZE, MT_MS, 1, 16000, true, "comma-drive")))
+  let h2 = FakeHost::new(test_host_info())
+  match comma_protocol::decode_meeting_journal(h.store.get(comma_protocol::MEETING_JOURNAL_KEY).unwrap_or("")) {
+    Ok(xs) => {
+      for e in xs {
+        e.workspace = Some(("ws_0", "g_0"))
+      }
+      h2.store.set(comma_protocol::MEETING_JOURNAL_KEY, comma_protocol::encode_meeting_journal(xs))
+    }
+    Err(e) => debug_assert(false, "journal: " + e)
+  }
+  h2.files.set(MT_M4A, MT_SIZE)
+  h2.start()
+  mt_sign_in(h2, "u_1", workspaces="{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Lab\",\"kind\":\"team\",\"status\":\"ready\"}]}")
+  h2.cmd(CoreCmd::Meeting(MeetingCmd::Retry(true, h2.core.meeting_entries()[0].occurrence_id, true)))
+  let e = h2.core.meeting_entries()[0]
+  debug_assert(e.workspace == Some(("ws_1", "g_1")), "moved: " + mt_sent(h2))
+  debug_assert(mt_final(e).recording.space == "comma-drive", "its file is where it was: " + mt_final(e).recording.space)
+  let occ = e.occurrence_id
+  let _ = h2.respond("POST", "/v1/comma/groups/g_1/meeting-tasks", 200, mt_receipt(occ, "awaiting_recording", 0))
+  mt_upload_all(h2, file=MT_M4A, name=MT_M4A_NAME)
+  debug_assert(h2.respond("POST", "/v1/comma/groups/g_1/meeting-tasks/" + occ, 200, mt_receipt(occ, "processing", 2)), "accepted: " + mt_sent(h2))
+  let task = "{\"status\":\"active\",\"title\":\"x\",\"messages\":[" + mt_agent_files("m_1", 5, ["Meeting 2023-11-15 06.13-06.47.summary.md"]) + "]}"
+  debug_assert(h2.respond("GET", "/v1/comma/groups/g_1/conversations/t_m", 200, task), "the Task read: " + mt_sent(h2))
+  debug_assert(h2.respond("GET", "/v1/comma/groups/g_1/conversations/t_m/messages/m_1/attachments/0", 200, "Notes"), "its summary read")
+  let ws = h2.core.meeting_take_writes()
+  debug_assert(ws.length() == 1 && ws[0].apart && ws[0].space == "" && ws[0].path == "recording/2023-11-15/" + MT_M4A_NAME, "never into the person's Drive")
 }

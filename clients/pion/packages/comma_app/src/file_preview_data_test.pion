@@ -2,6 +2,7 @@
 // gzip's header, the archive's tree and the folders it opens closed; a CSV's decoding, delimiter, quoted fields, cut
 // and number columns; a JSON tree's rows for the branches open and its cap; JSON Lines as a table or records.
 
+import "flate"
 import "zip"
 
 fn fpd_zip(parts : Array[(String, String)]) -> Bytes {
@@ -227,6 +228,93 @@ fn fpd_le(out : Array[Int], v : Int64, n : Int) -> Unit {
   }
 }
 
+// (a ZIP's directory alone, an entry for each (its name's bytes, its flags, its Unicode path or none))
+fn fpd_named_zip(names : Array[(Array[Int], Int, String)]) -> Bytes {
+  let z : Array[Int] = []
+  for n in names {
+    let extra : Array[Int] = []
+    if n.2 != "" {
+      let path = n.2.to_bytes()
+      fpd_le(extra, 0x7075L, 2)
+      fpd_le(extra, (5 + path.length()).to_int64(), 2)
+      extra.push(1)
+      let raw = fpd_bytes(n.0)
+      fpd_le(extra, flate::crc32_update_slice(0U, raw, 0, raw.length()).to_int64(), 4)
+      for i in 0..<path.length() {
+        extra.push(path[i].to_int())
+      }
+    }
+    fpd_le(z, 0x02014B50L, 4)
+    fpd_le(z, 0L, 4)
+    fpd_le(z, n.1.to_int64(), 2)
+    fpd_le(z, 0L, 18)
+    fpd_le(z, n.0.length().to_int64(), 2)
+    fpd_le(z, extra.length().to_int64(), 2)
+    fpd_le(z, 0L, 14)
+    for x in n.0 {
+      z.push(x)
+    }
+    for x in extra {
+      z.push(x)
+    }
+  }
+  let size = z.length().to_int64()
+  fpd_le(z, 0x06054B50L, 4)
+  fpd_le(z, 0L, 4)
+  fpd_le(z, names.length().to_int64(), 2)
+  fpd_le(z, names.length().to_int64(), 2)
+  fpd_le(z, size, 4)
+  fpd_le(z, 0L, 6)
+  fpd_bytes(z)
+}
+
+fn fpd_ints(s : String) -> Array[Int] {
+  let out : Array[Int] = []
+  for i in 0..<s.length() {
+    out.push(s.code_unit_at(i))
+  }
+  out
+}
+
+test "Archive: a ZIP's names from a Chinese Windows read as GB18030, only where nothing says UTF-8 and they are none" {
+  // (文档/年度报告.csv in GBK, as a Chinese Windows' archiver writes it)
+  let gbk = [0xCE, 0xC4, 0xB5, 0xB5, 0x2F, 0xC4, 0xEA, 0xB6, 0xC8, 0xB1, 0xA8, 0xB8, 0xE6, 0x2E, 0x63, 0x73, 0x76]
+  let first = fn(z : Bytes) -> String { match archive_read_all(z, "bundle.zip") { Ok(p) => if p.entries.length() == 1 { p.entries[0].path } else { "?" }; Err(_) => "?" } }
+  match archive_read_all(fpd_named_zip([(gbk, 0, "")]), "bundle.zip") {
+    Ok(p) => debug_assert(p.entries.length() == 1 && p.entries[0].path == "文档/年度报告.csv" && p.files == 1 && p.folders == 1, "its name and its folder: \{p.entries[0].path}")
+    Err(_) => debug_assert(false, "read")
+  }
+  debug_assert(first(fpd_named_zip([(fpd_ints("文档/报告.csv"), 0, "")])) == "文档/报告.csv", "UTF-8 with no flag for it (a Unix tool's) stays UTF-8")
+  debug_assert(first(fpd_named_zip([(gbk, 0x0800, "")])) == fpd_bytes(gbk).to_string(), "a name said to be UTF-8 is read as that alone")
+  debug_assert(first(fpd_named_zip([(gbk, 0, "目录/总表.csv")])) == "目录/总表.csv", "its Unicode path goes before its old name")
+}
+
+test "CSV and JSON: a Chinese Windows' files read as GB18030, a file that is UTF-8 never" {
+  // (地区,金额 / 华东,1200 in GBK, as Excel saves a CSV on a Chinese Windows)
+  let gbk = [0xB5, 0xD8, 0xC7, 0xF8, 0x2C, 0xBD, 0xF0, 0xB6, 0xEE, 0x0A, 0xBB, 0xAA, 0xB6, 0xAB, 0x2C, 0x31, 0x32, 0x30, 0x30, 0x0A]
+  let t = csv_parse(decode_text_bytes(fpd_bytes(gbk)))
+  debug_assert(t.headers == ["地区", "金额"] && t.rows.length() == 1 && t.rows[0] == ["华东", "1200"], "a table: \{t.headers[0]}")
+  let json = decode_text_bytes(fpd_bytes([0x7B, 0x22, 0xC3, 0xFB, 0xB3, 0xC6, 0x22, 0x3A, 0x22, 0xBC, 0xBE, 0xB6, 0xC8, 0x22, 0x7D, 0x0A]))
+  debug_assert(json_read(json) is Some(JsonValue::JObj(_)) && json == "{\"名称\":\"季度\"}\n", "a JSON document: \{json}")
+  match json_lines_parse(json).table {
+    Some(j) => debug_assert(j.headers == ["名称"] && j.rows[0] == ["季度"], "JSON Lines")
+    None => debug_assert(false, "a table of records")
+  }
+  debug_assert(decode_text_bytes(fpd_bytes([0x95, 0x34, 0xB2, 0x35, 0xA2, 0xE3])) == "𠮷€", "GB18030's four bytes, past GBK")
+  debug_assert(decode_text_bytes(fpd_bytes([0x84, 0x31, 0x95, 0x33, 0xB5, 0xD8])) == "地", "its own BOM dropped")
+  // (cut in the middle of a character: UTF-8 leaves it out and stays UTF-8; GB18030 says it is not whole, as Electron)
+  let utf8 = fpd_ints("地区,金额\n华东")
+  let _ = utf8.pop()
+  debug_assert(decode_text_bytes(fpd_bytes(utf8), truncated=true) == "地区,金额\n华", "a cut UTF-8 file is still UTF-8")
+  gbk.push(0xBB)
+  gbk.push(0xAA)
+  gbk.push(0xC4)
+  let cut = decode_text_bytes(fpd_bytes(gbk), truncated=true)
+  debug_assert(cut == "地区,金额\n华东,1200\n华\u{FFFD}", "a cut GB18030 file: \{cut}")
+  let part = csv_parse(cut, truncated=true)
+  debug_assert(part.rows.length() == 1 && part.rows_cut, "whose last row is left out")
+}
+
 test "Archive: forged ZIP64, TAR, PAX and gzip bytes are refused or bounded, never a panic or an endless read" {
   // (an end record whose ZIP64 locator points past any offset: the locator's huge offset must not wrap)
   let z64 : Array[Int] = []
@@ -396,4 +484,99 @@ test "Archive: the tree is one Tab stop; the arrows, Home and End go among its r
   t.key(ui::key_tab, mods=ui::mod_shift_key)
   debug_assert(at() == "docs/a.txt", "and comes back where it was: \{at()}")
   t.dispose()
+}
+
+// (a ZIP's reads one after another, of the file `b`: how it ends, and the reads it asked)
+fn fpd_zip_reads(b : Bytes) -> (ZipStep, Array[(Int64, Int64)]) {
+  let r = ZipReader::new(b.length().to_int64())
+  let reads : Array[(Int64, Int64)] = []
+  let mut step = r.next(Bytes::new(0))
+  while reads.length() < 9 {
+    match step {
+      ZipStep::ZipReads(at, len) => {
+        reads.push((at, len))
+        step = r.next(b.slice(at.to_int(), (at + len).to_int()))
+      }
+      _ => break
+    }
+  }
+  (step, reads)
+}
+
+test "Archive: a ZIP's directory is found by its end alone, and what is kept of it lists as the ZIP does" {
+  // (small: all of it is in what its end is read with)
+  let small = fpd_zip([("docs/a.md", "# hi"), ("notes.txt", "words")])
+  let (step, reads) = fpd_zip_reads(small)
+  debug_assert(reads == [(0L, small.length().to_int64())], "one read: \{reads.length()}")
+  match step {
+    ZipStep::ZipListed(count, cd) => {
+      debug_assert(count == 2L, "two entries: \{count}")
+      let kept = zip_of_directory(count, cd)
+      match (zip_entries(small), archive_read_all(kept, "renamed.jar")) {
+        (Ok(a), Ok(b)) => debug_assert(a.entries == b.entries && b.files == 2 && b.unpacked == 9L && b.format == ArchiveFormat::FormatZip, "listed as the file itself")
+        _ => debug_assert(false, "both listed")
+      }
+    }
+    _ => debug_assert(false, "listed")
+  }
+  // (a directory longer than the end read: read on its own; its ZIP64 records out of the end's reach too)
+  let entry : Array[Int] = []
+  fpd_le(entry, 0x02014B50L, 4)
+  for _i in 0..<24 { entry.push(0) }
+  fpd_le(entry, 1L, 2)
+  for _i in 0..<16 { entry.push(0) }
+  entry.push(0x61)
+  let unit = fpd_bytes(entry)
+  debug_assert(unit.length() == 47, "an entry named `a`")
+  let count = 2000
+  let long = Bytes::new(count * 47)
+  for i in 0..<count { unit.blit_to(long, 0, i * 47, 47) }
+  let kept = zip_of_directory(count.to_int64(), long)
+  let (step, reads) = fpd_zip_reads(kept)
+  debug_assert(reads == [((kept.length() - 65557).to_int64(), 65557L), (4L, 94000L)], "its end, then its directory: \{reads.length()}")
+  debug_assert(step is ZipStep::ZipListed(n, cd) && n == 2000L && cd == long, "all of it")
+  let far = Bytes::new(kept.length() + 65535)
+  kept.blit_to(far, 0, 0, kept.length())
+  far[kept.length() - 2] = b'\xFF'
+  far[kept.length() - 1] = b'\xFF'
+  let (step, reads) = fpd_zip_reads(far)
+  let eocd = (kept.length() - 22).to_int64()
+  debug_assert(reads == [(eocd, 65557L), (eocd - 20L, 20L), (eocd - 76L, 56L), (4L, 94000L)], "the locator and the record before the end: \{reads.length()}")
+  debug_assert(step is ZipStep::ZipListed(n, cd) && n == 2000L && cd == long, "all of it")
+}
+
+test "Archive: a ZIP cut short or whose directory is past 64 MB is refused before it is read" {
+  debug_assert(ZipReader::new(21L).next(Bytes::new(0)) is ZipStep::ZipRefused(ArchiveError::ArchiveUnread), "shorter than an end record")
+  let huge = fn(size : Int64, total : Int64) -> ZipStep {
+    let e : Array[Int] = []
+    fpd_le(e, 0x06054B50L, 4)
+    fpd_le(e, 0L, 4)
+    fpd_le(e, 1L, 2)
+    fpd_le(e, 1L, 2)
+    fpd_le(e, size, 4)
+    fpd_le(e, 0L, 4)
+    fpd_le(e, 0L, 2)
+    let r = ZipReader::new(total)
+    let tail = Bytes::new(65557)
+    let _ = r.next(Bytes::new(0))
+    fpd_bytes(e).blit_to(tail, 0, 65535, 22)
+    r.next(tail)
+  }
+  debug_assert(huge(67108865L, 90000000L) is ZipStep::ZipRefused(ArchiveError::ArchiveTooLarge), "past 64 MB")
+  debug_assert(huge(67108864L, 90000000L) is ZipStep::ZipReads(0L, 67108864L), "64 MB")
+  debug_assert(huge(67108864L, 60000000L) is ZipStep::ZipRefused(ArchiveError::ArchiveUnread), "past the file")
+}
+
+test "Archive: a ZIP64 record said past the file and a directory that comes short are refused" {
+  let kept = zip_of_directory(1L, Bytes::new(47))
+  let far = Bytes::new(kept.length())
+  kept.blit_to(far, 0, 0, kept.length())
+  far[kept.length() - 42 + 8 + 5] = b'\x01'
+  let (step, reads) = fpd_zip_reads(far)
+  debug_assert(step is ZipStep::ZipRefused(ArchiveError::ArchiveUnread) && reads.length() == 1, "nothing read where its record is said to be: \{reads.length()}")
+  let long = zip_of_directory(2000L, Bytes::new(94000))
+  let r = ZipReader::new(long.length().to_int64())
+  let _ = r.next(Bytes::new(0))
+  debug_assert(r.next(long.slice(long.length() - 65557, long.length())) is ZipStep::ZipReads(4L, 94000L), "its directory asked")
+  debug_assert(r.next(Bytes::new(93999)) is ZipStep::ZipRefused(ArchiveError::ArchiveUnread), "one byte short")
 }

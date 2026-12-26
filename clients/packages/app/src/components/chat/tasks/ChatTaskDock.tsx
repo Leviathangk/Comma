@@ -58,6 +58,7 @@ export const ChatTaskDock = memo(function ChatTaskDock({
   includeWorkspaceReviewTasks = false,
   labelCatalog,
   messages,
+  onDismissQuestion,
   openReplyThread,
   replyRootId,
   replyTouched,
@@ -77,6 +78,10 @@ export const ChatTaskDock = memo(function ChatTaskDock({
   includeWorkspaceReviewTasks?: boolean | undefined;
   labelCatalog?: CommaTaskLabelCatalog | undefined;
   messages: readonly ChatMessage[];
+  /** Silently dismisses a `skipBehavior: "dismiss"` question card without opening it. */
+  onDismissQuestion?:
+    | ((questionMessageId: string) => Promise<unknown> | void)
+    | undefined;
   /** Opens the reply thread of a message in this conversation; returns its root. */
   openReplyThread: (
     messageId: string,
@@ -146,6 +151,36 @@ export const ChatTaskDock = memo(function ChatTaskDock({
         tasks.map((task) => [task.conversationId, task.version] as const)
       ),
     [dismissPanelTasks]
+  );
+  const handleDismissCard = useMemo(
+    () =>
+      onDismissQuestion
+        ? (card: ChatAttentionCard) => {
+            if (!card.dismissible) return;
+            const questionMessageId = card.questionMessageId ?? card.messageId;
+            if (!questionMessageId) return;
+            void Promise.resolve(onDismissQuestion(questionMessageId)).catch(
+              () => undefined
+            );
+          }
+        : undefined,
+    [onDismissQuestion]
+  );
+  const handleDismissAllCards = useMemo(
+    () =>
+      onDismissQuestion
+        ? (cards: readonly ChatAttentionCard[]) => {
+            for (const card of cards) {
+              if (!card.dismissible) continue;
+              const questionMessageId = card.questionMessageId ?? card.messageId;
+              if (!questionMessageId) continue;
+              void Promise.resolve(onDismissQuestion(questionMessageId)).catch(
+                () => undefined
+              );
+            }
+          }
+        : undefined,
+    [onDismissQuestion]
   );
   const handleOpen = useCallback(
     (task: ChatCreatedTask, target: ChatTaskOpenTarget) => {
@@ -290,6 +325,8 @@ export const ChatTaskDock = memo(function ChatTaskDock({
       onArchive={handleArchive}
       onDismiss={handleDismiss}
       onDismissAll={handleDismissAll}
+      onDismissAllCards={handleDismissAllCards}
+      onDismissCard={handleDismissCard}
       onOpen={handleOpen}
       onReveal={handleReveal}
       onRevealCard={handleRevealCard}

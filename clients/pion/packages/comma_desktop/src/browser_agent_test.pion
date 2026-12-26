@@ -31,7 +31,7 @@ fn ba_rep(c : String, n : Int) -> String {
 
 fn ba_rig() -> BaRig {
   let b = bh_signed_in_bridge([bh_ws("w_1", "Personal", "personal")])
-  let t = ui::Tester::tree(fn(root : view::View) { let _ = root.fill() }, w=320.0, h=240.0, platform=3)
+  let t = ui::Tester::tree(fn(root : view::View) { let _ = root.fill(); browsers_close_with_window(root, b) }, w=320.0, h=240.0, platform=3)
   install_surfaces(b, [])
   let q : ui::EventQueue[ClientControlCall] = ui::EventQueue::new()
   let replies : Array[(Int, Int, json::Json)] = []
@@ -146,6 +146,14 @@ fn BaRig::open(self : BaRig, url : String) -> (Int, Int) {
   let target = v.get("target").unwrap_or(json::Json::null())
   debug_assert(target.get_str("tabId") == Some(tab.to_string()) && target.get_str("url") == Some(url), "the target: " + comma_protocol::encode(v))
   (tab, vid)
+}
+
+// (the address the app itself loaded last in tab `tab`)
+fn ba_view_sent(tab : Int) -> String {
+  match browser_view_of(tab) {
+    Some(v) => v.sent_to
+    None => ""
+  }
 }
 
 test "browser agent: input checked as the Electron schemas are; only http(s) without a user name opens" {
@@ -513,10 +521,41 @@ test "browser agent: navigate fails on a load error that comes at once, with no 
   let (tab3, vid3) = r.open("https://shop.example/c")
   let scripts = r.asked(vid3)
   let nav3 = r.call("navigate", "{\"tabId\":\"" + tab3.to_string() + "\",\"url\":\"https://shop.example/c#more\"}")
+  debug_assert(ba_view_sent(tab3) == "https://shop.example/c#more", "known as an address the app itself went to")
   r.t.frame()
   debug_assert(r.asked(vid3) == scripts && r.reply(nav3) is None, "no sign yet")
   r.doc(tab3, vid3, "d1", "nav")
   r.t.frame()
   debug_assert(r.asked(vid3) == scripts + 1, "its receipt asked once the page moved")
+  r.t.dispose()
+}
+
+test "browser agent: the main window closed: what is pending is answered so, no tab opens while it is away; back, one does" {
+  let r = ba_rig()
+  let said = fn(id : Int, why : String) -> String {
+    let v = r.ok(id, why)
+    debug_assert(v.get_str("error") == Some("browser_operation_failed"), why + ": " + comma_protocol::encode(v))
+    v.get_str("message").unwrap_or("")
+  }
+  let (tab, vid) = r.open("https://shop.example/a")
+  let (tab2, _) = r.open("https://shop.example/b")
+  let snap = r.call("snapshot", "{\"tabId\":\"" + tab.to_string() + "\"}")
+  let close = r.call("close-tab", "{\"tabId\":\"" + tab2.to_string() + "\"}")
+  let open = r.call("open-tab", "{\"url\":\"https://shop.example/c\"}")
+  r.t.set_window_state(0, false, false, put_away=true)
+  debug_assert(said(open, "open") == "The browser tab owner window closed before the tab became ready.", "a tab opening")
+  debug_assert(said(snap, "snap") == "The tab closed.", "a page read")
+  let _ = r.reply(close)
+  debug_assert(r.t.views().contains("close \{vid}") && browser_views.length() == 0 && r.b.model.browser_pages_all().length() == 0, "every tab gone")
+  let list = r.ok(r.call("list-targets", "{}"), "list")
+  debug_assert(comma_protocol::encode(list) == "{\"targets\":[]}", "none listed: " + comma_protocol::encode(list))
+  debug_assert(said(r.call("open-tab", "{\"url\":\"https://shop.example/d\"}"), "away") == "Comma's main window is unavailable for a browser tab." && r.b.model.browser_pages_all().length() == 0, "none opened while it is away")
+  r.t.set_window_state(0, true, true)
+  let (tab3, _) = r.open("https://shop.example/d")
+  // (a tab closing as the window does)
+  let shut = r.call("close-tab", "{\"tabId\":\"" + tab3.to_string() + "\"}")
+  debug_assert(browser_view_of(tab3) is Some(_), "not closed yet")
+  r.t.set_window_state(0, false, false, put_away=true)
+  debug_assert(said(shut, "shut") == "The browser tab owner window closed before the tab closed.", "a tab closing")
   r.t.dispose()
 }

@@ -6,6 +6,7 @@
 
 import "codec"
 import "comma_app_state"
+import "comma_i18n"
 import "comma_ui"
 import "hostapi"
 import "player"
@@ -53,7 +54,7 @@ fn MenuPlace::open(self : MenuPlace, label : String, wx : Double, wy : Double, r
     shown.v = rows
     let (x, y, _, _) = self.view.rect()
     let s = self.view.drawn_scale()
-    link_cards_wait(self.view, cm, wx, wy)
+    comma_ui::hover_cards_wait(self.view, cm, wx, wy)
     cm.open_at((wx - x) / s, (wy - y) / s)
   })
 }
@@ -201,13 +202,18 @@ pub fn link_menu_act(m : comma_app_state::AppModel, url : String, what : String)
 }
 
 // The links of `runs` in `w`, words of a message: tapped, `tap`; asked for a menu, the link's, and beside them their
-// message's.
-fn message_links(w : view::View, runs : () -> Array[text::Run], tap : (String) -> Unit) -> ui::RunsLinks {
+// message's; the Task `mention` names, its own.
+fn message_links(w : view::View, runs : () -> Array[text::Run], tap : (String) -> Unit, mention? : BubbleMention) -> ui::RunsLinks {
   let (menus, row) = match (chat_menus.untracked(w), message_row_of.untracked(w)) {
     (Some(c), Some(r)) => (c, r)
     _ => return ui::runs_links(w, runs, tap)
   }
+  let task = match mention { Some(x) => Some((x.link, x.menu(w, runs))); None => None }
   let open = fn(said : String, wx : Double, wy : Double) {
+    match task {
+      Some((link, menu)) if link == said => { menu(wx, wy); return }
+      _ => ()
+    }
     // (`resolveHttpLinkFromEventTarget`: the address as `new URL` writes it)
     let href = if link_is_web(said) { comma_app_state::browser_address(said) } else { "" }
     if href == "" || own_page_link(href) {
@@ -247,26 +253,29 @@ fn message_links(w : view::View, runs : () -> Array[text::Run], tap : (String) -
 // --- A picture or a video ----------------------------------------------------------------------------------------------------
 
 // What a media menu is of: its media key ("" a picture only here), its name, the message's file it is (Add to Context
-// attaches that by reference, never its bytes), and the picture's bytes where they are what is shown.
+// attaches that by reference, never its bytes), the picture's bytes where they are what is shown, and whether an agent's
+// reply made it (`is_generated`: never the person's own attachment nor one waiting in the composer), the one kind a
+// Task opens in its whiteboard.
 struct ChatMedia {
   key : String
   name : String
   file : Option[comma_app_state::ChatFile]
   bytes : Option[Bytes]
+  is_generated : Bool
 }
 
-fn chat_file_media(f : comma_app_state::ChatFile) -> ChatMedia {
-  ChatMedia::{ key: comma_app_state::chat_file_key(f), name: chat_file_label(f), file: Some(f), bytes: None }
+fn chat_file_media(f : comma_app_state::ChatFile, generated~ : Bool = false) -> ChatMedia {
+  ChatMedia::{ key: comma_app_state::chat_file_key(f), name: chat_file_label(f), file: Some(f), bytes: None, is_generated: generated }
 }
 
 let media_name_ends : Array[String] = ["png", "jpg", "jpeg", "gif", "webp", "avif", "svg", "bmp", "ico", "tif", "tiff", "mp4", "webm", "mov", "m4v"]
 
 // The picture of media key `key` told by `words`: a message's file, or a picture its Markdown names, called by its
 // address's last part, else by its words where that is a picture's name (`mediaElementSource`).
-fn picture_media(m : comma_app_state::AppModel, key : String, words : String) -> ChatMedia {
+fn picture_media(m : comma_app_state::AppModel, key : String, words : String, generated~ : Bool = false) -> ChatMedia {
   let full = comma_app_state::original_key(key)
   match signals::untracked(fn() { m.chat_file_by_key(full) }) {
-    Some(f) => return chat_file_media(f)
+    Some(f) => return chat_file_media(f, generated~)
     None => ()
   }
   let last_of = fn(path : String) {
@@ -283,7 +292,7 @@ fn picture_media(m : comma_app_state::AppModel, key : String, words : String) ->
   }
   let named = fn(s : String) { media_name_ends.contains(ascii_lower(extension(s))) }
   let name = if named(last) { last } else if named(words) { words } else { "image" }
-  ChatMedia::{ key: full, name, file: None, bytes: None }
+  ChatMedia::{ key: full, name, file: None, bytes: None, is_generated: generated }
 }
 
 // (`mediaFileName`: a picture with no extension of its own takes its type's)
@@ -421,13 +430,43 @@ fn ChatMenus::save(self : ChatMenus, x : ChatMedia) -> Unit {
   }
 }
 
+// Whether picture `x` opens in this conversation's whiteboard: an agent's picture in a Task (1 Task = 1 whiteboard), never
+// at Home nor in New task, never the person's own nor one waiting in the composer.
+fn ChatMenus::opens_in_whiteboard(self : ChatMenus, x : ChatMedia) -> Bool {
+  self.model.whiteboard_enabled() && x.is_generated && self.thread != "home" && self.thread != comma_app_state::new_task_thread && self.thread != ""
+}
+
 // Picture `x`'s menu, asked for as `ev` says, opened in `place` (the conversation, or over it what the picture is in).
 fn ChatMenus::picture_menu(self : ChatMenus, place : MenuPlace, ev : view::Menu, x : ChatMedia) -> Unit {
   let m = self.model
+  let wb_label = if self.opens_in_whiteboard(x) { msg("image_context_add_to_whiteboard") } else { "" }
   place.open(msg("image_context_menu"), ev.wx, ev.wy, fn() {
     comma_ui::media_menu_entries(fn(what : String) {
       match what {
         "add-to-context" => self.attach(x)
+        "add-to-whiteboard" if self.opens_in_whiteboard(x) => {
+          let task = self.thread
+          let (msg_id, att_idx, mime) = match x.file {
+            Some(f) => (f.message, f.index, if f.mime != "" { f.mime } else { "image/png" })
+            None => {
+              let mt = match signals::untracked(fn() { m.media_of(x.key) }) {
+                Some(comma_app_state::MediaState::MediaHere(_, t)) if t != "" => t
+                _ => "image/png"
+              }
+              ("", 0, mt)
+            }
+          }
+          let (nw, nh) = match x.bytes {
+            Some(b) => wb_decode_image_dims(b).unwrap_or((0, 0))
+            None =>
+              match signals::untracked(fn() { m.media_of(x.key) }) {
+                Some(comma_app_state::MediaState::MediaHere(b, _)) => wb_decode_image_dims(b).unwrap_or((0, 0))
+                _ => (0, 0)
+              }
+          }
+          let now = signals::untracked(fn() { m.ask_now() })
+          let _ = m.add_image_to_board(task, x.name, "", x.key, mime, nw, nh, msg_id, att_idx, now, default_title=msg("whiteboard_default_title"))
+        }
         "copy" =>
           self.whole_picture(x, fn(got : Option[(Bytes, String)]) {
             match got {
@@ -438,7 +477,7 @@ fn ChatMenus::picture_menu(self : ChatMenus, place : MenuPlace, ev : view::Menu,
         "save" => self.save(x)
         _ => ()
       }
-    }, add_to_context=msg("image_context_add"), copy=msg("drive_preview_copy_image"), save=msg("image_context_save"))
+    }, add_to_context=msg("image_context_add"), add_to_whiteboard=wb_label, copy=msg("drive_preview_copy_image"), save=msg("image_context_save"))
   })
 }
 

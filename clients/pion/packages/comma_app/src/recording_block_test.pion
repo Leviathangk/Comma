@@ -1,0 +1,431 @@
+// The recorder in the app's window (recording_block.pion): what it shows for each state of a recording and its upload
+// and how each of them ends, its look and words (MeetingRecordingBlock.tsx, meeting-recorder.css), where it stands and
+// how it is dragged (DraggableRecorder.tsx), its waveform (voiceRecording.ts `DictationStrip`).
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_tokens"
+import "comma_ui"
+import "ui"
+import "view"
+
+fn rb_more(m : comma_app_state::AppModel, a : comma_app_state::MoreAct) -> Unit {
+  m.act(comma_app_state::AppAction::More(a))
+}
+
+fn rb_meet(m : comma_app_state::AppModel, e : comma_app_state::MeetingEvent) -> Unit {
+  rb_more(m, comma_app_state::MoreAct::Meeting(e))
+}
+
+fn rb_model() -> (comma_app_state::AppModel, Array[comma_app_state::Effect]) {
+  meeting_window_port.set(true)
+  meeting_level_unwired()
+  let m = comma_app_state::AppModel::new(platform=comma_app_state::Platform::MacOS, tasks=[])
+  let fx : Array[comma_app_state::Effect] = []
+  m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
+  w4b_signed_in(m)
+  rb_more(m, comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["meeting"])))
+  m.act(comma_app_state::AppAction::Clock(10000L))
+  (m, fx)
+}
+
+fn rb_page(m : comma_app_state::AppModel) -> ui::Tester {
+  let t = page(m)
+  t.run_for(500.0)
+  t
+}
+
+fn rb_item(status : String, path~ : String = "/tmp/weekly.wav", error~ : String = "", done~ : Int = 0, total~ : Int = 0) -> comma_app_state::MeetingPendingSync {
+  comma_app_state::MeetingPendingSync::{ ..w4b_sync("occ1", "", error), status, local_path: path, uploaded_parts: done, total_parts: total }
+}
+
+fn rb_queue(m : comma_app_state::AppModel, items : Array[comma_app_state::MeetingPendingSync]) -> Unit {
+  rb_more(m, comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::MeetingPendingSyncs(items)))
+}
+
+fn rb_card(t : ui::Tester, label~ : String = "ui_meeting_recorder_label") -> Option[(Double, Double, Double, Double)] {
+  match t.query(view::Role::Group, label=msg(label)) {
+    Some(s) => Some(s.rect)
+    None => None
+  }
+}
+
+fn rb_at(t : ui::Tester, label~ : String = "ui_meeting_recorder_label") -> (Double, Double, Double, Double) {
+  match rb_card(t, label~) {
+    Some(r) => r
+    None => abort("no recording block: \{joined(drawn_words(t))}")
+  }
+}
+
+fn rb_near(a : Double, b : Double) -> Bool {
+  (a - b).abs() < 0.51
+}
+
+// (a recording stopped, its file at `path`, handed to the lane)
+fn rb_stopped(m : comma_app_state::AppModel, path : String) -> Unit {
+  rb_meet(m, comma_app_state::MeetingEvent::Record(10000L))
+  rb_meet(m, comma_app_state::MeetingEvent::StopRecording(20000L))
+  rb_more(m, comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::MeetingLocalPath(path)))
+}
+
+test "recording block: what each state shows, and what ends each of them" {
+  let path = "/tmp/weekly.wav"
+  let of = fn(r : comma_app_state::MeetingRecorder, items : Array[comma_app_state::MeetingPendingSync]) { recording_block_shows(r, items, path, false, "") }
+  let up = comma_app_state::MeetingRecorder::Uploading(5L)
+  let failed = comma_app_state::MeetingRecorder::UploadFailed("network", 5L)
+  let live = comma_app_state::MeetingRecorder::Recording(1L, false)
+  let err = rb_item("error", error="Upload failed.")
+  debug_assert(of(comma_app_state::MeetingRecorder::NotRecording, []) == BlockShows::BlockNone && of(comma_app_state::MeetingRecorder::Detected("Zoom"), []) == BlockShows::BlockNone && of(comma_app_state::MeetingRecorder::Saved("x"), []) == BlockShows::BlockNone, "nothing recorded, offered or already kept: no block")
+  debug_assert(of(live, []) == BlockShows::BlockLive && of(live, [err]) == BlockShows::BlockLive && of(live, [rb_item("uploading")]) == BlockShows::BlockLive, "a recording comes before what an earlier one waits for")
+  debug_assert(recording_block_shows(live, [], path, true, "") == BlockShows::BlockNone, "the upcoming meeting's reminder shows it")
+  // the file not with the lane yet: saving; then its own status says it
+  debug_assert(of(up, []) == BlockShows::BlockSaving && of(up, [rb_item("pending", path="/tmp/other.wav")]) == BlockShows::BlockSaving, "being kept")
+  debug_assert(of(up, [rb_item("uploading")]) == BlockShows::BlockSaving, "uploading")
+  debug_assert(of(up, [rb_item("pending")]) == BlockShows::BlockNone, "queued with no network: no upload runs, no block stands")
+  debug_assert(of(up, [err]) == BlockShows::BlockSync(err), "its upload failed")
+  debug_assert(of(comma_app_state::MeetingRecorder::NotRecording, [rb_item("uploading", path="/tmp/other.wav")]) == BlockShows::BlockSaving, "an earlier recording's upload")
+  debug_assert(of(failed, []) == BlockShows::BlockFailed("network") && of(failed, [rb_item("uploading")]) == BlockShows::BlockSaving && of(failed, [err]) == BlockShows::BlockSync(err), "failed, sent again, failed again")
+  debug_assert(recording_block_shows(failed, [err], path, false, "occ1:Upload failed.") == BlockShows::BlockNone, "put away")
+  debug_assert(recording_block_shows(failed, [comma_app_state::MeetingPendingSync::{ ..err, error: "Later." }], path, false, "occ1:Upload failed.") is BlockShows::BlockSync(_), "put away until it fails otherwise")
+}
+
+test "recording block: at the route's bottom left, 240 wide, its waveform, Pause and Stop by their words" {
+  let (m, fx) = rb_model()
+  let t = rb_page(m)
+  rb_meet(m, comma_app_state::MeetingEvent::Record(10000L))
+  t.run_for(50.0)
+  let (x, y, w, h) = rb_at(t)
+  let (_, wh) = m.window.get()
+  // (24 from the window's left and bottom, held 8 inside the route, which starts past the rail)
+  debug_assert(rb_near(x, comma_app_state::left_rail_width + 8.0) && rb_near(y + h, wh - 24.0) && rb_near(w, 240.0), "at the route's corner: \{x} \{y} \{w} \{h}")
+  debug_assert(shows(t, msg("ui_meeting_recorder_block_recording")) && !shows(t, "00:00"), "its words, no length")
+  // (p-md in a 1px border, text-mini's line, h-6, 26, gap-md between)
+  let pad = comma_tokens::space_md + 1.0
+  let head = if comma_tokens::type_mini.line > comma_tokens::space_xl { comma_tokens::type_mini.line } else { comma_tokens::space_xl }
+  debug_assert(rb_near(h, 2.0 * pad + head + 24.0 + 26.0 + 2.0 * comma_tokens::space_md), "its height: \{h}")
+  let wave = t.get(view::Role::Image, label=msg("ui_meeting_recorder_block_recording")).rect
+  debug_assert(rb_near(wave.0, x + pad) && rb_near(wave.2, 240.0 - 2.0 * pad) && rb_near(wave.3, 24.0), "the waveform the card's width: \{wave.0} \{wave.2} \{wave.3}")
+  let pause = t.get(view::Role::Button, label=msg("ui_meeting_recorder_block_pause")).rect
+  let stop = t.get(view::Role::Button, label=msg("ui_meeting_recorder_block_stop")).rect
+  let room = 240.0 - 2.0 * pad - comma_tokens::space_xs
+  debug_assert(rb_near(pause.2, room / 2.4) && rb_near(stop.2, room * 1.4 / 2.4) && rb_near(pause.3, 26.0) && rb_near(stop.3, 26.0), "1fr and 1.4fr, 26 high: \{pause.2} \{stop.2} \{pause.3}")
+  debug_assert(shows(t, msg("ui_meeting_recorder_block_pause")) && shows(t, msg("ui_meeting_recorder_block_stop")), "their words shown")
+  let round = fn(q : (Double, Double, Double, Double)) -> Double {
+    let mut by = -1.0
+    for d in t.drawn() {
+      if d.ground != 0L && rb_near(d.x, q.0) && rb_near(d.y, q.1) && rb_near(d.w, q.2) && rb_near(d.h, q.3) {
+        by = d.radius
+      }
+    }
+    by
+  }
+  debug_assert(round(pause) == comma_tokens::radius_md && round(stop) == comma_tokens::radius_md, "rounded-md: \{round(pause)} \{round(stop)}")
+  // paused: its words, the waveform's name not read, Resume
+  t.click(view::Role::Button, label=msg("ui_meeting_recorder_block_pause"))
+  t.run_for(200.0)
+  debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::PauseMeeting(true))) && shows(t, msg("ui_meeting_recorder_paused")), "paused")
+  debug_assert(t.query(view::Role::Image, label=msg("ui_meeting_recorder_block_recording")) is None, "the waveform hidden from readers while paused")
+  t.click(view::Role::Button, label=msg("ui_meeting_recorder_block_resume"))
+  t.run_for(200.0)
+  debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::PauseMeeting(false))) && shows(t, msg("ui_meeting_recorder_block_recording")), "resumed")
+  t.click(view::Role::Button, label=msg("ui_meeting_recorder_block_stop"))
+  t.run_for(50.0)
+  debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::StopMeeting)) && shows(t, msg("ui_meeting_recorder_block_saving")), "stopped: saving")
+  t.dispose()
+}
+
+test "recording block: the missing grant warns with the system's settings; a microphone gone or no input warns with none" {
+  let (m, fx) = rb_model()
+  let t = rb_page(m)
+  rb_meet(m, comma_app_state::MeetingEvent::Record(10000L))
+  t.run_for(100.0)
+  let link = fn() { t.query(view::Role::Button, label=msg("ui_meeting_recorder_block_open_settings")) is Some(_) }
+  let plain = rb_at(t)
+  for _ in 0..<39 {
+    meeting_level_heard(0.0)
+  }
+  t.run_for(50.0)
+  debug_assert(!shows(t, msg("ui_meeting_recorder_block_no_audio")), "3.9 s of silence says nothing")
+  meeting_level_heard(0.0)
+  t.run_for(50.0)
+  debug_assert(shows(t, msg("ui_meeting_recorder_block_no_audio")) && link(), "4 s of silence: no audio, with Open settings: \{joined(drawn_words(t))}")
+  let warned = rb_at(t)
+  // (text-xs, leading-snug, against the link's own line; the block as tall as MeetingRecordingBlock is in the browser)
+  debug_assert(rb_near(warned.3, 128.0), "one line under the waveform: \{warned.3}")
+  debug_assert(warned.3 > plain.3 + comma_tokens::space_md && rb_near(warned.1 + warned.3 / 2.0, plain.1 + plain.3 / 2.0) || rb_near(warned.1 + warned.3, m.window.get().1 - comma_tokens::space_xs - 8.0), "grown about its middle, kept in the route: \{plain.1} \{plain.3} \{warned.1} \{warned.3}")
+  t.click(view::Role::Button, label=msg("ui_meeting_recorder_block_open_settings"))
+  debug_assert(fx.contains(comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::OpenUrl("x-apple.systempreferences:com.apple.preference.security?Privacy_AudioCapture"))), "the system's settings opened")
+  meeting_level_heard(0.3)
+  t.run_for(50.0)
+  debug_assert(!shows(t, msg("ui_meeting_recorder_block_no_audio")) && !link(), "heard: nothing said")
+  rb_meet(m, comma_app_state::MeetingEvent::MicDropped)
+  t.run_for(50.0)
+  debug_assert(shows(t, msg("ui_meeting_recorder_block_mic_unavailable")) && !link(), "the microphone gone")
+  rb_meet(m, comma_app_state::MeetingEvent::MicBack)
+  t.run_for(50.0)
+  debug_assert(!shows(t, msg("ui_meeting_recorder_block_mic_unavailable")), "and back")
+  rb_more(m, comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::MeetingCaptureIssue("The output device changed.")))
+  t.run_for(50.0)
+  debug_assert(shows(t, "The output device changed.") && !link(), "the capture's own words")
+  rb_more(m, comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::MeetingCaptureIssue("no_input")))
+  t.run_for(50.0)
+  debug_assert(shows(t, msg("recording_no_audio_input_short")) && !shows(t, "no_input"), "no input in words")
+  meeting_level_unwired()
+  t.dispose()
+}
+
+test "recording block: an upload says its parts, its bar as far along; done, waiting or failed it never stays" {
+  let (m, _fx) = rb_model()
+  let t = rb_page(m)
+  // (the bar's fill: as high as the track, from its left)
+  let bar = fn() -> Double {
+    let mut got = -1.0
+    for d in t.drawn() {
+      if rb_near(d.h, comma_ui::tw(1.5)) && d.ground == comma_ui::colors().bg_brand_solid {
+        got = d.w
+      }
+    }
+    got
+  }
+  let room = 240.0 - 2.0 * (comma_tokens::space_md + 1.0)
+  rb_meet(m, comma_app_state::MeetingEvent::Record(10000L))
+  rb_meet(m, comma_app_state::MeetingEvent::StopRecording(20000L))
+  t.run_for(50.0)
+  debug_assert(shows(t, msg("ui_meeting_recorder_block_saving")) && rb_near(bar(), room * 0.3), "saving, 30%: \{bar()}")
+  debug_assert(rb_near(rb_at(t).3, 50.0), "its height: \{rb_at(t).3}")
+  rb_more(m, comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::MeetingLocalPath("/tmp/weekly.wav")))
+  rb_queue(m, [rb_item("uploading", done=2, total=5)])
+  t.run_for(50.0)
+  let words = msg("ui_meeting_recorder_block_uploading", args=[("done", "2"), ("total", "5")])
+  let going = bar()
+  debug_assert(shows(t, words) && going > room * 0.3 && going < room * 0.4, "2 of 5, on its way: \{going}")
+  t.run_for(250.0)
+  debug_assert(rb_near(bar(), room * 0.4), "40%: \{bar()}")
+  rb_queue(m, [rb_item("uploading", done=5, total=5)])
+  t.run_for(300.0)
+  debug_assert(rb_near(bar(), room), "all of it: \{bar()}")
+  // done: gone at once
+  rb_queue(m, [])
+  rb_meet(m, comma_app_state::MeetingEvent::Uploaded("task:ws:t1"))
+  t.run_for(20.0)
+  debug_assert(rb_card(t) is None && bar() < 0.0, "done, no block")
+  // no network: the item waits, no upload stands
+  rb_stopped(m, "/tmp/weekly.wav")
+  t.run_for(50.0)
+  debug_assert(shows(t, msg("ui_meeting_recorder_block_saving")), "saving")
+  rb_queue(m, [rb_item("pending")])
+  t.run_for(20.0)
+  debug_assert(rb_card(t) is None, "queued: gone")
+  // discarded in Settings while it waited: nothing left to save, never back to saving
+  rb_queue(m, [])
+  rb_meet(m, comma_app_state::MeetingEvent::Unqueued)
+  t.run_for(20.0)
+  debug_assert(rb_card(t) is None && m.more.meeting.get() == comma_app_state::MeetingRecorder::NotRecording && m.more.meeting_local_path.get() == "", "discarded: gone")
+  // signed out while it uploads
+  rb_stopped(m, "/tmp/weekly.wav")
+  rb_queue(m, [rb_item("uploading", done=1, total=5)])
+  t.run_for(50.0)
+  debug_assert(rb_card(t) is Some(_), "uploading")
+  // (the host tells the other account's list, empty)
+  let _ = m.dispatch(comma_app_state::AppAction::AccountSwitched("u2"))
+  rb_queue(m, [])
+  t.run_for(50.0)
+  debug_assert(rb_card(t) is None && !shows(t, msg("ui_meeting_recorder_block_saving")), "another account: nothing of the one before")
+  t.dispose()
+}
+
+test "recording block: failed says why, Retry only where its file can be sent, put away or sent again it goes" {
+  let (m, fx) = rb_model()
+  let t = rb_page(m)
+  let has = fn(k : String) { t.query(view::Role::Button, label=msg(k)) is Some(_) }
+  rb_stopped(m, "/tmp/weekly.wav")
+  rb_meet(m, comma_app_state::MeetingEvent::UploadError("local_read"))
+  t.run_for(50.0)
+  debug_assert(shows(t, msg("ui_meeting_recorder_block_error")) && has("common_retry") && has("ui_meeting_recorder_block_open_folder") && !shows(t, "local_read"), "failed, its file kept, no code said")
+  t.click(view::Role::Button, label=msg("common_retry"))
+  t.run_for(50.0)
+  debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::RetryMeeting)) && shows(t, msg("ui_meeting_recorder_block_saving")), "sent again")
+  rb_meet(m, comma_app_state::MeetingEvent::UploadError("too_large"))
+  t.run_for(50.0)
+  debug_assert(!has("common_retry") && has("ui_meeting_recorder_block_open_folder") && shows(t, msg("recording_over_limit_saved")), "too large to send")
+  t.click(view::Role::Button, label=msg("ui_meeting_recorder_block_dismiss"))
+  t.run_for(50.0)
+  debug_assert(rb_card(t, label="ui_meeting_recorder_block_error") is None && m.more.meeting.get() == comma_app_state::MeetingRecorder::NotRecording, "put away")
+  for why in [("no audio", "recording_no_audio_input_short"), ("denied", "voice_microphone_denied"), ("unavailable", "ui_meeting_recorder_block_mic_unavailable")] {
+    rb_meet(m, comma_app_state::MeetingEvent::Record(10000L))
+    rb_meet(m, comma_app_state::MeetingEvent::UploadError(why.0))
+    t.run_for(50.0)
+    debug_assert(shows(t, msg(why.1)) && !has("common_retry"), "\{why.0} in words: \{joined(drawn_words(t))}")
+    rb_meet(m, comma_app_state::MeetingEvent::Discard)
+  }
+  // the lane's own failure of this meeting: Retry the recorder's, put away both
+  rb_stopped(m, "/tmp/weekly.wav")
+  rb_queue(m, [rb_item("error", error="Upload failed.")])
+  rb_meet(m, comma_app_state::MeetingEvent::UploadError("Upload failed."))
+  t.run_for(50.0)
+  debug_assert(shows(t, msg("ui_meeting_recorder_block_sync_error")) && shows(t, "Upload failed.") && !shows(t, msg("ui_meeting_recorder_block_error")), "one block, the sync's")
+  let n = fx.length()
+  t.click(view::Role::Button, label=msg("common_retry"))
+  t.run_for(50.0)
+  debug_assert(fx.length() == n + 1 && fx[n] == comma_app_state::Effect::More(comma_app_state::MoreCmd::RetryMeeting), "the recorder follows its own meeting again")
+  rb_meet(m, comma_app_state::MeetingEvent::UploadError("Upload failed."))
+  t.run_for(50.0)
+  t.click(view::Role::Button, label=msg("ui_meeting_recorder_block_dismiss"))
+  t.run_for(50.0)
+  debug_assert(rb_card(t, label="ui_meeting_recorder_block_sync_error") is None && m.more.meeting.get() == comma_app_state::MeetingRecorder::NotRecording, "put away, a new one can be offered")
+  debug_assert(m.more.meeting_pending_syncs.get().length() == 1, "still in Settings' list")
+  // failed, then its Task took it after all: over
+  rb_queue(m, [])
+  rb_stopped(m, "/tmp/weekly.wav")
+  rb_meet(m, comma_app_state::MeetingEvent::UploadError("network"))
+  rb_meet(m, comma_app_state::MeetingEvent::Uploaded("task:ws:t1"))
+  t.run_for(50.0)
+  debug_assert(m.more.meeting.get() == comma_app_state::MeetingRecorder::Saved("task:ws:t1") && rb_card(t, label="ui_meeting_recorder_block_error") is None, "saved after all")
+  t.dispose()
+}
+
+test "recording block: dragged by all of it but its buttons, kept 8 inside the route, its middle kept as the window changes" {
+  let (m, fx) = rb_model()
+  let t = rb_page(m)
+  rb_meet(m, comma_app_state::MeetingEvent::Record(10000L))
+  t.run_for(100.0)
+  let (x, y, w, h) = rb_at(t)
+  // (by its padding's top edge, no control or word there)
+  t.drag(x + 120.0, y + 4.0, x + 420.0, y - 196.0)
+  t.run_for(50.0)
+  let a = rb_at(t)
+  debug_assert(rb_near(a.0, x + 300.0) && rb_near(a.1, y - 200.0), "moved: \{a.0} \{a.1} from \{x} \{y}")
+  // (a press that starts on a button moves nothing)
+  let stop = t.get(view::Role::Button, label=msg("ui_meeting_recorder_block_stop")).rect
+  t.drag(stop.0 + 20.0, stop.1 + 13.0, stop.0 + 220.0, stop.1 + 13.0)
+  t.run_for(50.0)
+  debug_assert(rb_at(t) == a && !fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::StopMeeting)), "a button is no handle")
+  t.drag(a.0 + 120.0, a.1 + 4.0, a.0 - 3000.0, a.1 - 3000.0)
+  t.run_for(50.0)
+  let b = rb_at(t)
+  debug_assert(rb_near(b.0, comma_app_state::left_rail_width + 8.0) && rb_near(b.1, comma_app_state::window_bar_height + 8.0), "the route's top left: \{b.0} \{b.1}")
+  t.drag(b.0 + 120.0, b.1 + 4.0, b.0 + 3000.0, b.1 + 3000.0)
+  t.run_for(50.0)
+  let (ww, wh) = m.window.get()
+  let right = ww - router_corner_right(m)
+  let c = rb_at(t)
+  debug_assert(rb_near(c.0 + w, right - 8.0) && rb_near(c.1 + h, wh - comma_tokens::space_xs - 8.0), "the route's bottom right: \{c.0} \{c.1}")
+  // (the window narrower, the Chat Sidebar opened: still in the route)
+  m.act(comma_app_state::AppAction::Resized(1100.0, 700.0, 0.0))
+  t.resize(1100.0, 700.0)
+  t.run_for(500.0)
+  let d = rb_at(t)
+  debug_assert(d.0 + w <= 1100.0 - router_corner_right(m) - 7.5 && d.1 + h <= 700.0 - comma_tokens::space_xs - 7.5, "in the smaller route: \{d.0} \{d.1}")
+  // (gone and another: from the corner again)
+  rb_meet(m, comma_app_state::MeetingEvent::Discard)
+  t.run_for(50.0)
+  rb_meet(m, comma_app_state::MeetingEvent::Record(10000L))
+  t.run_for(50.0)
+  debug_assert(rb_near(rb_at(t).0, comma_app_state::left_rail_width + 8.0), "another starts at the corner")
+  t.dispose()
+}
+
+test "recording block: kept inside its room, the left and top edges first" {
+  let area = (44.0, 40.0, 1000.0, 700.0)
+  debug_assert(recorder_clamp(500.0, 300.0, 240.0, 100.0, area) == (500.0, 300.0), "free")
+  debug_assert(recorder_clamp(0.0, 0.0, 240.0, 100.0, area) == (172.0, 98.0), "top left")
+  debug_assert(recorder_clamp(5000.0, 5000.0, 240.0, 100.0, area) == (872.0, 642.0), "bottom right")
+  debug_assert(recorder_clamp(500.0, 300.0, 2000.0, 1000.0, area) == (1052.0, 548.0), "no room")
+}
+
+test "recording waveform: a bar each 110 ms with the loudest since, from the right, grown over 700 ms; a wait is no travel" {
+  let s = RecordingStrip::new()
+  s.advance(1000.0, 0.2)
+  debug_assert(s.entered == 0 && s.bars(222.0, false).length() >= 40, "dots to begin with: \{s.bars(222.0, false).length()}")
+  for b in s.bars(222.0, false) {
+    debug_assert(!b.2 && b.1 == 2.5, "each a dot")
+  }
+  s.advance(1050.0, 0.9)
+  s.advance(1100.0, 0.1)
+  s.advance(1110.0, 0.1)
+  debug_assert(s.entered == 1, "one entered at 110 ms")
+  let one = s.bars(222.0, false)
+  let last = one[one.length() - 1]
+  debug_assert(last.2 && last.1 == 2.5 && (last.0 - (222.0 - 5.5 + 1.25)).abs() < 0.01, "in at the right end, a dot yet: \{last.0} \{last.1}")
+  let still = s.bars(222.0, true)
+  debug_assert((still[still.length() - 1].1 - (2.5 + 0.9 * 21.5)).abs() < 0.001, "reduced motion: at its height at once: \{still[still.length() - 1].1}")
+  let mut at = 1110.0
+  while at < 1460.0 {
+    at = at + 10.0
+    s.advance(at, 0.0)
+  }
+  let first = fn() -> (Double, Double, Bool) {
+    for b in s.bars(222.0, false) {
+      if b.2 {
+        return b
+      }
+    }
+    (0.0, 0.0, false)
+  }
+  debug_assert((first().1 - (2.5 + 0.9 * 21.5 / 2.0)).abs() < 0.01, "half grown after 350 ms: \{first().1}")
+  let x0 = first().0
+  s.advance(at + 16.0, 0.0)
+  debug_assert((x0 - first().0 - 0.8).abs() < 0.001, "50 a second: \{x0 - first().0}")
+  // (the window put away for a minute: as one frame)
+  let n = s.entered
+  s.advance(at + 60016.0, 0.0)
+  debug_assert(s.entered <= n + 1 && x0 - first().0 < 1.7, "back where it was: \{s.entered} \{n}")
+}
+
+test "recording block: the waveform is drawn by what is heard, and paused hears nothing" {
+  let (m, _fx) = rb_model()
+  let t = rb_page(m)
+  rb_meet(m, comma_app_state::MeetingEvent::Record(10000L))
+  t.run_for(50.0)
+  let tall = fn() -> Double {
+    let (x, y, w, h) = rb_at(t)
+    let mut most = 0.0
+    for s in t.drawn_shapes() {
+      if s.0 >= x && s.0 + s.2 <= x + w + 1.0 && s.1 >= y && s.1 + s.3 <= y + h && s.3 > most {
+        most = s.3
+      }
+    }
+    most
+  }
+  for _ in 0..<12 {
+    meeting_level_heard(0.64)
+    t.run_for(100.0)
+  }
+  let loud = tall()
+  debug_assert(loud > 19.0 && loud < 21.5, "sqrt(0.64) of the strip: \{loud}")
+  t.click(view::Role::Button, label=msg("ui_meeting_recorder_block_pause"))
+  for _ in 0..<60 {
+    meeting_level_heard(0.64)
+    t.run_for(100.0)
+  }
+  debug_assert(tall() < 5.0, "paused: what was heard has left, nothing new: \{tall()}")
+  meeting_level_unwired()
+  t.dispose()
+}
+
+test "recording block: under what is modal" {
+  let (m, fx) = rb_model()
+  let t = rb_page(m)
+  rb_meet(m, comma_app_state::MeetingEvent::Record(10000L))
+  t.run_for(50.0)
+  let (x, y, w, h) = rb_at(t)
+  m.act(comma_app_state::AppAction::OpenPalette)
+  t.run_for(400.0)
+  debug_assert(rb_card(t) is None, "not read out under the palette")
+  // (drawn after it: the scrim dims the block)
+  let mut card_at = -1
+  let mut scrim_at = -1
+  let scrim = if comma_ui::is_dark() { comma_tokens::palette_alpha_black30 } else { comma_tokens::palette_alpha_black10 }
+  for i, d in t.drawn() {
+    if d.ground == comma_ui::colors().bg_popup_secondary && rb_near(d.x, x) && rb_near(d.y, y) && rb_near(d.w, w) {
+      card_at = i
+    } else if d.ground == scrim && d.w >= m.window.get().0 {
+      scrim_at = i
+    }
+  }
+  debug_assert(card_at >= 0 && scrim_at > card_at, "under the palette's scrim: \{card_at} \{scrim_at}")
+  t.tap(x + w - 40.0, y + h - 20.0)
+  t.run_for(300.0)
+  debug_assert(!fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::StopMeeting)), "the palette's scrim takes the press")
+  t.dispose()
+}

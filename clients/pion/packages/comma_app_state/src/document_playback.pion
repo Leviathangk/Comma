@@ -1,0 +1,225 @@
+// A document's revisions as a writer's typing (documentRevision.ts). The page holds whole versions of a file, never
+// keystrokes: when a writer's new version arrives, the page shows the change being written: the text the two versions
+// share stays, and what the new one has in place of the rest is typed in between.
+//
+// Bounds: a version longer than `playback_most` letters is shown at once, and a change is typed in at most
+// `playback_steps_most` steps.
+
+import "utf16"
+
+///|
+/// Where the writer's caret stands in the Markdown a step draws: an invisible letter the parser keeps as text.
+pub let playback_mark : String = "\u{2063}"
+
+///|
+/// The longest version whose change is typed.
+pub let playback_most : Int = 60000
+
+///|
+/// How long a step of the typing stands, in milliseconds.
+pub let playback_step_ms : Int = 40
+
+let playback_least_ms : Int = 480
+let playback_most_ms : Int = 3200
+let playback_letter_ms : Int = 6
+let playback_steps_most : Int = 80
+
+///|
+/// What a version changes of the one before it: the text both start with, what the new one has in place of the old
+/// one's middle, and the text both end with. Cut at line starts, so no line is typed from its middle.
+#derive(Eq)
+pub struct PlaybackSpan {
+  pub head : String
+  pub insert : String
+  pub tail : String
+}
+
+///|
+/// What `next` changes of `previous` (`documentRevisionSpan`).
+pub fn playback_span(previous : String, next : String) -> PlaybackSpan {
+  let shared = if previous.length() < next.length() { previous.length() } else { next.length() }
+  let mut start = 0
+  while start < shared && previous.code_unit_at(start) == next.code_unit_at(start) {
+    start += 1
+  }
+  while start > 0 && next.code_unit_at(start - 1) != 0x0A {
+    start -= 1
+  }
+  let mut same = 0
+  while same < shared - start && previous.code_unit_at(previous.length() - 1 - same) == next.code_unit_at(next.length() - 1 - same) {
+    same += 1
+  }
+  let mut end = next.length() - same
+  if end > 0 && end < next.length() && next.code_unit_at(end - 1) != 0x0A {
+    let line = line_end(next, end)
+    end = if line < next.length() { line + 1 } else { line }
+  }
+  PlaybackSpan::{ head: part(next, 0, start), insert: part(next, start, end), tail: part(next, end, next.length()) }
+}
+
+///|
+/// How many letters each step types of a change of `length` (UTF-16), so a short one is read and a long one does not
+/// drag (`documentPlaybackStep`).
+pub fn playback_step(length : Int) -> Int {
+  let wanted = length * playback_letter_ms
+  let lasts = if length > playback_most_ms / playback_letter_ms || wanted > playback_most_ms { playback_most_ms } else if wanted < playback_least_ms { playback_least_ms } else { wanted }
+  // (`ceil(length / min(maxSteps, lasts / stepMs))`)
+  let steps = lasts.to_double() / playback_step_ms.to_double()
+  let steps = if steps > playback_steps_most.to_double() { playback_steps_most.to_double() } else { steps }
+  let n = (length.to_double() / steps).ceil().to_int()
+  if n < 1 { 1 } else { n }
+}
+
+///|
+/// `count` moved on by `step`, never between the two halves of one letter (`advanceDocumentPlayback`).
+pub fn playback_on(insert : String, count : Int, step : Int) -> Int {
+  let length = utf16::len(insert)
+  let next = if count + step < length { count + step } else { length }
+  if next > 0 && next < length && is_high(utf16::code_unit_at(insert, next - 1).to_int()) { next + 1 } else { next }
+}
+
+// (where in `text` the caret's mark goes: after the last letter typed, when the line it ends is words. A line of syntax
+// alone (a fence, a rule, a table's delimiter row) with one more letter is no longer that syntax, so it takes no mark
+// and the caret stays where it was: -1)
+fn mark_index(text : String) -> Int {
+  let end = space_before(text, text.length(), written=true)
+  if end == 0 {
+    return -1
+  }
+  let mut start = end
+  while start > 0 && text.code_unit_at(start - 1) != 0x0A {
+    start -= 1
+  }
+  let mut words = false
+  let mut i = start
+  while i < end && !words {
+    let (cp, n) = letter_at(text, i)
+    words = is_word_letter(cp)
+    i += n
+  }
+  if !words {
+    return -1
+  }
+  let at = skip_indent(text, start, 3)
+  if str_at(text, at, "```") || str_at(text, at, "~~~") {
+    return -1
+  }
+  // (a table's row drops what is past its closing bar, so the mark goes inside its last cell)
+  let first = skip_space(text, start, written=true)
+  if text.code_unit_at(first) == 0x7C && first < end - 1 && text.code_unit_at(end - 1) == 0x7C && text.code_unit_at(end - 2) != 0x5C {
+    let mut cell = end - 1
+    while cell > start && (text.code_unit_at(cell - 1) == 0x20 || text.code_unit_at(cell - 1) == 0x09) {
+      cell -= 1
+    }
+    return if cell > start { cell } else { -1 }
+  }
+  end
+}
+
+///|
+/// The Markdown a step of the change draws (`documentPlaybackFrame`): the shared head, the `count` letters typed so far,
+/// the caret's mark, and the shared tail on a line of its own. `marked` false: without the mark.
+pub fn playback_frame(span : PlaybackSpan, count : Int, marked~ : Bool = true) -> String {
+  let written = span.head + utf16::slice(span.insert, 0, count)
+  let at = if marked { mark_index(written) } else { -1 }
+  let sb = StringBuilder::new()
+  if at < 0 {
+    sb.write_string(written)
+  } else {
+    sb.write_string(part(written, 0, at))
+    sb.write_string(playback_mark)
+    sb.write_string(part(written, at, written.length()))
+  }
+  if span.tail != "" && written != "" && !written.ends_with("\n") {
+    sb.write_string("\n")
+  }
+  sb.write_string(span.tail)
+  sb.to_string()
+}
+
+// (words without the first mark in them, and where it was (UTF-16), -1 none)
+fn unmarked(words : String) -> (String, Int) {
+  let i = find_str(words, 0, playback_mark)
+  if i < 0 {
+    return (words, -1)
+  }
+  let before = part(words, 0, i)
+  (before + part(words, i + playback_mark.length(), words.length()), utf16::len(before))
+}
+
+// (`n` without the mark, and where in it the mark was: from before `n`; None where it has none)
+fn taken_out(n : PmNode) -> Option[(PmNode, Int)] {
+  match n.kind {
+    PmKind::PmText => {
+      let (words, at) = unmarked(n.word)
+      if at < 0 {
+        return None
+      }
+      // (an address written bare has the mark too)
+      let marks : Array[PmMark] = []
+      for m in n.marks {
+        marks.push(PmMark::{ ..m, value: unmarked(m.value).0 })
+      }
+      Some((PmNode::{ ..pm_text(words, marks~), size: utf16::len(words) }, at))
+    }
+    PmKind::PmRaw | PmKind::PmKept => {
+      let (words, at) = unmarked(n.word)
+      if at < 0 { None } else { Some((PmNode::{ ..n, word: words }, n.node_size())) }
+    }
+    _ => {
+      let mut pos = if n.kind == PmKind::PmDoc { 0 } else { 1 }
+      for i, k in n.kids {
+        match taken_out(k) {
+          Some((next, at)) => {
+            let kids : Array[PmNode] = []
+            for j, x in n.kids {
+              pm_push(kids, if j == i { next } else { x })
+            }
+            return Some((n.with_kids(kids), pos + at))
+          }
+          None => pos += k.node_size()
+        }
+      }
+      None
+    }
+  }
+}
+
+// (`next` with the blocks of `was` it still has at its start and its end, so the page draws only what a step changed)
+fn kept_blocks(was : PmNode, next : PmNode) -> PmNode {
+  let old = was.kids
+  let kids = next.kids.copy()
+  let mut head = 0
+  while head < old.length() && head < kids.length() && old[head].same(kids[head]) {
+    kids[head] = old[head]
+    head += 1
+  }
+  let mut tail = 0
+  while tail < old.length() - head && tail < kids.length() - head && old[old.length() - 1 - tail].same(kids[kids.length() - 1 - tail]) {
+    kids[kids.length() - 1 - tail] = old[old.length() - 1 - tail]
+    tail += 1
+  }
+  next.with_kids(kids)
+}
+
+///|
+/// The page a step of the change draws, and where in it the writer's caret is (None: the step's last line is no words,
+/// and the caret stays where it was). What it shares with the page drawn before it, `was`, is that page's own.
+pub fn playback_page(span : PlaybackSpan, count : Int, was? : PmNode) -> (PmNode, Option[Int]) {
+  let read = fn(marked : Bool) { editor_doc(document_tree(playback_frame(span, count, marked~)), read=true) }
+  let marked = read(true)
+  let (page, at) = match taken_out(marked) {
+    Some((p, at)) => {
+      // (a picture or an equation alone on its line is a block of its own, which the mark after it kept it from being)
+      let block = p.resolve(at).parent()
+      if block.kind == PmKind::PmParagraph && block.kids.length() == 1 && block.kids[0].kind == PmKind::PmKept {
+        let plain = read(false)
+        (plain, Some(if at < plain.size { at } else { plain.size }))
+      } else {
+        (p, Some(at))
+      }
+    }
+    None => (marked, None)
+  }
+  (match was { Some(w) => kept_blocks(w, page); None => page }, at)
+}

@@ -16,6 +16,7 @@ import "comma_app"
 import "comma_app_state"
 import "comma_bridge"
 import "comma_host"
+import "comma_protocol"
 import "signals"
 import "ui"
 
@@ -407,7 +408,7 @@ pub fn WavSink::open_at(path : String, rate : Int, channels : Int) -> Result[Wav
   let r = if rate > 0 { rate } else { WAV_TARGET_RATE }
   let factor = if r % WAV_TARGET_RATE == 0 { r / WAV_TARGET_RATE } else { 1 }
   let out_rate = if factor > 1 || r == WAV_TARGET_RATE { WAV_TARGET_RATE } else { r }
-  let h = comma_wav_open(path.as_cstr(), out_rate)
+  let h = unsafe { comma_wav_open(path.as_cstr(), out_rate) }
   let _ = path.length()
   if h <= 0 {
     return Err("could not open recording file")
@@ -448,7 +449,7 @@ fn WavSink::flush_disk(self : WavSink) -> Unit {
     return
   }
   let raw = self.chunk.to_string()
-  if comma_wav_write(self.file_h, raw.as_cstr(), self.used) != 0 {
+  if (unsafe { comma_wav_write(self.file_h, raw.as_cstr(), self.used) }) != 0 {
     self.write_err = true
   }
   let _ = raw.length()
@@ -463,7 +464,7 @@ pub fn WavSink::sync_disk(self : WavSink) -> Unit {
   }
   self.flush_disk()
   if !self.write_err {
-    let _ = comma_wav_flush(self.file_h)
+    let _ = unsafe { comma_wav_flush(self.file_h) }
   }
 }
 
@@ -477,12 +478,12 @@ pub fn WavSink::finalize_file(self : WavSink) -> Result[WavSummary, String] {
   let h = self.file_h
   self.file_h = 0
   if self.write_err {
-    comma_wav_discard(h, self.file_path.as_cstr())
+    unsafe { comma_wav_discard(h, self.file_path.as_cstr()) }
     let _ = self.file_path.length()
     return Err("failed while writing recording")
   }
   let data_bytes = self.samples * 2L
-  if comma_wav_finalize(h, data_bytes) != 0 {
+  if (unsafe { comma_wav_finalize(h, data_bytes) }) != 0 {
     return Err("failed to finalize recording header")
   }
   Ok(WavSummary::{ byte_length: data_bytes.to_int(), channels: 1, duration_ms: self.duration_ms(), sample_rate: self.out_rate })
@@ -493,7 +494,7 @@ pub fn WavSink::finalize_file(self : WavSink) -> Result[WavSummary, String] {
 pub fn WavSink::discard_file(self : WavSink) -> Unit {
   let h = self.file_h
   self.file_h = 0
-  comma_wav_discard(h, self.file_path.as_cstr())
+  unsafe { comma_wav_discard(h, self.file_path.as_cstr()) }
   let _ = self.file_path.length()
 }
 
@@ -647,7 +648,7 @@ pub enum RecPhase {
 ///|
 /// Repairs a single crash-interrupted WAV file in place. Returns true if the header was patched.
 pub fn repair_wav_file(path : String) -> Bool {
-  let rc = comma_wav_repair_file(path.as_cstr())
+  let rc = unsafe { comma_wav_repair_file(path.as_cstr()) }
   let _ = path.length()
   rc > 0
 }
@@ -697,6 +698,8 @@ pub enum AudioCmd {
   Record(String, String, Int, AtomicInt)
   // Same as `Record`, with a live microphone hot-switch queue drained by the capture loop.
   RecordLive(String, String, Int, AtomicInt, ui::EventQueue[String])
+  // The composer's dictation: `RecordLive`, what it hears sent on as it comes too (dictation_live.pion).
+  Dictate(String, String, Int, AtomicInt, ui::EventQueue[String], LiveTap)
   // Dual-track meeting recording: real system audio loopback + live-switchable microphone mixed via `mix_mono`
   // into a single streaming 16 kHz mono WAV sink with honest single-track degradation.
   RecordMeetingLive(String, String, Int, AtomicInt, ui::EventQueue[String])
@@ -771,6 +774,8 @@ pub fn resolve_recording_ref(dir : String, rel_path : String) -> Option[String] 
 pub enum AudioEv {
   Started(Int, Int)
   Level(Double)
+  // What a dictation streams is not taken fast enough: no more of it is sent, the recording goes on.
+  LiveJammed
   MeetingLevels(Double, Double)
   // (where the file is, how long, its bytes when it is small enough to attach: at most comma_host's 10 MB)
   Saved(String, Int64, ImmArray[Byte])
@@ -871,19 +876,19 @@ fn write_output(w : World, path : String, bytes : ImmArray[Byte]) -> Bool {
 ///|
 /// The input devices' names, as the system says them (empty: none).
 pub fn input_devices() -> Array[String] {
-  let lb = ptr_alloc(8L)
-  ptr_write_i64(lb, 0L, 0L)
-  let p = comma_audio_devices(lb)
-  let n = ptr_read_i64(lb, 0L)
-  ptr_free(lb)
+  let lb = unsafe { ptr_alloc(8L) }
+  unsafe { ptr_write_i64(lb, 0L, 0L) }
+  let p = unsafe { comma_audio_devices(lb) }
+  let n = unsafe { ptr_read_i64(lb, 0L) }
+  unsafe { ptr_free(lb) }
   if ptr_is_null(p) || n <= 0L {
     if !ptr_is_null(p) {
-      comma_audio_free(p)
+      unsafe { comma_audio_free(p) }
     }
     return []
   }
-  let text = bytes_from_ptr(p, n.to_int()).to_string()
-  comma_audio_free(p)
+  let text = unsafe { bytes_from_ptr(p, n.to_int()) }.to_string()
+  unsafe { comma_audio_free(p) }
   let out : Array[String] = []
   for line in text.split("\n") {
     if line != "" {
@@ -898,23 +903,23 @@ pub fn input_devices() -> Array[String] {
 /// `<pid>\t<identifier>\t<name>\t<mic_active>`. Distinguishes `Ok([])` (probe succeeded with 0 active calls)
 /// from `Err("probe_failed")` (audio server stalled/failed/disconnected) so probe faults never drive false auto-stop.
 pub fn meeting_audio_processes() -> Result[Array[String], String] {
-  let lb = ptr_alloc(8L)
-  ptr_write_i64(lb, 0L, 0L)
-  let p = comma_meeting_audio_processes(lb)
-  let n = ptr_read_i64(lb, 0L)
-  ptr_free(lb)
+  let lb = unsafe { ptr_alloc(8L) }
+  unsafe { ptr_write_i64(lb, 0L, 0L) }
+  let p = unsafe { comma_meeting_audio_processes(lb) }
+  let n = unsafe { ptr_read_i64(lb, 0L) }
+  unsafe { ptr_free(lb) }
   if ptr_is_null(p) || n < 0L {
     if !ptr_is_null(p) {
-      comma_audio_free(p)
+      unsafe { comma_audio_free(p) }
     }
     return Err("probe_failed")
   }
   if n == 0L {
-    comma_audio_free(p)
+    unsafe { comma_audio_free(p) }
     return Ok([])
   }
-  let text = bytes_from_ptr(p, n.to_int()).to_string()
-  comma_audio_free(p)
+  let text = unsafe { bytes_from_ptr(p, n.to_int()) }.to_string()
+  unsafe { comma_audio_free(p) }
   let out : Array[String] = []
   for line in text.split("\n") {
     if line != "" {
@@ -992,6 +997,10 @@ pub fn audio_step(w : World, cmd : AudioCmd, emit : (AudioEv) -> Unit) -> Unit {
       record(w, device, path, scripted, ctl, mic_queue, emit)
       ctl.store(4)
     }
+    AudioCmd::Dictate(device, path, scripted, ctl, mic_queue, tap) => {
+      record_with(w, device, path, scripted, ctl, mic_queue, emit, native_record_mic_io(), tap=Some(tap))
+      ctl.store(4)
+    }
     AudioCmd::RecordMeetingLive(device, path, scripted, ctl, mic_queue) => {
       record_meeting(w, device, path, scripted, ctl, mic_queue, emit)
       ctl.store(4)
@@ -1029,14 +1038,14 @@ struct RecordMicIO {
 fn native_record_mic_io() -> RecordMicIO {
   RecordMicIO::{
     open: fn(dev : String, rate : Int, channels : Int) {
-      let h = comma_audio_open(dev.as_cstr(), rate, channels)
+      let h = unsafe { comma_audio_open(dev.as_cstr(), rate, channels) }
       let _ = dev.length()
       h
     },
-    rate: fn(h : Int) { comma_audio_rate(h) },
-    channels: fn(h : Int) { comma_audio_channels(h) },
-    read: fn(h : Int, out : MicSamples, max_frames : Int, timeout_ms : Int) { comma_audio_read(h, out.at, max_frames, timeout_ms) },
-    close: fn(h : Int) { comma_audio_close(h) },
+    rate: fn(h : Int) { unsafe { comma_audio_rate(h) } },
+    channels: fn(h : Int) { unsafe { comma_audio_channels(h) } },
+    read: fn(h : Int, out : MicSamples, max_frames : Int, timeout_ms : Int) { unsafe { comma_audio_read(h, out.at, max_frames, timeout_ms) } },
+    close: fn(h : Int) { unsafe { comma_audio_close(h) } },
   }
 }
 
@@ -1044,7 +1053,7 @@ fn record(w : World, device : String, path : String, scripted : Int, ctl : Atomi
   record_with(w, device, path, scripted, ctl, mic_queue, emit, native_record_mic_io())
 }
 
-fn record_with(w : World, device : String, path : String, scripted : Int, ctl : AtomicInt, mic_queue : ui::EventQueue[String], emit : (AudioEv) -> Unit, io : RecordMicIO) -> Unit {
+fn record_with(w : World, device : String, path : String, scripted : Int, ctl : AtomicInt, mic_queue : ui::EventQueue[String], emit : (AudioEv) -> Unit, io : RecordMicIO, tap~ : Option[LiveTap] = None) -> Unit {
   // (told to end before it began, or while the device opened: no device, no file. One stopped still says it heard
   // nothing, for its words are waited on)
   let ended = fn() {
@@ -1093,7 +1102,8 @@ fn record_with(w : World, device : String, path : String, scripted : Int, ctl : 
   emit(AudioEv::Started(cur_rate, cur_channels))
   let chunk = cur_rate / 50
   let buf_cap_samples = chunk * 8
-  let buf = ptr_alloc((buf_cap_samples * 2 + 16).to_int64())
+  let buf = unsafe { ptr_alloc((buf_cap_samples * 2 + 16).to_int64()) }
+  let live = match tap { Some(t) => Some(LiveFeed::new(t, cur_rate, cur_channels)); None => None }
   let mut fed = 0
   let mut since_level = 0
   let mut since_sync = 0
@@ -1133,6 +1143,7 @@ fn record_with(w : World, device : String, path : String, scripted : Int, ctl : 
               cur_rate = (io.rate)(h)
               cur_channels = (io.channels)(h)
               sink.reconfigure(cur_rate, cur_channels)
+              if live is Some(l) { l.reconfigure(cur_rate, cur_channels) }
             } else {
               let bad_dev = cur_dev
               cur_dev = "off"
@@ -1199,7 +1210,7 @@ fn record_with(w : World, device : String, path : String, scripted : Int, ctl : 
         failed = "the microphone stopped"
         break
       }
-      let b = if got > 0 { bytes_from_ptr(buf, got * cur_channels * 2) } else { Bytes::new(0) }
+      let b = if got > 0 { unsafe { bytes_from_ptr(buf, got * cur_channels * 2) } } else { Bytes::new(0) }
       let out : Array[Double] = []
       let mut i = 0
       while i + 1 < b.length() {
@@ -1215,6 +1226,9 @@ fn record_with(w : World, device : String, path : String, scripted : Int, ctl : 
       continue
     }
     sink.write(frames)
+    if live is Some(l) && !l.push(frames) {
+      emit(AudioEv::LiveJammed)
+    }
     for s in frames {
       level_frames.push(s)
     }
@@ -1236,7 +1250,11 @@ fn record_with(w : World, device : String, path : String, scripted : Int, ctl : 
   if scripted <= 0 && h >= 0 {
     (io.close)(h)
   }
-  ptr_free(buf)
+  unsafe { ptr_free(buf) }
+  // (confirmed: the last of it, and that there is no more, before the file is put away)
+  if live is Some(l) && failed == "" && ctl.load() == 2 {
+    l.finish()
+  }
   if failed != "" && sink.samples == 0L {
     sink.discard_file()
     emit(AudioEv::Failed(failed))
@@ -1255,7 +1273,9 @@ fn record_with(w : World, device : String, path : String, scripted : Int, ctl : 
   match sink.finalize_file() {
     Ok(summary) => {
       let small : Array[Byte] = []
-      if summary.byte_length + 44 <= comma_host::ATTACH_FILE_MAX {
+      // (a dictation's is only transcribed, up to what the server takes: three minutes at a rate kept as the device's
+      // are past a file's 10 MB)
+      if summary.byte_length + 44 <= (if live is Some(_) { comma_protocol::DICTATION_MAX_BYTES } else { comma_host::ATTACH_FILE_MAX }) {
         match fs_read_bytes(w, path) {
           Ok(wav) => {
             for i in 0..<wav.length() {
@@ -1275,19 +1295,20 @@ fn record_with(w : World, device : String, path : String, scripted : Int, ctl : 
   }
 }
 
-fn read_pcm_frames(h : Int, buf : Ptr, buf_cap_samples : Int, rate : Int, channels : Int, timeout_ms : Int) -> Result[Array[Double], String] {
+// Safety: `buf` holds `buf_cap_samples` 16-bit samples, no one else at it during the call.
+unsafe fn read_pcm_frames(h : Int, buf : Ptr, buf_cap_samples : Int, rate : Int, channels : Int, timeout_ms : Int) -> Result[Array[Double], String] {
   let ch = if channels > 0 { channels } else { 1 }
   let chunk = if rate >= 50 { rate / 50 } else { 320 }
   let max_f = buf_cap_samples / ch
   let want = if chunk < max_f { chunk } else { max_f }
-  let got = comma_audio_read(h, buf, want, timeout_ms)
+  let got = unsafe { comma_audio_read(h, buf, want, timeout_ms) }
   if got < 0 {
     return Err("audio stream stopped")
   }
   if got == 0 {
     return Ok([])
   }
-  let b = bytes_from_ptr(buf, got * ch * 2)
+  let b = unsafe { bytes_from_ptr(buf, got * ch * 2) }
   let out : Array[Double] = []
   let mut i = 0
   while i + 1 < b.length() {
@@ -1331,22 +1352,22 @@ fn record_meeting(w : World, device : String, path : String, scripted : Int, ctl
     emit(AudioEv::Cancelled)
     return
   }
-  let mut sys_h = if scripted > 0 { -1 } else { comma_audio_open_system(48000, 2) }
+  let mut sys_h = if scripted > 0 { -1 } else { unsafe { comma_audio_open_system(48000, 2) } }
   if ctl.load() >= 2 {
     if scripted <= 0 && sys_h > 0 {
-      comma_audio_close(sys_h)
+      unsafe { comma_audio_close(sys_h) }
     }
     emit(AudioEv::Cancelled)
     return
   }
-  let mut mic_h = if scripted > 0 || mic_muted { -1 } else { comma_audio_open(cur_dev.as_cstr(), 48000, 2) }
+  let mut mic_h = if scripted > 0 || mic_muted { -1 } else { unsafe { comma_audio_open(cur_dev.as_cstr(), 48000, 2) } }
   let _ = cur_dev.length()
   if ctl.load() >= 2 {
     if scripted <= 0 && mic_h > 0 {
-      comma_audio_close(mic_h)
+      unsafe { comma_audio_close(mic_h) }
     }
     if scripted <= 0 && sys_h > 0 {
-      comma_audio_close(sys_h)
+      unsafe { comma_audio_close(sys_h) }
     }
     emit(AudioEv::Cancelled)
     return
@@ -1379,26 +1400,26 @@ fn record_meeting(w : World, device : String, path : String, scripted : Int, ctl
     emit(AudioEv::MicUnavailable)
   }
 
-  let mut sys_rate = if scripted > 0 { 48000 } else if sys_h > 0 { comma_audio_rate(sys_h) } else { 48000 }
-  let mut sys_ch = if scripted > 0 { 2 } else if sys_h > 0 { comma_audio_channels(sys_h) } else { 2 }
-  let mut mic_rate = if scripted > 0 || !mic_active { 48000 } else { comma_audio_rate(mic_h) }
-  let mut mic_ch = if scripted > 0 || !mic_active { 2 } else { comma_audio_channels(mic_h) }
+  let mut sys_rate = if scripted > 0 { 48000 } else if sys_h > 0 { unsafe { comma_audio_rate(sys_h) } } else { 48000 }
+  let mut sys_ch = if scripted > 0 { 2 } else if sys_h > 0 { unsafe { comma_audio_channels(sys_h) } } else { 2 }
+  let mut mic_rate = if scripted > 0 || !mic_active { 48000 } else { unsafe { comma_audio_rate(mic_h) } }
+  let mut mic_ch = if scripted > 0 || !mic_active { 2 } else { unsafe { comma_audio_channels(mic_h) } }
 
   let sink = match WavSink::open(w, path, WAV_TARGET_RATE, 1) {
     Ok(s) => s
     Err(e) => {
       if scripted <= 0 && mic_h > 0 {
-        comma_audio_close(mic_h)
+        unsafe { comma_audio_close(mic_h) }
       }
       if scripted <= 0 && sys_h > 0 {
-        comma_audio_close(sys_h)
+        unsafe { comma_audio_close(sys_h) }
       }
       emit(AudioEv::Failed("the recording could not be kept: " + e))
       return
     }
   }
   // (a denied grant is known before the first frame: the tap gives no error for it, only silence)
-  let access : Option[SystemAccessWatch] = if scripted <= 0 && sys_active { Some(SystemAccessWatch::first(fn() { comma_audio_system_access() })) } else { None }
+  let access : Option[SystemAccessWatch] = if scripted <= 0 && sys_active { Some(SystemAccessWatch::first(fn() { unsafe { comma_audio_system_access() } })) } else { None }
   match access {
     Some(a) if a.access != comma_app_state::SystemAudioAccess::Unknown => emit(AudioEv::SystemAccess(a.access))
     _ => ()
@@ -1411,7 +1432,7 @@ fn record_meeting(w : World, device : String, path : String, scripted : Int, ctl
   let mic_q : Array[Double] = []
   let sys_q : Array[Double] = []
   let buf_cap_samples = 48000 / 50 * 8
-  let buf = ptr_alloc((buf_cap_samples * 2 + 16).to_int64())
+  let buf = unsafe { ptr_alloc((buf_cap_samples * 2 + 16).to_int64()) }
   let mut fed = 0
   let mut since_level = 0
   let mut since_sync = 0
@@ -1435,7 +1456,7 @@ fn record_meeting(w : World, device : String, path : String, scripted : Int, ctl
           cur_dev = next
           if cur_dev == "off" {
             if scripted <= 0 && mic_h > 0 {
-              comma_audio_close(mic_h)
+              unsafe { comma_audio_close(mic_h) }
               mic_h = -1
             }
             mic_muted = true
@@ -1451,17 +1472,17 @@ fn record_meeting(w : World, device : String, path : String, scripted : Int, ctl
             emit(AudioEv::TracksChanged(sys_active, true))
           } else {
             if mic_h > 0 {
-              comma_audio_close(mic_h)
+              unsafe { comma_audio_close(mic_h) }
               mic_h = -1
             }
             if ctl.load() >= 2 {
               break
             }
-            let nh = comma_audio_open(cur_dev.as_cstr(), 48000, 2)
+            let nh = unsafe { comma_audio_open(cur_dev.as_cstr(), 48000, 2) }
             let _ = cur_dev.length()
             if ctl.load() >= 2 {
               if nh > 0 {
-                comma_audio_close(nh)
+                unsafe { comma_audio_close(nh) }
               }
               break
             }
@@ -1470,8 +1491,8 @@ fn record_meeting(w : World, device : String, path : String, scripted : Int, ctl
               mic_muted = false
               mic_active = true
               no_input_reported = false
-              mic_rate = comma_audio_rate(mic_h)
-              mic_ch = comma_audio_channels(mic_h)
+              mic_rate = unsafe { comma_audio_rate(mic_h) }
+              mic_ch = unsafe { comma_audio_channels(mic_h) }
               mic_rs.reconfigure(mic_rate, mic_ch)
               emit(AudioEv::MicRestored)
               emit(AudioEv::TracksChanged(sys_active, true))
@@ -1511,10 +1532,10 @@ fn record_meeting(w : World, device : String, path : String, scripted : Int, ctl
     } else {
       if mic_active && mic_h > 0 {
         let wait_ms = if sys_active { 15 } else { 50 }
-        match read_pcm_frames(mic_h, buf, buf_cap_samples, mic_rate, mic_ch, wait_ms) {
+        match unsafe { read_pcm_frames(mic_h, buf, buf_cap_samples, mic_rate, mic_ch, wait_ms) } {
           Ok(f) => mic_raw = f
           Err(_) => {
-            comma_audio_close(mic_h)
+            unsafe { comma_audio_close(mic_h) }
             mic_h = -1
             mic_active = false
             if sys_active {
@@ -1530,10 +1551,10 @@ fn record_meeting(w : World, device : String, path : String, scripted : Int, ctl
       }
       if sys_active && sys_h > 0 {
         let wait_ms = if mic_active { 0 } else { 50 }
-        match read_pcm_frames(sys_h, buf, buf_cap_samples, sys_rate, sys_ch, wait_ms) {
+        match unsafe { read_pcm_frames(sys_h, buf, buf_cap_samples, sys_rate, sys_ch, wait_ms) } {
           Ok(f) => sys_raw = f
           Err(_) => {
-            comma_audio_close(sys_h)
+            unsafe { comma_audio_close(sys_h) }
             sys_h = -1
             sys_active = false
             // (no tap any more: its grant says nothing of what is recorded now; told once the track is said off, so
@@ -1678,12 +1699,12 @@ fn record_meeting(w : World, device : String, path : String, scripted : Int, ctl
   }
 
   if scripted <= 0 && mic_h > 0 {
-    comma_audio_close(mic_h)
+    unsafe { comma_audio_close(mic_h) }
   }
   if scripted <= 0 && sys_h > 0 {
-    comma_audio_close(sys_h)
+    unsafe { comma_audio_close(sys_h) }
   }
-  ptr_free(buf)
+  unsafe { ptr_free(buf) }
   if failed != "" && sink.samples == 0L {
     sink.discard_file()
     emit(AudioEv::Failed(failed))
@@ -1759,6 +1780,8 @@ pub struct AudioHost {
   mut dictation_cancelled : Bool
   // The kept recording whose words are waited on ("" none): given up, it goes too, whatever is recorded by then.
   mut dictation_pending_path : String
+  // The composer's dictation as it is spoken (None: only transcribed once it stops).
+  live : Option[DictationLive]
   // Told each time a recording ends (its phase back to idle): what waits on it looks then, not every frame.
   idle : Array[() -> Unit]
   // Told each repair, inspection and write the utility thread ended (the meeting lane's host waits on them).
@@ -1771,7 +1794,7 @@ pub struct AudioHost {
 /// blocking behind capture; optional `probe_worker` (`audio_probe_step`) isolates OS meeting presence probing so a
 /// stalled audio daemon can never delay WAV inspect or finalize; `scripted` frames of the scripted source in place
 /// of the device (0: the device).
-pub fn AudioHost::new(bridge : comma_bridge::Bridge, worker : ui::Worker[AudioCmd, AudioEv], dir : String, scripted~ : Int = 0, util_worker? : ui::Worker[AudioUtilCmd, AudioEv], probe_worker? : ui::Worker[AudioProbeCmd, AudioEv]) -> AudioHost {
+pub fn AudioHost::new(bridge : comma_bridge::Bridge, worker : ui::Worker[AudioCmd, AudioEv], dir : String, scripted~ : Int = 0, util_worker? : ui::Worker[AudioUtilCmd, AudioEv], probe_worker? : ui::Worker[AudioProbeCmd, AudioEv], live? : DictationLive) -> AudioHost {
   let a = AudioHost::{
     bridge,
     worker,
@@ -1794,12 +1817,16 @@ pub fn AudioHost::new(bridge : comma_bridge::Bridge, worker : ui::Worker[AudioCm
     dictation: false,
     dictation_cancelled: false,
     dictation_pending_path: "",
+    live,
     idle: [],
     utility: [],
   }
   worker.bind(fn(ev : AudioEv) { a.heard(ev) })
   // (its words came, or why there are none: the recording is kept as any other)
   bridge.on_dictation_ended(fn() { a.dictation_pending_path = "" })
+  if live is Some(l) {
+    l.on_batch(fn(wav : Bytes) { a.transcribe(wav) })
+  }
   match util_worker {
     Some(uw) => uw.bind(fn(ev : AudioEv) { a.heard(ev) })
     None => ()
@@ -1837,10 +1864,13 @@ pub fn AudioHost::start(self : AudioHost, device~ : String = "", dictation~ : Bo
   self.active_path = path
   let cmd = if capture_system && !dictation {
     AudioCmd::RecordMeetingLive(device, path, self.scripted, self.ctl, self.mic_queue)
+  } else if dictation && self.live is Some(l) {
+    AudioCmd::Dictate(device, path, self.scripted, self.ctl, self.mic_queue, l.begin())
   } else {
     AudioCmd::RecordLive(device, path, self.scripted, self.ctl, self.mic_queue)
   }
   if !self.worker.send(cmd) {
+    self.drop_live()
     self.active_path = ""
     self.phase.set(RecPhase::RecIdle)
     return false
@@ -1873,7 +1903,7 @@ pub fn AudioHost::stop(self : AudioHost) -> Unit {
   let p = signals::untracked(fn() { self.phase.get() })
   if p == RecPhase::RecRecording || p == RecPhase::RecPaused || p == RecPhase::RecStarting {
     self.ctl.store(2)
-    comma_audio_abort_open()
+    unsafe { comma_audio_abort_open() }
     self.phase.set(RecPhase::RecStopping)
   }
 }
@@ -1886,7 +1916,7 @@ pub fn AudioHost::cancel(self : AudioHost) -> Unit {
     self.dictation_cancelled = self.dictation
     if !self.ended() {
       self.ctl.store(3)
-      comma_audio_abort_open()
+      unsafe { comma_audio_abort_open() }
     } else if self.dictation {
       self.discard_active()
     }
@@ -1903,7 +1933,7 @@ fn AudioHost::ended(self : AudioHost) -> Bool {
 fn AudioHost::discard_active(self : AudioHost) -> Unit {
   let p = self.active_path
   if p != "" {
-    comma_wav_discard(0, p.as_cstr())
+    unsafe { comma_wav_discard(0, p.as_cstr()) }
     let _ = p.length()
   }
 }
@@ -1913,7 +1943,7 @@ fn AudioHost::discard_pending(self : AudioHost) -> Unit {
   let p = self.dictation_pending_path
   if p != "" {
     self.dictation_pending_path = ""
-    comma_wav_discard(0, p.as_cstr())
+    unsafe { comma_wav_discard(0, p.as_cstr()) }
     if self.last_path == p {
       self.last_path = ""
       self.last_said = "cancelled"
@@ -1935,7 +1965,22 @@ pub fn AudioHost::start_dictation(self : AudioHost) -> Unit {
 /// The dictation stopped, what it heard kept to be transcribed; a meeting's recording goes on.
 pub fn AudioHost::stop_dictation(self : AudioHost) -> Unit {
   if self.dictation {
+    if self.live is Some(l) { l.confirm() }
     self.stop()
+  }
+}
+
+// What is heard live let go: its ticket, its socket and its words.
+fn AudioHost::drop_live(self : AudioHost) -> Unit {
+  if self.live is Some(l) { l.let_go() }
+}
+
+// A dictation's kept recording transcribed; not waited on where the model does not wait on it.
+fn AudioHost::transcribe(self : AudioHost, wav : Bytes) -> Unit {
+  if wav.length() == 0 {
+    self.bridge.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Dictate(comma_app_state::DictationEvent::TranscribeFailed("too_large"))))
+  } else if !self.bridge.transcribe_dictation(wav) {
+    self.dictation_pending_path = ""
   }
 }
 
@@ -1943,6 +1988,7 @@ pub fn AudioHost::stop_dictation(self : AudioHost) -> Unit {
 /// The dictation given up, nothing kept and nothing more said of it, one already stopped or being transcribed too; a
 /// meeting's recording goes on.
 pub fn AudioHost::cancel_dictation(self : AudioHost) -> Unit {
+  self.drop_live()
   self.discard_pending()
   if self.dictation {
     self.cancel()
@@ -1959,6 +2005,7 @@ fn AudioHost::voice_unavailable(self : AudioHost, detail : String, code : String
 ///|
 /// Window-close cleanup: cancels any in-flight dictation, finalizes any active meeting recording to disk.
 pub fn AudioHost::shutdown(self : AudioHost) -> Unit {
+  self.drop_live()
   if self.dictation {
     self.cancel()
   } else {
@@ -1973,6 +2020,7 @@ pub fn AudioHost::shutdown(self : AudioHost) -> Unit {
 /// more, so its file goes here.
 pub fn AudioHost::shutdown_and_wait_with(self : AudioHost, sleep : (Int) -> Unit, timeout_ms~ : Int = 2000) -> Bool {
   self.discard_pending()
+  self.drop_live()
   let over = fn() { self.ended() || signals::untracked(fn() { self.phase.get() }) == RecPhase::RecIdle }
   if signals::untracked(fn() { self.phase.get() }) == RecPhase::RecIdle {
     return true
@@ -2098,11 +2146,18 @@ pub fn AudioHost::heard(self : AudioHost, ev : AudioEv) -> Unit {
 }
 
 fn AudioHost::heard_one(self : AudioHost, ev : AudioEv) -> Unit {
+  // (a dictation's capture over with nothing to transcribe: nothing is heard live any more either)
+  if self.dictation {
+    match ev {
+      AudioEv::SavedInterrupted(_, _, _, _) | AudioEv::NoAudio | AudioEv::Cancelled | AudioEv::Unavailable | AudioEv::Denied | AudioEv::Failed(_) => self.drop_live()
+      _ => ()
+    }
+  }
   // (a dictation given up after its capture had ended, or as it did: only that it is over)
   if self.dictation && self.dictation_cancelled {
     match ev {
       AudioEv::Saved(path, _, _) | AudioEv::SavedInterrupted(path, _, _, _) => {
-        comma_wav_discard(0, path.as_cstr())
+        unsafe { comma_wav_discard(0, path.as_cstr()) }
         self.heard_one(AudioEv::Cancelled)
         return
       }
@@ -2112,7 +2167,7 @@ fn AudioHost::heard_one(self : AudioHost, ev : AudioEv) -> Unit {
         self.heard_one(AudioEv::Cancelled)
         return
       }
-      AudioEv::Level(_) | AudioEv::MeetingLevels(_, _) => return
+      AudioEv::Level(_) | AudioEv::MeetingLevels(_, _) | AudioEv::LiveJammed => return
       _ => ()
     }
   }
@@ -2133,7 +2188,9 @@ fn AudioHost::heard_one(self : AudioHost, ev : AudioEv) -> Unit {
     AudioEv::Started(_, _) =>
     if signals::untracked(fn() { self.phase.get() }) == RecPhase::RecStarting {
       self.phase.set(RecPhase::RecRecording)
+      if self.dictation && self.live is Some(l) { l.began() }
     }
+    AudioEv::LiveJammed => if self.dictation && self.live is Some(l) { l.fail() }
     AudioEv::Level(l) => {
       self.level.set(l)
       // (dictation's level -> composer waveform; meeting recording's level -> recorder waveform)
@@ -2240,18 +2297,17 @@ fn AudioHost::heard_one(self : AudioHost, ev : AudioEv) -> Unit {
       self.last_said = "saved " + ms.to_string() + " ms"
       self.last_bytes = small
       // (dictation's recording: its words, at the composer's caret, once transcribed; never a file on the message)
-      if self.dictation && small.length() > 0 {
+      if self.dictation {
         let b = Bytes::new(small.length())
         for i in 0..<small.length() {
           b[i] = small[i]
         }
         // (before it is asked: a refusal at once ends it within the call)
         self.dictation_pending_path = path
-        if !self.bridge.transcribe_dictation(b) {
-          self.dictation_pending_path = ""
+        // (heard live: its words, or the recording transcribed where there are none, once the server is done)
+        if !(self.live is Some(l) && l.kept(b)) {
+          self.transcribe(b)
         }
-      } else if self.dictation {
-        self.bridge.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Dictate(comma_app_state::DictationEvent::TranscribeFailed("too_large"))))
       }
       // (a meeting recording is NOT marked saved until MoreHost confirms its cloud upload)
     }

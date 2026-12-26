@@ -1,0 +1,398 @@
+// P-626: a chat file past the 10 MB one read takes shows in its preview: a document whole in parts up to its kind's
+// limit, a table's and a text's start, a ZIP's directory; and what was read of it is never saved as the file.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_core"
+import "signals"
+import "ui"
+import "view"
+
+let PPT_PATH : String = "/v1/comma/groups/g_1/conversations/r_1/messages/m_f/attachments/0"
+
+let PPT_KEY : String = "att:m_f:0"
+
+// (signed in, a message with the file `name` of `size` bytes in Home, `twice`: and another like it after it)
+fn ppt_open(name : String, mime : String, size : Int64, within~ : Bool = false, twice~ : Bool = false) -> (comma_core::FakeHost, Bridge, () -> Unit) {
+  let (host, b, settle) = signed_in_host("{\"data\":[{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"Mine\",\"kind\":\"standard\",\"status\":\"ready\"}]}", within~)
+  let file = "{\"type\":\"file\",\"file_name\":\"\{name}\",\"mime_type\":\"\{mime}\",\"size\":\{size}}"
+  let home = "{\"data\":[{\"message_id\":\"m_f\",\"seq\":1,\"kind\":\"message\",\"actor_type\":\"user\",\"user_id\":\"u_1\",\"content\":[\{if twice { file + "," + file } else { file }}]}]}"
+  debug_assert(home_history(host, "g_1", "r_1", home), "home messages")
+  settle()
+  (host, b, settle)
+}
+
+fn ppt_do(b : Bridge, c : comma_app_state::MoreCmd) -> Unit {
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(c)))
+}
+
+// (the server answers each part asked of `file` until none is: the parts asked, `from-to`)
+fn ppt_serve(host : comma_core::FakeHost, settle : () -> Unit, file : Bytes) -> Array[String] {
+  let asked : Array[String] = []
+  settle()
+  while asked.length() < 20 {
+    let r = match host.find("GET", PPT_PATH) { Some(r) => r; None => break }
+    let mut range = ""
+    for h in r.req.headers {
+      if comma_app_state::ascii_lower(h.0) == "range" { range = h.1.slice(6, h.1.length()).to_string() }
+    }
+    asked.push(range)
+    let dash = range.index_of("-")
+    let from = comma_app::int_of(range.slice(0, dash).to_string()).unwrap_or(0)
+    let last = comma_app::int_of(range.slice(dash + 1, range.length()).to_string()).unwrap_or(0)
+    let end = if last + 1 < file.length() { last + 1 } else { file.length() }
+    host.answer_id(r.id, 206, [("content-type", "application/octet-stream"), ("content-range", "bytes \{from}-\{end - 1}/\{file.length()}")], file.slice(from, end))
+    settle()
+  }
+  asked
+}
+
+fn ppt_here(b : Bridge) -> Bytes {
+  match b.model.media_of(PPT_KEY) {
+    Some(comma_app_state::MediaState::MediaHere(bs, _)) => bs
+    _ => Bytes::new(0)
+  }
+}
+
+// (a file of `n` bytes, each its place's)
+fn ppt_file(n : Int) -> Bytes {
+  let f = Bytes::new(n)
+  let mut i = 0
+  while i < n {
+    f[i] = (i / 4096 % 251).to_byte()
+    i += 4096
+  }
+  f
+}
+
+fn ppt_le(b : Bytes, at : Int, v : Int, n : Int) -> Unit {
+  for i in 0..<n {
+    b[at + i] = ((v >> (8 * i)) & 0xFF).to_byte()
+  }
+}
+
+// (a ZIP of `n` bytes and its directory after them: the one file `name`)
+fn ppt_zip(n : Int, name : String) -> Bytes {
+  let z = Bytes::new(n + 46 + name.length() + 22)
+  ppt_le(z, 0, 0x04034B50, 4)
+  ppt_le(z, n, 0x02014B50, 4)
+  ppt_le(z, n + 24, 7, 4)
+  ppt_le(z, n + 28, name.length(), 2)
+  for i in 0..<name.length() {
+    z[n + 46 + i] = name.code_unit_at(i).to_byte()
+  }
+  let e = n + 46 + name.length()
+  ppt_le(z, e, 0x06054B50, 4)
+  ppt_le(z, e + 10, 1, 2)
+  ppt_le(z, e + 12, e - n, 4)
+  ppt_le(z, e + 16, n, 4)
+  z
+}
+
+test "a document past 10 MB is read whole in parts of 8 MB, and saved from what its preview holds" {
+  let file = ppt_file(20000000)
+  let (host, b, settle) = ppt_open("plan.docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document", 20000000L)
+  ppt_do(b, comma_app_state::MoreCmd::LoadMedia(PPT_KEY))
+  let asked = ppt_serve(host, settle, file)
+  debug_assert(asked == ["0-8388607", "8388608-16777215", "16777216-19999999"], "its parts, one after another: \{asked.join(" ")}")
+  debug_assert(ppt_here(b) == file, "whole: \{ppt_here(b).length()}")
+  debug_assert(b.ports.core.media_span_cache_size() == (0, 0), "no part kept in the core")
+  let saved : Array[Bytes] = []
+  b.on_save(fn(n : String, data : Bytes) { saved.push(data); Ok("/Downloads/" + n) })
+  ppt_do(b, comma_app_state::MoreCmd::DownloadChatFile(PPT_KEY, "plan.docx"))
+  settle()
+  debug_assert(saved.length() == 1 && saved[0] == file && !host.has_request("GET", PPT_PATH), "saved whole, not read again")
+}
+
+test "a file past its kind's limit is refused: at once where its size is known, by its first part where not" {
+  let (host, b, settle) = ppt_open("book.xlsx", "", 33554433L)
+  ppt_do(b, comma_app_state::MoreCmd::LoadMedia(PPT_KEY))
+  settle()
+  debug_assert(b.model.media_of(PPT_KEY) == Some(comma_app_state::MediaState::MediaRefused("too_large")) && !host.has_request("GET", PPT_PATH), "nothing read")
+  let (host, b, settle) = ppt_open("book.xlsx", "", 0L)
+  ppt_do(b, comma_app_state::MoreCmd::LoadMedia(PPT_KEY))
+  let asked = ppt_serve(host, settle, Bytes::new(33554433))
+  debug_assert(asked.length() == 1 && b.model.media_of(PPT_KEY) == Some(comma_app_state::MediaState::MediaRefused("too_large")), "its first part alone: \{asked.join(" ")}")
+}
+
+test "a table shows its start, which is never saved as the file" {
+  let file = ppt_file(9000000)
+  let (host, b, settle) = ppt_open("sales.csv", "application/vnd.ms-excel", 9000000L)
+  ppt_do(b, comma_app_state::MoreCmd::LoadMedia(PPT_KEY))
+  let asked = ppt_serve(host, settle, file)
+  debug_assert(asked == ["0-2097152"], "its first 2 MB and one byte: \{asked.join(" ")}")
+  let head = file.slice(0, 2097153)
+  debug_assert(ppt_here(b) == head, "its start: \{ppt_here(b).length()}")
+  // (a host that saves whole files, as the browser's: read whole for it, the preview as it was)
+  let saved : Array[Bytes] = []
+  b.on_save(fn(n : String, data : Bytes) { saved.push(data); Ok("/Downloads/" + n) })
+  ppt_do(b, comma_app_state::MoreCmd::DownloadChatFile(PPT_KEY, "sales.csv"))
+  settle()
+  debug_assert(saved.length() == 0, "not its start")
+  let _ = ppt_serve(host, settle, file)
+  debug_assert(saved.length() == 1 && saved[0] == file, "the whole file saved")
+  debug_assert(ppt_here(b) == head, "the preview keeps its start: \{ppt_here(b).length()}")
+  b.assert_current()
+}
+
+test "a save that is refused leaves the preview its start" {
+  let file = ppt_file(12000000)
+  let (host, b, settle) = ppt_open("app.log", "text/plain", 12000000L)
+  ppt_do(b, comma_app_state::MoreCmd::LoadMedia(PPT_KEY))
+  let asked = ppt_serve(host, settle, file)
+  debug_assert(asked == ["0-262144"], "its first 256 KB and one byte: \{asked.join(" ")}")
+  b.on_save(fn(n : String, _data : Bytes) { debug_assert(false, "nothing is saved"); Ok(n) })
+  ppt_do(b, comma_app_state::MoreCmd::DownloadChatFile(PPT_KEY, "app.log"))
+  let _ = ppt_serve(host, settle, file)
+  debug_assert(b.model.chat_download_of(PPT_KEY) != comma_app_state::ChatDownload::DownloadBusy, "the save is over")
+  debug_assert(ppt_here(b).length() == 262145, "the preview keeps its start")
+}
+
+test "a ZIP of any size is listed from its end, none of its files read" {
+  let file = ppt_zip(12000000, "notes.txt")
+  let n = file.length()
+  let (host, b, settle) = ppt_open("photos.zip", "application/zip", n.to_int64())
+  ppt_do(b, comma_app_state::MoreCmd::LoadMedia(PPT_KEY))
+  let asked = ppt_serve(host, settle, file)
+  debug_assert(asked == ["0-3", "\{n - 65557}-\{n - 1}"], "its first bytes and its end: \{asked.join(" ")}")
+  match comma_app::archive_read_all(ppt_here(b), "photos.zip") {
+    Ok(a) => debug_assert(a.files == 1 && a.entries[0].path == "notes.txt" && a.entries[0].size == 7L, "its one file")
+    Err(_) => debug_assert(false, "listed")
+  }
+  debug_assert(!b.preview_whole(PPT_KEY, ppt_here(b)), "its listing is not the file")
+}
+
+test "an archive that is no ZIP is read whole in parts, one that says ZIP and is none is refused" {
+  let file = ppt_file(12000000)
+  let (host, b, settle) = ppt_open("backup.tar", "", 12000000L)
+  ppt_do(b, comma_app_state::MoreCmd::LoadMedia(PPT_KEY))
+  let asked = ppt_serve(host, settle, file)
+  debug_assert(asked == ["0-3", "0-8388607", "8388608-11999999"] && ppt_here(b) == file, "whole: \{asked.join(" ")}")
+  let (host, b, settle) = ppt_open("backup.zip", "", 12000000L)
+  ppt_do(b, comma_app_state::MoreCmd::LoadMedia(PPT_KEY))
+  let _ = ppt_serve(host, settle, file)
+  debug_assert(b.model.media_of(PPT_KEY) == Some(comma_app_state::MediaState::MediaRefused("failed")), "no directory at its end")
+  let (host, b, settle) = ppt_open("backup.tgz", "", 0L)
+  ppt_do(b, comma_app_state::MoreCmd::LoadMedia(PPT_KEY))
+  let asked = ppt_serve(host, settle, Bytes::new(67108865))
+  debug_assert(asked == ["0-3"] && b.model.media_of(PPT_KEY) == Some(comma_app_state::MediaState::MediaRefused("too_large")), "past 64 MB: \{asked.join(" ")}")
+}
+
+// (the first part asked of the file, answered with the first 8 MB of `file`)
+fn ppt_first(host : comma_core::FakeHost, settle : () -> Unit, file : Bytes) -> Unit {
+  let r = match host.find("GET", PPT_PATH) { Some(r) => r; None => { debug_assert(false, "its first part asked"); return } }
+  host.answer_id(r.id, 206, [("content-type", "application/pdf"), ("content-range", "bytes 0-8388607/\{file.length()}")], file.slice(0, 8388608))
+  settle()
+}
+
+test "a PDF of 64 MB is read whole in parts, one past it is refused unread" {
+  let file = ppt_file(67108864)
+  let (host, b, settle) = ppt_open("plan.pdf", "application/pdf", 67108864L)
+  ppt_do(b, comma_app_state::MoreCmd::LoadMedia(PPT_KEY))
+  let asked = ppt_serve(host, settle, file)
+  debug_assert(asked.length() == 8 && asked[7] == "58720256-67108863" && ppt_here(b) == file, "eight parts: \{asked.join(" ")}")
+  let (host, b, settle) = ppt_open("plan.pdf", "application/pdf", 67108865L)
+  ppt_do(b, comma_app_state::MoreCmd::LoadMedia(PPT_KEY))
+  settle()
+  debug_assert(b.model.media_of(PPT_KEY) == Some(comma_app_state::MediaState::MediaRefused("too_large")) && !host.has_request("GET", PPT_PATH), "nothing read")
+}
+
+test "a preview closed half way stops the part under way, asks no other and is read anew once opened again" {
+  let file = ppt_file(20000000)
+  let (host, b, settle) = ppt_open("plan.pdf", "application/pdf", 20000000L)
+  ppt_do(b, comma_app_state::MoreCmd::LoadMedia(PPT_KEY))
+  settle()
+  ppt_first(host, settle, file)
+  let under_way = match host.find("GET", PPT_PATH) { Some(r) => r.id; None => -1 }
+  debug_assert(under_way >= 0, "its second part asked")
+  ppt_do(b, comma_app_state::MoreCmd::CancelPreview(PPT_KEY))
+  debug_assert(!host.has_request("GET", PPT_PATH) && !b.reads_parts(PPT_KEY), "stopped at once")
+  host.answer_id(under_way, 206, [("content-range", "bytes 8388608-16777215/20000000")], file.slice(8388608, 16777216))
+  settle()
+  debug_assert(!host.has_request("GET", PPT_PATH) && b.model.media_of(PPT_KEY) is None, "no part after it, nothing told")
+  debug_assert(b.ports.core.media_span_cache_size() == (0, 0), "nothing kept of it")
+  b.assert_current()
+  ppt_do(b, comma_app_state::MoreCmd::LoadMedia(PPT_KEY))
+  let asked = ppt_serve(host, settle, file)
+  debug_assert(asked == ["0-8388607", "8388608-16777215", "16777216-19999999"] && ppt_here(b) == file, "from its start: \{asked.join(" ")}")
+}
+
+test "the network lost half way ends the preview's read, which can be asked again" {
+  let file = ppt_file(20000000)
+  let (host, b, settle) = ppt_open("plan.pdf", "application/pdf", 20000000L)
+  ppt_do(b, comma_app_state::MoreCmd::LoadMedia(PPT_KEY))
+  settle()
+  ppt_first(host, settle, file)
+  debug_assert(host.fail("GET", PPT_PATH, "connection reset"), "its second part")
+  settle()
+  debug_assert(b.model.media_of(PPT_KEY) is Some(comma_app_state::MediaState::MediaRefused(_)), "said, not waited on")
+  debug_assert(!host.has_request("GET", PPT_PATH) && !b.reads_parts(PPT_KEY) && b.ports.core.media_span_cache_size() == (0, 0), "nothing left of it")
+  ppt_do(b, comma_app_state::MoreCmd::CancelPreview(PPT_KEY))
+  ppt_do(b, comma_app_state::MoreCmd::LoadMedia(PPT_KEY))
+  let _ = ppt_serve(host, settle, file)
+  debug_assert(ppt_here(b) == file, "read once the network is back")
+}
+
+test "a preview closed while its file is saved leaves the save its read" {
+  let file = ppt_file(9000000)
+  let (host, b, settle) = ppt_open("sales.csv", "text/csv", 9000000L)
+  ppt_do(b, comma_app_state::MoreCmd::LoadMedia(PPT_KEY))
+  let _ = ppt_serve(host, settle, file)
+  let saved : Array[Bytes] = []
+  b.on_save(fn(n : String, data : Bytes) { saved.push(data); Ok("/Downloads/" + n) })
+  ppt_do(b, comma_app_state::MoreCmd::DownloadChatFile(PPT_KEY, "sales.csv"))
+  ppt_do(b, comma_app_state::MoreCmd::CancelPreview(PPT_KEY))
+  let _ = ppt_serve(host, settle, file)
+  debug_assert(saved.length() == 1 && saved[0] == file, "saved whole")
+}
+
+test "a part that comes empty, or is let go of under the preview, ends its read" {
+  let file = ppt_file(20000000)
+  for empty in [true, false] {
+    let (host, b, settle) = ppt_open("plan.pdf", "application/pdf", 20000000L)
+    ppt_do(b, comma_app_state::MoreCmd::LoadMedia(PPT_KEY))
+    settle()
+    ppt_first(host, settle, file)
+    if empty {
+      let r = match host.find("GET", PPT_PATH) { Some(r) => r.id; None => -1 }
+      host.answer_id(r, 416, [], Bytes::new(0))
+    } else {
+      let src = match b.media_source(PPT_KEY) { Some(s) => s; None => { debug_assert(false, "its source"); return } }
+      (b.ports.dispatch)(comma_core::CoreCmd::ChatMore(comma_core::ChatMoreCmd::ForgetMediaRange(src, 8388608L)))
+    }
+    settle()
+    debug_assert(b.model.media_of(PPT_KEY) is Some(comma_app_state::MediaState::MediaRefused(_)), "said, not waited on: \{empty}")
+    debug_assert(!host.has_request("GET", PPT_PATH) && !b.reads_parts(PPT_KEY), "nothing asked after it: \{empty}")
+  }
+}
+
+test "a file read whole to be saved is done with once saved" {
+  let file = ppt_file(9000000)
+  let (host, b, settle) = ppt_open("sales.csv", "text/csv", 9000000L)
+  ppt_do(b, comma_app_state::MoreCmd::LoadMedia(PPT_KEY))
+  let _ = ppt_serve(host, settle, file)
+  let saved : Array[Bytes] = []
+  b.on_save(fn(n : String, data : Bytes) { saved.push(data); Ok("/Downloads/" + n) })
+  ppt_do(b, comma_app_state::MoreCmd::DownloadChatFile(PPT_KEY, "sales.csv"))
+  let _ = ppt_serve(host, settle, file)
+  debug_assert(saved.length() == 1 && b.wire.saving_whole.length() == 0 && b.wire.pending_downloads.length() == 0, "saved, nothing of it left")
+}
+
+test "two files read at once on a host that syncs inside each command are both read whole" {
+  let file = ppt_file(20000000)
+  let (host, b, settle) = ppt_open("plan.pdf", "application/pdf", 20000000L, within=true, twice=true)
+  let keys = [PPT_KEY, "att:m_f:1"]
+  for k in keys { ppt_do(b, comma_app_state::MoreCmd::LoadMedia(k)) }
+  settle()
+  // (each round answers the part each waits for, then the bridge hears of both)
+  for from in [0, 8388608, 16777216] {
+    let end = if from + 8388608 < file.length() { from + 8388608 } else { file.length() }
+    for i in 0..<2 {
+      let r = match host.find("GET", "/v1/comma/groups/g_1/conversations/r_1/messages/m_f/attachments/\{i}") { Some(r) => r.id; None => -1 }
+      debug_assert(r >= 0, "file \{i} asks its part at \{from}")
+      host.answer_id(r, 206, [("content-type", "application/pdf"), ("content-range", "bytes \{from}-\{end - 1}/\{file.length()}")], file.slice(from, end))
+    }
+    settle()
+  }
+  for k in keys {
+    debug_assert(b.model.media_of(k) is Some(comma_app_state::MediaState::MediaHere(bs, _)) && bs == file, "\{k} whole")
+  }
+}
+
+test "a station's picture closed while it is saved leaves the save its read, one only shown is stopped" {
+  for saves in [true, false] {
+    let (host, b, settle) = stfb_open("{\"n\":1,\"kind\":\"message\",\"authorKind\":\"agent\",\"author\":\"bot1\",\"attachments\":[{\"name\":\"plan.png\",\"path\":\"/uploads/plan.png\",\"size\":3}]}")
+    let key = "att:station:mac-1:7:1:0"
+    let saved : Array[Bytes] = []
+    b.on_save(fn(n : String, data : Bytes) { saved.push(data); Ok("/Downloads/" + n) })
+    ppt_do(b, comma_app_state::MoreCmd::LoadMedia(key))
+    settle()
+    let ask = match stfb_ask_by_path(host, "mac-1", "/sessions/bot1/files") { Some(a) => a.0; None => -1 }
+    debug_assert(ask >= 0, "asked of its station")
+    if saves { ppt_do(b, comma_app_state::MoreCmd::DownloadChatFile(key, "plan.png")) }
+    ppt_do(b, comma_app_state::MoreCmd::CancelPreview(key))
+    debug_assert(host.mesh_cancels.contains(ask) == !saves, "stopped only where nothing saves it: \{saves}")
+    host.mesh_done(ask, comma_core::MeshResult::MeshAnswered(200, [], "png".to_bytes()))
+    settle()
+    debug_assert(saved.length() == (if saves { 1 } else { 0 }), "saved: \{saved.length()}")
+  }
+}
+
+// (a card of the file `name`, its message's, in a window of its own)
+fn ppt_card(b : Bridge, name : String, size : Int64) -> ui::Tester {
+  let kind = match comma_app_state::file_card(name, "") { Some(k) => k; None => { debug_assert(false, "a card"); comma_app_state::FileCard::CardPage } }
+  ui::Tester::tree(fn(root : view::View) { comma_app::attachment_preview_node(root, b.model, PPT_KEY, name, "", size, kind) }, w=560.0, h=420.0)
+}
+
+test "a file's card and its preview read it at once, each to its end" {
+  // (a deck's picture is looked for, then all of it read, in two parts)
+  let file = ppt_zip(12000000, "ppt/slides/slide1.xml")
+  for first in [true, false] {
+    let (host, b, settle) = ppt_open("deck.pptx", "", file.length().to_int64())
+    if first { ppt_do(b, comma_app_state::MoreCmd::LoadMedia(PPT_KEY)) }
+    let t = ppt_card(b, "deck.pptx", file.length().to_int64())
+    t.advance(20.0)
+    if !first { ppt_do(b, comma_app_state::MoreCmd::LoadMedia(PPT_KEY)) }
+    let asked = ppt_serve(host, fn() { settle(); t.advance(20.0); settle() }, file)
+    debug_assert(ppt_here(b) == file, "the preview whole, first \{first}: \{asked.join(" ")}")
+    debug_assert(b.wire.spans.length() == 0 && b.wire.parts.length() == 0, "neither waits, first \{first}: \{asked.join(" ")}")
+    let mut to_end = 0
+    for a in asked { if a.ends_with("-\{file.length() - 1}") { to_end = to_end + 1 } }
+    debug_assert(asked.length() < 9 && to_end >= 2, "its directory, then all of it: \{asked.join(" ")}")
+    debug_assert(b.ports.core.media_span_cache_size() == (0, 0), "no part kept in the core: first \{first}, \{b.ports.core.media_span_cache_size().0}: \{asked.join(" ")}")
+  }
+}
+
+test "a preview closed as a card waits for the same part leaves it the part" {
+  // (one read whole at once, one read in parts)
+  for size in [3000, 12000000] {
+    let file = ppt_file(size)
+    let (host, b, settle) = ppt_open("plan.pdf", "application/pdf", size.to_int64())
+    ppt_do(b, comma_app_state::MoreCmd::ReadMediaSpan(PPT_KEY, 0L, 1536))
+    ppt_do(b, comma_app_state::MoreCmd::LoadMedia(PPT_KEY))
+    settle()
+    ppt_do(b, comma_app_state::MoreCmd::CancelPreview(PPT_KEY))
+    settle()
+    let _ = ppt_serve(host, settle, file)
+    let here = b.model.media_spans_of(PPT_KEY)
+    debug_assert(here.length() == 1 && here[0].1 is comma_app_state::SpanRead::SpanHere(_, total) && total == size.to_int64(), "\{size}: the card's part came")
+    debug_assert(b.wire.spans.length() == 0, "\{size}: waited on no more")
+  }
+}
+
+test "a part asked again as it is heard comes again, though a preview takes the same part" {
+  let file = ppt_file(12000000)
+  let (host, b, settle) = ppt_open("plan.pdf", "application/pdf", 12000000L)
+  let mut again = false
+  let w = signals::ref_new(signals::Watch::none())
+  let look = fn() {
+    let here = w.v.read(fn() { b.model.media_spans_of(PPT_KEY) })
+    if here.length() > 0 && !again {
+      again = true
+      signals::untracked(fn() {
+        ppt_do(b, comma_app_state::MoreCmd::ForgetMediaSpan(PPT_KEY, 0L))
+        ppt_do(b, comma_app_state::MoreCmd::ReadMediaSpan(PPT_KEY, 0L, 1536))
+      })
+    }
+  }
+  w.v = signals::watch(look)
+  look()
+  ppt_do(b, comma_app_state::MoreCmd::ReadMediaSpan(PPT_KEY, 0L, 1536))
+  ppt_do(b, comma_app_state::MoreCmd::LoadMedia(PPT_KEY))
+  let asked = ppt_serve(host, settle, file)
+  debug_assert(again && b.model.media_spans_of(PPT_KEY).length() == 1 && b.wire.spans.length() == 0, "heard twice: " + asked.join(" "))
+  debug_assert(ppt_here(b) == file, "the preview whole: " + asked.join(" "))
+  w.v.stop()
+}
+
+test "a station's preview closed as a card reads the same file leaves the card its read" {
+  let (host, b, settle) = stfb_open("{\"n\":1,\"kind\":\"message\",\"authorKind\":\"agent\",\"author\":\"bot1\",\"attachments\":[{\"name\":\"notes.md\",\"path\":\"/uploads/notes.md\",\"size\":3}]}")
+  let key = "att:station:mac-1:7:1:0"
+  ppt_do(b, comma_app_state::MoreCmd::ReadMediaSpan(key, 0L, 1536))
+  settle()
+  let ask = match stfb_ask_by_path(host, "mac-1", "/sessions/bot1/parts") { Some(a) => a.0; None => -1 }
+  debug_assert(ask >= 0, "asked of its station")
+  ppt_do(b, comma_app_state::MoreCmd::LoadMedia(key))
+  ppt_do(b, comma_app_state::MoreCmd::CancelPreview(key))
+  debug_assert(!host.mesh_cancels.contains(ask), "still read")
+}

@@ -1,0 +1,190 @@
+// What an area of a PDF asked about sends (pdf_region.pion, pdfRegionEdit.ts), and where Request edits stands: on a
+// conversation's PDF in the Chat Sidebar, in the panel's toolbar, never on Drive's.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_protocol"
+import "comma_ui"
+import "png"
+import "signals"
+import "ui"
+import "view"
+
+fn prt_edit(prompt : String, text : String, png : Option[Bytes]) -> PdfRegionEdit {
+  PdfRegionEdit::{ prompt, page: 2, page_count: 3, page_size: (612.0, 792.0), region: (72.04, 100.0, 200.55, 80.0), text, png }
+}
+
+test "P-627 pdf area: the agent is told where it is and what it holds, after the person's words" {
+  let (words, files) = pdf_region_message(prt_edit("  Make the title bigger ", "", Some("PNG".to_bytes())), "Q3 review.pdf", reference="group/conversation/message/0")
+  debug_assert(words == [
+    "Make the title bigger",
+    "",
+    "<user-reminder>",
+    "<pdf_region_context>",
+    "File: Q3 review.pdf",
+    "Attachment: group/conversation/message/0",
+    "Page: 2 of 3",
+    "Page size: 612 x 792 pt",
+    "Selected area (pt, from the page's top-left corner): x=72, y=100, width=200.6, height=80",
+    "Screenshot: attached as pdf-page-2-area.png",
+    "",
+    "Text in the area: none (the area holds only images or drawings).",
+    "</pdf_region_context>",
+    "</user-reminder>",
+  ].join("\n"), words)
+  debug_assert(files == [("pdf-page-2-area.png", "PNG".to_bytes())], "its picture as a file of the message")
+  debug_assert(comma_protocol::decode_user_message(words).body == "Make the title bigger", "the thread shows the person's words alone")
+}
+
+test "P-627 pdf area: no picture, no reference: neither is claimed; its text follows, long words and text cut short" {
+  let (words, files) = pdf_region_message(prt_edit(rep("好", 4001), rep("字", 2001), None), "a.pdf")
+  debug_assert(files.length() == 0 && !words.contains("Screenshot:") && !words.contains("Attachment:"), "neither")
+  debug_assert(words.starts_with(rep("好", 4000) + "\n...[truncated]\n\n<user-reminder>"), "4,000 characters of the words")
+  debug_assert(words.contains("\n\nText in the area:\n" + rep("字", 2000) + "\n...[truncated]\n</pdf_region_context>"), "2,000 of the text")
+  let (words, _) = pdf_region_message(prt_edit("a", rep("字", 2000), None), "a.pdf")
+  debug_assert(words.contains("\n" + rep("字", 2000) + "\n</pdf_region_context>"), "2,000 are whole")
+}
+
+test "P-627 pdf area: a file is found by its Group, conversation, message, place and name, one in the uploads by its path too" {
+  debug_assert(conversation_file_key("g", "c", "m", 0, "Q3 \"评审\".pdf") == "[\"g\",\"c\",\"m\",0,\"Q3 \\\"评审\\\".pdf\"]", conversation_file_key("g", "c", "m", 0, "Q3 \"评审\".pdf"))
+  debug_assert(conversation_file_key("g", "c", "m", 1, "a.pdf", path="/uploads/a.pdf") == "[\"g\",\"c\",\"m\",1,\"a.pdf\",\"/uploads/a.pdf\"]", "with its path")
+}
+
+test "P-627 pdf area: its picture is the area alone, at 4 px a point, or 1568 px on its longer side" {
+  debug_assert(pdf_shot_size(300.0, 80.0) == (4.0, 1200, 320), "4 px a point")
+  let (k, w, h) = pdf_shot_size(784.0, 100.0)
+  debug_assert(k == 2.0 && w == 1568 && h == 200, "1568 px: \{k} \{w} \{h}")
+  debug_assert(pdf_shot_size(400.0, 0.01).2 == 1, "never none")
+  // (a page 10 x 10 points drawn 20 x 20 px, clear but for its lower right quarter, green)
+  let rgba : FixedArray[Byte] = FixedArray::make(20 * 20 * 4, b'\x00')
+  for y in 10..<20 {
+    for x in 10..<20 {
+      rgba[(y * 20 + x) * 4 + 1] = b'\xFF'
+      rgba[(y * 20 + x) * 4 + 3] = b'\xFF'
+    }
+  }
+  match pdf_region_png(20, 20, rgba, (10.0, 10.0), (4.0, 4.0, 4.0, 4.0)) {
+    Some(b) =>
+      match png::decode(b) {
+        Ok(p) => {
+          let at = fn(x : Int, y : Int) -> (Int, Int, Int, Int) { let i = (y * p.width + x) * 4; (p.rgba[i].to_int(), p.rgba[i + 1].to_int(), p.rgba[i + 2].to_int(), p.rgba[i + 3].to_int()) }
+          debug_assert(p.width == 16 && p.height == 16, "\{p.width} x \{p.height}")
+          debug_assert(at(1, 1) == (255, 255, 255, 255) && at(14, 1) == (255, 255, 255, 255), "a clear page is white")
+          debug_assert(at(12, 12) == (0, 255, 0, 255), "the green quarter in the area's own")
+        }
+        Err(_) => debug_assert(false, "no PNG")
+      }
+    None => debug_assert(false, "no picture")
+  }
+  debug_assert(pdf_region_png(20, 20, FixedArray::make(8, b'\x00'), (10.0, 10.0), (0.0, 0.0, 5.0, 5.0)) is None, "pixels cut short: none")
+}
+
+// (the message sent beside the composer, and its files)
+fn prt_sent(fx : Array[comma_app_state::Effect]) -> Option[(String, String, Array[(String, Bytes)])] {
+  for e in fx {
+    match e {
+      comma_app_state::Effect::More(comma_app_state::MoreCmd::SendInspection(thread, words, files)) => return Some((thread, words, files))
+      _ => ()
+    }
+  }
+  None
+}
+
+// (the Chat Sidebar's panel on a PDF of `route`'s conversation, beside it; at a page's area once it is drawn)
+fn prt_sidebar(m : comma_app_state::AppModel, file : comma_app_state::ChatFile, bytes : Bytes) -> ui::Tester {
+  m.act(comma_app_state::AppAction::ResizeSidebar(cfp_wide))
+  let key = comma_app_state::chat_file_key(file)
+  more_fed(m, comma_app_state::MoreFeed::ChatFiles([file]))
+  more_fed(m, comma_app_state::MoreFeed::Media(key, comma_app_state::MediaState::MediaHere(bytes, "application/pdf")))
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  pdfp_reader(true)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let layer = comma_ui::Layer::new()
+    comma_ui::layer_node(root, layer)
+    let _ = root.box(fn(b : view::View) -> Unit {
+      let _ = b.fill()
+      preview_tab_panel(b, m, key, layer)
+    })
+  }, w=cfp_wide, h=900.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(500.0)
+  t
+}
+
+fn prt_file(index : Int, path : String) -> comma_app_state::ChatFile {
+  comma_app_state::ChatFile::{ message: "a1", index, name: "plan.pdf", mime: "application/pdf", kind: "file", path, size: 9L, local: false, hosted: false }
+}
+
+fn prt_ask(t : ui::Tester) -> Unit {
+  t.click(view::Role::Button, label=msg("file_preview_pdf_request_edits"))
+  t.run_for(200.0)
+  let p = pdfp_page_rect(t, 1)
+  t.drag(p.0 + 40.0, p.1 + 200.0, p.0 + 160.0, p.1 + 260.0, steps=6)
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Button, label=msg("ui_ai_voice_input")) is Some(_), "it can be dictated")
+  t.type_text("Fix the total")
+  t.key(ui::key_code_enter)
+  t.run_for(200.0)
+}
+
+test "P-627 sidebar: a Task's PDF has Request edits in the panel's toolbar, sent to that Task with the file's key; its draft stays" {
+  let m = comma_app_state::AppModel::new(tasks=[], route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-9")))
+  more_fed(m, comma_app_state::MoreFeed::CurrentGroup("g-1"))
+  more_fed(m, comma_app_state::MoreFeed::ThreadGroups([("t-9", "g-2")]))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::SetDraft("t-9", "half a thought"))))
+  let fx = effects_of(m)
+  let t = prt_sidebar(m, prt_file(1, ""), "%PDF- a".to_bytes())
+  cfp_tools(t, [msg("file_preview_pdf_request_edits"), cfp_download("plan.pdf")])
+  prt_ask(t)
+  debug_assert(prt_sent(fx) is None && pdfp_reads.length() == 1 && pdfp_reads[0].0.bytes == "%PDF- a".to_bytes(), "the PDF shown is read")
+  pdfp_told(t, "Total 12")
+  match prt_sent(fx) {
+    Some((thread, words, files)) => {
+      debug_assert(thread == "t-9", "to the Task: \{thread}")
+      debug_assert(words.starts_with("Fix the total\n") && words.contains("\nFile: plan.pdf\nAttachment: [\"g-2\",\"t-9\",\"a1\",1,\"plan.pdf\"]\nPage: 1 of 3\n") && words.contains("Text in the area:\nTotal 12\n"), words)
+      debug_assert(files == [("pdf-page-1-area.png", "PNG".to_bytes())], "with its picture")
+    }
+    None => debug_assert(false, "sent")
+  }
+  debug_assert(m.draft_for("t-9") == "half a thought", "the Task's draft stays")
+  debug_assert(pdfp_edit_button(t) == Some(false), "the mode is left")
+  t.dispose()
+}
+
+test "P-627 sidebar: Home's PDF is of Home's conversation, and a file in the uploads is found by its path" {
+  let m = comma_app_state::AppModel::new(tasks=[], route=comma_app_state::Route::Home)
+  more_fed(m, comma_app_state::MoreFeed::CurrentGroup("g-1"))
+  m.home_conversation_said("conv-home")
+  let fx = effects_of(m)
+  let t = prt_sidebar(m, prt_file(-2, "/uploads/plan.pdf"), "%PDF- a".to_bytes())
+  prt_ask(t)
+  pdfp_told(t, "")
+  match prt_sent(fx) {
+    Some((thread, words, _)) => debug_assert(thread == "home" && words.contains("\nAttachment: [\"g-1\",\"conv-home\",\"a1\",1,\"plan.pdf\",\"/uploads/plan.pdf\"]\n"), "\{thread}: \{words}")
+    None => debug_assert(false, "sent")
+  }
+  t.dispose()
+}
+
+test "P-627 sidebar: an area that cannot be read is said as Electron says it, and nothing is sent" {
+  let m = comma_app_state::AppModel::new(tasks=[], route=comma_app_state::Route::Home)
+  let fx = effects_of(m)
+  let t = prt_sidebar(m, prt_file(0, ""), "%PDF- a".to_bytes())
+  prt_ask(t)
+  pdfp_told(t, "?")
+  match signals::untracked(fn() { m.ui.notice.get() }) {
+    Some(n) => debug_assert(n.said == "file_preview_pdf_edit_failed" && n.tone == comma_app_state::NoticeTone::NoticeFailed, n.said)
+    None => debug_assert(false, "said")
+  }
+  debug_assert(prt_sent(fx) is None && pdfp_edit_button(t) == Some(true) && pdfp_words(t) == "Fix the total", "its words stay")
+  t.dispose()
+}
+
+test "P-627 sidebar: beside a page that is no conversation, a PDF is read only, its zoom still in the toolbar" {
+  let m = comma_app_state::AppModel::new(tasks=[], route=comma_app_state::Route::Place(comma_app_state::Nav::Drive))
+  let t = prt_sidebar(m, prt_file(0, ""), "%PDF- a".to_bytes())
+  debug_assert(pdfp_edit_button(t) is None, "no Request edits")
+  let zoom = t.all(view::Role::Button, has="Zoom")
+  debug_assert(zoom.length() == 1 && zoom[0].rect.1 < comma_ui::tw(11.0), "its zoom in the toolbar")
+  t.dispose()
+}

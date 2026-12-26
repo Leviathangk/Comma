@@ -1,5 +1,5 @@
 // A verified TLS client connection (system trust store, SNI, hostname check: `std/tls`), as bytes in and out, and the
-// `Interrupt` that ends a connection's blocked read at once from another thread.
+// `Interrupt` that ends a connection's blocked read, or the name lookup or connect before it, at once from another thread.
 //
 // The TCP socket is opened here (native/comma_sock.c: the system resolver, IPv6 and IPv4) and handed to the platform
 // TLS stack (`tls_wrap_fd` or `comma_duplex_tls_wrap`), so this package holds its descriptor: firing the `Interrupt`
@@ -10,9 +10,14 @@ import "tls"
 extern "C" fn comma_cstr_len(s : Ptr, cap : Int) -> Int
 extern "C" fn comma_sock_shutdown(fd : Int) -> Int
 extern "C" fn comma_sock_set_timeout(fd : Int, timeout_ms : Int) -> Int
-extern "C" fn comma_sock_connect(host : Ptr, port : Int) -> Int
-extern "C" fn comma_sock_connect_timeout(host : Ptr, port : Int, timeout_ms : Int) -> Int
-extern "C" fn comma_sock_resolve(host : Ptr, timeout_ms : Int, out : Ptr, cap : Int) -> Int
+extern "C" fn comma_cancel_new() -> Int64
+extern "C" fn comma_cancel_fire(cancel : Int64) -> Unit
+extern "C" fn comma_cancel_free(cancel : Int64) -> Unit
+extern "C" fn comma_sock_connect_timeout(host : Ptr, port : Int, timeout_ms : Int, cancel : Int64) -> Int
+extern "C" fn comma_sock_resolve(host : Ptr, timeout_ms : Int, out : Ptr, cap : Int, cancel : Int64) -> Int
+extern "C" fn comma_test_resolver_hold(ms : Int) -> Unit
+extern "C" fn comma_test_sock_stall_open(out : Ptr, cap : Int) -> Int
+extern "C" fn comma_test_sock_stall_close(socks : Ptr, cap : Int) -> Unit
 extern "C" fn comma_sock_readable(fd : Int, timeout_ms : Int) -> Int
 extern "C" fn comma_sock_set_write_timeout(fd : Int, timeout_ms : Int) -> Int
 extern "C" fn comma_sock_set_read_timeout(fd : Int, timeout_ms : Int) -> Int
@@ -47,37 +52,72 @@ extern "C" fn comma_local_ipc_accept(lh : Int, timeout_ms : Int) -> Int
 extern "C" fn comma_local_ipc_listener_close(lh : Int) -> Unit
 extern "C" fn comma_local_ipc_serve_once_async(lh : Int, resp : Ptr, resp_len : Int, delay_ms : Int, out_req : Ptr, out_cap : Int, out_len : Ptr) -> Int
 
-// A cancel that reaches a socket blocked in a read. One per connection; fired at most once matters.
+// A cancel that reaches a socket blocked in a read, and a name lookup or connect under way. One per connection; fired at
+// most once matters.
 pub struct Interrupt {
-  // [the open socket (-1: none), fired (0/1), a second socket (-1: none; a nested TLS's proxy connection)]: a socket is
-  // shut down only while it is registered here, under this lock, so a descriptor already closed (and perhaps reused by
-  // another connection) is never touched.
-  state : Mutex[Array[Int]]
+  // [the open socket (-1: none), fired (0/1), a second socket (-1: none; a nested TLS's proxy connection), then the
+  // cancel (`comma_cancel_new`) of each lookup or connect under way]: a socket is shut down, and a cancel fired, only
+  // while it is registered here, under this lock, so a descriptor already closed (and perhaps reused by another
+  // connection) is never touched.
+  state : Mutex[Array[Int64]]
 }
 
+// Where the cancels of what is under way begin in `Interrupt::state`.
+let WAITS_AT : Int = 3
+
 pub fn Interrupt::new() -> Interrupt {
-  let s : Array[Int] = [-1, 0, -1]
+  let s : Array[Int64] = [-1L, 0L, -1L]
   Interrupt::{ state: Mutex::new(move s) }
 }
 
-// Ends the connection's read or write under way now; a connection opened after this is closed at once.
+// Ends the connection's lookup, connect, read or write under way now; one asked for after this does not begin.
 pub fn Interrupt::fire(self : Interrupt) -> Unit {
-  self.state.with_lock(fn(s : Array[Int]) -> Unit {
-    s[1] = 1
+  self.state.with_lock(fn(s : Array[Int64]) -> Unit {
+    s[1] = 1L
     for i in [0, 2] {
-      if s[i] >= 0 {
-        let _ = comma_sock_shutdown(s[i])
+      if s[i] >= 0L {
+        let _ = unsafe { comma_sock_shutdown(s[i].to_int()) }
+      }
+    }
+    for i in WAITS_AT..<s.length() {
+      unsafe { comma_cancel_fire(s[i]) }
+    }
+  })
+}
+
+// `wait` (a lookup or a connect) given a cancel that firing this ends it by; why it did not begin: "cancelled" once
+// fired. `wait` always ends before its cancel is let go.
+fn Interrupt::through(self : Interrupt, wait : (Int64) -> Int) -> Result[Int, String] {
+  let cancel = unsafe { comma_cancel_new() }
+  if cancel == 0L {
+    return Err("no descriptor left to connect with")
+  }
+  let mut begun = false
+  self.state.with_lock(fn(s : Array[Int64]) -> Unit {
+    if s[1] == 0L {
+      s.push(cancel)
+      begun = true
+    }
+  })
+  let got = if begun { wait(cancel) } else { 0 }
+  self.state.with_lock(fn(s : Array[Int64]) -> Unit {
+    for i in WAITS_AT..<s.length() {
+      if s[i] == cancel {
+        let _ = s.remove(i)
+        break
       }
     }
   })
+  unsafe { comma_cancel_free(cancel) }
+  if begun { Ok(got) } else { Err("cancelled") }
 }
 
 // Registers a second socket, shut down with the first; false when the interrupt already fired.
 pub fn Interrupt::attach_also(self : Interrupt, fd : Int) -> Bool {
   let mut ok = false
-  self.state.with_lock(fn(s : Array[Int]) -> Unit {
-    if s[1] == 0 {
-      s[2] = fd
+  self.state.with_lock(fn(s : Array[Int64]) -> Unit {
+    if s[1] == 0L {
+      s[2] = fd.to_int64()
       ok = true
     }
   })
@@ -86,21 +126,21 @@ pub fn Interrupt::attach_also(self : Interrupt, fd : Int) -> Bool {
 
 // Before the second socket is closed.
 pub fn Interrupt::detach_also(self : Interrupt) -> Unit {
-  self.state.with_lock(fn(s : Array[Int]) -> Unit { s[2] = -1 })
+  self.state.with_lock(fn(s : Array[Int64]) -> Unit { s[2] = -1L })
 }
 
 pub fn Interrupt::fired(self : Interrupt) -> Bool {
   let mut f = false
-  self.state.with_lock(fn(s : Array[Int]) -> Unit { f = s[1] == 1 })
+  self.state.with_lock(fn(s : Array[Int64]) -> Unit { f = s[1] == 1L })
   f
 }
 
 // Registers the connection's socket; false when the interrupt already fired (the caller closes it).
 pub fn Interrupt::attach(self : Interrupt, fd : Int) -> Bool {
   let mut ok = false
-  self.state.with_lock(fn(s : Array[Int]) -> Unit {
-    if s[1] == 0 {
-      s[0] = fd
+  self.state.with_lock(fn(s : Array[Int64]) -> Unit {
+    if s[1] == 0L {
+      s[0] = fd.to_int64()
       ok = true
     }
   })
@@ -109,7 +149,7 @@ pub fn Interrupt::attach(self : Interrupt, fd : Int) -> Bool {
 
 // Before the socket is closed.
 pub fn Interrupt::detach(self : Interrupt) -> Unit {
-  self.state.with_lock(fn(s : Array[Int]) -> Unit { s[0] = -1 })
+  self.state.with_lock(fn(s : Array[Int64]) -> Unit { s[0] = -1L })
 }
 
 pub struct SecureConn {
@@ -140,19 +180,23 @@ pub fn plain_connect(w : World, host : String, port : Int, intr : Interrupt) -> 
   plain_connect_timeout(w, host, port, 0, intr)
 }
 
-// Same as `plain_connect`, with a bounded connect timeout in ms (0 = OS default).
+// Same as `plain_connect`, with a bounded connect timeout in ms (0 = OS default). Firing `intr` ends the lookup and the
+// connect at once ("cancelled").
 pub fn plain_connect_timeout(w : World, host : String, port : Int, timeout_ms : Int, intr : Interrupt) -> Result[Int, String] {
   let _ = w
   if intr.fired() {
     return Err("cancelled")
   }
-  let fd = comma_sock_connect_timeout(host.as_cstr(), port, timeout_ms)
+  let fd = intr.through(fn(cancel : Int64) -> Int { unsafe { comma_sock_connect_timeout(host.as_cstr(), port, timeout_ms, cancel) } })?
   let _ = host.length()
-  if fd == -2 {
-    return Err("cannot resolve " + host)
-  }
   if fd < 0 {
-    return Err(if intr.fired() { "cancelled" } else { "cannot connect to " + host + ":" + port.to_string() })
+    return Err(if intr.fired() {
+      "cancelled"
+    } else if fd == -2 {
+      "cannot resolve " + host
+    } else {
+      "cannot connect to " + host + ":" + port.to_string()
+    })
   }
   if !intr.attach(fd) {
     tcp_close(w, fd)
@@ -165,16 +209,23 @@ pub fn plain_connect_timeout(w : World, host : String, port : Int, timeout_ms : 
 /// Every address `host` resolves to (the system resolver, as `plain_connect` asks it), each its family (4 or 6) and
 /// its number, within `timeout_ms`: for a caller that checks them all before it connects to one by its number. Why
 /// not, when it does not resolve in time (an answer that comes later is dropped), resolves to more than fit in 4 KiB
-/// (never a part of them), or to an address of another family.
-pub fn resolve_all(w : World, host : String, timeout_ms : Int) -> Result[Array[(Int, String)], String] {
+/// (never a part of them), or to an address of another family. Firing `intr` ends it at once ("cancelled").
+pub fn resolve_all(w : World, host : String, timeout_ms : Int, intr : Interrupt) -> Result[Array[(Int, String)], String] {
   let _ = w
   let cap = 4096
-  let buf = ptr_alloc(cap.to_int64())
-  let n = comma_sock_resolve(host.as_cstr(), timeout_ms, buf, cap)
+  let buf = unsafe { ptr_alloc(cap.to_int64()) }
+  let asked = intr.through(fn(cancel : Int64) -> Int { unsafe { comma_sock_resolve(host.as_cstr(), timeout_ms, buf, cap, cancel) } })
   let _ = host.length()
-  let len = comma_cstr_len(buf, cap)
-  let text = if len > 0 { bytes_from_ptr(buf, len).to_string() } else { "" }
-  ptr_free(buf)
+  let n = match asked {
+    Ok(n) if n >= 0 || !intr.fired() => n
+    _ => {
+      unsafe { ptr_free(buf) }
+      return Err(match asked { Err(e) => e; Ok(_) => "cancelled" })
+    }
+  }
+  let len = unsafe { comma_cstr_len(buf, cap) }
+  let text = if len > 0 { unsafe { bytes_from_ptr(buf, len) }.to_string() } else { "" }
+  unsafe { ptr_free(buf) }
   if n == -2 {
     return Err("cannot resolve " + host)
   }
@@ -197,13 +248,30 @@ pub fn resolve_all(w : World, host : String, timeout_ms : Int) -> Result[Array[(
   Ok(out)
 }
 
+///|
+/// For tests: every name lookup takes `ms` at the least from now on (0: as long as it does).
+pub fn test_resolver_hold(ms : Int) -> Unit {
+  unsafe { comma_test_resolver_hold(ms) }
+}
+
+///|
+/// For tests: a port on 127.0.0.1 whose connects do not end soon (on Windows not for about 2 s), while `run` has it; -1
+/// where none could be made.
+pub fn test_stalled_port(run : (Int) -> Unit) -> Unit {
+  let cap = 300
+  let socks = unsafe { ptr_alloc(cap.to_int64() * 4L) }
+  run(unsafe { comma_test_sock_stall_open(socks, cap) })
+  unsafe { comma_test_sock_stall_close(socks, cap) }
+  unsafe { ptr_free(socks) }
+}
+
 pub fn plain_close(w : World, fd : Int, intr : Interrupt) -> Unit {
   intr.detach()
   tcp_close(w, fd)
 }
 
 pub fn sock_set_timeout(fd : Int, timeout_ms : Int) -> Unit {
-  let _ = comma_sock_set_timeout(fd, timeout_ms)
+  let _ = unsafe { comma_sock_set_timeout(fd, timeout_ms) }
 }
 
 pub fn secure_connect(w : World, host : String, port : Int, intr : Interrupt) -> Result[SecureConn, String] {
@@ -213,13 +281,13 @@ pub fn secure_connect(w : World, host : String, port : Int, intr : Interrupt) ->
 
 fn secure_wrap_raw(fd : Int, host : String, verify_cert : Bool) -> Result[Int, String] {
   let err_cap = 256
-  let err_buf = ptr_alloc(err_cap.to_int64())
-  ptr_write_i32(err_buf, 0L, 0)
-  let h = comma_mactls_wrap(fd, host.as_cstr(), if verify_cert { 1 } else { 0 }, err_buf, err_cap)
+  let err_buf = unsafe { ptr_alloc(err_cap.to_int64()) }
+  unsafe { ptr_write_i32(err_buf, 0L, 0) }
+  let h = unsafe { comma_mactls_wrap(fd, host.as_cstr(), if verify_cert { 1 } else { 0 }, err_buf, err_cap) }
   let _ = host.length()
-  let elen = comma_cstr_len(err_buf, err_cap)
-  let err_s = if elen > 0 { bytes_from_ptr(err_buf, elen).to_string() } else { "" }
-  ptr_free(err_buf)
+  let elen = unsafe { comma_cstr_len(err_buf, err_cap) }
+  let err_s = if elen > 0 { unsafe { bytes_from_ptr(err_buf, elen) }.to_string() } else { "" }
+  unsafe { ptr_free(err_buf) }
   if h <= 0 {
     Err(if err_s != "" { err_s } else { "tls_wrap_failed" })
   } else {
@@ -258,13 +326,13 @@ pub fn SockDeadline::arm(fd : Int, timeout_ms : Int) -> SockDeadline {
   if fd < 0 || timeout_ms <= 0 {
     SockDeadline::none()
   } else {
-    SockDeadline::{ handle: comma_sock_deadline_arm(fd, timeout_ms), fired: false }
+    SockDeadline::{ handle: unsafe { comma_sock_deadline_arm(fd, timeout_ms) }, fired: false }
   }
 }
 
 pub fn SockDeadline::disarm(self : SockDeadline) -> Bool {
   if self.handle != 0L {
-    let did = comma_sock_deadline_disarm(self.handle) != 0
+    let did = unsafe { comma_sock_deadline_disarm(self.handle) } != 0
     self.handle = 0L
     if did {
       self.fired = true
@@ -335,8 +403,8 @@ pub fn secure_over_timeout(
   if timeout_ms <= 0 {
     return secure_over(w, fd, host, intr)
   }
-  let _ = comma_sock_set_read_timeout(fd, timeout_ms)
-  let _ = comma_sock_set_write_timeout(fd, timeout_ms)
+  let _ = unsafe { comma_sock_set_read_timeout(fd, timeout_ms) }
+  let _ = unsafe { comma_sock_set_write_timeout(fd, timeout_ms) }
   let dl = SockDeadline::arm(fd, timeout_ms)
   match secure_over_with_deadline(w, fd, host, intr, dl) {
     Ok(c) =>
@@ -357,13 +425,13 @@ pub fn secure_write(w : World, c : SecureConn, data : String) -> Result[Unit, St
     return Ok(())
   }
   let err_cap = 256
-  let err_buf = ptr_alloc(err_cap.to_int64())
-  ptr_write_i32(err_buf, 0L, 0)
-  let n = comma_mactls_write(c.handle, data.as_cstr(), len, err_buf, err_cap)
+  let err_buf = unsafe { ptr_alloc(err_cap.to_int64()) }
+  unsafe { ptr_write_i32(err_buf, 0L, 0) }
+  let n = unsafe { comma_mactls_write(c.handle, data.as_cstr(), len, err_buf, err_cap) }
   let _ = data.length()
-  let elen = comma_cstr_len(err_buf, err_cap)
-  let err_s = if elen > 0 { bytes_from_ptr(err_buf, elen).to_string() } else { "" }
-  ptr_free(err_buf)
+  let elen = unsafe { comma_cstr_len(err_buf, err_cap) }
+  let err_s = if elen > 0 { unsafe { bytes_from_ptr(err_buf, elen) }.to_string() } else { "" }
+  unsafe { ptr_free(err_buf) }
   if n != len {
     Err(if err_s != "" { err_s } else { "tls_write_failed" })
   } else {
@@ -377,16 +445,16 @@ pub fn secure_write_bytes(w : World, c : SecureConn, data : Bytes) -> Result[Uni
   if len <= 0 {
     return Ok(())
   }
-  let buf = ptr_alloc(len.to_int64())
-  bytes_copy_to_ptr(data, 0, buf, len)
+  let buf = unsafe { ptr_alloc(len.to_int64()) }
+  unsafe { bytes_copy_to_ptr(data, 0, buf, len) }
   let err_cap = 256
-  let err_buf = ptr_alloc(err_cap.to_int64())
-  ptr_write_i32(err_buf, 0L, 0)
-  let n = comma_mactls_write(c.handle, buf, len, err_buf, err_cap)
-  ptr_free(buf)
-  let elen = comma_cstr_len(err_buf, err_cap)
-  let err_s = if elen > 0 { bytes_from_ptr(err_buf, elen).to_string() } else { "" }
-  ptr_free(err_buf)
+  let err_buf = unsafe { ptr_alloc(err_cap.to_int64()) }
+  unsafe { ptr_write_i32(err_buf, 0L, 0) }
+  let n = unsafe { comma_mactls_write(c.handle, buf, len, err_buf, err_cap) }
+  unsafe { ptr_free(buf) }
+  let elen = unsafe { comma_cstr_len(err_buf, err_cap) }
+  let err_s = if elen > 0 { unsafe { bytes_from_ptr(err_buf, elen) }.to_string() } else { "" }
+  unsafe { ptr_free(err_buf) }
   if n != len {
     Err(if err_s != "" { err_s } else { "tls_write_failed" })
   } else {
@@ -397,10 +465,10 @@ pub fn secure_write_bytes(w : World, c : SecureConn, data : Bytes) -> Result[Uni
 // Up to `cap` bytes (64 KiB); empty at the end of the stream (or once the interrupt fired).
 pub fn secure_read(w : World, c : SecureConn, cap~ : Int = 65536) -> Bytes {
   let _ = w
-  let buf = ptr_alloc(cap.to_int64())
-  let n = comma_mactls_read(c.handle, buf, cap)
-  let out = if n > 0 { bytes_from_ptr(buf, n) } else { Bytes::new(0) }
-  ptr_free(buf)
+  let buf = unsafe { ptr_alloc(cap.to_int64()) }
+  let n = unsafe { comma_mactls_read(c.handle, buf, cap) }
+  let out = if n > 0 { unsafe { bytes_from_ptr(buf, n) } } else { Bytes::new(0) }
+  unsafe { ptr_free(buf) }
   out
 }
 
@@ -415,17 +483,17 @@ pub enum TlsReadStep {
 
 pub fn secure_read_timeout(w : World, c : SecureConn, timeout_ms : Int, cap~ : Int = 65536) -> TlsReadStep {
   let _ = w
-  let buf = ptr_alloc(cap.to_int64())
-  let n = comma_mactls_read_timeout(c.handle, buf, cap, timeout_ms)
-  let out = if n > 0 { TlsReadStep::Data(bytes_from_ptr(buf, n)) } else if n == -2 { TlsReadStep::Timeout } else { TlsReadStep::Eof }
-  ptr_free(buf)
+  let buf = unsafe { ptr_alloc(cap.to_int64()) }
+  let n = unsafe { comma_mactls_read_timeout(c.handle, buf, cap, timeout_ms) }
+  let out = if n > 0 { TlsReadStep::Data(unsafe { bytes_from_ptr(buf, n) }) } else if n == -2 { TlsReadStep::Timeout } else { TlsReadStep::Eof }
+  unsafe { ptr_free(buf) }
   out
 }
 
 pub fn secure_close(w : World, c : SecureConn) -> Unit {
   let _ = w
   c.detach_interrupt()
-  comma_mactls_close(c.handle)
+  unsafe { comma_mactls_close(c.handle) }
 }
 
 // The platform TLS backend (e.g. `Network.framework`, `OpenSSL 3.x`, `Windows Schannel`).
@@ -450,11 +518,11 @@ pub struct Nest {
 /// the TLS over the near end and the pump at once, even in a write to a proxy that reads nothing. Err, `outer` closed,
 /// when no pair is made or `intr` has fired.
 pub fn nest_open(w : World, outer : SecureConn, intr : Interrupt) -> Result[(Nest, Int), String] {
-  let out = ptr_alloc(8L)
-  let made = comma_sock_loop_pair(out) == 0
-  let near = ptr_read_i32(out, 0L)
-  let far = ptr_read_i32(out, 4L)
-  ptr_free(out)
+  let out = unsafe { ptr_alloc(8L) }
+  let made = unsafe { comma_sock_loop_pair(out) } == 0
+  let near = unsafe { ptr_read_i32(out, 0L) }
+  let far = unsafe { ptr_read_i32(out, 4L) }
+  unsafe { ptr_free(out) }
   if made && intr.attach(near) {
     if intr.attach_also(outer.fd) {
       // (`outer` let go of `intr`'s first socket, now the near end's: `secure_close` detaches a fresh one)
@@ -475,7 +543,7 @@ pub fn nest_open(w : World, outer : SecureConn, intr : Interrupt) -> Result[(Nes
 /// Carries the tunnel's bytes both ways until the near end closes or the proxy's connection ends (the near end then
 /// reads its end), then closes the proxy's connection and the far end.
 pub fn Nest::pump(self : Nest, w : World) -> Unit {
-  let _ = comma_tls_pump(self.outer.handle, self.far)
+  let _ = unsafe { comma_tls_pump(self.outer.handle, self.far) }
   // (the proxy's socket let go of before it is closed)
   self.intr.detach_also()
   secure_close(w, self.outer)
@@ -487,43 +555,43 @@ pub fn Nest::pump(self : Nest, w : World) -> Unit {
 ///|
 /// Waits up to `timeout_ms` for a plain TCP descriptor to become readable (or hit EOF/error).
 pub fn plain_readable(fd : Int, timeout_ms : Int) -> Bool {
-  comma_sock_readable(fd, timeout_ms) != 0
+  unsafe { comma_sock_readable(fd, timeout_ms) } != 0
 }
 
 ///|
 /// Waits up to `timeout_ms` for a TLS connection's underlying descriptor to become readable.
 pub fn secure_readable(c : SecureConn, timeout_ms : Int) -> Bool {
-  comma_sock_readable(c.fd, timeout_ms) != 0
+  unsafe { comma_sock_readable(c.fd, timeout_ms) } != 0
 }
 
 ///|
 /// Configures `SO_SNDTIMEO` on a plain TCP descriptor (`timeout_ms <= 0` clears the timeout).
 pub fn plain_set_write_timeout(fd : Int, timeout_ms : Int) -> Bool {
-  comma_sock_set_write_timeout(fd, timeout_ms) == 0
+  unsafe { comma_sock_set_write_timeout(fd, timeout_ms) } == 0
 }
 
 ///|
 /// Configures `SO_SNDTIMEO` on a TLS session's underlying TCP descriptor.
 pub fn secure_set_write_timeout(c : SecureConn, timeout_ms : Int) -> Bool {
-  comma_sock_set_write_timeout(c.fd, timeout_ms) == 0
+  unsafe { comma_sock_set_write_timeout(c.fd, timeout_ms) } == 0
 }
 
 ///|
 /// Configures `SO_RCVTIMEO` on a plain TCP descriptor (`timeout_ms <= 0` clears the timeout).
 pub fn plain_set_read_timeout(fd : Int, timeout_ms : Int) -> Bool {
-  comma_sock_set_read_timeout(fd, timeout_ms) == 0
+  unsafe { comma_sock_set_read_timeout(fd, timeout_ms) } == 0
 }
 
 ///|
 /// Configures `SO_RCVTIMEO` on a TLS session's underlying TCP descriptor (`timeout_ms <= 0` clears).
 pub fn secure_set_read_timeout(c : SecureConn, timeout_ms : Int) -> Bool {
-  comma_sock_set_read_timeout(c.fd, timeout_ms) == 0
+  unsafe { comma_sock_set_read_timeout(c.fd, timeout_ms) } == 0
 }
 
 // --- Full-duplex non-blocking TLS/TCP stream (single-thread owner + Send-safe DuplexWaker) ---------------------------
 
 pub fn duplex_tls_supported() -> Bool {
-  comma_duplex_tls_supported() != 0
+  unsafe { comma_duplex_tls_supported() } != 0
 }
 
 // Thread-safe wakeup handle for a live `DuplexConn` (cleared under mutex before `comma_duplex_close` frees the handle).
@@ -551,7 +619,7 @@ fn DuplexWaker::detach(self : DuplexWaker) -> Unit {
 pub fn DuplexWaker::wake(self : DuplexWaker) -> Unit {
   self.mu.with_lock(fn(arr : Array[Int]) -> Unit {
     if arr.length() > 0 && arr[0] > 0 {
-      comma_duplex_wake(arr[0])
+      unsafe { comma_duplex_wake(arr[0]) }
     }
   })
 }
@@ -565,14 +633,14 @@ pub struct DuplexConn {
 }
 
 pub fn duplex_wrap_plain(w : World, fd : Int, intr : Interrupt, waker : DuplexWaker) -> Result[DuplexConn, String] {
-  let h = comma_duplex_plain(fd)
+  let h = unsafe { comma_duplex_plain(fd) }
   if h <= 0 {
     plain_close(w, fd, intr)
     return Err("duplex_plain_failed")
   }
   waker.attach(h)
   let cap = 65536
-  Ok(DuplexConn::{ handle: h, intr, waker, rbuf: ptr_alloc(cap.to_int64()), rcap: cap })
+  Ok(DuplexConn::{ handle: h, intr, waker, rbuf: unsafe { ptr_alloc(cap.to_int64()) }, rcap: cap })
 }
 
 fn duplex_wrap_tls_impl(
@@ -585,20 +653,20 @@ fn duplex_wrap_tls_impl(
   waker : DuplexWaker,
 ) -> Result[DuplexConn, String] {
   let err_cap = 256
-  let err_buf = ptr_alloc(err_cap.to_int64())
-  ptr_write_i32(err_buf, 0L, 0)
-  let h = comma_duplex_tls_wrap(fd, host.as_cstr(), if verify_cert { 1 } else { 0 }, timeout_ms, err_buf, err_cap)
+  let err_buf = unsafe { ptr_alloc(err_cap.to_int64()) }
+  unsafe { ptr_write_i32(err_buf, 0L, 0) }
+  let h = unsafe { comma_duplex_tls_wrap(fd, host.as_cstr(), if verify_cert { 1 } else { 0 }, timeout_ms, err_buf, err_cap) }
   let _ = host.length()
-  let elen = comma_cstr_len(err_buf, err_cap)
-  let err_s = if elen > 0 { bytes_from_ptr(err_buf, elen).to_string() } else { "" }
-  ptr_free(err_buf)
+  let elen = unsafe { comma_cstr_len(err_buf, err_cap) }
+  let err_s = if elen > 0 { unsafe { bytes_from_ptr(err_buf, elen) }.to_string() } else { "" }
+  unsafe { ptr_free(err_buf) }
   if h <= 0 {
     plain_close(w, fd, intr)
     return Err(if intr.fired() { "cancelled" } else if err_s != "" { err_s } else { "tls_handshake_failed" })
   }
   waker.attach(h)
   let cap = 65536
-  Ok(DuplexConn::{ handle: h, intr, waker, rbuf: ptr_alloc(cap.to_int64()), rcap: cap })
+  Ok(DuplexConn::{ handle: h, intr, waker, rbuf: unsafe { ptr_alloc(cap.to_int64()) }, rcap: cap })
 }
 
 pub fn duplex_wrap_tls(
@@ -626,14 +694,14 @@ pub fn duplex_wrap_tls_insecure_for_test(
 
 // Waits for TLS-pending data, socket readability/writability, wakeup pipe, or timeout_ms.
 pub fn DuplexConn::wait(self : DuplexConn, want_write : Bool, timeout_ms : Int) -> Int {
-  comma_duplex_wait(self.handle, if want_write { 1 } else { 0 }, timeout_ms)
+  unsafe { comma_duplex_wait(self.handle, if want_write { 1 } else { 0 }, timeout_ms) }
 }
 
 // Non-blocking read: Ok(Some(bytes)) on data, Ok(None) on WOULD_BLOCK, Err("eof") on EOF/error.
 pub fn DuplexConn::read(self : DuplexConn) -> Result[Option[Bytes], String] {
-  let n = comma_duplex_read(self.handle, self.rbuf, self.rcap)
+  let n = unsafe { comma_duplex_read(self.handle, self.rbuf, self.rcap) }
   if n > 0 {
-    Ok(Some(bytes_from_ptr(self.rbuf, n)))
+    Ok(Some(unsafe { bytes_from_ptr(self.rbuf, n) }))
   } else if n == 0 {
     Ok(None)
   } else {
@@ -657,7 +725,7 @@ pub fn DuplexConn::write_slice(self : DuplexConn, data : Bytes, off : Int) -> Re
     b
   }
   let raw = sub.to_string()
-  let n = comma_duplex_write(self.handle, raw.as_cstr(), rem)
+  let n = unsafe { comma_duplex_write(self.handle, raw.as_cstr(), rem) }
   let _ = raw.length()
   if n < 0 {
     Err("write_failed")
@@ -668,7 +736,7 @@ pub fn DuplexConn::write_slice(self : DuplexConn, data : Bytes, off : Int) -> Re
 
 // Flushes buffered TLS ciphertext: Ok(true) = drained, Ok(false) = still pending (poll write), Err = error.
 pub fn DuplexConn::flush(self : DuplexConn) -> Result[Bool, String] {
-  let rc = comma_duplex_flush(self.handle)
+  let rc = unsafe { comma_duplex_flush(self.handle) }
   if rc < 0 {
     Err("flush_failed")
   } else {
@@ -679,8 +747,8 @@ pub fn DuplexConn::flush(self : DuplexConn) -> Result[Bool, String] {
 pub fn DuplexConn::close(self : DuplexConn) -> Unit {
   self.waker.detach()
   self.intr.detach()
-  comma_duplex_close(self.handle)
-  ptr_free(self.rbuf)
+  unsafe { comma_duplex_close(self.handle) }
+  unsafe { ptr_free(self.rbuf) }
 }
 
 // --- Send-safe TLS handle for macOS/iOS Network.framework concurrent reader+writer & test TLS loopback server --------
@@ -692,13 +760,13 @@ pub struct MacTlsConn {
 
 fn mactls_over_impl(w : World, fd : Int, host : String, verify_cert : Bool, intr : Interrupt) -> Result[MacTlsConn, String] {
   let err_cap = 256
-  let err_buf = ptr_alloc(err_cap.to_int64())
-  ptr_write_i32(err_buf, 0L, 0)
-  let h = comma_mactls_wrap(fd, host.as_cstr(), if verify_cert { 1 } else { 0 }, err_buf, err_cap)
+  let err_buf = unsafe { ptr_alloc(err_cap.to_int64()) }
+  unsafe { ptr_write_i32(err_buf, 0L, 0) }
+  let h = unsafe { comma_mactls_wrap(fd, host.as_cstr(), if verify_cert { 1 } else { 0 }, err_buf, err_cap) }
   let _ = host.length()
-  let elen = comma_cstr_len(err_buf, err_cap)
-  let err_s = if elen > 0 { bytes_from_ptr(err_buf, elen).to_string() } else { "" }
-  ptr_free(err_buf)
+  let elen = unsafe { comma_cstr_len(err_buf, err_cap) }
+  let err_s = if elen > 0 { unsafe { bytes_from_ptr(err_buf, elen) }.to_string() } else { "" }
+  unsafe { ptr_free(err_buf) }
   if h <= 0 {
     plain_close(w, fd, intr)
     return Err(if intr.fired() { "cancelled" } else if err_s != "" { err_s } else { "tls_wrap_failed" })
@@ -716,10 +784,10 @@ pub fn mactls_over_insecure_for_test(w : World, fd : Int, host : String, intr : 
 
 pub fn MacTlsConn::read(self : MacTlsConn) -> Bytes {
   let cap = 65536
-  let buf = ptr_alloc(cap.to_int64())
-  let n = comma_mactls_read(self.handle, buf, cap)
-  let out = if n > 0 { bytes_from_ptr(buf, n) } else { Bytes::new(0) }
-  ptr_free(buf)
+  let buf = unsafe { ptr_alloc(cap.to_int64()) }
+  let n = unsafe { comma_mactls_read(self.handle, buf, cap) }
+  let out = if n > 0 { unsafe { bytes_from_ptr(buf, n) } } else { Bytes::new(0) }
+  unsafe { ptr_free(buf) }
   out
 }
 
@@ -730,13 +798,13 @@ pub fn MacTlsConn::write_bytes(self : MacTlsConn, data : Bytes) -> Result[Unit, 
   }
   let raw = data.to_string()
   let err_cap = 256
-  let err_buf = ptr_alloc(err_cap.to_int64())
-  ptr_write_i32(err_buf, 0L, 0)
-  let n = comma_mactls_write(self.handle, raw.as_cstr(), len, err_buf, err_cap)
+  let err_buf = unsafe { ptr_alloc(err_cap.to_int64()) }
+  unsafe { ptr_write_i32(err_buf, 0L, 0) }
+  let n = unsafe { comma_mactls_write(self.handle, raw.as_cstr(), len, err_buf, err_cap) }
   let _ = raw.length()
-  let elen = comma_cstr_len(err_buf, err_cap)
-  let err_s = if elen > 0 { bytes_from_ptr(err_buf, elen).to_string() } else { "" }
-  ptr_free(err_buf)
+  let elen = unsafe { comma_cstr_len(err_buf, err_cap) }
+  let err_s = if elen > 0 { unsafe { bytes_from_ptr(err_buf, elen) }.to_string() } else { "" }
+  unsafe { ptr_free(err_buf) }
   if n < 0 {
     Err(if err_s != "" { err_s } else { "tls_write_failed" })
   } else {
@@ -746,7 +814,7 @@ pub fn MacTlsConn::write_bytes(self : MacTlsConn, data : Bytes) -> Result[Unit, 
 
 pub fn MacTlsConn::close(self : MacTlsConn) -> Unit {
   self.intr.detach()
-  comma_mactls_close(self.handle)
+  unsafe { comma_mactls_close(self.handle) }
 }
 
 pub struct TestTlsListener {
@@ -760,20 +828,20 @@ pub struct TestTlsConn {
 
 pub fn test_tls_listen(w : World, host : String, port : Int, cert_path : String, key_path : String) -> Result[TestTlsListener, String] {
   let _ = w
-  let out_port = ptr_alloc(8L)
-  ptr_write_i32(out_port, 0L, 0)
+  let out_port = unsafe { ptr_alloc(8L) }
+  unsafe { ptr_write_i32(out_port, 0L, 0) }
   let err_cap = 256
-  let err_buf = ptr_alloc(err_cap.to_int64())
-  ptr_write_i32(err_buf, 0L, 0)
-  let h = comma_test_tls_listen(host.as_cstr(), port, cert_path.as_cstr(), key_path.as_cstr(), out_port, err_buf, err_cap)
+  let err_buf = unsafe { ptr_alloc(err_cap.to_int64()) }
+  unsafe { ptr_write_i32(err_buf, 0L, 0) }
+  let h = unsafe { comma_test_tls_listen(host.as_cstr(), port, cert_path.as_cstr(), key_path.as_cstr(), out_port, err_buf, err_cap) }
   let _ = host.length()
   let _ = cert_path.length()
   let _ = key_path.length()
-  let bound_port = ptr_read_i32(out_port, 0L)
-  let elen = comma_cstr_len(err_buf, err_cap)
-  let err_s = if elen > 0 { bytes_from_ptr(err_buf, elen).to_string() } else { "" }
-  ptr_free(out_port)
-  ptr_free(err_buf)
+  let bound_port = unsafe { ptr_read_i32(out_port, 0L) }
+  let elen = unsafe { comma_cstr_len(err_buf, err_cap) }
+  let err_s = if elen > 0 { unsafe { bytes_from_ptr(err_buf, elen) }.to_string() } else { "" }
+  unsafe { ptr_free(out_port) }
+  unsafe { ptr_free(err_buf) }
   if h <= 0 {
     Err(if err_s != "" { err_s } else { "tls_listen_failed" })
   } else {
@@ -784,12 +852,12 @@ pub fn test_tls_listen(w : World, host : String, port : Int, cert_path : String,
 pub fn test_tls_accept(w : World, l : TestTlsListener) -> Result[TestTlsConn, String] {
   let _ = w
   let err_cap = 256
-  let err_buf = ptr_alloc(err_cap.to_int64())
-  ptr_write_i32(err_buf, 0L, 0)
-  let h = comma_test_tls_accept(l.handle, err_buf, err_cap)
-  let elen = comma_cstr_len(err_buf, err_cap)
-  let err_s = if elen > 0 { bytes_from_ptr(err_buf, elen).to_string() } else { "" }
-  ptr_free(err_buf)
+  let err_buf = unsafe { ptr_alloc(err_cap.to_int64()) }
+  unsafe { ptr_write_i32(err_buf, 0L, 0) }
+  let h = unsafe { comma_test_tls_accept(l.handle, err_buf, err_cap) }
+  let elen = unsafe { comma_cstr_len(err_buf, err_cap) }
+  let err_s = if elen > 0 { unsafe { bytes_from_ptr(err_buf, elen) }.to_string() } else { "" }
+  unsafe { ptr_free(err_buf) }
   if h <= 0 {
     Err(if err_s != "" { err_s } else { "tls_accept_failed" })
   } else {
@@ -800,10 +868,10 @@ pub fn test_tls_accept(w : World, l : TestTlsListener) -> Result[TestTlsConn, St
 pub fn test_tls_read(w : World, c : TestTlsConn) -> Bytes {
   let _ = w
   let cap = 65536
-  let buf = ptr_alloc(cap.to_int64())
-  let n = comma_mactls_read(c.handle, buf, cap)
-  let out = if n > 0 { bytes_from_ptr(buf, n) } else { Bytes::new(0) }
-  ptr_free(buf)
+  let buf = unsafe { ptr_alloc(cap.to_int64()) }
+  let n = unsafe { comma_mactls_read(c.handle, buf, cap) }
+  let out = if n > 0 { unsafe { bytes_from_ptr(buf, n) } } else { Bytes::new(0) }
+  unsafe { ptr_free(buf) }
   out
 }
 
@@ -815,13 +883,13 @@ pub fn test_tls_write(w : World, c : TestTlsConn, data : Bytes) -> Result[Int, S
   }
   let raw = data.to_string()
   let err_cap = 256
-  let err_buf = ptr_alloc(err_cap.to_int64())
-  ptr_write_i32(err_buf, 0L, 0)
-  let n = comma_mactls_write(c.handle, raw.as_cstr(), len, err_buf, err_cap)
+  let err_buf = unsafe { ptr_alloc(err_cap.to_int64()) }
+  unsafe { ptr_write_i32(err_buf, 0L, 0) }
+  let n = unsafe { comma_mactls_write(c.handle, raw.as_cstr(), len, err_buf, err_cap) }
   let _ = raw.length()
-  let elen = comma_cstr_len(err_buf, err_cap)
-  let err_s = if elen > 0 { bytes_from_ptr(err_buf, elen).to_string() } else { "" }
-  ptr_free(err_buf)
+  let elen = unsafe { comma_cstr_len(err_buf, err_cap) }
+  let err_s = if elen > 0 { unsafe { bytes_from_ptr(err_buf, elen) }.to_string() } else { "" }
+  unsafe { ptr_free(err_buf) }
   if n < 0 {
     Err(if err_s != "" { err_s } else { "tls_write_failed" })
   } else {
@@ -831,17 +899,17 @@ pub fn test_tls_write(w : World, c : TestTlsConn, data : Bytes) -> Result[Int, S
 
 // (a test proxy's tunnel: `c`'s bytes to and from `fd` until either ends, as `Nest::pump` carries them)
 pub fn test_tls_carry(c : TestTlsConn, fd : Int) -> Unit {
-  let _ = comma_tls_pump(c.handle, fd)
+  let _ = unsafe { comma_tls_pump(c.handle, fd) }
 }
 
 pub fn test_tls_close(w : World, c : TestTlsConn) -> Unit {
   let _ = w
-  comma_mactls_close(c.handle)
+  unsafe { comma_mactls_close(c.handle) }
 }
 
 pub fn test_tls_listener_close(w : World, l : TestTlsListener) -> Unit {
   let _ = w
-  comma_test_tls_listener_close(l.handle)
+  unsafe { comma_test_tls_listener_close(l.handle) }
 }
 
 // --- Local IPC (POSIX Unix Domain Socket / Windows Named Pipe) -------------------------------------------------------
@@ -855,7 +923,7 @@ pub struct LocalIpcListener {
 }
 
 pub fn local_ipc_connect(addr : String, timeout_ms : Int) -> Result[LocalIpcConn, String] {
-  let h = comma_local_ipc_connect(addr.as_cstr(), timeout_ms)
+  let h = unsafe { comma_local_ipc_connect(addr.as_cstr(), timeout_ms) }
   let _ = addr.length()
   if h > 0 {
     Ok(LocalIpcConn::{ handle: h })
@@ -872,7 +940,7 @@ pub fn LocalIpcConn::write_bytes(self : LocalIpcConn, data : Bytes, timeout_ms :
     return Ok(())
   }
   let raw = data.to_string()
-  let n = comma_local_ipc_write(self.handle, raw.as_cstr(), len, timeout_ms)
+  let n = unsafe { comma_local_ipc_write(self.handle, raw.as_cstr(), len, timeout_ms) }
   let _ = raw.length()
   if n == len {
     Ok(())
@@ -885,17 +953,17 @@ pub fn LocalIpcConn::write_bytes(self : LocalIpcConn, data : Bytes, timeout_ms :
 
 pub fn LocalIpcConn::read(self : LocalIpcConn, cap : Int, timeout_ms : Int) -> Result[Bytes, String] {
   let size = if cap > 0 { cap } else { 65536 }
-  let buf = ptr_alloc(size.to_int64())
-  let n = comma_local_ipc_read(self.handle, buf, size, timeout_ms)
+  let buf = unsafe { ptr_alloc(size.to_int64()) }
+  let n = unsafe { comma_local_ipc_read(self.handle, buf, size, timeout_ms) }
   if n > 0 {
-    let out = bytes_from_ptr(buf, n)
-    ptr_free(buf)
+    let out = unsafe { bytes_from_ptr(buf, n) }
+    unsafe { ptr_free(buf) }
     Ok(out)
   } else if n == 0 {
-    ptr_free(buf)
+    unsafe { ptr_free(buf) }
     Ok(Bytes::new(0))
   } else {
-    ptr_free(buf)
+    unsafe { ptr_free(buf) }
     Err(if n == -2 { "timeout" } else { "read_failed" })
   }
 }
@@ -904,7 +972,7 @@ extern "C" fn comma_local_ipc_listener_fd(h : Int) -> Int
 
 /// Wake a Unix listener on shutdown. The owner detaches before closing.
 pub fn LocalIpcListener::interrupt_with(self : LocalIpcListener, stop : Interrupt) -> Bool {
-  let fd = comma_local_ipc_listener_fd(self.handle)
+  let fd = unsafe { comma_local_ipc_listener_fd(self.handle) }
   fd >= 0 && stop.attach(fd)
 }
 
@@ -912,22 +980,22 @@ extern "C" fn comma_local_ipc_hung_up(h : Int) -> Int
 
 /// Unix only. Observe a full disconnect without consuming request bytes.
 pub fn LocalIpcConn::hung_up(self : LocalIpcConn) -> Bool {
-  comma_local_ipc_hung_up(self.handle) != 0
+  unsafe { comma_local_ipc_hung_up(self.handle) } != 0
 }
 
 extern "C" fn comma_test_local_ipc_finish_write(h : Int) -> Int
 
 /// For tests, Unix only. The caller has sent all it will and still reads (a half-close).
 pub fn test_local_ipc_finish_write(c : LocalIpcConn) -> Bool {
-  comma_test_local_ipc_finish_write(c.handle) == 0
+  unsafe { comma_test_local_ipc_finish_write(c.handle) } == 0
 }
 
 pub fn LocalIpcConn::close(self : LocalIpcConn) -> Unit {
-  comma_local_ipc_close(self.handle)
+  unsafe { comma_local_ipc_close(self.handle) }
 }
 
 pub fn local_ipc_listen(addr : String) -> Result[LocalIpcListener, String] {
-  let lh = comma_local_ipc_listen(addr.as_cstr())
+  let lh = unsafe { comma_local_ipc_listen(addr.as_cstr()) }
   let _ = addr.length()
   if lh > 0 {
     Ok(LocalIpcListener::{ handle: lh })
@@ -937,7 +1005,7 @@ pub fn local_ipc_listen(addr : String) -> Result[LocalIpcListener, String] {
 }
 
 pub fn LocalIpcListener::accept(self : LocalIpcListener, timeout_ms : Int) -> Result[Option[LocalIpcConn], String] {
-  let h = comma_local_ipc_accept(self.handle, timeout_ms)
+  let h = unsafe { comma_local_ipc_accept(self.handle, timeout_ms) }
   if h > 0 {
     Ok(Some(LocalIpcConn::{ handle: h }))
   } else if h == 0 {
@@ -948,10 +1016,12 @@ pub fn LocalIpcListener::accept(self : LocalIpcListener, timeout_ms : Int) -> Re
 }
 
 pub fn LocalIpcListener::close(self : LocalIpcListener) -> Unit {
-  comma_local_ipc_listener_close(self.handle)
+  unsafe { comma_local_ipc_listener_close(self.handle) }
 }
 
-pub fn LocalIpcListener::serve_once_async(
+/// Safety: the exchange goes on after this returns: `out_req` (`out_cap` bytes) and `out_len` (4 bytes) stay allocated,
+/// and are neither read nor written, until the asker has its answer.
+pub unsafe fn LocalIpcListener::serve_once_async(
   self : LocalIpcListener,
   resp : String,
   delay_ms~ : Int = 0,
@@ -961,7 +1031,7 @@ pub fn LocalIpcListener::serve_once_async(
 ) -> Bool {
   let bytes = resp.to_bytes()
   let raw = bytes.to_string()
-  let rc = comma_local_ipc_serve_once_async(self.handle, raw.as_cstr(), bytes.length(), delay_ms, out_req, out_cap, out_len)
+  let rc = unsafe { comma_local_ipc_serve_once_async(self.handle, raw.as_cstr(), bytes.length(), delay_ms, out_req, out_cap, out_len) }
   let _ = raw.length()
   rc == 0
 }

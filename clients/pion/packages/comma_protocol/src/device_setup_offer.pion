@@ -1,0 +1,159 @@
+// An offer to set up a Comma device found near a phone (chat-contract `chatDeviceSetupOfferSchema`,
+// inlineElementContract.ts `deviceSetupOfferValue`, conversationChannel.ts `withLatestSetupOffers`): an agent's
+// `device_setup_offer` block says it as it was made, a later `device_setup_offer.updated` event as it is now. Setting a
+// device up needs a phone near it, so here the offer shows as the device's name, nothing to press.
+
+import "json"
+
+pub let DEVICE_SETUP_OFFER : String = "device_setup_offer"
+pub let DEVICE_SETUP_OFFER_UPDATED : String = "device_setup_offer.updated"
+
+///|
+/// A device setup offer as the server wrote it. `revision` is 0 where the server named none.
+#derive(Eq)
+pub struct DeviceSetupOffer {
+  pub offer_id : String
+  pub name : String
+  pub model : String
+  // Four hexadecimal digits, upper case: the end of the device's Bluetooth name.
+  pub short_id : String
+  pub reporter_device_id : String
+  pub status : String
+  pub expires_at : Int64
+  pub revision : Int64
+}
+
+// (`Number.MAX_SAFE_INTEGER`)
+let SAFE_INTEGER_MAX : Int64 = 9007199254740991L
+
+// (a whole number above zero (`Number.isSafeInteger(n) && n > 0`), else 0)
+fn offer_count(v : json::Json, key : String) -> Int64 {
+  match v.get(key) {
+    Some(json::Json::Int(n)) if n > 0L && n <= SAFE_INTEGER_MAX => n
+    Some(json::Json::Float(f)) if f >= 1.0 && f <= SAFE_INTEGER_MAX.to_double() && f.to_int64().to_double() == f => f.to_int64()
+    _ => 0L
+  }
+}
+
+///|
+/// The offer `v` says (`deviceSetupOfferValue`): a `device_setup_offer` block, or the `offer` of an update's metadata.
+/// None where a field is missing or is not what it should be.
+pub fn decode_device_setup_offer(v : json::Json) -> Option[DeviceSetupOffer] {
+  // (`stringValue`: words, not only spaces, as they were written)
+  let words = fn(key : String) -> String {
+    let s = v.get_str(key).unwrap_or("")
+    if trim_es_whitespace(s) == "" { "" } else { s }
+  }
+  let offer = DeviceSetupOffer::{
+    offer_id: words("offer_id"),
+    name: words("name"),
+    model: words("model"),
+    short_id: ascii_upper(words("short_id")),
+    reporter_device_id: words("reporter_device_id"),
+    status: words("status"),
+    expires_at: offer_count(v, "expires_at"),
+    revision: offer_count(v, "revision"),
+  }
+  if offer.offer_id == "" || offer.name == "" || offer.model == "" || offer.reporter_device_id == "" || offer.status == "" || offer.expires_at == 0L {
+    return None
+  }
+  if offer.short_id.length() != 4 {
+    return None
+  }
+  for i in 0..<4 {
+    let c = offer.short_id.code_unit_at(i)
+    if !((c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x46)) {
+      return None
+    }
+  }
+  Some(offer)
+}
+
+///|
+/// Whether this offer, seen after `held`, replaces it (`deviceSetupOfferReplaces`): a higher revision does, and one
+/// without a revision always.
+pub fn DeviceSetupOffer::replaces(self : DeviceSetupOffer, held : DeviceSetupOffer) -> Bool {
+  // (0, none named, is below any)
+  self.revision == 0L || self.revision > held.revision
+}
+
+///|
+/// The offer a message's hidden `device_setup_offer.updated` event says, None for any other message.
+pub fn SalixMessage::setup_offer_update(self : SalixMessage) -> Option[DeviceSetupOffer] {
+  if self.actor_type != "system" || self.kind != "app_event" {
+    return None
+  }
+  let meta = self.raw.get("metadata")?
+  if meta.get_str("event_type") != Some(DEVICE_SETUP_OFFER_UPDATED) {
+    return None
+  }
+  decode_device_setup_offer(meta.get("offer")?)
+}
+
+///|
+/// Each offer's latest update among `messages`, by the offer's id (`withLatestSetupOffers`): read in the order of their
+/// seq, a late or repeated older one never brings an older state back.
+pub fn latest_setup_offers(messages : Array[SalixMessage]) -> Map[String, DeviceSetupOffer] {
+  let out : Map[String, DeviceSetupOffer] = Map::new()
+  let found : Array[(Int64, DeviceSetupOffer)] = []
+  for m in messages {
+    match m.setup_offer_update() {
+      Some(offer) => {
+        // (kept by seq as they come: one of the same seq after those before it)
+        let seq = m.seq.unwrap_or(0L)
+        let mut at = found.length()
+        while at > 0 && found[at - 1].0 > seq {
+          at -= 1
+        }
+        found.insert(at, (seq, offer))
+      }
+      None => ()
+    }
+  }
+  for f in found {
+    match out.get(f.1.offer_id) {
+      Some(held) if !f.1.replaces(held) => ()
+      _ => out.set(f.1.offer_id, f.1)
+    }
+  }
+  out
+}
+
+///|
+/// `name` where Markdown is read, saying nothing but itself: what would be read as syntax or a link is escaped, a run of
+/// white space is one space (as an element's text shows). The name comes from a device near a phone: never a link.
+pub fn setup_offer_name_markdown(name : String) -> String {
+  let sb = StringBuilder::new()
+  let mut prev = 0
+  // (whether only white space came so far: a list's mark or a rule may start here)
+  let mut fresh = true
+  for i in 0..<name.length() {
+    let c = name.code_unit_at(i)
+    if c == 0x20 || (c >= 0x09 && c <= 0x0D) {
+      if prev != 0x20 {
+        sb.write_string(" ")
+      }
+      prev = 0x20
+      continue
+    }
+    let digit = prev >= 0x30 && prev <= 0x39
+    let opens = match c {
+      // \ ` * _ [ ] < > & ~ | ! : @ # + = $ : syntax or an address wherever they stand
+      0x5C | 0x60 | 0x2A | 0x5F | 0x5B | 0x5D | 0x3C | 0x3E | 0x26 | 0x7E | 0x7C | 0x21 | 0x3A | 0x40 | 0x23 | 0x2B | 0x3D | 0x24 => true
+      // - : a list's or a rule's
+      0x2D => fresh
+      // . : a numbered list's, or `www.`
+      0x2E => digit || prev == 0x77 || prev == 0x57
+      // ) : a numbered list's
+      0x29 => digit
+      _ => false
+    }
+    if opens {
+      sb.write_string("\\")
+    }
+    sb.write_byte(c.to_byte())
+    prev = c
+    fresh = false
+  }
+  sb.to_string()
+}

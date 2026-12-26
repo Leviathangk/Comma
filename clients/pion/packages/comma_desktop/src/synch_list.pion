@@ -149,45 +149,99 @@ pub fn synch_mcp_list(
   timeout_ms : Int64,
   abort : AtomicInt,
 ) -> Result[Array[(String, Array[SynchListEntry])], String] {
-  let mcp = match SynchMcp::open(w, synch_bin, data_dir, timeout_ms, abort) {
+  let stop = fn() -> Bool { abort.load() != 0 }
+  let mcp = match SynchMcp::open(w, synch_bin, data_dir, timeout_ms, stop) {
     Ok(m) => m
     Err(e) => return Err("list failed: " + e)
   }
   let r = synch_list_spaces(spaces, policy, strict, fn(args : json::Json) {
-    mcp.tool(w, "synch_list", args, timeout_ms, abort)
+    mcp.tool(w, "synch_list", args, timeout_ms, stop)
   })
   mcp.close(w, r is Ok(_) && abort.load() == 0)
   r
 }
 
 ///|
-/// The ids of every space the node knows of (`synch_spaces`), this device's and the others', through one `synch mcp`
-/// child as `synch_mcp_list`.
-pub fn synch_mcp_spaces(w : World, synch_bin : String, data_dir : String, timeout_ms : Int64, abort : AtomicInt) -> Result[Array[String], String] {
-  let mcp = match SynchMcp::open(w, synch_bin, data_dir, timeout_ms, abort) {
+/// A space the node knows of (`synch_spaces`), one this device publishes, copies or only sees another device publish
+/// (host.ts `LocalDriveSpace`; synchronicity/index.ts `#spaces`).
+#derive(Eq)
+pub struct SynchSpace {
+  pub id : String
+  // (the folder this device publishes it from; "" where it publishes none from a folder)
+  pub source_path : String
+  // (published from here through the API, with no folder)
+  pub api : Bool
+  // (a durable copy is kept here, and the folder it is checked out into: "" none)
+  pub replica : Bool
+  pub checkout : String
+}
+
+///|
+/// A `synch_spaces` result's `structuredContent`; a row without an id is left out.
+pub fn parse_synch_spaces(v : json::Json) -> Result[Array[SynchSpace], String] {
+  let rows = match v.get_array("spaces") {
+    Some(xs) => xs
+    None => return Err("bad_response")
+  }
+  let out : Array[SynchSpace] = []
+  for row in rows {
+    match row.get_str("id") {
+      Some(id) if id != "" =>
+        out.push(SynchSpace::{
+          id,
+          source_path: row.get_str("source_path").unwrap_or(""),
+          api: row.get_str("source_kind") == Some("api"),
+          replica: row.get_str("retention") is Some(_),
+          checkout: row.get_str("checkout_path").unwrap_or(""),
+        })
+      _ => ()
+    }
+  }
+  Ok(out)
+}
+
+///|
+/// Every space the node knows of (`synch_spaces`), this device's and the others', through one `synch mcp` child as
+/// `synch_mcp_list`.
+pub fn synch_mcp_spaces(w : World, synch_bin : String, data_dir : String, timeout_ms : Int64, abort : AtomicInt) -> Result[Array[SynchSpace], String] {
+  let stop = fn() -> Bool { abort.load() != 0 }
+  let mcp = match SynchMcp::open(w, synch_bin, data_dir, timeout_ms, stop) {
     Ok(m) => m
     Err(e) => return Err(e)
   }
-  let no_args : Array[(String, json::Json)] = []
-  let r = mcp.tool(w, "synch_spaces", comma_protocol::jobj(no_args), timeout_ms, abort)
+  let r = mcp.spaces(w, timeout_ms, stop)
   mcp.close(w, r is Ok(_) && abort.load() == 0)
-  match r {
-    Ok(v) =>
-      match v.get_array("spaces") {
-        Some(rows) => {
-          let ids : Array[String] = []
-          for row in rows {
-            match row.get_str("id") {
-              Some(id) => ids.push(id)
-              None => ()
-            }
-          }
-          Ok(ids)
-        }
-        None => Err("bad_response")
-      }
-    Err(e) => Err(e)
+  r
+}
+
+///|
+/// What one refresh reads (drive/index.ts `#loadNode`): every space the node knows of, then the paths of those `shown`
+/// names of them, all through one `synch mcp` child. Fails as a whole, as `synch_mcp_list`.
+pub fn synch_mcp_read(
+  w : World,
+  synch_bin : String,
+  data_dir : String,
+  shown : (Array[SynchSpace]) -> Array[String],
+  policy : String,
+  strict : Bool,
+  timeout_ms : Int64,
+  abort : AtomicInt,
+) -> Result[(Array[SynchSpace], Array[(String, Array[SynchListEntry])]), String] {
+  let stop = fn() -> Bool { abort.load() != 0 }
+  let mcp = match SynchMcp::open(w, synch_bin, data_dir, timeout_ms, stop) {
+    Ok(m) => m
+    Err(e) => return Err("list failed: " + e)
   }
+  let r = match mcp.spaces(w, timeout_ms, stop) {
+    Ok(spaces) =>
+      match synch_list_spaces(shown(spaces), policy, strict, fn(args : json::Json) { mcp.tool(w, "synch_list", args, timeout_ms, stop) }) {
+        Ok(listed) => Ok((spaces, listed))
+        Err(e) => Err(e)
+      }
+    Err(e) => Err("list failed: " + e)
+  }
+  mcp.close(w, r is Ok(_) && abort.load() == 0)
+  r
 }
 
 ///|
@@ -290,8 +344,8 @@ pub fn project_synch_list_files(
 }
 
 ///|
-/// One `synch mcp` child, this refresh's alone: one request at a time, its answer the line that carries its JSON-RPC
-/// id (any other line, a notification or something not JSON, passed over).
+/// One `synch mcp` child, one refresh's or one file read's alone: one request at a time, its answer the line that
+/// carries its JSON-RPC id (any other line, a notification or something not JSON, passed over).
 struct SynchMcp {
   child : proc::Child
   mut next_id : Int64
@@ -305,13 +359,18 @@ struct SynchMcp {
 let SYNCH_MCP_MAX_LINE : Int = 67108864
 
 ///|
-/// `synch --data-dir <data_dir> mcp` started and its MCP session opened (`initialize`, `notifications/initialized`).
-fn SynchMcp::open(w : World, synch_bin : String, data_dir : String, timeout_ms : Int64, abort : AtomicInt) -> Result[SynchMcp, String] {
+/// `synch --data-dir <data_dir> mcp` (and its own `flags`) started and its MCP session opened (`initialize`,
+/// `notifications/initialized`).
+fn SynchMcp::open(w : World, synch_bin : String, data_dir : String, timeout_ms : Int64, stop : () -> Bool, flags~ : Array[String] = []) -> Result[SynchMcp, String] {
   if synch_bin == "" || !fs_exists(w, synch_bin) || fs_is_dir(w, synch_bin) {
     return Err("unavailable: synch binary not found")
   }
   // (as `synch_cli_bounded`: no shell, its tree ended with it, on Windows its Job Object)
-  let child = match proc::child_spawn(w, [synch_bin, "--data-dir", data_dir, "mcp"], proc::spawn_options()) {
+  let argv = [synch_bin, "--data-dir", data_dir, "mcp"]
+  for f in flags {
+    argv.push(f)
+  }
+  let child = match proc::child_spawn(w, argv, proc::spawn_options()) {
     Ok(c) => c
     Err(_) => return Err("spawn failed")
   }
@@ -321,7 +380,7 @@ fn SynchMcp::open(w : World, synch_bin : String, data_dir : String, timeout_ms :
     ("capabilities", comma_protocol::jobj([])),
     ("clientInfo", comma_protocol::jobj([("name", comma_protocol::jstr("comma")), ("version", comma_protocol::jstr("1"))])),
   ])
-  match mcp.call(w, "initialize", init, timeout_ms, abort) {
+  match mcp.call(w, "initialize", init, timeout_ms, stop) {
     Ok(m) if m.get("result") is Some(_) => ()
     Ok(_) => {
       mcp.close(w, false)
@@ -336,12 +395,33 @@ fn SynchMcp::open(w : World, synch_bin : String, data_dir : String, timeout_ms :
   Ok(mcp)
 }
 
+fn SynchMcp::spaces(self : SynchMcp, w : World, timeout_ms : Int64, stop : () -> Bool) -> Result[Array[SynchSpace], String] {
+  let no_args : Array[(String, json::Json)] = []
+  match self.tool(w, "synch_spaces", comma_protocol::jobj(no_args), timeout_ms, stop) {
+    Ok(v) => parse_synch_spaces(v)
+    Err(e) => Err(e)
+  }
+}
+
 ///|
-/// One `tools/call`: the tool's `structuredContent`, or why not (the tool's own error code, never its words, which may
-/// name a path).
-fn SynchMcp::tool(self : SynchMcp, w : World, name : String, args : json::Json, timeout_ms : Int64, abort : AtomicInt) -> Result[json::Json, String] {
+/// One `tools/call`: the tool's `structuredContent`, or why not (`SynchMcp::tool_result`).
+fn SynchMcp::tool(self : SynchMcp, w : World, name : String, args : json::Json, timeout_ms : Int64, stop : () -> Bool) -> Result[json::Json, String] {
+  match self.tool_result(w, name, args, timeout_ms, stop) {
+    Ok(result) =>
+      match result.get("structuredContent") {
+        Some(c) => Ok(c)
+        None => Err("bad_response")
+      }
+    Err(e) => Err(e)
+  }
+}
+
+///|
+/// One `tools/call`: its whole result (a read's bytes are in `content`), or why not (the tool's own error code, never
+/// its words, which may name a path).
+fn SynchMcp::tool_result(self : SynchMcp, w : World, name : String, args : json::Json, timeout_ms : Int64, stop : () -> Bool) -> Result[json::Json, String] {
   let params = comma_protocol::jobj([("name", comma_protocol::jstr(name)), ("arguments", args)])
-  let m = match self.call(w, "tools/call", params, timeout_ms, abort) {
+  let m = match self.call(w, "tools/call", params, timeout_ms, stop) {
     Ok(m) => m
     Err(e) => return Err(e)
   }
@@ -349,24 +429,20 @@ fn SynchMcp::tool(self : SynchMcp, w : World, name : String, args : json::Json, 
     Some(r) => r
     None => return Err("rpc error")
   }
-  let content = result.get("structuredContent")
   if result.get_bool("isError").unwrap_or(false) {
-    let code = match content {
+    let code = match result.get("structuredContent") {
       Some(c) => c.get_str("code").unwrap_or("")
       None => ""
     }
     return Err("tool error" + (if code != "" { " " + code } else { "" }))
   }
-  match content {
-    Some(c) => Ok(c)
-    None => Err("bad_response")
-  }
+  Ok(result)
 }
 
 ///|
-/// One request and the message that answers it: "timed out" past `timeout_ms`, "closed" once `abort` is set, "exited"
+/// One request and the message that answers it: "timed out" past `timeout_ms`, "closed" once `stop` says so, "exited"
 /// when the child ends or closes its output first.
-fn SynchMcp::call(self : SynchMcp, w : World, method : String, params : json::Json, timeout_ms : Int64, abort : AtomicInt) -> Result[json::Json, String] {
+fn SynchMcp::call(self : SynchMcp, w : World, method : String, params : json::Json, timeout_ms : Int64, stop : () -> Bool) -> Result[json::Json, String] {
   let id = self.next_id
   self.next_id = id + 1L
   let req = comma_protocol::jobj([
@@ -395,7 +471,7 @@ fn SynchMcp::call(self : SynchMcp, w : World, method : String, params : json::Js
     if self.held_len > SYNCH_MCP_MAX_LINE {
       return Err("bad_response")
     }
-    if abort.load() != 0 {
+    if stop() {
       return Err("closed")
     }
     if clock_now_ms(w) - began >= timeout_ms {

@@ -1,0 +1,141 @@
+// documentRevision.test.ts, and the page each step draws.
+
+import "utf16"
+
+fn pb_eq[T : Eq](got : T, want : T) -> Unit {
+  debug_assert(got == want, "not the same")
+}
+
+fn pb_ok(so : Bool) -> Unit {
+  debug_assert(so, "not so")
+}
+
+fn pb_plain(frame : String) -> String {
+  frame.replace(playback_mark, "")
+}
+
+fn pb_frames(previous : String, next : String) -> (PlaybackSpan, Array[String]) {
+  let span = playback_span(previous, next)
+  let length = utf16::len(span.insert)
+  let step = playback_step(length)
+  let out : Array[String] = []
+  let mut count = 0
+  while true {
+    out.push(playback_frame(span, count))
+    if count >= length {
+      break
+    }
+    count = playback_on(span.insert, count, step)
+  }
+  (span, out)
+}
+
+test "P-566 playback: a first version is typed from the empty page and ends as its exact text" {
+  let next = "# Plan\n\nFirst, the plugin.\n\n- one\n- two\n"
+  let (_, frames) = pb_frames("", next)
+  pb_eq(pb_plain(frames[frames.length() - 1]), next)
+  pb_ok(frames.length() > 5)
+  for f in frames {
+    pb_ok(next.starts_with(pb_plain(f)))
+  }
+}
+
+test "P-566 playback: only the lines that changed are typed, the text around them kept" {
+  let previous = "# Plan\n\nThe plugin talks to the desktop.\n\n## Risks\n\nNone yet.\n"
+  let next = "# Plan\n\nThe plugin talks to the server.\n\n## Risks\n\nNone yet.\n"
+  let (span, frames) = pb_frames(previous, next)
+  pb_eq(span.head, "# Plan\n\n")
+  pb_eq(span.insert, "The plugin talks to the server.\n")
+  pb_eq(span.tail, "\n## Risks\n\nNone yet.\n")
+  pb_eq(pb_plain(frames[frames.length() - 1]), next)
+  for f in frames {
+    pb_ok(pb_plain(f).starts_with("# Plan\n\n"))
+    pb_ok(f.ends_with("\n\n## Risks\n\nNone yet.\n"))
+  }
+}
+
+test "P-566 playback: letters of more than one byte are cut whole, at line starts" {
+  let span = playback_span("甲乙\n丙丁\n", "甲乙\n丙戊\n尾\n")
+  pb_eq(span.head, "甲乙\n")
+  pb_eq(span.insert, "丙戊\n尾\n")
+  pb_eq(playback_frame(span, 1), "甲乙\n丙" + playback_mark)
+  // (two letters that end in the same byte are not the same letter)
+  let span = playback_span("中\n", "丯丯\n")
+  pb_eq(span.head + span.insert + span.tail, "丯丯\n")
+  pb_eq(span.insert, "丯丯\n")
+}
+
+test "P-566 playback: the caret is after the last word typed" {
+  let span = playback_span("", "# Plan\n\nFirst.\n")
+  pb_eq(playback_frame(span, 5), "# Pla" + playback_mark)
+  pb_eq(playback_frame(span, utf16::len(span.insert)), "# Plan\n\nFirst." + playback_mark + "\n")
+}
+
+test "P-566 playback: a line of syntax alone is left as it is, so a fence still closes its code" {
+  let next = "Run it:\n\n```sh\nmake\n```\n"
+  let span = playback_span("", next)
+  pb_eq(playback_frame(span, next.length()), next)
+  pb_eq(playback_frame(span, "Run it:\n\n```sh".length()), "Run it:\n\n```sh")
+  pb_eq(playback_frame(playback_span("", "a\n\n---"), 6), "a\n\n---")
+}
+
+test "P-566 playback: a step never stops between the two halves of one letter" {
+  pb_eq(playback_on("a😀b", 0, 2), 3)
+  pb_eq(playback_on("a😀b", 3, 2), 4)
+}
+
+test "P-566 playback: the caret is inside a table row's last cell" {
+  let next = "| Symptom | Action |\n| --- | --- |\n| Queue lag | Restart worker |\n"
+  let span = playback_span("", next)
+  pb_eq(playback_frame(span, next.length()), "| Symptom | Action |\n| --- | --- |\n| Queue lag | Restart worker" + playback_mark + " |\n")
+  let delimiter = "| Symptom | Action |\n| --- | --- |"
+  pb_eq(playback_frame(playback_span("", delimiter), delimiter.length()), delimiter)
+}
+
+test "P-566 playback: a long change is typed in a bounded number of steps" {
+  let sb = StringBuilder::new()
+  for _i in 0..<10000 { sb.write_string("word ") }
+  pb_ok(pb_frames("", sb.to_string()).1.length() <= 82)
+}
+
+// (a step's page and the words before the caret in its block)
+fn pb_page(span : PlaybackSpan, count : Int) -> (PmNode, String) {
+  let (doc, at) = playback_page(span, count)
+  pb_ok(!page_markdown("", doc).contains(playback_mark))
+  match at {
+    Some(p) => {
+      let r = doc.resolve(p)
+      (doc, doc.text_between(r.start(r.depth()), p))
+    }
+    None => (doc, "none")
+  }
+}
+
+test "P-566 playback: a step's page has no mark in it and says where the caret is" {
+  let next = "# Plan\n\nSee **the plan** now.\n\n- one\n- two\n\n| A | B |\n| --- | --- |\n| c | dd |\n"
+  let span = playback_span("", next)
+  pb_eq(pb_page(span, 5).1, "Pla")
+  pb_eq(pb_page(span, utf16::len("# Plan\n\nSee **the plan**")).1, "See the plan")
+  pb_eq(pb_page(span, utf16::len("# Plan\n\nSee **the plan** now.\n\n- one\n- tw")).1, "tw")
+  let (doc, before) = pb_page(span, next.length())
+  pb_eq(before, "dd")
+  pb_eq(page_markdown("", doc), page_markdown("", document_page(next).1))
+}
+
+test "P-566 playback: a picture alone on its line stays a picture as the caret comes after it" {
+  let next = "Here:\n\n![A shot](shot.png)\n"
+  let (doc, at) = playback_page(playback_span("", next), next.length())
+  pb_ok(doc.same(document_page(next).1))
+  pb_eq(at, Some(doc.size))
+}
+
+test "P-566 playback: a step keeps the blocks it did not change" {
+  let previous = "# Plan\n\nOne.\n\nTwo.\n\nThree.\n"
+  let next = "# Plan\n\nOne.\n\nTwo and more.\n\nThree.\n"
+  let span = playback_span(previous, next)
+  let was = document_page(previous).1
+  let (page, _) = playback_page(span, 6, was~)
+  pb_ok(physical_equal(page.kids[0], was.kids[0]))
+  pb_ok(physical_equal(page.kids[1], was.kids[1]))
+  pb_ok(physical_equal(page.kids[page.kids.length() - 1], was.kids[3]))
+}

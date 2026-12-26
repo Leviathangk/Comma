@@ -1038,117 +1038,133 @@ fn org_permissions_category(c : view::View, f : Frame) -> Unit {
 
 // --- C. Team › Plugins (P1-283, P2-136, P2-244) ----------------------------------------------------------------------
 
-fn team_plugin_detail_page(page : view::View, f : Frame, plugin_id : String) -> Unit {
+// (whether a page of Team › Plugins was made after this one: the last one made tells the model which plugin shows)
+let team_plugins_made : signals::Ref[Int] = signals::ref_new(0)
+
+// (the plugin whose page is open, while the workspace has it installed: `installed.find(plugin.id === selected)`)
+fn team_plugin_shown(m : comma_app_state::AppModel) -> Option[comma_app_state::Plugin] {
+  match settings_subpage_now(comma_app_state::SettingsTab::TeamPlugins) {
+    Some(SettingsSubpage::TeamPluginDetail(id)) =>
+      match comma_app_state::find_plugin(m.plugins.get(), id) {
+        Some(p) if p.installed => Some(p)
+        _ => None
+      }
+    _ => None
+  }
+}
+
+// (an installed plugin's page (TeamSettingsPluginsTab.tsx `detail`, TeamPluginConfiguration.tsx): its name and summary
+// with Uninstall opposite (none when locked, Colab's alone asked first), then in the text's column (`px-xl`, `gap-2xl`)
+// its MCPs with their grants' Reconnect, its Skills, Update key, its tool groups and its personal sources: the sections
+// of Plugins' own page, about this workspace)
+fn team_plugin_detail_page(page : view::View, f : Frame, id : String) -> Unit {
   let m = f.model
-  let back = fn() { let _ = settings_pop_subpage() }
-  let found : signals::Ref[Option[comma_app_state::Plugin]] = signals::ref_new(None)
-  for p in signals::untracked(fn() { m.plugins.get() }) {
-    if p.id == plugin_id {
-      found.v = Some(p)
+  let ws = fn() { team_admin_now(m).workspace }
+  let shown = fn() {
+    match team_plugin_shown(m) {
+      Some(p) if p.id == id => Some(p)
+      _ => None
     }
   }
-  match found.v {
-    None => {
-      let _ = page.gap(view::Live::Is(comma_tokens::space_3xl))
-      settings_subpage_head(page, msg("plugins_back"), msg("team_settings_plugins"), back=back)
-      section(page, "", fn(card : view::View) {
-        note_row(card, msg("team_settings_plugins_none"))
+  let feed = fn() {
+    match m.more.plugin_detail.get() {
+      Some(d) if d.plugin_id == id => Some(d)
+      _ => None
+    }
+  }
+  let colab_open = signals::signal(false)
+  colab_uninstall_dialog(m, id, colab_open, f.layer, ws, owner=page)
+  let _ = page.gap(view::Live::Is(comma_tokens::space_3xl))
+  page.switch_by(shown, fn(head : view::View, found : Option[comma_app_state::Plugin]) -> Unit {
+    guard found is Some(p) else { return }
+    let back = fn() { let _ = settings_pop_subpage() }
+    let uninstall = fn(x : view::View) {
+      let _ = compact_button(x, fn() { msg("plugins_uninstall") }, fn() {
+        if id == "google-colab" {
+          comma_ui::cause(fn() { colab_open.set(true) })
+        } else {
+          m.act(comma_app_state::AppAction::SetPlugin(id, false, ws()))
+        }
+      }, disabled=fn() { team_admin_now(m).plugin_held(id) })
+    }
+    if p.locked {
+      models_head(head, msg("plugins_back"), back, fn() { p.name }, description=fn() { p.summary })
+    } else {
+      models_head(head, msg("plugins_back"), back, fn() { p.name }, description=fn() { p.summary }, action=uninstall)
+    }
+  })
+  page.switch_by(fn() { (shown(), feed()) }, fn(body : view::View, k : (Option[comma_app_state::Plugin], Option[comma_app_state::PluginDetailFeed])) -> Unit {
+    guard k.0 is Some(p) else { return }
+    let _ = body.gap(view::Live::Is(comma_tokens::space_2xl)).padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, 0.0)))
+    plugin_mcps_section(body, m, p, k.1, ws, keyed=false)
+    plugin_skills_section(body, p, fn(r : view::View) { plugin_mark(r, p) })
+    if p.credential != "" {
+      // (`w-fit`; it waits on a sign-in in the browser too: `activity !== "idle"`)
+      let _ = body.box(fn(line : view::View) -> Unit {
+        let _ = line.row(view::Live::Is(true))
+        let _ = compact_button(line, fn() { msg("plugins_credentials_update") }, fn() { m.act(comma_app_state::AppAction::InstallPlugin(id, "plugins", ws())) }, disabled=fn() { team_admin_now(m).plugin_busy(id) is Some(_) })
       })
     }
-    Some(p) => {
-      let confirm_uninstall = signals::signal(false)
-      let confirm_made = [false]
-      let is_colab = p.id == "google-colab"
-      page.reacts(fn() { confirm_uninstall.get() }, fn(on : Bool) {
-        if on && !confirm_made[0] {
-          confirm_made[0] = true
-          comma_ui::dialog_node(
-            f.layer,
-            confirm_uninstall,
-            fn() { if is_colab { msg("plugins_colab_uninstall_title") } else { msg("plugins_uninstall") + " " + p.name } },
-            description=fn() { if is_colab { msg("plugins_colab_uninstall_description") } else { p.summary } },
-            body=fn(b : view::View) {
-              if is_colab {
-                let _ = b.gap(view::Live::Is(comma_tokens::space_xs))
-                let _ = words_node(b, fn() { msg("plugins_colab_uninstall_revoke_hint") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, wrap=true)
-                let _ = comma_ui::button_node(
-                  b,
-                  fn() { msg("plugins_colab_uninstall_revoke_link") },
-                  fn() { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenExternal("https://myaccount.google.com/permissions"))) },
-                  hierarchy=comma_ui::Hierarchy::LinkColor,
-                  size=comma_ui::Size::Medium,
-                )
-              }
-            },
-            actions=fn(a : view::View) {
-              let _ = comma_ui::dialog_action_node(a, fn() { msg("settings_profile_cancel") }, fn() { comma_ui::cause(fn() { confirm_uninstall.set(false) }) })
-              let _ = comma_ui::dialog_action_node(a, fn() { msg("plugins_uninstall") }, fn() {
-                comma_ui::cause(fn() { confirm_uninstall.set(false) })
-                m.act(comma_app_state::AppAction::UninstallPlugin(p.id, team_admin_now(m).workspace))
-                back()
-              }, hierarchy=comma_ui::Hierarchy::Destructive)
-            },
-          )
-        }
-      })
-      let _ = page.gap(view::Live::Is(comma_tokens::space_3xl))
-      settings_subpage_head(page, msg("plugins_back"), p.name, description=p.summary, back=back, action=fn(a : view::View) {
-        if !p.locked {
-          let _ = comma_ui::button_node(a, fn() { msg("plugins_uninstall") }, fn() {
-            comma_ui::cause(fn() { confirm_uninstall.set(true) })
-          }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium)
-        }
-      })
-      if p.tools.length() > 0 {
-        section(page, msg("plugins_mcps"), fn(card : view::View) {
-          for i, tool in p.tools {
-            let t_name = tool
-            row(card, t_name, "", fn(_x : view::View) { () }, last=i == p.tools.length() - 1)
-          }
-        })
-      }
-      if p.skills.length() > 0 {
-        section(page, msg("plugins_skills"), fn(card : view::View) {
-          for i, sk in p.skills {
-            let s_name = sk
-            row(card, s_name, "", fn(_x : view::View) { () }, last=i == p.skills.length() - 1)
-          }
-        })
-      }
-      if p.tools.length() == 0 && p.skills.length() == 0 {
-        section(page, msg("team_settings_plugins"), fn(card : view::View) {
-          note_row(card, if p.description != "" { p.description } else { p.summary })
-        })
-      }
-      if p.credential != "" {
-        section(page, "", fn(card : view::View) {
-          row(card, p.credential, "", fn(x : view::View) {
-            row_button(x, fn() { msg("plugins_credentials_update") }, fn() { m.act(comma_app_state::AppAction::InstallPlugin(p.id, "plugins", team_admin_now(m).workspace)) })
-          }, last=true)
-        })
-      }
+    let d = k.1.unwrap_or(no_detail(id))
+    if p.tool_groups {
+      plugin_tool_groups_section(body, m, p, d, ws)
     }
+    plugin_personal_sources_section(body, m, p, d, f.layer, ws)
+  })
+}
+
+// (what a plugin's row says while something of it is under way: `activityLabel`)
+fn team_plugin_busy_words(b : comma_app_state::TeamPluginBusy) -> String {
+  match b {
+    comma_app_state::TeamPluginBusy::BusySigningIn => msg("team_settings_plugins_signing_in")
+    comma_app_state::TeamPluginBusy::BusyInstalling => msg("team_settings_plugins_installing")
+    comma_app_state::TeamPluginBusy::BusyReconnecting => msg("team_settings_plugins_reconnecting")
+    comma_app_state::TeamPluginBusy::BusyUninstalling => msg("team_settings_plugins_uninstalling")
   }
 }
 
 fn org_plugins_category(c : view::View, f : Frame) -> Unit {
   let m = f.model
-  let _ = c.box(fn(col : view::View) -> Unit {
-    col.switch_by(fn() {
-      let ta = team_admin_now(m)
-      (settings_subpage_now(comma_app_state::SettingsTab::TeamPlugins), m.plugins.get(), ta.plugins_read, locale())
-    }, fn(s : view::View, k : (Option[SettingsSubpage], Array[comma_app_state::Plugin], String, comma_i18n::Locale)) -> Unit {
-      match k.0 {
-        Some(SettingsSubpage::TeamPluginDetail(id)) => {
-          team_plugin_detail_page(s, f, id)
-          return
-        }
-        _ => ()
+  // (a plugin's page goes with the plugin: uninstalled, the list shows again)
+  c.reacts(fn() { settings_detail_open(comma_app_state::SettingsTab::TeamPlugins) && team_admin_now(m).plugins_read == "ready" && team_plugin_shown(m) is None }, fn(gone : Bool) -> Unit {
+    if gone {
+      let _ = settings_pop_subpage()
+    }
+  })
+  // (the plugin whose page shows is read, and kept no longer than its page: closed, left for another category, or gone)
+  let page = team_plugins_made.v + 1
+  team_plugins_made.v = page
+  let told = signals::ref_new("")
+  let tell = fn(id : String) {
+    if id != told.v {
+      told.v = id
+      more_do(m, comma_app_state::MoreCmd::TeamPluginPage(id))
+    }
+  }
+  c.reacts(fn() { match team_plugin_shown(m) { Some(p) => p.id; None => "" } }, tell)
+  signals::on_cleanup(fn() {
+    signals::after_flush(fn() {
+      // (made again, as for another language: the page made since goes on)
+      if team_plugins_made.v == page {
+        tell("")
       }
+    })
+  })
+  let _ = c.box(fn(col : view::View) -> Unit {
+    col.switch_by(fn() { match team_plugin_shown(m) { Some(p) => p.id; None => "" } }, fn(v : view::View, id : String) -> Unit {
+      if id != "" { team_plugin_detail_page(v, f, id) } else { team_plugins_list(v, f) }
+    })
+  })
+}
+
+fn team_plugins_list(c : view::View, f : Frame) -> Unit {
+  let m = f.model
+  let _ = c.box(fn(col : view::View) -> Unit {
+    col.switch_by(fn() { (m.plugins.get(), team_admin_now(m).plugins_read, locale()) }, fn(s : view::View, k : (Array[comma_app_state::Plugin], String, comma_i18n::Locale)) -> Unit {
       let _ = s.gap(view::Live::Is(comma_tokens::space_3xl))
       // Distinguish loading vs failed + Retry (P1-283).
-      let plugins = k.1
-      let read = k.2
+      let plugins = k.0
+      let read = k.1
       if plugins.length() == 0 && read == "loading" {
         section(s, "", fn(card : view::View) {
           row(card, msg("team_settings_plugins_loading"), "", fn(x : view::View) {
@@ -1204,33 +1220,24 @@ fn org_plugins_category(c : view::View, f : Frame) -> Unit {
           }
           for i, p in ps {
             let id = p.id
-            let _ = card.box(fn(r : view::View) -> Unit {
-              settings_row_found(p.name, r)
-              let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_lg)).padding(view::Live::By(fn() { (comma_tokens::space_xl, comma_tokens::space_md, comma_tokens::space_xl, comma_tokens::space_md + (if i == ps.length() - 1 { 0.0 } else { comma_ui::line_width(r, comma_tokens::border_width_0_5) })) }))
-              let _ = r.box(fn(lg : view::View) -> Unit {
-                let _ = lg.width(view::Live::Is(Some(comma_tokens::space_xl))).height(view::Live::Is(Some(comma_tokens::space_xl))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
-                let drawn = match comma_ui::brand_logo_node(lg, brand_export_for(p), comma_tokens::space_xl) { Some(_) => true; None => false }
-                if !drawn {
-                  let _ = plugin_artwork(lg, p.icon, comma_tokens::space_xl, comma_tokens::space_lg)
-                }
+            // (its logo `size-xl`; its state while something is under way, then its button, a list's own page link-gray)
+            row(card, p.name, p.summary, fn(x : view::View) {
+              x.show(fn() { team_admin_now(m).plugin_busy(id) is Some(_) }, contents=true, fn(b : view::View) -> Unit {
+                let _ = status_badge_node(b, fn() { match team_admin_now(m).plugin_busy(id) { Some(now) => team_plugin_busy_words(now); None => "" } }, loading=true)
               })
-              let _ = r.box(fn(w : view::View) -> Unit {
-                let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-                let _ = words_node(w, fn() { p.name }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, max_lines=1)
-                // (a dense row's description: `line-clamp-2 text-pretty`)
-                let _ = words_node(w, fn() { p.summary }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, wrap=true, max_lines=2)
-              })
+              let held = fn() { team_admin_now(m).plugin_held(id) }
               if install {
-                let _ = comma_ui::button_node(r, fn() { msg("team_settings_plugins_install") }, fn() { m.act(comma_app_state::AppAction::InstallPlugin(id, "plugins", team_admin_now(m).workspace)) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Small)
+                let _ = compact_button(x, fn() { msg("team_settings_plugins_install") }, fn() { m.act(comma_app_state::AppAction::InstallPlugin(id, "plugins", team_admin_now(m).workspace)) }, disabled=held)
               } else {
-                let _ = comma_ui::button_node(r, fn() { msg("plugins_manage") }, fn() { open_detail(id) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Small)
+                let _ = comma_ui::button_node(x, fn() { msg("plugins_manage") }, fn() { open_detail(id) }, hierarchy=comma_ui::Hierarchy::LinkGray, size=comma_ui::Size::Medium, disabled=held)
               }
-              if i < ps.length() - 1 {
-                let _ = r.box(fn(rule : view::View) -> Unit {
-                  let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0))).height(view::Live::Is(Some(comma_tokens::border_width_0_5))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
-                })
+            }, last=i == ps.length() - 1, dense=true, leading=fn(lg : view::View) {
+              let _ = lg.width(view::Live::Is(Some(comma_tokens::space_xl))).height(view::Live::Is(Some(comma_tokens::space_xl)))
+              let drawn = match comma_ui::brand_logo_node(lg, brand_export_for(p), comma_tokens::space_xl) { Some(_) => true; None => false }
+              if !drawn {
+                let _ = plugin_artwork(lg, p.icon, comma_tokens::space_xl, comma_tokens::space_lg)
               }
-            })
+            }, title_press?=if install { None } else { Some(fn() { open_detail(id) }) })
           }
         })
       }

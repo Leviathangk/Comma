@@ -2,9 +2,10 @@
 // chat/workspace-chat.ts`), resolved by `POST /groups/:g/assistant-chat` (`chat/http.ts:268`). A chat found before is
 // shown at once (kept on the device per workspace) and confirmed or replaced by the server's answer; while the
 // workspace is still being made the core asks again after the server's hint (1..10 s). Words sent before the chat is
-// known wait and go once it is. A chat found before is shown no more once the server says the workspace is still being
-// made, or that this account has none (`#start`: `chat: null`); a server or network failure leaves it shown, with
-// `error`. Sending, streaming the reply and stopping it are the chat's own (chat.pion).
+// known wait and go once it is. A chat kept on the device is shown no more once the server says the workspace is still
+// being made; any chat, confirmed or not, once it says this account may not have it (401, 403, 404), and while the
+// workspace worked in is lost (workspace_lost.pion): `#start`'s `chat: null`. A server or network failure leaves it
+// shown, with `error`. Sending, streaming the reply and stopping it are the chat's own (chat.pion).
 // The Router's unread replies come from `router-notifications` (`notifications.ts:329`, `:345`).
 //
 // Bounds: one resolution at a time, one request per wait while the workspace is made, nothing after an answer that
@@ -25,7 +26,7 @@ pub struct HomeChatView {
   pub kept : Bool
   // Why the chat could not be resolved: with `failed`, or with `ready` where the chat shown is one found before that the
   // server could not confirm (workspace-chat.ts `error` with a `kept` chat). `unauthorized` a 401, `no_workspace` a 403
-  // or 404 (WorkspaceChatResolver.ts `#resolve`), else the server's code. `OpenHomeChat` asks again.
+  // or 404 (WorkspaceChatResolver.ts `#resolve`) or a workspace lost, else the server's code. `OpenHomeChat` asks again.
   pub error : Option[String]
   // Words waiting for the chat.
   pub queued : Int
@@ -40,14 +41,17 @@ pub fn Core::home_chat(self : Core) -> HomeChatView {
     Some(cur) => cur == h.workspace
     None => h.workspace == ""
   }
-  if !ws_match {
+  if !ws_match || self.lost_ws.is_some() {
+    // (the workspace worked in lost and no other chosen: `hidden`, nothing is asked for it (chat/index.ts
+    // `#resolvedActiveWorkspaceId` null))
+    let lost = self.lost_ws.is_some()
     return HomeChatView::{
       workspace_id: self.current_workspace,
-      status: "idle",
+      status: if lost { "failed" } else { "idle" },
       conversation_id: None,
       chat: None,
       kept: false,
-      error: None,
+      error: if lost { Some("no_workspace") } else { None },
       queued: 0,
       unread_count: 0L,
       latest_message_id: None,
@@ -183,7 +187,7 @@ fn Core::on_home_chat(self : Core, ws : String, v : json::Json) -> Unit {
   h.resolving = false
   match comma_protocol::decode_assistant_chat(v, "$") {
     Ok(comma_protocol::AssistantChat::Provisioning(retry)) => {
-      self.leave_kept_home()
+      self.leave_home(confirmed=false)
       h.error = ""
       match h.status {
         HomeStatus::Ready(_) => ()
@@ -229,12 +233,12 @@ fn Core::on_home_chat(self : Core, ws : String, v : json::Json) -> Unit {
   self.bump_home()
 }
 
-// A chat found before that the server's answer does not confirm: shown no more (kept on the device still). One the
-// server confirmed stays.
-fn Core::leave_kept_home(self : Core) -> Unit {
+// The chat shown is one this account does not have now: shown no more (kept on the device still). While the workspace
+// is being made only one the server has not confirmed goes: Electron asks no more once it is confirmed.
+fn Core::leave_home(self : Core, confirmed~ : Bool) -> Unit {
   let h = self.live.home
   match h.status {
-    HomeStatus::Ready(c) if h.kept => {
+    HomeStatus::Ready(c) if h.kept || confirmed => {
       h.kept = false
       h.status = HomeStatus::Resolving
       self.close_chat(c)
@@ -261,7 +265,7 @@ fn Core::on_home_chat_error(self : Core, ws : String, e : comma_protocol::ApiErr
   let refused = home_refusal(e)
   let why = refused.unwrap_or(e.code)
   if refused is Some(_) {
-    self.leave_kept_home()
+    self.leave_home(confirmed=true)
   }
   // A chat shown stays, the failure in `error`; otherwise the failure shows until the next `OpenHomeChat`, and the
   // words held for it are sent with none (the app gives them back to the person: RouteScreens.tsx `setPendingDraft`).

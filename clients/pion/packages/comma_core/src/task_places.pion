@@ -2,7 +2,7 @@
 //
 // - `StartTaskAt`: a Task in Comma's cloud (`chat.startTask`), on a still.fail device's station (`runs_on {kind:
 //   station, device_id, station?}`, #6533), or in a coding sandbox with a repository checked out (`coding.start`,
-//   with what runs it: `SandboxPlace`'s `model {provider, model?}` and `account_id`). Made once under its key, as `StartTask` (start.pion); `StartTask(key, text)` is `StartTaskAt(key, "", text,
+//   with what runs it: `SandboxPlace`'s `model {provider, model?, effort?}` and `account_id`). Made once under its key, as `StartTask` (start.pion); `StartTask(key, text)` is `StartTaskAt(key, "", text,
 //   CloudPlace)`.
 // - `ListTaskDevices(plugin)`: the still.fail devices a plugin connected with their workspaces' stations
 //   (`/stillfail-stations`), read when the New task window opens.
@@ -23,6 +23,16 @@
 import "comma_protocol"
 import "json"
 
+///|
+/// What a Task already made can be switched to beside the computers (taskRunOptions.ts): the catalog models served
+/// inside Comma, and how a Task names the workspace's Cloud VM (comma_protocol `TaskAgents`).
+#derive(Eq)
+pub struct TaskSwitchChoices {
+  pub models : Array[comma_protocol::CloudTaskModel]
+  pub cloud_vm_station : String
+  pub cloud_vm_retired : Bool
+}
+
 struct DevicesState {
   mut workspace : String
   mut devices : Array[comma_protocol::TaskDevice]
@@ -32,17 +42,30 @@ struct DevicesState {
   mut answered : Bool
   mut stillfail_catalog_gen : Int
   mut ver : Int
-  // The cloud Task models' read: its workspace, its three answers as they come (a refused one `Some` empty, or None
-  // for the catalog and the Agents), how many are out, and what they make.
+  // The cloud Task models' read: its workspace, its three answers as they come (None while out, and where refused),
+  // how many are out, and what the last three read together made.
   mut models_ws : String
   mut catalog : Option[comma_protocol::ModelCatalog]
-  mut profiles : Array[comma_protocol::ModelProfile]
+  mut profiles : Option[Array[comma_protocol::ModelProfile]]
   mut agents : Option[comma_protocol::TaskAgents]
   mut models_out : Int
   mut models : Array[comma_protocol::CloudTaskModel]
   mut models_failed : Bool
+  // What a Task already made can be switched to inside Comma, from the same reads (None until they were taken in
+  // `models_ws`).
+  mut switch : Option[TaskSwitchChoices]
   // (a read of `models_ws` has answered, taken or refused: the model chip no longer spins)
   mut models_done : Bool
+  // (the read's number: an answer to an older one is dropped)
+  mut models_epoch : Int
+  // While the workspace is being set up (202 `workspace_provisioning`): how many of the read's answers said so and the
+  // longest they asked to wait (ms), whether the last read ended so, the timer of the next one, and the workspace the
+  // New task window or a request's card is open in ("" neither): only for it is a next one made.
+  mut models_setups : Int
+  mut models_setup_ms : Int
+  mut models_unready : Bool
+  mut models_wait : Option[Int]
+  mut models_held : String
   // What runs a coding session, made with the cloud models from the same reads (the runtimes the workspace lends
   // its sandboxes from the Agents' read), and whether the catalog was read for it (new_task_reads.pion).
   mut sandbox_lent : Option[Array[String]]
@@ -61,11 +84,15 @@ struct DevicesState {
   mut repos_more_failed : Bool
   mut repos_error : Option[(String, String)]
   mut repos_epoch : Int
+  // The read ahead of the window: its number (0 none), and when one last failed in each workspace.
+  mut repos_ahead : Int
+  repos_ahead_failed : Map[String, Int64]
   mut picker : RepoPickerState
   // A repository's branches: whose (`owner/name`), the first page (None while read), and its read's number.
   mut branches_for : String
   mut branches : Option[Array[String]]
   mut branches_epoch : Int
+  mut branches_loading : Bool
   // The account's machines in the workspace: its workspace and the Devices list (None until answered; a refused read
   // answers empty), and whether that read is out. Its enrolled stations are the workspace's held list.
   mut machines_ws : String
@@ -88,12 +115,19 @@ fn new_devices_state() -> DevicesState {
     ver: 0,
     models_ws: "",
     catalog: None,
-    profiles: [],
+    profiles: None,
     agents: None,
     models_out: 0,
     models: [],
     models_failed: false,
+    switch: None,
     models_done: false,
+    models_epoch: 0,
+    models_setups: 0,
+    models_setup_ms: 0,
+    models_unready: false,
+    models_wait: None,
+    models_held: "",
     sandbox_lent: None,
     sandbox_runs: comma_protocol::sandbox_task_runs(None, [], None),
     sandbox_known: false,
@@ -106,10 +140,13 @@ fn new_devices_state() -> DevicesState {
     repos_more_failed: false,
     repos_error: None,
     repos_epoch: 0,
+    repos_ahead: 0,
+    repos_ahead_failed: Map::new(),
     picker: new_repo_picker(""),
     branches_for: "",
     branches: None,
     branches_epoch: 0,
+    branches_loading: false,
     machines_ws: "",
     computers: None,
     machines_out: 0,
@@ -179,7 +216,12 @@ fn Core::on_task_devices(self : Core, gen : Int, ws : String, catalog_gen : Int,
 fn Core::forget_task_devices(self : Core) -> Unit {
   let ver = self.devices.ver
   let catalog_gen = self.devices.stillfail_catalog_gen + 1
+  let models_epoch = self.devices.models_epoch + 1
+  let held = self.devices.models_held
+  self.stop_task_models_wait()
   self.devices = new_devices_state()
+  self.devices.models_epoch = models_epoch
+  self.devices.models_held = held
   self.devices.stillfail_catalog_gen = catalog_gen
   self.devices.ver = ver + 1
   // (and what the Tasks' details knew: the lease that read it closed)
@@ -206,14 +248,19 @@ fn Core::read_task_models(self : Core) -> Unit {
     return
   }
   if self.devices.models_ws != ws {
-    // (the list last made in the workspace, kept on the device, shows while it is read again: models.ts starts the
-    // topic from the account's `models:<ws>` doc)
-    self.devices.models = self.kept_task_models(ws)
+    self.restore_task_models(ws)
+  }
+  // (one read or one wait at a time: asked for again while it waits, it is read now)
+  self.stop_task_models_wait()
+  if self.devices.models_unready {
+    self.devices.models_unready = false
     self.devices.models_done = false
   }
-  self.devices.models_ws = ws
+  self.devices.models_epoch = self.devices.models_epoch + 1
+  self.devices.models_setups = 0
+  self.devices.models_setup_ms = 0
   self.devices.catalog = None
-  self.devices.profiles = []
+  self.devices.profiles = None
   self.devices.agents = None
   self.devices.models_out = 0
   for x in [
@@ -221,17 +268,82 @@ fn Core::read_task_models(self : Core) -> Unit {
     ("profiles", comma_protocol::model_profiles_page_path(ws)),
     ("agents", comma_protocol::agent_models_path(ws)),
   ] {
-    if self.live_request("GET", x.1, None, LiveReq::TaskModels(ws, x.0)) {
+    if self.live_request("GET", x.1, None, LiveReq::TaskModels(ws, x.0, self.devices.models_epoch)) {
       self.devices.models_out = self.devices.models_out + 1
     }
   }
+  // (none could be sent, no session open: nothing will answer, so nothing is waited for)
+  if self.devices.models_out == 0 {
+    self.devices.models_done = true
+    self.devices.ver = self.devices.ver + 1
+  }
 }
 
-fn Core::on_task_models(self : Core, gen : Int, ws : String, which : String, r : HttpResult, timed_out : Bool) -> Unit {
-  if ws != self.devices.models_ws || self.devices.models_out == 0 {
+// The workspace's models as they were last read there, kept on the device, shown while they are read again: models.ts
+// starts the topic from the account's `models:<ws>` doc. Nothing kept: no cloud model, and each runtime alone.
+fn Core::restore_task_models(self : Core, ws : String) -> Unit {
+  self.stop_task_models_wait()
+  let d = self.devices
+  d.models_ws = ws
+  d.models_out = 0
+  d.models_done = false
+  d.models_unready = false
+  d.models = self.kept_task_models(ws)
+  d.switch = None
+  let runs = self.kept_sandbox_runs(ws)
+  d.sandbox_known = runs is Some(_)
+  d.sandbox_runs = match runs {
+    Some(rs) => rs
+    None => comma_protocol::sandbox_task_runs(None, [], None)
+  }
+}
+
+fn Core::stop_task_models_wait(self : Core) -> Unit {
+  match self.devices.models_wait {
+    Some(id) => self.cancel_timer(id)
+    None => ()
+  }
+  self.devices.models_wait = None
+}
+
+// The workspace whose models a page shows now ("" none). A wait for another ends with its page (models.ts `#load` ends
+// with its topic): no next read, and nothing spins.
+fn Core::hold_task_models(self : Core, ws : String) -> Unit {
+  self.devices.models_held = ws
+  if self.devices.models_wait is Some(_) && self.devices.models_ws != ws {
+    self.end_task_models_wait()
+  }
+}
+
+fn Core::end_task_models_wait(self : Core) -> Unit {
+  self.stop_task_models_wait()
+  self.devices.models_done = true
+  self.devices.ver = self.devices.ver + 1
+}
+
+// The wait is over: the three are read again, for the page still open in the workspace still worked in.
+fn Core::on_task_models_wait(self : Core, ws : String) -> Unit {
+  self.devices.models_wait = None
+  if self.devices.models_ws == ws && self.devices.models_held == ws && self.current_workspace == Some(ws) {
+    self.read_task_models()
+  } else {
+    self.end_task_models_wait()
+  }
+}
+
+fn Core::on_task_models(self : Core, gen : Int, ws : String, which : String, epoch : Int, r : HttpResult, timed_out : Bool) -> Unit {
+  if ws != self.devices.models_ws || epoch != self.devices.models_epoch || self.devices.models_out == 0 {
     return
   }
   self.on_product(gen, r, timed_out, fn(v : json::Json) {
+    match comma_protocol::provisioning_wait_ms(v) {
+      Some(ms) => {
+        self.devices.models_setups = self.devices.models_setups + 1
+        if ms > self.devices.models_setup_ms { self.devices.models_setup_ms = ms }
+        return
+      }
+      None => ()
+    }
     if which == "catalog" {
       match comma_protocol::decode_model_catalog(v, "$") {
         Ok(c) => self.devices.catalog = Some(c)
@@ -239,7 +351,7 @@ fn Core::on_task_models(self : Core, gen : Int, ws : String, which : String, r :
       }
     } else if which == "profiles" {
       match comma_protocol::decode_profile_page(v, "$") {
-        Ok((ps, _)) => self.devices.profiles = ps
+        Ok((ps, _)) => self.devices.profiles = Some(ps)
         Err(_) => ()
       }
     } else {
@@ -256,19 +368,35 @@ fn Core::on_task_models(self : Core, gen : Int, ws : String, which : String, r :
   if self.devices.models_out > 0 {
     return
   }
-  // (all three answered: what runs a coding session follows from the catalog and the subscriptions, as the model
-  // chip's sandbox list does; the catalog and the Agents make the cloud list; without either it could not be read)
-  if self.devices.catalog is Some(_) {
-    self.devices.sandbox_runs = comma_protocol::sandbox_task_runs(self.devices.catalog, self.devices.profiles, self.devices.sandbox_lent)
-    self.devices.sandbox_known = true
-  }
-  match (self.devices.catalog, self.devices.agents) {
-    (Some(c), Some(a)) => {
-      self.devices.models = comma_protocol::cloud_task_models(c, self.devices.profiles, a)
+  // (models.ts `#load`: the three reads are taken together or not at all. One refused leaves the cloud list, what runs a
+  // coding session and the list kept on the device as they were, never made again as if nothing served a model)
+  match (self.devices.catalog, self.devices.profiles, self.devices.agents) {
+    (Some(c), Some(ps), Some(a)) => {
+      self.devices.sandbox_runs = comma_protocol::sandbox_task_runs(Some(c), ps, self.devices.sandbox_lent)
+      self.devices.sandbox_known = true
+      self.devices.models = comma_protocol::cloud_task_models(c, ps, a)
+      self.devices.switch = Some(TaskSwitchChoices::{ models: comma_protocol::task_switch_models(c, ps), cloud_vm_station: a.cloud_vm_station, cloud_vm_retired: a.cloud_vm_retired })
       self.devices.models_failed = false
       self.keep_task_models(ws, self.devices.models)
+      self.keep_sandbox_runs(ws, self.devices.sandbox_runs)
     }
-    _ => self.devices.models_failed = true
+    _ => {
+      // (the workspace is still being set up, and nothing else went wrong: no failure. While a page shows it, it is read
+      // again after the server's hint, 1-10 s, as long as the server says so (models.ts `#load`); any other answer, the
+      // page closed, another workspace or the session's end ends it)
+      let missing = (if self.devices.catalog is None { 1 } else { 0 }) + (if self.devices.profiles is None { 1 } else { 0 }) + (if self.devices.agents is None { 1 } else { 0 })
+      if self.devices.models_setups > 0 && self.devices.models_setups == missing {
+        self.devices.models_unready = true
+        if self.devices.models_held == ws {
+          self.devices.models_done = false
+          self.devices.models_wait = Some(self.set_timer(Timer::Live(LiveTimer::TaskModelsWait(ws)), self.devices.models_setup_ms.to_int64()))
+          self.devices.ver = self.devices.ver + 1
+          return
+        }
+      } else {
+        self.devices.models_failed = true
+      }
+    }
   }
   self.devices.models_done = true
   self.devices.ver = self.devices.ver + 1
@@ -284,6 +412,19 @@ pub fn Core::task_models_loading(self : Core) -> Bool {
   }
   let ws = self.current_workspace.unwrap_or("")
   ws != "" && !(self.devices.models_ws == ws && self.devices.models_done)
+}
+
+///|
+/// What a Task can be switched to inside Comma and on the Cloud VM in the current workspace (nothing until read, or when
+/// the read failed), and whether that is still being read with nothing to show: only while a read is out or its next
+/// try is set, so any answer, or none that can come, ends it.
+pub fn Core::task_switch_choices(self : Core) -> (TaskSwitchChoices, Bool) {
+  let ws = self.current_workspace.unwrap_or("")
+  let here = self.devices.models_ws == ws
+  match self.devices.switch {
+    Some(c) if here => (c, false)
+    _ => (TaskSwitchChoices::{ models: [], cloud_vm_station: "", cloud_vm_retired: false }, here && (self.devices.models_out > 0 || self.devices.models_wait is Some(_)))
+  }
 }
 
 // (the list made in `ws` last, kept on the device for the account, as models.ts keeps its `models:<ws>` doc)
@@ -344,6 +485,62 @@ fn Core::kept_task_models(self : Core, ws : String) -> Array[comma_protocol::Clo
     }
   }
   out
+}
+
+// (what runs a coding session in `ws`, made with its models and kept beside them; None nothing kept)
+fn Core::keep_sandbox_runs(self : Core, ws : String, runs : Array[comma_protocol::SandboxRun]) -> Unit {
+  if ws == "" || ws.length() > 256 {
+    return
+  }
+  let items : Array[json::Json] = []
+  for r in runs {
+    items.push(comma_protocol::jobj([
+      ("runtime", comma_protocol::jstr(r.runtime)),
+      ("account", comma_protocol::jstr(r.account_id)),
+      ("name", comma_protocol::jstr(r.account_name)),
+      ("model", comma_protocol::jstr(r.model)),
+      ("model_name", comma_protocol::jstr(r.model_name)),
+      ("family", comma_protocol::jstr(r.model_family)),
+      ("efforts", choice_strings(r.efforts)),
+    ]))
+  }
+  self.put_kept("sandbox_runs:" + ws, json::Json::Array(items))
+}
+
+fn Core::kept_sandbox_runs(self : Core, ws : String) -> Option[Array[comma_protocol::SandboxRun]] {
+  let xs = match self.kept_json("sandbox_runs:" + ws) {
+    Some(json::Json::Array(xs)) => xs
+    _ => return None
+  }
+  let out : Array[comma_protocol::SandboxRun] = []
+  for x in xs {
+    let runtime = x.get_str("runtime").unwrap_or("")
+    if !comma_protocol::SANDBOX_TASK_RUNTIMES.contains(runtime) {
+      continue
+    }
+    let efforts : Array[String] = []
+    match x.get("efforts") {
+      Some(json::Json::Array(es)) => {
+        for e in es {
+          match e {
+            json::Json::Str(t) => efforts.push(t)
+            _ => ()
+          }
+        }
+      }
+      _ => ()
+    }
+    out.push(comma_protocol::SandboxRun::{
+      runtime,
+      account_id: x.get_str("account").unwrap_or(""),
+      account_name: x.get_str("name").unwrap_or(""),
+      model: x.get_str("model").unwrap_or(""),
+      model_name: x.get_str("model_name").unwrap_or(""),
+      model_family: x.get_str("family").unwrap_or(""),
+      efforts,
+    })
+  }
+  Some(out)
 }
 
 // --- A Task request from the New task window -----------------------------------------------------------------------
@@ -430,29 +627,79 @@ fn refusal_words(r : HttpResult) -> String {
 // --- The window's last choice, per workspace ----------------------------------------------------------------------
 
 let new_task_choices_kept : Int = 32
-let new_task_stillfail_runs_kept : Int = 32
+let new_task_runs_kept : Int = 32
 
-fn Core::new_task_choices(self : Core) -> Array[(String, String, String, Array[(String, String, String)])] {
-  let out : Array[(String, String, String, Array[(String, String, String)])] = []
+// What the window last chose in a workspace (newTaskChoice.ts `NewTaskChoice`): its place and cloud model (as the app
+// writes them), each still.fail device's run `(device, provider, model)`, each computer's `(station, run, effort)`, and
+// a coding sandbox's run and its effort.
+struct NewTaskChoice {
+  workspace : String
+  place : String
+  model : String
+  stillfail_runs : Array[(String, String, String)]
+  station_runs : Array[(String, String, String)]
+  sandbox_run : (String, String)
+}
+
+// (`parseRunMap`: rows of three words, the first never empty)
+fn choice_runs(v : Option[json::Json], a : String, b : String, c : String) -> Array[(String, String, String)] {
+  let out : Array[(String, String, String)] = []
+  match v {
+    Some(json::Json::Array(rs)) => {
+      for r in rs {
+        match (r.get_str(a), r.get_str(b), r.get_str(c)) {
+          (Some(x), Some(y), Some(z)) => if x != "" { out.push((x, y, z)) }
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  out
+}
+
+fn choice_runs_json(rows : Array[(String, String, String)], a : String, b : String, c : String) -> json::Json {
+  let out : Array[json::Json] = []
+  for r in rows {
+    out.push(comma_protocol::jobj([(a, comma_protocol::jstr(r.0)), (b, comma_protocol::jstr(r.1)), (c, comma_protocol::jstr(r.2))]))
+  }
+  json::Json::Array(out)
+}
+
+// (`mergeRunMap`: `run` in place of what was kept for the same machine, the latest last, the oldest beyond 32 let go)
+fn choice_runs_with(rows : Array[(String, String, String)], run : (String, String, String)) -> Array[(String, String, String)] {
+  let next : Array[(String, String, String)] = []
+  for r in rows {
+    if r.0 != run.0 {
+      next.push(r)
+    }
+  }
+  next.push(run)
+  let out : Array[(String, String, String)] = []
+  for i, r in next {
+    if i >= next.length() - new_task_runs_kept {
+      out.push(r)
+    }
+  }
+  out
+}
+
+fn Core::new_task_choices(self : Core) -> Array[NewTaskChoice] {
+  let out : Array[NewTaskChoice] = []
   match self.kept_json("new_task_choice") {
     Some(json::Json::Array(xs)) => {
       for x in xs {
         match (x.get_str("workspace"), x.get_str("place"), x.get_str("model")) {
           (Some(w), Some(p), Some(m)) =>
             if w != "" {
-              let runs : Array[(String, String, String)] = []
-              match x.get("stillfail_runs") {
-                Some(json::Json::Array(rs)) => {
-                  for r in rs {
-                    match (r.get_str("device"), r.get_str("provider"), r.get_str("model")) {
-                      (Some(dev), Some(prov), Some(mid)) => if dev != "" { runs.push((dev, prov, mid)) }
-                      _ => ()
-                    }
-                  }
-                }
-                _ => ()
-              }
-              out.push((w, p, m, runs))
+              out.push(NewTaskChoice::{
+                workspace: w,
+                place: p,
+                model: m,
+                stillfail_runs: choice_runs(x.get("stillfail_runs"), "device", "provider", "model"),
+                station_runs: choice_runs(x.get("station_runs"), "station", "run", "effort"),
+                sandbox_run: (x.get_str("sandbox_run").unwrap_or(""), x.get_str("sandbox_effort").unwrap_or("")),
+              })
             }
           _ => ()
         }
@@ -463,29 +710,43 @@ fn Core::new_task_choices(self : Core) -> Array[(String, String, String, Array[(
   out
 }
 
-fn Core::save_new_task_choices(self : Core, choices : Array[(String, String, String, Array[(String, String, String)])]) -> Unit {
-  let drop = if choices.length() > new_task_choices_kept { choices.length() - new_task_choices_kept } else { 0 }
+// What `workspace` ("" the current one) last chose; empty where nothing was.
+fn Core::new_task_choice_of(self : Core, workspace : String) -> NewTaskChoice {
+  let ws = if workspace == "" { self.current_workspace.unwrap_or("") } else { workspace }
+  for c in self.new_task_choices() {
+    if c.workspace == ws {
+      return c
+    }
+  }
+  NewTaskChoice::{ workspace: ws, place: "", model: "", stillfail_runs: [], station_runs: [], sandbox_run: ("", "") }
+}
+
+// (`choice` in place of its workspace's, the latest last, the oldest beyond 32 let go)
+fn Core::save_new_task_choice(self : Core, choice : NewTaskChoice) -> Unit {
+  let all : Array[NewTaskChoice] = []
+  for c in self.new_task_choices() {
+    if c.workspace != choice.workspace {
+      all.push(c)
+    }
+  }
+  all.push(choice)
   let items : Array[json::Json] = []
-  for i, c in choices {
-    if i >= drop {
+  for i, c in all {
+    if i >= all.length() - new_task_choices_kept {
       let pairs = [
-        ("workspace", comma_protocol::jstr(c.0)),
-        ("place", comma_protocol::jstr(c.1)),
-        ("model", comma_protocol::jstr(c.2)),
+        ("workspace", comma_protocol::jstr(c.workspace)),
+        ("place", comma_protocol::jstr(c.place)),
+        ("model", comma_protocol::jstr(c.model)),
       ]
-      if c.3.length() > 0 {
-        let rdrop = if c.3.length() > new_task_stillfail_runs_kept { c.3.length() - new_task_stillfail_runs_kept } else { 0 }
-        let rjson : Array[json::Json] = []
-        for j, r in c.3 {
-          if j >= rdrop {
-            rjson.push(comma_protocol::jobj([
-              ("device", comma_protocol::jstr(r.0)),
-              ("provider", comma_protocol::jstr(r.1)),
-              ("model", comma_protocol::jstr(r.2)),
-            ]))
-          }
-        }
-        pairs.push(("stillfail_runs", json::Json::Array(rjson)))
+      if c.stillfail_runs.length() > 0 {
+        pairs.push(("stillfail_runs", choice_runs_json(c.stillfail_runs, "device", "provider", "model")))
+      }
+      if c.station_runs.length() > 0 {
+        pairs.push(("station_runs", choice_runs_json(c.station_runs, "station", "run", "effort")))
+      }
+      if c.sandbox_run.0 != "" {
+        pairs.push(("sandbox_run", comma_protocol::jstr(c.sandbox_run.0)))
+        pairs.push(("sandbox_effort", comma_protocol::jstr(c.sandbox_run.1)))
       }
       items.push(comma_protocol::jobj(pairs))
     }
@@ -497,73 +758,61 @@ fn Core::save_new_task_choices(self : Core, choices : Array[(String, String, Str
 /// The New task window's place and model last chosen in `workspace` ("" the current one) on this device, as
 /// `KeepNewTaskChoice` kept them; None where nothing was chosen there.
 pub fn Core::new_task_choice(self : Core, workspace : String) -> Option[(String, String)] {
-  let ws = if workspace == "" { self.current_workspace.unwrap_or("") } else { workspace }
-  for c in self.new_task_choices() {
-    if c.0 == ws {
-      return if c.1 == "" && c.2 == "" { None } else { Some((c.1, c.2)) }
-    }
-  }
-  None
+  let c = self.new_task_choice_of(workspace)
+  if c.place == "" && c.model == "" { None } else { Some((c.place, c.model)) }
 }
 
 ///|
 /// The New task window's per-device still.fail runtime+model choices `(device_id, provider, model)` last chosen in
 /// `workspace` ("" the current one) on this device (newTaskChoice.ts `stillfailRuns`).
 pub fn Core::new_task_stillfail_runs(self : Core, workspace : String) -> Array[(String, String, String)] {
-  let ws = if workspace == "" { self.current_workspace.unwrap_or("") } else { workspace }
-  for c in self.new_task_choices() {
-    if c.0 == ws {
-      return c.3
-    }
-  }
-  []
+  self.new_task_choice_of(workspace).stillfail_runs
+}
+
+///|
+/// The run and reasoning effort `(station, run key, effort)` last chosen on each computer in `workspace` ("" the
+/// current one) on this device (newTaskChoice.ts `stationRuns`, `stationEfforts`; "" the run's default effort).
+pub fn Core::new_task_station_runs(self : Core, workspace : String) -> Array[(String, String, String)] {
+  self.new_task_choice_of(workspace).station_runs
+}
+
+///|
+/// The run (its key) and reasoning effort last chosen for a coding sandbox in `workspace` ("" the current one) on this
+/// device (newTaskChoice.ts `sandboxRun`, `sandboxEffort`; ("", "") none chosen).
+pub fn Core::new_task_sandbox_run(self : Core, workspace : String) -> (String, String) {
+  self.new_task_choice_of(workspace).sandbox_run
 }
 
 fn Core::keep_new_task_choice(self : Core, workspace : String, place : String, model : String) -> Unit {
-  let ws = if workspace == "" { self.current_workspace.unwrap_or("") } else { workspace }
-  if ws == "" || ws.length() > 256 || place.length() > 1024 || model.length() > 256 {
+  let c = self.new_task_choice_of(workspace)
+  if c.workspace == "" || c.workspace.length() > 256 || place.length() > 1024 || model.length() > 256 {
     return
   }
-  let next : Array[(String, String, String, Array[(String, String, String)])] = []
-  let mut runs : Array[(String, String, String)] = []
-  for c in self.new_task_choices() {
-    if c.0 != ws {
-      next.push(c)
-    } else {
-      runs = c.3
-    }
-  }
-  next.push((ws, place, model, runs))
-  self.save_new_task_choices(next)
+  self.save_new_task_choice({ ..c, place, model })
 }
 
 fn Core::keep_new_task_stillfail_run(self : Core, workspace : String, dev_id : String, provider : String, model : String) -> Unit {
-  let ws = if workspace == "" { self.current_workspace.unwrap_or("") } else { workspace }
-  if ws == "" || ws.length() > 256 || dev_id == "" || dev_id.length() > 256 || provider.length() > 128 || model.length() > 256 {
+  let c = self.new_task_choice_of(workspace)
+  if c.workspace == "" || c.workspace.length() > 256 || dev_id == "" || dev_id.length() > 256 || provider.length() > 128 || model.length() > 256 {
     return
   }
-  let next : Array[(String, String, String, Array[(String, String, String)])] = []
-  let mut place = ""
-  let mut cloud_model = ""
-  let mut runs : Array[(String, String, String)] = []
-  for c in self.new_task_choices() {
-    if c.0 != ws {
-      next.push(c)
-    } else {
-      place = c.1
-      cloud_model = c.2
-      runs = c.3
-    }
+  self.save_new_task_choice({ ..c, stillfail_runs: choice_runs_with(c.stillfail_runs, (dev_id, provider, model)) })
+}
+
+fn Core::keep_new_task_station_run(self : Core, workspace : String, station : String, run : String, effort : String) -> Unit {
+  let c = self.new_task_choice_of(workspace)
+  if c.workspace == "" || c.workspace.length() > 256 || station == "" || station.length() > 256 || run.length() > 512 || effort.length() > 64 {
+    return
   }
-  let next_runs : Array[(String, String, String)] = []
-  for r in runs {
-    if r.0 != dev_id {
-      next_runs.push(r)
-    }
+  self.save_new_task_choice({ ..c, station_runs: choice_runs_with(c.station_runs, (station, run, effort)) })
+}
+
+fn Core::keep_new_task_sandbox_run(self : Core, workspace : String, place : String, run : String, effort : String) -> Unit {
+  let c = self.new_task_choice_of(workspace)
+  if c.workspace == "" || c.workspace.length() > 256 || place.length() > 1024 || run.length() > 512 || effort.length() > 64 {
+    return
   }
-  next_runs.push((dev_id, provider, model))
-  next.push((ws, place, cloud_model, next_runs))
-  self.save_new_task_choices(next)
+  self.save_new_task_choice({ ..c, place: if place != "" { place } else { c.place }, sandbox_run: (run, effort) })
 }
 
 // A new Task at `place` in `workspace` ("" the current one).
@@ -603,8 +852,8 @@ fn Core::start_task_at(self : Core, key : String, workspace : String, text : Str
   let (path, body) = match place {
     comma_protocol::TaskPlace::RepoPlace(owner, name, base) =>
     (comma_protocol::coding_sessions_path(ws), comma_protocol::coding_start_body(crid, text, owner, name, base))
-    comma_protocol::TaskPlace::SandboxPlace(owner, name, base, provider, model, account) =>
-    (comma_protocol::coding_sessions_path(ws), comma_protocol::coding_start_body_run(crid, text, owner, name, base, provider, model, account))
+    comma_protocol::TaskPlace::SandboxPlace(owner, name, base, provider, model, account, effort) =>
+    (comma_protocol::coding_sessions_path(ws), comma_protocol::coding_start_body_run(crid, text, owner, name, base, provider, model, account, effort))
     _ => (comma_protocol::workspace_tasks_path(ws), comma_protocol::start_task_body_at(crid, text, place))
   }
   let sent = self.live_request("POST", path, Some(body), LiveReq::StartTask(key))
@@ -1623,6 +1872,27 @@ fn Core::station_chat_runs_on(self : Core, conv : String) -> Option[comma_protoc
   }
 }
 
+///|
+/// Whether the station-hosted Task `conv` runs on this computer (stations/conversation.ts `runsOnDevice`): the app's own
+/// device is known, the Task was not moved to another station, and its listed host is this device.
+pub fn Core::station_chat_runs_here(self : Core, conv : String) -> Bool {
+  if station_chat_of(conv) is None || self.station_chat_runs_on(conv) is Some(_) {
+    return false
+  }
+  let ws = match self.stations.open.get(conv) {
+    Some(o) => o.ws
+    None => self.current_workspace.unwrap_or("")
+  }
+  match (self.client_device_for_workspace(ws), self.listed_task(conv)) {
+    (Some(device), Some(t)) =>
+      match t.station_host {
+        Some(h) => h.device_id == Some(device) || h.station_id == device
+        None => false
+      }
+    _ => false
+  }
+}
+
 // A station-hosted Task's run (`stations/chat.ts:622`, `stations/conversation.ts:272-297,602-621`):
 // live row `runsOn` wins (an empty row `runsOn` means moved back to its listed host, never falling back to a stale
 // summary); otherwise summary `runsOn`; otherwise listed `station_host` (`device_id` else `station_id`).
@@ -1671,6 +1941,7 @@ fn Core::station_task_run(self : Core, conv : String) -> Option[comma_protocol::
     model_provider: runtime,
     vendor: "",
     sandbox: None,
+    task_models: [],
   })
 }
 
@@ -1690,8 +1961,9 @@ fn Core::edit_task(self : Core, conv : String, f : (TaskEdit) -> TaskEdit) -> Un
   }
 }
 
-// (the listed Task `conv`, where the list has it)
-fn Core::listed_task(self : Core, conv : String) -> Option[comma_protocol::TaskConversation] {
+///|
+/// The listed Task `conv`, an archived one too, where the list has it.
+pub fn Core::listed_task(self : Core, conv : String) -> Option[comma_protocol::TaskConversation] {
   for t in self.tasks.items {
     if t.id == conv {
       return Some(t)
@@ -1703,6 +1975,40 @@ fn Core::listed_task(self : Core, conv : String) -> Option[comma_protocol::TaskC
     }
   }
   None
+}
+
+///|
+/// Whether conversation `conv` is an archived Task (ConversationView.tsx `isArchived`): by whichever says it last, its
+/// row in the Tasks (`taskSummaryIsNewer`: as new as the conversation or newer) or the conversation itself. One whose
+/// conversation says no status (one a station hosts, or not read yet) is by its row.
+pub fn Core::task_archived(self : Core, conv : String) -> Bool {
+  let row = self.listed_task(conv)
+  let status = match (row, self.chats.get(conv)) {
+    (Some(t), Some(c)) =>
+      if c.conv_status == "" || t.updated_at.unwrap_or(0.0) >= c.conv_updated {
+        t.status
+      } else {
+        c.conv_status
+      }
+    (Some(t), None) => t.status
+    (None, Some(c)) => if c.kind == "agent_task" { c.conv_status } else { "" }
+    (None, None) => ""
+  }
+  comma_protocol::normalize_task_status(status) == "archived"
+}
+
+// (Task `conv` archived or restored here, as the server answered `v`: its conversation, where it is held, is what the
+// answer says at once, and its detail is read again (`task_changed_here`))
+fn Core::took_archive_answer(self : Core, conv : String, v : json::Json) -> Unit {
+  match (self.chats.get(conv), comma_protocol::decode_task(v, "$")) {
+    (Some(c), Ok(t)) if t.id == conv && t.updated_at.unwrap_or(0.0) >= c.conv_updated => {
+      c.conv_status = t.status
+      c.conv_updated = t.updated_at.unwrap_or(c.conv_updated)
+      self.ver_chats = self.ver_chats + 1
+    }
+    _ => ()
+  }
+  self.task_changed_here(conv, true)
 }
 
 // (the list with `t` in place of its listed self)
@@ -1794,8 +2100,8 @@ enum StationTaskChange {
   Ended(Int, String)
   // Its review accepted from the Task Feed, at the entry's version.
   Accepted(Int, Int64)
-  // Archived (or taken out).
-  Archived(Int, Bool)
+  // Archived (or taken out), and how the index kept it then (`station_row_mark`).
+  Archived(Int, Bool, Option[(String, Option[Int64])])
   // Its labels: those asked for.
   Labelled(Int, Array[String])
   // Run on another station, or on its own again.
@@ -1927,6 +2233,18 @@ fn StationWrites::follow(self : StationWrites, t : comma_protocol::TaskConversat
   }
 }
 
+// (what is shown while these are under way: the newest that showed its own at once, else what its station last said)
+fn StationWrites::standing(self : StationWrites) -> Array[String] {
+  let mut v = self.kept
+  for x in self.under_way {
+    match x.1 {
+      Some(shown) if x.0 > self.kept_at => v = shown
+      _ => ()
+    }
+  }
+  v
+}
+
 /// A write to `field` is asked, `shown` at once where given: its number.
 fn Core::begin_station_write(self : Core, at : StationTaskAt, field : StationField, shown : Option[Array[String]]) -> Int {
   let edits = self.task_edits
@@ -1966,7 +2284,8 @@ fn Core::begin_station_write(self : Core, at : StationTaskAt, field : StationFie
 /// shows the newest write still under way, else what the station last said, whatever order the answers come in. Whether
 /// `seq` was the newest, whether one newer than any taken is still under way, and whether its station's taking it says
 /// what stands (`won`: no newer write taken and no newer revision read before: the index keeps `fields` of it); None: it
-/// is not under way.
+/// is not under way. A refusal can say what the field is too (`said`, `fields`): kept where the list still shows what these
+/// writes had it show.
 fn Core::settle_station_write(self : Core, at : StationTaskAt, field : StationField, seq : Int, took : Bool, said : Option[Array[String]], fields : Array[(String, json::Json)]) -> Option[(Bool, Bool, Bool)] {
   let writes = self.task_edits.station_writes
   let key = station_write_key(at, field)
@@ -1985,7 +2304,9 @@ fn Core::settle_station_write(self : Core, at : StationTaskAt, field : StationFi
     None => ()
   }
   let won = took && seq > w.kept_at
-  if won {
+  // (a refusal puts back only what these writes had shown)
+  let ours = match row { Some(t) => station_field_of(t, field) == w.shown; None => false }
+  if won || said is Some(_) && ours && seq > w.kept_at {
     self.keep_station_row(at, fields)
   }
   match said {
@@ -1998,18 +2319,13 @@ fn Core::settle_station_write(self : Core, at : StationTaskAt, field : StationFi
   if took && seq > w.taken {
     w.taken = seq
   }
-  let mut next = w.kept
+  let next = w.standing()
   let mut busy = false
   for x in rest {
-    match x.1 {
-      Some(v) if x.0 > w.kept_at => next = v
-      _ => ()
-    }
     if x.0 > w.taken { busy = true }
   }
   match row {
-    // (a refusal puts back only what these writes had shown)
-    Some(t) if took || station_field_of(t, field) == w.shown => {
+    Some(t) if took || ours => {
       if station_field_of(t, field) != next {
         self.show_station_field(at, field, next)
       }
@@ -2048,7 +2364,11 @@ fn Core::station_task_answered(self : Core, at : StationTaskAt, change : Station
   let fields = station_answer_fields(change, r)
   if !self.station_task_stands(at) {
     // (its workspace was left, and may be shown again; never its account: `stations_forget` drops what was asked in it)
-    self.take_station_change(at, fields)
+    match change {
+      // (a refusal says nothing of a row read or changed since)
+      StationTaskChange::Archived(_, _, asked_of) if r is Err(_) && self.station_row_mark(at) != asked_of => ()
+      _ => self.take_station_change(at, fields)
+    }
     return
   }
   let failed = match r { Ok(_) => None; Err((code, _)) => Some(code) }
@@ -2062,7 +2382,7 @@ fn Core::station_task_answered(self : Core, at : StationTaskAt, change : Station
         Some((_, _, won)) => self.station_task_accepted(at, version, failed, won)
         None => ()
       }
-    StationTaskChange::Archived(seq, archived) => self.station_task_archived(at, seq, archived, failed, fields)
+    StationTaskChange::Archived(seq, archived, _) => self.station_task_archived(at, seq, archived, failed, fields)
     StationTaskChange::Labelled(seq, asked) => self.station_task_labelled(at, seq, asked, r, fields)
     StationTaskChange::RanOn =>
       match r {
@@ -2532,6 +2852,21 @@ pub fn Core::task_turn_failed(self : Core, conv : String) -> Option[(String, com
 }
 
 ///|
+/// The last message held of Task `conv`'s conversation that ended its Worker's turn (`comma_protocol::ends_turn`), by
+/// its id; "" none.
+pub fn Core::task_turn_end(self : Core, conv : String) -> String {
+  let c = match self.chats.get(conv) { Some(c) => c; None => return "" }
+  let mut i = c.messages.length() - 1
+  while i >= 0 {
+    if comma_protocol::ends_turn(c.messages[i]) {
+      return c.messages[i].message_id
+    }
+    i = i - 1
+  }
+  ""
+}
+
+///|
 /// Where reading Task `conv`'s history before its transcript stands for its Activity (`ChatTaskActivity.earlier`):
 /// "reading", "unread" (stopped short of its first message: a press reads on), or "" (none to read, or read).
 pub fn Core::task_activity_earlier(self : Core, conv : String) -> String {
@@ -2671,9 +3006,8 @@ fn Core::read_task_activity(self : Core, conv : String) -> (Array[TaskActivityGr
     }
     let (titles, standalone) = comma_protocol::agent_milestones(m)
     let shown = !standalone
-    let mt = comma_protocol::message_type(m)
     // (conversationChannel.ts isBrief: a Task's command or a meeting's recording, or the message that delegated it)
-    let brief = mt == Some("task_command") || mt == Some("meeting_recording") || m.client_request_id == Some("delegate-task-" + conv)
+    let brief = is_brief(m, conv)
     // (routerRequest: a request the Router handed in, the Router being the Task's Agent the server labels `delegator`
     // (conversationChannel.ts `messageActorRole`); else a person's word, every person's message read from the server)
     let router_request = m.actor_type == "agent" && m.role_label == Some("delegator") && (match m.raw.get("metadata") { Some(md) => match md.get("task_request") { Some(json::Json::Bool(true)) => true; _ => false }; None => false })

@@ -1,0 +1,163 @@
+// Two versions of a document compared (document_diff.pion): what documentDiff.test.ts says of the same documents, and
+// where a mark goes on what a block holds.
+
+// (the page as a line: a block's kind and its marks, words between brackets by what became of them)
+fn dd_said(n : PmNode) -> String {
+  let sign = fn(marks : Array[PmMark]) -> String {
+    match diff_of(marks) { 1 => "+"; -1 => "-"; _ => "" }
+  }
+  match n.kind {
+    PmKind::PmText => {
+      let code = pm_mark_in(n.marks, PmMarkKind::PmCodeWords) is Some(_)
+      let bold = pm_mark_in(n.marks, PmMarkKind::PmBold) is Some(_)
+      let words = (if code { "`" } else if bold { "*" } else { "" }) + n.word + (if code { "`" } else if bold { "*" } else { "" })
+      if sign(n.marks) == "" { words } else { "[" + sign(n.marks) + words + "]" }
+    }
+    PmKind::PmBreak => "\\"
+    _ => {
+      let sb = StringBuilder::new()
+      sb.write_string(match n.kind { PmKind::PmHeading => "h\{n.num}"; PmKind::PmParagraph => "p"; PmKind::PmBullets => "ul"; PmKind::PmNumbers => "ol\{n.num}"; PmKind::PmItem => "li"; PmKind::PmQuote => "q"; PmKind::PmTable => "table"; PmKind::PmRow => "tr"; PmKind::PmHead => "th"; PmKind::PmCell => "td"; PmKind::PmCode => "pre"; PmKind::PmRule => "hr"; _ => "doc" })
+      sb.write_string(sign(n.marks) + "(")
+      for k in n.kids { sb.write_string(dd_said(k)) }
+      sb.write_string(")")
+      sb.to_string()
+    }
+  }
+}
+
+// (a dictionary of the words these tests have, as a system's would find them)
+fn dd_word(t : String, at : Int) -> Int {
+  for w in ["没有", "端到端", "跑过", "已", "真实", "手测", "提交", "桌面", "功能", "功效"] {
+    let n = utf16::len(w)
+    if at + n <= utf16::len(t) && utf16::slice(t, at, at + n) == w { return at + n }
+  }
+  -1
+}
+
+fn dd_page(before : String, after : String) -> String {
+  dd_said(document_compared(before, after, dd_word).0)
+}
+
+fn dd_is(before : String, after : String, want : String) -> Unit {
+  let got = dd_page(before, after)
+  debug_assert(got == want, got)
+}
+
+test "P-632 compared: the words a paragraph lost and gained, its other marks kept" {
+  dd_is("# 实现状态\n\n代码已写在分支 `plugin` 上，还没有提交。没有端到端跑过。\n", "# 实现状态\n\n代码已写在分支 `plugin` 上，还没有提交。已用真实的 Raycast 手测。\n",
+    "doc(h1(实现状态)p(代码已写在分支 `plugin` 上，还没有提交。[-没有端到端跑过][+已用真实的 Raycast 手测]。))")
+  dd_is("Ship **the desktop** build on Monday, after the soak.\n", "Ship **the desktop** build on Friday, after the soak.\n", "doc(p(Ship *the desktop* build on [-Monday][+Friday], after the soak.))")
+  // (a word of a dictionary is one, though a letter of it stayed; with no dictionary each letter is)
+  dd_is("改进了功能\n", "改进了功效\n", "doc(p(改进了[-功能][+功效]))")
+  debug_assert(dd_said(document_compared("改进了功能\n", "改进了功效\n", fn(_t, _i) { -1 }).0) == "doc(p(改进了功[-能][+效]))", "letters")
+}
+
+test "P-632 compared: a sentence written anew is one removal and one addition, not word by word" {
+  dd_is("还没有提交。没有在真实的 Raycast 和桌面端上端到端跑过。\n", "还没有提交。已用真实的 Raycast 和本分支的开发版桌面端对 staging 手测，Ask Comma 填草稿都和预期一致。\n",
+    "doc(p(还没有提交。[-没有在真实的 Raycast 和桌面端上端到端跑过][+已用真实的 Raycast 和本分支的开发版桌面端对 staging 手测，Ask Comma 填草稿都和预期一致]。))")
+}
+
+test "P-632 compared: blocks that came and went whole; a list by its items, a table by its rows and cells" {
+  dd_is("## Risks\n\n- one\n- two\n\nOld close.\n", "## Risks\n\n- one\n- two again\n- three\n\n| A |\n| --- |\n| 1 |\n",
+    "doc(h2(Risks)ul(li(p(one))li(p(two[+ again]))li+(p([+three])))p-([-Old close.])table+(tr(th(p([+A])))tr(td(p([+1])))))")
+  dd_is("| 风险 | 应对 |\n| --- | --- |\n| 续期失败 | 重试 |\n", "| 风险 | 应对 |\n| --- | --- |\n| 续期失败 | 重试 3 次 |\n| 离线 | 只读 |\n",
+    "doc(table(tr(th(p(风险))th(p(应对)))tr(td(p(续期失败))td(p(重试[+ 3 次])))tr+(td(p(离线))td(p(只读)))))")
+  dd_is("| A | B |\n| --- | --- |\n| 1 | 2 |\n| 3 | 4 |\n", "| A |\n| --- |\n| 1 |\n",
+    "doc(table(tr(th(p(A))th-(p([-B])))tr(td(p(1))td-(p([-2])))tr-(td(p([-3]))td(p([-4])))))")
+  dd_is("- one\n- two\n", "1. one\n2. two\n", "doc(ul-(li(p([-one]))li(p([-two])))ol1+(li(p([+one]))li(p([+two]))))")
+  dd_is("> Hold\n\n```js\nlet a = 1\n```\n", "> Hold on\n\n```js\nlet a = 2\n```\n", "doc(q(p(Hold[+ on]))pre-([-let a = 1])pre+([+let a = 2]))")
+}
+
+test "P-632 compared: a task's box, a kept block and a footnote as what they say" {
+  dd_is("- [ ] Sign\n", "- [x] Sign\n", "doc(ul(li(p([-☐][+☑] Sign))))")
+  dd_is("$$\na+b\n$$\n", "$$\na+c\n$$\n", "doc(pre-([-a+b])pre+([+a+c]))")
+  dd_is("See[^1].\n\n[^1]: The sheet.\n", "See[^1].\n\n[^1]: The page.\n", "doc(p(See[1].)p-([-[1] The sheet.])p+([+[1] The page.]))")
+  // (a container's words, its footnote with the page's)
+  dd_is("::: note\nHold **on**.\n\n[^1]: A.\n:::\n\nEnd\n", "::: note\nHold **on**.\n\n[^1]: B.\n:::\n\nEnd\n", "doc(p(Hold *on*.)p(End)p-([-[1] A.])p+([+[1] B.]))")
+}
+
+test "P-632 compared: nothing where the two draw the same, front matter no part of it" {
+  let (page, changed) = document_compared("---\nowner: Lin\n---\n# Plan\n* one\n* two\n", "# Plan\n\n- one\n- two\n", dd_word)
+  debug_assert(!changed && dd_said(page) == "doc(h1(Plan)ul(li(p(one))li(p(two))))", dd_said(page))
+  // (a definition nothing refers to is drawn by no client)
+  debug_assert(!document_compared("a\n\n- b\n", "a\n\n- b\n\n[ref]: https://example.com\n", dd_word).1, "a definition")
+  debug_assert(document_compared("a b\n", "a \\\nb\n", dd_word).1, "a line's break alone is told of")
+  debug_assert(document_compared("a\n", "b\n", dd_word).1 && document_compared("a\n\nb\n", "a\n", dd_word).1, "changed")
+}
+
+test "P-632 compared: a heading by its words now, for the outline" {
+  let page = document_compared("# Plan A\n", "# Plan B\n", dd_word).0
+  debug_assert(dd_said(page) == "doc(h1(Plan [-A][+B]))" && line_text_now(page.kids[0]) == "Plan B", line_text_now(page.kids[0]))
+}
+
+test "P-632 compared: past 4,000,000 pairs the older is taken away whole and the newer added" {
+  let a = StringBuilder::new()
+  let b = StringBuilder::new()
+  a.write_string("x ")
+  b.write_string("y ")
+  for i in 0..<1100 {
+    a.write_string("a\{i} same ")
+    b.write_string("b\{i} same ")
+  }
+  let got = dd_page(a.to_string() + "end", b.to_string() + "fin")
+  debug_assert(got.starts_with("doc(p([-x a0 same a1") && got.contains("end][+y b0 same") && got.ends_with("fin]))"), got.slice(0, 60).to_string())
+}
+
+test "P-632 compared: words written with nothing between them are cut alike however long the run, the dictionary handed a part of it at a time" {
+  let letters = ["一", "二", "三", "四", "𠮷", "六"]
+  for n in [60, 438, 439, 444, 6000, 60000] {
+    let run = StringBuilder::new()
+    let want : Array[String] = []
+    let word = StringBuilder::new()
+    for i in 0..<n {
+      run.write_string(letters[i % 6])
+      word.write_string(letters[i % 6])
+      if i % 3 == 2 || i == n - 1 {
+        want.push(word.to_string())
+        word.reset()
+      }
+    }
+    let read = [0]
+    // (a dictionary with those two words: it reads all it is handed for each)
+    let words = words_of(run.to_string(), fn(t : String, at : Int) -> Int {
+      let all = utf16::len(t)
+      read[0] += all
+      let next = at + (if utf16::slice(t, at, at + 1) == "一" { 3 } else { 4 })
+      if next > all { all } else { next }
+    })
+    debug_assert(words == want, "\{n} letters: \{words.length()} words of \{want.length()}")
+    debug_assert(read[0] <= n * 300, "\{n} letters: it read \{read[0]}")
+  }
+}
+
+test "P-632 compared: what draws otherwise is a change, though its words are the same" {
+  for c in [
+    ("code's language", "```js\na\n```\n", "```ts\na\n```\n"),
+    ("a link's address", "[Plan](https://example.com/a)\n", "[Plan](https://example.com/b)\n"),
+    ("a link's title", "[Plan](https://example.com/a \"x\")\n", "[Plan](https://example.com/a \"y\")\n"),
+    ("a picture's address", "See ![Map](https://example.com/a.png)\n", "See ![Map](https://example.com/b.png)\n"),
+    ("a list in a quote", "> - one\n", "> - two\n"),
+  ] {
+    debug_assert(document_compared(c.1, c.2, dd_word).1, c.0)
+  }
+  // (as Electron: headings and cells compare their words alone)
+  for c in [
+    ("a heading's level", "# Plan\n", "## Plan\n"),
+    ("a column's side", "| A |\n| :-- |\n| 1 |\n", "| A |\n| --: |\n| 1 |\n"),
+  ] {
+    debug_assert(!document_compared(c.1, c.2, dd_word).1, c.0)
+  }
+}
+
+test "P-632 compared: a column that came is marked cell by cell; a cell past the header's is not drawn" {
+  dd_is("| A |\n| --- |\n| 1 |\n", "| A | B |\n| --- | --- |\n| 1 | 2 |\n", "doc(table(tr(th(p(A))th+(p([+B])))tr(td(p(1))td+(p([+2])))))")
+  dd_is("| A |\n| --- |\n| 1 |\n", "| A |\n| --- |\n| 1 | 2 |\n", "doc(table(tr(th(p(A)))tr(td(p(1)))))")
+}
+
+test "P-632 compared: a dictionary's word that ends inside a letter with its marks takes all of it" {
+  let alone = words_of("กินข้าว", fn(_t : String, at : Int) -> Int { at + 1 })
+  debug_assert(alone == ["กิ", "น", "ข้", "า", "ว"], alone.join("|"))
+  // (its first word ends between a letter and the mark over it)
+  let cut = words_of("กินข้าว", fn(_t : String, at : Int) -> Int { if at == 0 { 4 } else { at + 1 } })
+  debug_assert(cut == ["กินข้", "า", "ว"], cut.join("|"))
+}

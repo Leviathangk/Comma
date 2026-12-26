@@ -77,7 +77,7 @@ test "window view: with a field focused the keys zoom the window and type nothin
   debug_assert(wv_near(ui::window_zoom(), (1.2).pow(0.5)), "one step in: \{ui::window_zoom()}")
   let (w, _) = signals::untracked(ui::window_size_now)
   debug_assert((w - 1280.0 / (1.2).pow(0.5)).abs() < 0.001, "the content laid out in less room: \{w}")
-  for _ in 0..<3 { t.key(wv_key('+'), mods=cmd + ui::mod_shift_key) }
+  for _ in 0..<3 { t.key(wv_key('+'), mods=cmd + ui::mod_shift_key, repeat=true) }
   t.run_shown(50.0)
   debug_assert(wv_near(ui::window_zoom(), 1.44), "three repeats: \{ui::window_zoom()}")
   t.key(wv_key('-'), mods=cmd)
@@ -194,6 +194,94 @@ test "window view: a remote screen with the keyboard, and a shortcut being recor
   t.key(wv_key('-'), mods=ui::mod_cmd)
   t.run_shown(50.0)
   debug_assert(ui::window_zoom() < 1.0, "neither: the window's")
+  t.dispose()
+}
+
+// (⌘0 or Ctrl+0 given to a shortcut on `platform`, in a window of the kind `window`, pressed and held)
+fn wv_zoom_key_given(platform : comma_app_state::Platform, window : Int) -> Unit {
+  let mac = platform == comma_app_state::Platform::MacOS
+  let primary = if mac { ui::mod_cmd } else { ui::mod_ctrl }
+  let b = signed_in_bridge(platform~)
+  let field = ui::Field::new()
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::shortcuts_pref, if mac { "go-tasks=chord:cmd:Digit0" } else { "go-tasks=chord:ctrl:Digit0" }))))
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  let t = ui::Tester::tree(fn(root : view::View) {
+    install_window_view(root, b, mac~)
+    let _ = ui::field(root, field, placeholder="Words", label="Words")
+    install_desktop_keys(root, b, primary)
+  }, w=1280.0, h=820.0, theme=comma_ui::ui_theme, platform=window)
+  // (as the app has it: the application menu)
+  b.model.more.abilities.set([comma_app_state::app_menu])
+  t.run_shown(50.0)
+  t.key(wv_key('-'), mods=primary)
+  t.run_shown(50.0)
+  let out = ui::window_zoom()
+  debug_assert(out < 1.0, "zoomed out")
+  t.key(wv_key('0'), mods=primary)
+  t.run_shown(50.0)
+  debug_assert(signals::untracked(fn() { b.model.route.get() }) is comma_app_state::Route::Tasks(_, _, _), "the shortcut ran")
+  debug_assert(ui::window_zoom() == out, "and the zoom stayed: \{ui::window_zoom()}")
+  t.key(wv_key('0'), mods=primary, repeat=true)
+  t.run_shown(50.0)
+  let held = ui::window_zoom()
+  debug_assert(held == (if mac { out } else { 1.0 }), "window \{window}, mac \{mac}: the menu's as it repeats: \{held}")
+  t.key_release(wv_key('0'), mods=primary)
+  field.focus()
+  t.run_shown(50.0)
+  t.compose("ni")
+  t.key(wv_key('-'), mods=primary)
+  t.run_shown(50.0)
+  debug_assert(ui::window_zoom() == held, "composing: \{ui::window_zoom()}")
+  t.compose("")
+  t.key(wv_key('-'), mods=primary)
+  t.run_shown(50.0)
+  debug_assert(ui::window_zoom() < held, "composed: a step out")
+  t.dispose()
+}
+
+test "window view: a shortcut given the zoom's key has it on the Mac, held too, and elsewhere till it repeats; while a field composes nothing zooms" {
+  wv_zoom_key_given(comma_app_state::Platform::MacOS, 0)
+  wv_zoom_key_given(comma_app_state::Platform::Windows, 3)
+  // (a Linux window does not zoom: another's shows whether the app took the key)
+  wv_zoom_key_given(comma_app_state::Platform::Linux, 3)
+}
+
+test "window view: the zoom's keys run with the focus in a web page" {
+  let b = signed_in_bridge()
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  let t = ui::Tester::tree(fn(root : view::View) {
+    install_window_view(root, b, mac=true)
+    install_desktop_keys(root, b, ui::mod_cmd)
+  }, w=1280.0, h=820.0, theme=comma_ui::ui_theme, platform=0)
+  b.model.more.abilities.set([comma_app_state::app_menu])
+  t.run_shown(50.0)
+  debug_assert(t.page_key(wv_key('-'), mods=ui::mod_cmd), "⌘- taken")
+  t.run_shown(50.0)
+  debug_assert(ui::window_zoom() < 1.0, "zoomed out: \{ui::window_zoom()}")
+  debug_assert(t.page_key(wv_key('0'), mods=ui::mod_cmd), "⌘0 taken")
+  t.run_shown(50.0)
+  debug_assert(ui::window_zoom() == 1.0, "and back: \{ui::window_zoom()}")
+  t.dispose()
+}
+
+test "window view: a page of a window beside the main one has the zoom's keys first, one it leaves zooms every window" {
+  let b = signed_in_bridge()
+  let t = wv_window(b, ui::Field::new(), 0)
+  for kind in ["document", "screen", "mini-app"] {
+    comma_host::window_kind(kind, fn(r : view::View, _wid : Int, _what : String) { let _ = r.fill() })
+    let wid = ui::window_open_here(kind + ":1")
+    t.run_shown(50.0)
+    let took = signals::ref_new(true)
+    t.in_window(wid, fn() { took.v = t.page_key(wv_key('-'), mods=ui::mod_cmd, page_takes=true) })
+    t.run_shown(50.0)
+    debug_assert(!took.v && ui::window_zoom() == 1.0, "\{kind}: the page's own: \{ui::window_zoom()}")
+    t.in_window(wid, fn() { took.v = t.page_key(wv_key('-'), mods=ui::mod_cmd) })
+    t.run_shown(50.0)
+    debug_assert(took.v && ui::window_zoom() < 1.0, "\{kind}: left by the page: \{ui::window_zoom()}")
+    t.in_window(wid, fn() { took.v = t.page_key(wv_key('0'), mods=ui::mod_cmd) })
+    t.run_shown(50.0)
+    debug_assert(took.v && ui::window_zoom() == 1.0, "\{kind}: and back: \{ui::window_zoom()}")
+  }
   t.dispose()
 }
 

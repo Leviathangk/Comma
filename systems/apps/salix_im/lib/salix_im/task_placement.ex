@@ -277,7 +277,18 @@ defmodule SalixIM.TaskPlacement do
   def create_swarm_request_task_conversation(_group, _router, _attrs, _requester),
     do: {:error, :invalid_swarm_request}
 
-  defp do_create_task_conversation(group_id, router_agent_id, attrs, scope_context, swarm_context) do
+  def create_preset_reflection_task(group, router, attrs, create) when is_function(create, 4) do
+    do_create_task_conversation(group, router, attrs, %{}, %{}, create)
+  end
+
+  defp do_create_task_conversation(
+         group_id,
+         router_agent_id,
+         attrs,
+         scope_context,
+         swarm_context,
+         create \\ &TaskCreate.create_task_conversation/4
+       ) do
     attrs = Map.new(attrs, fn {key, value} -> {to_string(key), value} end)
     started = SystemsClock.monotonic_time(:millisecond)
 
@@ -308,7 +319,7 @@ defmodule SalixIM.TaskPlacement do
       placed = SystemsClock.monotonic_time(:millisecond)
 
       result =
-        TaskCreate.create_task_conversation(
+        create.(
           group_id,
           router_agent_id,
           worker,

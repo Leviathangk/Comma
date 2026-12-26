@@ -1,0 +1,315 @@
+// A connection given up, or out of its time, before it is there: while its host's name is looked up and while the host
+// does not answer (comma_tls `Interrupt`, native/comma_sock.c), alone, by its number and from the pool.
+
+import "comma_tls"
+
+// What `f` says, with its interrupt fired `after` ms into it (-1: never).
+fn cut(w : World, after : Int, f : (comma_tls::Interrupt) -> String) -> String {
+  let intr = comma_tls::Interrupt::new()
+  let mut said = ""
+  scope(w, fn(s : Scope) -> Unit {
+    if after >= 0 {
+      spawn(s, fn() -> Unit {
+        sleep_ms(w, after)
+        intr.fire()
+      })
+    }
+    said = f(intr)
+  })
+  said
+}
+
+// `cut`, with a dial of `beside` (host, port, its limit) begun with it: what `f` says, marked "late: " where that one
+// ended first. It is given up once `f` ended.
+fn cut_before(w : World, after : Int, f : (comma_tls::Interrupt) -> String, beside : (String, Int, Int)) -> String {
+  let ended : Channel[Int] = Channel::new(2)
+  let other = comma_tls::Interrupt::new()
+  let (host, port, limit) = beside
+  let mut said = ""
+  let mut first = 0
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let _ = dialed(w, host, port, limit, other)
+      ended.send(2)
+    })
+    said = cut(w, after, f)
+    ended.send(1)
+    first = ended.recv().unwrap_or(0)
+    other.fire()
+  })
+  if first == 1 { said } else { "late: " + said }
+}
+
+fn dialed(w : World, host : String, port : Int, limit : Int, intr : comma_tls::Interrupt) -> String {
+  match comma_tls::plain_connect_timeout(w, host, port, limit, intr) {
+    Ok(fd) => {
+      comma_tls::plain_close(w, fd, intr)
+      "connected"
+    }
+    Err(e) => e
+  }
+}
+
+// (`unsure`: by the pool's way that takes any certificate)
+fn pooled(w : World, o : Origin, limit : Int, intr : comma_tls::Interrupt, unsure~ : Bool = false) -> String {
+  let mut body = ""
+  let request = "GET /x HTTP/1.1\r\nhost: " + o.host_header() + "\r\n\r\n"
+  let on_event = fn(ev : ResponseEvent) -> Bool {
+    match ev {
+      ResponseEvent::Body(b) => body = body + b.to_string()
+      _ => ()
+    }
+    true
+  }
+  let r = if unsure {
+    exchange_pooled_insecure_for_test(w, o, request, intr, on_event, connect_timeout_ms=limit)
+  } else {
+    exchange_pooled(w, o, request, intr, on_event, connect_timeout_ms=limit)
+  }
+  match r { Ok(_) => body; Err(e) => e }
+}
+
+test "connect: given up while its host does not answer, it ends at once, with a limit or none; the limit alone ends it too" (w : World) {
+  comma_tls::test_stalled_port(fn(port : Int) -> Unit {
+    debug_assert(port > 0, "a port that does not answer")
+    for limit in [0, 30000] {
+      // (before one with a limit of its own is out of it)
+      let said = cut_before(w, 100, fn(intr) { dialed(w, "127.0.0.1", port, limit, intr) }, ("127.0.0.1", port, 1800))
+      debug_assert(said == "cancelled", "limit \{limit}: \{said}")
+    }
+    // (before one with none, which the system ends)
+    let said = cut_before(w, -1, fn(intr) { dialed(w, "127.0.0.1", port, 300, intr) }, ("127.0.0.1", port, 0))
+    debug_assert(said == "cannot connect to 127.0.0.1:\{port}", "its limit: \{said}")
+  })
+}
+
+test "connect: given up while a slow resolver looks its host up, it ends at once, as the lookup alone does; the limit ends it too" (w : World) {
+  comma_tls::test_resolver_hold(20000)
+  let beside = ("localhost", 9, 3000)
+  for limit in [0, 30000] {
+    let said = cut_before(w, 100, fn(intr) { dialed(w, "localhost", 9, limit, intr) }, beside)
+    debug_assert(said == "cancelled", "limit \{limit}: \{said}")
+  }
+  let looked = fn(intr : comma_tls::Interrupt) -> String {
+    match comma_tls::resolve_all(w, "localhost", 30000, intr) { Ok(_) => "resolved"; Err(e) => e }
+  }
+  let said = cut_before(w, 100, looked, beside)
+  debug_assert(said == "cancelled", "the lookup alone: \{said}")
+  // (one that waited for the answer would have been told the host's address, and dialed it)
+  comma_tls::test_resolver_hold(5000)
+  let late = cut(w, -1, fn(intr) { dialed(w, "localhost", 9, 300, intr) })
+  debug_assert(late == "cannot resolve localhost", "its limit: \{late}")
+  // (a lookup that takes a while is waited for, and what it says dialed)
+  comma_tls::test_resolver_hold(150)
+  with_origin(w, fn(port : Int) -> Unit {
+    for limit in [0, 30000] {
+      let got = cut(w, -1, fn(intr) { dialed(w, "localhost", port, limit, intr) })
+      debug_assert(got == "connected", "limit \{limit}: \{got}")
+    }
+  })
+  comma_tls::test_resolver_hold(0)
+}
+
+test "connect: one given up before it began does not begin, and ends no other" (w : World) {
+  with_origin(w, fn(port : Int) -> Unit {
+    let given_up = comma_tls::Interrupt::new()
+    given_up.fire()
+    debug_assert(dialed(w, "localhost", port, 0, given_up) == "cancelled", "not begun")
+    debug_assert(comma_tls::resolve_all(w, "localhost", 5000, given_up) == Err("cancelled"), "nor looked up")
+    // (one connected waits for what comes, as a socket that blocks: the origin answers only once asked)
+    let intr = comma_tls::Interrupt::new()
+    match comma_tls::plain_connect(w, "localhost", port, intr) {
+      Ok(fd) => {
+        scope(w, fn(s : Scope) -> Unit {
+          spawn(s, fn() -> Unit {
+            sleep_ms(w, 100)
+            let _ = tcp_write(w, fd, "GET /later HTTP/1.1\r\n\r\n")
+          })
+          let got = tcp_read(w, fd, 65536)
+          debug_assert(got.starts_with("HTTP/1.1 200"), "read: " + got)
+        })
+        comma_tls::plain_close(w, fd, intr)
+      }
+      Err(e) => debug_assert(false, e)
+    }
+  })
+}
+
+// A few moments, `turns` of them, each far under a microsecond.
+fn turned(turns : Int) -> Unit {
+  let n = AtomicInt::new(0)
+  while n.load() < turns { n.store(n.load() + 1) }
+}
+
+// Whether `blocked`, given a connection whose peer says nothing and reads nothing, ends by its interrupt fired `after`
+// ms into it, `turns` later (-1: never, by a limit of its own), and not by the peer, which closes 3 s later.
+fn cut_blocked(w : World, lfd : Int, after : Int, turns~ : Int = 0, blocked : (Int, comma_tls::Interrupt) -> Unit) -> Bool {
+  let intr = comma_tls::Interrupt::new()
+  let fd = match comma_tls::plain_connect(w, "127.0.0.1", tcp_local_port(w, lfd), intr) { Ok(fd) => fd; Err(e) => abort(e) }
+  let peer = tcp_accept(w, lfd)
+  let ended : Channel[Int] = Channel::new(1)
+  let in_time = AtomicInt::new(0)
+  scope(w, fn(s : Scope) -> Unit {
+    if after >= 0 {
+      spawn(s, fn() -> Unit {
+        sleep_ms(w, after)
+        turned(turns)
+        intr.fire()
+      })
+    }
+    spawn(s, fn() -> Unit {
+      if ended.recv_timeout(3000L) is Ok(_) { in_time.store(1) }
+      tcp_close(w, peer)
+    })
+    blocked(fd, intr)
+    let _ = ended.send(1)
+  })
+  in_time.load() == 1
+}
+
+test "read and write: one blocked ends at once by its interrupt, in the clear, in a TLS handshake or by its deadline" (w : World) {
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  let read = cut_blocked(w, lfd, 100, fn(fd, intr) {
+    debug_assert(tcp_read(w, fd, 64) == "", "nothing was said")
+    comma_tls::plain_close(w, fd, intr)
+  })
+  debug_assert(read, "a read")
+  // (more than the two sockets hold)
+  let more = StringBuilder::new()
+  for _ in 0..<(2 * 1024 * 1024) { more.write_string("0123456789abcdef") }
+  let much = more.to_string()
+  let write = cut_blocked(w, lfd, 300, fn(fd, intr) {
+    let _ = tcp_write(w, fd, much)
+    comma_tls::plain_close(w, fd, intr)
+  })
+  debug_assert(write, "a write")
+  let mut said = ""
+  let shake = cut_blocked(w, lfd, 100, fn(fd, intr) {
+    said = match comma_tls::secure_over(w, fd, "localhost", intr) { Ok(_) => "connected"; Err(e) => e }
+  })
+  debug_assert(shake && said == "cancelled", "a handshake: " + said)
+  let limit = cut_blocked(w, lfd, -1, fn(fd, _) {
+    let own = comma_tls::Interrupt::new()
+    said = match comma_tls::secure_over_with_deadline(w, fd, "localhost", own, comma_tls::SockDeadline::arm(fd, 100)) { Ok(_) => "connected"; Err(e) => e }
+  })
+  debug_assert(limit && said == "websocket tls handshake timeout", "a deadline: " + said)
+  tcp_close(w, lfd)
+}
+
+test "read: an interrupt fired just as it begins is never missed" (w : World) {
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  // (either a little later than the other, by every step of 20)
+  for i in 0..<400 {
+    let ended = cut_blocked(w, lfd, 0, turns=i % 20 * 500, fn(fd, intr) {
+      turned(i / 20 * 500)
+      let _ = tcp_read(w, fd, 64)
+      comma_tls::plain_close(w, fd, intr)
+    })
+    debug_assert(ended, "round \{i}")
+  }
+  tcp_close(w, lfd)
+}
+
+test "connect: its interrupt fired once it ended touches nothing opened since" (w : World) {
+  with_origin(w, fn(port : Int) -> Unit {
+    let lfd = tcp_listen(w, "127.0.0.1", 0)
+    let intr = comma_tls::Interrupt::new()
+    debug_assert(dialed(w, "127.0.0.1", port, 0, intr) == "connected", "connected and closed")
+    // (these take the numbers its descriptors had)
+    let ends : Array[Int] = []
+    for _ in 0..<6 {
+      ends.push(tcp_connect(w, "127.0.0.1", tcp_local_port(w, lfd)))
+      ends.push(tcp_accept(w, lfd))
+    }
+    intr.fire()
+    sleep_ms(w, 100)
+    for i, fd in ends {
+      debug_assert(!comma_tls::plain_readable(fd, 0), "end \{i}: neither ended nor written to")
+    }
+    let _ = tcp_write(w, ends[0], "still here")
+    debug_assert(tcp_read(w, ends[1], 64) == "still here", "and still a connection")
+    for fd in ends { tcp_close(w, fd) }
+    tcp_close(w, lfd)
+  })
+}
+
+test "connect: given up again and again, no descriptor is left open" (w : World) {
+  if tls_backend().contains("Schannel") {
+    // (a socket's number says nothing of how many there are)
+    return
+  }
+  // (each new one takes the lowest number free: 40 at once fill what is free below, and the last is as much higher as
+  // there are left open)
+  let last = fn() -> Int {
+    let fds : Array[Int] = []
+    for _ in 0..<40 { fds.push(tcp_listen(w, "127.0.0.1", 0)) }
+    let mut high = -1
+    for fd in fds {
+      if fd > high { high = fd }
+      tcp_close(w, fd)
+    }
+    high
+  }
+  comma_tls::test_stalled_port(fn(port : Int) -> Unit {
+    let before = last()
+    comma_tls::test_resolver_hold(60)
+    for i in 0..<30 {
+      let said = cut(w, 3, fn(intr) { dialed(w, if i % 2 == 0 { "127.0.0.1" } else { "localhost" }, port, 0, intr) })
+      debug_assert(said == "cancelled", "given up: \{said}")
+    }
+    comma_tls::test_resolver_hold(0)
+    // (the lookups nobody waited for end by themselves)
+    let mut after = last()
+    for _ in 0..<100 {
+      if after <= before + 5 { break }
+      sleep_ms(w, 50)
+      after = last()
+    }
+    // (a few may be the system's own, its resolver's: 30 given up would leave far more)
+    debug_assert(after <= before + 5, "the last was \{before}, now \{after}")
+  })
+}
+
+test "pooled exchange: its connect's limit and its interrupt end one whose host does not answer" (w : World) {
+  comma_tls::test_stalled_port(fn(port : Int) -> Unit {
+    let o = local("http", port)
+    for unsure in [false, true] {
+      let said = cut_before(w, -1, fn(intr) { pooled(w, o, 300, intr, unsure~) }, ("127.0.0.1", port, 0))
+      debug_assert(said == "connect timed out", "unsure \{unsure}, its limit: \{said}")
+      let cancelled = cut_before(w, 100, fn(intr) { pooled(w, o, 0, intr, unsure~) }, ("127.0.0.1", port, 1800))
+      debug_assert(cancelled == "cancelled", "unsure \{unsure}, given up: \{cancelled}")
+    }
+  })
+}
+
+test "pooled exchange: with a limit a connection is kept and used again past it, and one gone stale is made anew" (w : World) {
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  let port = tcp_local_port(w, lfd)
+  scope(w, fn(s : Scope) -> Unit {
+    // (three connections, one after the other: the first answers twice and closes, the others once)
+    spawn(s, fn() -> Unit {
+      let mut at = 0
+      for n in [2, 1, 1] {
+        at = at + 1
+        let c = tcp_accept(w, lfd)
+        for i in 0..<n {
+          if read_head(w, c) == "" { break }
+          let body = "\{at}.\{i}"
+          let _ = tcp_write(w, c, "HTTP/1.1 200 OK\r\ncontent-length: \{body.length()}\r\n\r\n" + body)
+        }
+        tcp_close(w, c)
+      }
+    })
+    let o = local("http", port)
+    let ask = fn() -> String { pooled(w, o, 1000, comma_tls::Interrupt::new()) }
+    let first = ask()
+    // (the limit is the connect's alone: it does not cut a kept connection)
+    sleep_ms(w, 1200)
+    let second = ask()
+    let third = ask()
+    // (what the origin still waits for, so that it ends however many were made)
+    for _ in 0..<3 { let _ = dialed(w, "127.0.0.1", port, 1000, comma_tls::Interrupt::new()) }
+    debug_assert(first == "1.0" && second == "1.1" && third == "2.0", "\{first} \{second} \{third}")
+  })
+  tcp_close(w, lfd)
+}

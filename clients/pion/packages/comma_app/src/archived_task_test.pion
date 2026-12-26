@@ -1,0 +1,324 @@
+// An archived Task's conversation is only read (ConversationView.tsx `isArchived`): the line over it with the way to
+// Settings › Archived tasks, its composer off (AiInput's `disabled`), and nothing typed, pasted, dropped, dictated,
+// replied or sent in it, till it is restored or another Task is opened.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn att_say(m : comma_app_state::AppModel, id : String, archived : Bool) -> Unit {
+  tfd_fed(m, comma_app_state::TaskDetail::{ ..tfd_detail(id), archived })
+}
+
+fn att_open(m : comma_app_state::AppModel, t : ui::Tester, id : String) -> Unit {
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some(id))))
+  t.run_for(400.0)
+}
+
+fn att_page(archived : Bool, draft~ : String = "") -> (comma_app_state::AppModel, Array[comma_app_state::Effect], ui::Tester) {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-q4")))
+  let fx : Array[comma_app_state::Effect] = []
+  m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
+  if draft != "" {
+    m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::SetDraft("t-q4", draft))))
+  }
+  att_say(m, "t-q4", archived)
+  let t = page(m)
+  t.run_for(500.0)
+  (m, fx, t)
+}
+
+fn att_field(t : ui::Tester, disabled : Bool) -> Option[ui::SemNode] {
+  t.query(view::Role::TextField, label=msg("chat_composer_placeholder"), disabled~)
+}
+
+fn att_button(t : ui::Tester, key : String, disabled : Bool) -> Bool {
+  t.query(view::Role::Button, label=msg(key), disabled~) is Some(_)
+}
+
+fn att_sends(fx : Array[comma_app_state::Effect]) -> Int {
+  let mut n = 0
+  for e in fx {
+    match e {
+      comma_app_state::Effect::SendMessage(_, _) | comma_app_state::Effect::SendReply(_, _, _) | comma_app_state::Effect::SendAfterUploads(_, _, _) |
+      comma_app_state::Effect::SendDirect(_, _, _, _) => n = n + 1
+      _ => ()
+    }
+  }
+  n
+}
+
+fn att_draft(m : comma_app_state::AppModel) -> String {
+  signals::untracked(fn() { m.draft_for("t-q4") })
+}
+
+// (the middle of the composer's words)
+fn att_at(t : ui::Tester) -> (Double, Double) {
+  let f = match att_field(t, true) { Some(f) => f; None => t.get(view::Role::TextField, label=msg("chat_composer_placeholder")) }
+  (f.rect.0 + 40.0, f.rect.1 + f.rect.3 / 2.0)
+}
+
+test "archived Task: the line over it, and its link opens Settings › Archived tasks by the hand and by the keyboard" {
+  let (m, _fx, t) = att_page(true)
+  let line = msg("tasks_archived_readonly") + " " + msg("tasks_archived_settings")
+  let at = match t.query(view::Role::Status, label=msg("tasks_archived_readonly")) { Some(n) => n.rect; None => abort("the line: \{joined(drawn_words(t))}") }
+  debug_assert(shows(t, line), "both on one line: \{joined(drawn_words(t))}")
+  debug_assert(at.3 == 2.0 * comma_tokens::space_md + comma_tokens::type_small.line, "p-md round one text-sm line: \{at.3}")
+  let link = t.get(view::Role::Link, label=msg("tasks_archived_settings")).rect
+  debug_assert(link.0 > at.0 + 100.0 && link.2 > 40.0 && link.1 >= at.1, "the link after the words, in its line")
+  // (the words before it lead nowhere)
+  t.tap(at.0 + 30.0, at.1 + at.3 / 2.0)
+  t.run_for(200.0)
+  debug_assert(m.settings.get() == None, "the words are no link")
+  t.tap(link.0 + link.2 / 2.0, link.1 + link.3 / 2.0)
+  t.run_for(300.0)
+  debug_assert(m.settings.get() == Some(comma_app_state::SettingsTab::ArchivedTasks), "the link pressed")
+  m.act(comma_app_state::AppAction::CloseSettings)
+  t.run_for(400.0)
+  let mut met = false
+  for _i in 0..<80 {
+    t.key(ui::key_tab)
+    match t.focused() {
+      Some(n) => if n.role == view::Role::Link && n.label == msg("tasks_archived_settings") {
+        met = true
+        break
+      }
+      None => ()
+    }
+  }
+  debug_assert(met, "Tab comes to the link")
+  t.key(ui::key_enter)
+  t.run_for(300.0)
+  debug_assert(m.settings.get() == Some(comma_app_state::SettingsTab::ArchivedTasks), "Enter on the link")
+  t.dispose()
+  let (_m2, _fx2, t2) = att_page(false)
+  debug_assert(t2.query(view::Role::Status, label=msg("tasks_archived_readonly")) is None && t2.query(view::Role::Link, label=msg("tasks_archived_settings")) is None, "an ordinary Task has none")
+  t2.dispose()
+}
+
+test "archived Task: where the line is narrow its link goes on on the next, and is a link there too" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home)
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+    let _ = root.box(fn(b : view::View) -> Unit {
+      let _ = b.width(view::Live::Is(Some(100.0)))
+      archived_note(b, m)
+    })
+  }, w=400.0, h=400.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(100.0)
+  let link = t.get(view::Role::Link, label=msg("tasks_archived_settings")).rect
+  let line = comma_tokens::type_small.line
+  debug_assert(link.3 == 2.0 * line, "on two lines: \{link.3}")
+  t.tap(link.0 + link.2 - 4.0, link.1 + 1.5 * line)
+  t.run_for(200.0)
+  debug_assert(m.settings.get() is None, "nothing after its last word")
+  t.tap(link.0 + 8.0, link.1 + 1.5 * line)
+  t.run_for(200.0)
+  debug_assert(m.settings.get() == Some(comma_app_state::SettingsTab::ArchivedTasks), "its next line's")
+  t.dispose()
+}
+
+test "archived Task: the composer is off, dimmed, with its draft, no microphone and no words put in or sent by any way" {
+  let (m, fx, t) = att_page(true, draft="One more thing")
+  debug_assert(att_field(t, true) is Some(_), "the field off: \{joined(drawn_words(t))}")
+  debug_assert(att_button(t, "ui_ai_add_attachment", true) && att_button(t, "ui_ai_send_message", true), "Add and Send off")
+  debug_assert(t.query(view::Role::Button, label=msg("ui_ai_voice_input")) is None, "no microphone beside words")
+  debug_assert(match att_field(t, true) { Some(n) => n.value == "One more thing"; None => false }, "the draft still read")
+  let (x, y) = att_at(t)
+  t.tap(x, y)
+  t.type_text(" now")
+  t.key(ui::key_enter)
+  t.paste("pasted")
+  t.run_for(200.0)
+  t.key(1000 + 100, mods=ui::mod_ctrl)
+  t.drop_words(x, y, "dropped")
+  t.drop_files(x, y, [("plan.md", "# plan".to_bytes())])
+  t.run_for(300.0)
+  t.drop_files(700.0, 300.0, [("page.md", "# page".to_bytes())])
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=msg("ui_ai_send_message"))
+  t.click(view::Role::Button, label=msg("ui_ai_add_attachment"))
+  t.run_for(300.0)
+  debug_assert(att_draft(m) == "One more thing", "the draft as it was: \{att_draft(m)}")
+  debug_assert(att_sends(fx) == 0, "nothing sent")
+  debug_assert(signals::untracked(fn() { m.pasted_for("t-q4").items.length() + m.attachments_for("t-q4").length() }) == 0, "no file taken")
+  for e in fx {
+    match e {
+      comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::PickFilesFor(_, _)) => abort("no picker")
+      comma_app_state::Effect::More(comma_app_state::MoreCmd::StartDictation) => abort("no dictation")
+      _ => ()
+    }
+  }
+  t.dispose()
+  // (empty: the placeholder, no microphone in the send arrow's place)
+  let (_m, _fx, e) = att_page(true)
+  debug_assert(e.query(view::Role::Button, label=msg("ui_ai_voice_input")) is None && att_button(e, "ui_ai_send_message", true), "the send arrow alone, off")
+  e.dispose()
+}
+
+test "archived Task: the composer's editing menu does not open, and one open as the Task is archived puts nothing in or takes nothing out" {
+  let menu = fn(t : ui::Tester) {
+    let (x, y) = att_at(t)
+    t.right_click(x, y)
+    t.run_for(300.0)
+  }
+  let row = fn(t : ui::Tester, key : String) { t.query(view::Role::MenuItem, label=msg(key)) is Some(_) }
+  let (m, _fx, t) = att_page(true, draft="One more thing")
+  t.clipboard_gives("pasted")
+  menu(t)
+  debug_assert(!row(t, "common_paste") && att_draft(m) == "One more thing", "no menu")
+  t.dispose()
+  for key in ["common_paste", "common_cut"] {
+    let (m, _fx, t) = att_page(false, draft="One more thing")
+    t.clipboard_gives("pasted")
+    let (x, y) = att_at(t)
+    t.tap(x, y)
+    t.key(ui::key_code_select_all)
+    menu(t)
+    debug_assert(row(t, key), key + ": the menu open")
+    att_say(m, "t-q4", true)
+    t.run_for(100.0)
+    debug_assert(row(t, key), key + ": the menu still open, its row to be pressed")
+    t.act(view::Role::MenuItem, view::Action::Activate, label=msg(key))
+    t.run_for(300.0)
+    debug_assert(att_draft(m) == "One more thing" && match att_field(t, true) { Some(n) => n.value == "One more thing"; None => false }, key + ": the draft as it was: \{att_draft(m)}")
+    debug_assert(t.clipboard() == "", key + ": nothing put on the clipboard: \{t.clipboard()}")
+    debug_assert(!row(t, key), key + ": the menu gone")
+    t.dispose()
+  }
+}
+
+// (how much of the composer's field is seen through what holds it)
+fn att_group(t : ui::Tester) -> Double {
+  let d = match t.drawn_by_name(msg("chat_composer_placeholder"), role=view::Role::TextField) { Some(d) => d; None => abort("no field drawn") }
+  let mut a = 1.0
+  match ui::view_tree() {
+    Some(tree) => tree.group_alpha_bound_each(fn(id, ga) { if id == d.id || tree.holds(id, d.id) { a = a * ga } })
+    None => abort("no tree")
+  }
+  a
+}
+
+test "archived Task: the composer dims as one at 60%, and is whole again once the Task is restored" {
+  let (m, _fx, t) = att_page(true)
+  let a = att_group(t)
+  debug_assert(a > 0.599 && a < 0.601, "opacity-60: \{a}")
+  att_say(m, "t-q4", false)
+  t.run_for(300.0)
+  let b = att_group(t)
+  debug_assert(b > 0.999, "whole again: \{b}")
+  t.dispose()
+}
+
+test "archived Task: restored it is written in again; another Task opened from it is an ordinary one, and back it is off again" {
+  let (m, fx, t) = att_page(true)
+  att_say(m, "t-q4", false)
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Status, label=msg("tasks_archived_readonly")) is None, "the line gone")
+  debug_assert(att_field(t, false) is Some(_) && att_button(t, "ui_ai_add_attachment", false) && att_button(t, "ui_ai_voice_input", false), "written in again")
+  t.click(view::Role::TextField, label=msg("chat_composer_placeholder"))
+  t.type_text("Go on")
+  t.key(ui::key_enter)
+  t.run_for(300.0)
+  debug_assert(att_sends(fx) == 1, "and sent: \{att_sends(fx)}")
+  att_say(m, "t-q4", true)
+  t.run_for(300.0)
+  debug_assert(att_field(t, true) is Some(_), "archived again")
+  att_open(m, t, "t-trip")
+  att_say(m, "t-trip", false)
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Status, label=msg("tasks_archived_readonly")) is None && att_field(t, false) is Some(_) && att_button(t, "ui_ai_voice_input", false), "an ordinary Task: nothing of the archived one's left")
+  att_open(m, t, "t-q4")
+  att_say(m, "t-q4", true)
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Status, label=msg("tasks_archived_readonly")) is Some(_) && att_field(t, true) is Some(_), "back at the archived one")
+  t.dispose()
+}
+
+test "archived Task: archived while it is written in, the keyboard and what is being dictated are let go of" {
+  let (m, fx, t) = att_page(false)
+  t.click(view::Role::TextField, label=msg("chat_composer_placeholder"))
+  t.key(1000 + 100, mods=ui::mod_ctrl)
+  t.run_for(200.0)
+  debug_assert(dictation_face(m) == 1, "dictating")
+  att_say(m, "t-q4", true)
+  t.run_for(300.0)
+  debug_assert(dictation_face(m) == 0, "called off")
+  match t.focused() {
+    Some(n) => debug_assert(n.role != view::Role::TextField, "the field keeps no focus: \{n.label}")
+    None => ()
+  }
+  t.type_text("late")
+  t.key(ui::key_enter)
+  t.run_for(200.0)
+  debug_assert(att_sends(fx) == 0 && att_draft(m) == "", "nothing typed or sent")
+  t.dispose()
+}
+
+// (a surface taking drops for the Task (`drop_on_surface`), as its page's is, alone)
+test "archived Task: files held over it light nothing, those let go on it are put on no message; restored it takes them" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-q4")))
+  m.ui.workspace_id.set("ws-1")
+  let fx = effects_of(m)
+  att_say(m, "t-q4", true)
+  let held = signals::signal(false)
+  let lit = fn() { signals::untracked(fn() { held.get() }) }
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+    let _ = root.box(fn(s : view::View) -> Unit {
+      let _ = s.over_xy(0.0, 0.0).size(400.0, 300.0).ground(0x336699FFL)
+      let _ = drop_on_surface(s, m, "t-q4", held)
+    })
+  }, w=600.0, h=400.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(100.0)
+  t.hold_files(Some((100.0, 100.0)))
+  t.run_for(100.0)
+  debug_assert(!lit(), "nothing lit")
+  t.drop_files(100.0, 100.0, [("plan.md", "# plan".to_bytes())])
+  t.run_for(300.0)
+  debug_assert(dr_attached(fx).length() == 0, "the archived Task takes none: \{joined(dr_attached(fx))}")
+  att_say(m, "t-q4", false)
+  t.hold_files(None)
+  t.hold_files(Some((100.0, 100.0)))
+  t.run_for(100.0)
+  debug_assert(lit(), "restored it lights")
+  t.drop_files(100.0, 100.0, [("notes.txt", "n".to_bytes())])
+  t.run_for(300.0)
+  debug_assert(!lit() && dr_attached(fx) == ["t-q4:notes.txt:1"], "restored it takes them: \{joined(dr_attached(fx))}")
+  t.dispose()
+}
+
+test "archived Task: no word of the Workspace's credits over its composer" {
+  for archived in [true, false] {
+    let (m, _fx, t) = att_page(archived)
+    m.act(comma_app_state::AppAction::Rich(comma_app_state::RichCardAct::SetCreditWarning(Some(comma_app_state::CreditWarningState::{ threshold: 0, percent: 0, exhaustion_scope: "team_member_cap" }))))
+    t.run_for(300.0)
+    debug_assert(t.query(view::Role::Status, label=msg("billing_team_member_cap_title")) is Some(_) == !archived, "archived \{archived}")
+    t.dispose()
+  }
+}
+
+test "archived Task: its Files take no document's snapshot, as a cancelled one's" {
+  for archived in [true, false] {
+    let (m, _fx, t) = dip_page(true)
+    att_say(m, "t-q4", archived)
+    t.run_for(400.0)
+    debug_assert(shows(t, msg("task_panel_snapshot_import")), "the Files section (archived \{archived}): \{joined(drawn_words(t))}")
+    debug_assert(shows(t, msg("doc_import_open")) == !archived, "Import a document (archived \{archived})")
+    t.dispose()
+  }
+}
+
+test "archived Task: its details say Archived, with no way to end it by hand" {
+  for archived in [true, false] {
+    let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-q4")))
+    att_say(m, "t-q4", archived)
+    let t = page(m, w=1920.0)
+    t.run_for(500.0)
+    debug_assert(shows(t, msg("tasks_archived")) == archived, "Archived (\{archived}): \{joined(drawn_words(t))}")
+    debug_assert(t.query(view::Role::Button, label=msg("task_panel_status_menu")) is Some(_) == !archived, "its status menu (\{archived})")
+    t.dispose()
+  }
+}

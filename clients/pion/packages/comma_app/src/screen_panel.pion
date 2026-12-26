@@ -184,6 +184,19 @@ pub fn screen_fitted(w : Double, h : Double, pw : Int, ph : Int) -> (Double, Dou
 }
 
 ///|
+/// How far in from its stage's edges `screen`'s picture has its room (`.comma-remote-screen-device-area`'s spacing-xl
+/// round a device; a computer's own screen none).
+pub fn screen_inset(screen : String) -> Double {
+  if screen_handset(screen) { comma_tokens::space_xl } else { 0.0 }
+}
+
+// (`screen_fitted` in a box `w` × `h` but for `room` at each edge)
+fn screen_fitted_in(w : Double, h : Double, room : Double, pw : Int, ph : Int) -> (Double, Double, Double, Double) {
+  let (x, y, fw, fh) = screen_fitted(w - 2.0 * room, h - 2.0 * room, pw, ph)
+  if fw > 0.0 { (x + room, y + room, fw, fh) } else { (0.0, 0.0, 0.0, 0.0) }
+}
+
+///|
 /// The rectangle `x`, `y`, `cw` × `ch` of premultiplied RGBA pixels `px` (`w` × `h`, rows from the top), held to them,
 /// as straight RGBA (`FrameSnapshot::encode_png`'s); None where nothing of it is in them. `straight`: `px` is straight
 /// already (a PNG's, decoded), and stays so.
@@ -238,7 +251,7 @@ fn screen_action(parent : view::View, layer : comma_ui::Layer, icon : String, la
     let hand = comma_ui::eased_by(b, fn() { pressed() || comma_ui::lit(b, fn() { !disabled() }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
     let _ = b.width(view::Live::Is(Some(screen_bar_button))).height(view::Live::Is(Some(screen_bar_button))).shrink(view::Live::Is(0.0)).radius(view::Live::Is(comma_tokens::radius_sm)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
     .ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().sidebar_bg_item, hand.shown(b)) }))
-    let face = comma_ui::icon_node(b, if icon == "TentPostureIcon" { comma_icons::tent_posture } else { ic(icon) }, comma_ui::tw(3.5), fn() {
+    let face = comma_ui::icon_node(b, ic(icon), comma_ui::tw(3.5), fn() {
       let c = comma_ui::colors()
       if disabled() {
         c.fg_disabled
@@ -253,17 +266,15 @@ fn screen_action(parent : view::View, layer : comma_ui::Layer, icon : String, la
 }
 
 ///|
-/// The toolbar's tools of a screen in `s`'s panel (`.comma-remote-screen-action-group`, `gap-xs`): Ask Comma while it
-/// shows, and the bars that open its figures (ScreenStatsPanel.tsx), coloured by how its link fares; then `out` (its
-/// icon, name and press): Open in window in the sidebar, Move back in a window of its own, where the screen is the one
-/// it shows (`windowed`: no other chosen, DeviceScreenPanel.tsx `onChoose` none in a window).
-pub fn screen_tools(h : view::View, f : Frame, s : comma_app_state::ScreenTab, port : ScreenPort, live : () -> Bool, held : ScreenHolding, out? : (String, () -> String, () -> Unit), windowed~ : Bool = false) -> Unit {
-  let _ = h.box(fn(g : view::View) -> Unit {
-    let _ = g.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).shrink(view::Live::Is(0.0))
-    if s.task == "" && !windowed { screen_picker(g, f, s, port) }
+/// The toolbar's tools of a screen in `s`'s panel (`.comma-remote-screen-toolbar-tools`): its quality, then
+/// (`.comma-remote-screen-action-group`, `gap-xs`) Ask Comma while it shows, and the bars that open its figures (ScreenStatsPanel.tsx), coloured by how its link fares; Desktop
+/// (`desktop`: whether the whole display shows, and what switches between it and the app; None for a
+/// device, which has but one screen); then `out` (its icon, name and press): Open in window in the sidebar, Move back in
+/// a window of its own; last, Full screen (`screen_full_action`). `narrow`: a row of their own under the name.
+pub fn screen_tools(h : view::View, f : Frame, s : comma_app_state::ScreenTab, port : ScreenPort, live : () -> Bool, held : ScreenHolding, desktop : Option[(() -> Bool, () -> Unit)], narrow : () -> Bool, out? : (String, () -> String, () -> Unit), full? : (() -> Bool, () -> Unit)) -> Unit {
+  screen_tools_row(h, narrow, fn(t : view::View) { match screen_quality.v { Some(q) => screen_quality_menu(t, f.layer, q, narrow); None => () } }, fn(g : view::View) -> Unit {
     let _ = screen_action(g, f.layer, "SquareCursorIcon", fn() { msg("remote_screen_ask_comma") }, fn() { screen_ask_comma(f.model, (port.picture)(s.device), held) }, disabled=fn() { !live() }, pressed=fn() { held.get() is Some(_) })
     let open = signals::signal(false)
-    match screen_quality.v { Some(q) => screen_quality_menu(g, f.layer, q); None => () }
     let stats = fn() { (port.stats)(s.device) }
     let bars = screen_action(g, f.layer, "SignalBarsIcon", fn() { msg("remote_screen_stats") }, fn() { comma_ui::cause(fn() { open.set(!open.untracked()) }) }, disabled=fn() { stats() is None }, pressed=fn() { open.get() }, ink=fn() {
       match stats() {
@@ -282,10 +293,46 @@ pub fn screen_tools(h : view::View, f : Frame, s : comma_app_state::ScreenTab, p
         let _ = button.says(view::Live::By(fn() { Some(view::said(view::Role::Button, label=label(), pressed=muted)) }))
       })
     })
+    // (ScreenStreamChrome.tsx `ScreenStreamTargetAction`: there however the screen stands)
+    match desktop {
+      Some((on, toggle)) => {
+        let label = fn() { msg("remote_screen_desktop") }
+        let b = screen_action(g, f.layer, "MacbookIcon", label, toggle, pressed=on)
+        let _ = b.says(view::Live::By(fn() { Some(view::said(view::Role::Button, label=label(), pressed=on())) }))
+      }
+      None => ()
+    }
     match out {
       Some((icon, label, press)) => { let _ = screen_action(g, f.layer, icon, label, press) }
       None => ()
     }
+    match full {
+      Some((on, toggle)) => screen_full_action(g, f, on, toggle)
+      None => ()
+    }
+  })
+}
+
+// (`.comma-remote-screen-toolbar-tools`: `gap-md`, a word first (`lead`), then its icons `gap-xs`, at the far end of the
+// row where it has one of its own)
+fn screen_tools_row(h : view::View, narrow : () -> Bool, lead : (view::View) -> Unit, icons : (view::View) -> Unit) -> Unit {
+  let _ = h.box(fn(t : view::View) -> Unit {
+    let _ = t.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).shrink(view::Live::Is(0.0))
+    lead(t)
+    let _ = t.box(fn(g : view::View) -> Unit {
+      let _ = g.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).shrink(view::Live::Is(0.0)).grow(view::Live::By(fn() { if narrow() { 1.0 } else { 0.0 } })).lies_along(view::Live::Is(view::Lies::End))
+      icons(g)
+    })
+  })
+}
+
+// (ScreenStreamChrome.tsx `ScreenStreamFullscreenAction`: fills the display, and back; pressed while it does. Not
+// there where the window cannot fill it: a press would put the panel over the window, then back)
+fn screen_full_action(parent : view::View, f : Frame, on : () -> Bool, toggle : () -> Unit) -> Unit {
+  parent.show(fn() { on() || f.model.can(comma_app_state::full_screen) }, fn(g : view::View) -> Unit {
+    let label = fn() { msg(if on() { "remote_screen_exit_fullscreen" } else { "remote_screen_fullscreen" }) }
+    let b = screen_action(g, f.layer, "MediaExpandIcon", label, toggle, pressed=on)
+    let _ = b.says(view::Live::By(fn() { Some(view::said(view::Role::Button, label=label(), pressed=on())) }))
   })
 }
 
@@ -392,10 +439,13 @@ pub struct ScreenQuality {
 
 let screen_quality : signals::Ref[Option[ScreenQuality]] = signals::ref_new(None)
 
-fn screen_quality_menu(g : view::View, layer : comma_ui::Layer, q : ScreenQuality) -> Unit {
+// (`.comma-remote-screen-bar-button`: a word in the bar, its height and corner, `px-sm text-xs`, filled under the pointer
+// and while its menu is open as an icon is; first in a row of its own, its word stands where the name over it does)
+fn screen_quality_menu(g : view::View, layer : comma_ui::Layer, q : ScreenQuality, narrow : () -> Bool) -> Unit {
   let open = signals::signal(false)
   let name = fn() { msg("remote_screen_quality_" + (q.read)()) }
-  let button = comma_ui::button_node(g, name, fn() { comma_ui::cause(fn() { open.set(!open.untracked()) }) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Small, trailing=ic("ChevronDownSmallIcon"))
+  let button = comma_ui::button_node(g, name, fn() { comma_ui::cause(fn() { open.set(!open.untracked()) }) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Small, trailing=ic("ChevronDownSmallIcon"), compact=(comma_tokens::space_sm, 0.0), height=screen_bar_button, words=comma_tokens::type_mini, corner=comma_tokens::radius_sm, hover_ground=fn() { comma_ui::colors().sidebar_bg_item }, rest_ground=fn() { let c = comma_ui::colors().sidebar_bg_item; if open.get() { c } else { comma_ui::alpha(c, 0.0) } }, rest_ink=fn() { if open.get() { comma_ui::colors().text_primary } else { comma_ui::colors().button_tertiary_fg } }, hover_ink=fn() { if open.get() { comma_ui::colors().text_primary } else { comma_ui::colors().button_tertiary_fg_hover } })
+  let _ = button.margin(view::Live::By(fn() { (if narrow() { -(comma_tokens::space_sm + comma_tokens::space_xxs) } else { 0.0 }, 0.0, 0.0, 0.0) }))
   let label = fn() { msg("remote_screen_quality") + ": " + name() }
   let _ = button.says(view::Live::By(fn() { Some(view::said(view::Role::Button, label=label())) }))
   comma_ui::tooltip_node(layer, button, label)
@@ -418,9 +468,12 @@ pub struct ScreenSound {
 }
 
 let screen_sounds : Map[String, ((String) -> ScreenNow, ScreenSound)] = Map::new()
+// (one more as each is bound: a panel whose stage is made anew hears of the new one's)
+let screen_sounds_bound : signals::Signal[Int] = signals::signal(0)
 
 pub fn bind_screen_sound(slot : view::View, device : String, now : (String) -> ScreenNow, sound : ScreenSound) -> Unit {
   screen_sounds.set(device, (now, sound))
+  screen_sounds_bound.set(screen_sounds_bound.untracked() + 1)
   let _ = slot.owns(fn() {
     match screen_sounds.get(device) {
       Some((_, current)) if physical_equal(current, sound) => screen_sounds.remove(device)
@@ -430,6 +483,7 @@ pub fn bind_screen_sound(slot : view::View, device : String, now : (String) -> S
 }
 
 fn ScreenPort::sound(self : ScreenPort, device : String) -> Option[ScreenSound] {
+  let _ = screen_sounds_bound.get()
   match screen_sounds.get(device) {
     Some((now, sound)) if physical_equal(now, self.now) => Some(sound)
     _ => None

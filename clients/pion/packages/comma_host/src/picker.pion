@@ -5,8 +5,9 @@
 // Chat attachments (`PickAttach`, `PickNewTask`, `PickRebindAttachment`) pass both `hold=true` and
 // `by_path=true` (bits 16 + 32):
 // - On macOS / Windows / Linux desktop (local files): Invar honors `by_path=true` and returns zero-copy path metadata
-//   (`held == 0`, empty `bytes`, exact `stat` `size`, local path `src`) up to 512 MiB / 50 files; non-images stream
-//   directly from disk via `Effect::HttpFile` and images resize on the background `FilesHost` worker (`FitPath`).
+//   (`held == 0`, empty `bytes`, exact `stat` `size`, local path `src`) up to 512 MiB (`ATTACH_FILES_MAX` uploads,
+//   `LOCAL_FILES_MAX` files from this computer); non-images stream directly from disk via `Effect::HttpFile` and images
+//   resize on the background `FilesHost` worker (`FitPath`).
 // - On mobile (iOS / Android) and Linux non-local GVFS: Invar `955c0d60` honors `hold=true` for all files (including
 //   unknown-size streams, multi-select batches, and 0-byte items) and returns host-held handles (`held > 0`, empty
 //   `bytes`, `size`). Note that iOS document picks use `asCopy` (APFS CoW / 64 KiB streaming to temp storage) and Linux
@@ -93,14 +94,21 @@ fn notify_unsupported_held(bridge : comma_bridge::Bridge, count : Int) -> Unit {
 ///|
 /// Delivers files answered by a chat-attachment picker (`PickAttach`, `PickNewTask`) onto `thread`:
 /// - Desktop zero-copy path entries (`held == 0`, empty `bytes`, non-empty `src`) route through `take_dropped_paths`
+///   (which names by their path those the message's agent reads on this computer)
 ///   so non-images stream directly from disk via `Effect::HttpFile` with zero core byte buffering and images resize off
 ///   the render thread via `FilesHost::FitPath`.
 /// - Host-held entries (`held > 0`, mobile / Linux non-local GVFS) enforce single-file `MOBILE_ATTACH_FILE_MAX` (16 MiB),
-///   remaining count quota (50), and global 128 MiB in-memory attachment budget BEFORE calling `hostapi::picked_read`.
+///   remaining count quota (`ATTACH_FILES_MAX`), and global 128 MiB in-memory attachment budget BEFORE calling
+///   `hostapi::picked_read`.
 ///   When `FilesHost` is installed, `picked_read` runs asynchronously one file at a time on the background worker thread
 ///   (0 bytes read in the render callback); every rejected/stale handle is released immediately via `picked_release`.
 /// - Inline byte entries route through `take_files_for` (which also enforces limits before image fitting).
-pub fn take_picked_attachments(bridge : comma_bridge::Bridge, thread : String, files : Array[hostapi::Picked]) -> Unit {
+/// - New task turns camera photos away, whatever the host (useTaskAttachments.ts `attach`).
+pub fn take_picked_attachments(bridge : comma_bridge::Bridge, thread : String, picked : Array[hostapi::Picked]) -> Unit {
+  let files = if thread == comma_app_state::new_task_thread { less_photos(bridge, thread, picked, fn(f : hostapi::Picked) { f.name }) } else { picked }
+  if files.length() < picked.length() {
+    for f in picked { if f.held > 0 && comma_app_state::is_camera_photo(f.name) { hostapi::picked_release(f.held) } }
+  }
   let path_items : Array[ui::DroppedPath] = []
   let byte_items : Array[(String, Bytes)] = []
   let worker_held : Array[(String, Int, Int64, Int64)] = []
@@ -131,7 +139,7 @@ pub fn take_picked_attachments(bridge : comma_bridge::Bridge, thread : String, f
       path_items.clear()
       take_dropped_paths(bridge, thread, batch, fn(_any : Bool, refused : Array[Refusal]) {
         notify_pick_refusals(bridge, refused)
-      })
+      }, by_path=true)
     }
   }
   let flush_bytes = fn() {
@@ -194,12 +202,13 @@ pub fn take_picked_attachments(bridge : comma_bridge::Bridge, thread : String, f
       flush_held()
       flush_bytes()
       path_items.push(ui::DroppedPath::{ path: f.src, dir: false, size: f.size })
-      if f.size > 0.0 && f.size <= (if bridge.attachment_station(thread) != "" { comma_app_state::station_file_limit } else { ATTACH_STREAM_MAX }).to_double() && remaining > 0 {
+      // (on a conversation's message a file from this computer that is no picture takes no upload's place)
+      if (is_picture(f.name, makes_jpegs(bridge, thread)) || !comma_app_state::takes_local_files(thread)) && f.size <= (if bridge.attachment_station(thread) != "" { comma_app_state::station_file_limit } else { ATTACH_STREAM_MAX }).to_double() && remaining > 0 {
         remaining = remaining - 1
       }
     } else {
       let sz = f.bytes.length().to_int64()
-      if sz > 0L && sz <= byte_attach_file_max() {
+      if sz <= byte_attach_file_max() {
         if sz > avail_budget {
           pre_refused.push(Refusal::OverBudget(f.name))
           continue
@@ -273,9 +282,7 @@ fn take_rebind_attachment(bridge : comma_bridge::Bridge, conv : String, crid : S
     } else if f.bytes.length() == 0 && f.src != "" {
       let sz = f.size.to_int64()
       let name = if f.name != "" { f.name } else { file_basename(f.src) }
-      if sz <= 0L {
-        refused.push(Refusal::Empty(name))
-      } else if sz > ATTACH_STREAM_MAX {
+      if sz > ATTACH_STREAM_MAX {
         refused.push(Refusal::TooLarge(name, sz))
       } else {
         rebind_file_path(bridge, conv, crid, att_id, name, f.src, sz)
@@ -283,9 +290,7 @@ fn take_rebind_attachment(bridge : comma_bridge::Bridge, conv : String, crid : S
       }
     } else {
       let sz = f.bytes.length().to_int64()
-      if sz <= 0L {
-        refused.push(Refusal::Empty(f.name))
-      } else if sz > byte_attach_file_max() {
+      if sz > byte_attach_file_max() {
         refused.push(Refusal::TooLarge(f.name, sz))
       } else if sz > avail_budget {
         refused.push(Refusal::OverBudget(f.name))

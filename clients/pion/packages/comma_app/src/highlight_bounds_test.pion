@@ -1,0 +1,82 @@
+// Code nobody wrote by hand: a line of megabytes, brackets, strings and comments never closed. Lexing it looks at each byte
+// a bounded number of times, whatever the language, and gives every byte back.
+
+// (what comes first, and what is then said over and over)
+let hbt_units : Array[(String, String)] = [
+  ("", "."), ("", "<"), ("", "<a "), ("", "<a b="), ("", "<a>"), ("", "</a>"), ("", "\""), ("", "'"), ("", "`"), ("", "/*"), ("/*", "x"), ("", "//"), ("", "/"), ("", "/a"), ("", "<!--"), ("<!--", "-"), ("", "--"), ("", "#"), ("", "# "),
+  ("", "{"), ("", "("), ("", "["), ("", "}"), ("", "${"), ("", "`${"), ("", "$("), ("\"", "${"), ("", "\"$("), ("", "#{"), ("", "\"#{"), ("", "{{"), ("", "@{"), ("", "%{"), ("", "%w["), ("", "{#if a}"),
+  ("", "*"), ("", "_"), ("", "**a"), ("", "```"), ("", "]("), ("", "[a]("), ("", "!["), ("", "|"), ("", "&"), ("", "&a"), ("", "@"), ("", "@a"), ("", "$"), ("", "$a"), ("", "\\"), ("", " "), ("", "0"), ("", "=1"),
+  ("", "a "), ("", "a:"), ("", "a: "), ("", "a,"), ("", "a;"), ("", "a{"), ("", "{a:"), ("", "a(b"), ("", "a?b:"), ("", "a<"), ("", "a<b,"), ("", "x=>"), ("", "(a,b)=>"), ("", "x = ("), ("", "'''"), ("", "r#\""), ("", "<<A "),
+  ("", "type a="), ("", "class a "), ("", "fn "), ("", "case x) "), ("", "中文"), ("<script>", "a<"), ("<style>", "a:"), ("---\n", "{"), ("a { ", "b "), ("a { ", "b:c"), (".a", "<b>c"), ("/**\n", "{@link "), ("/**\n", "@param {"), ("a = ", "\"%"),
+  ("", "a\n"), ("", "{\n"), ("", "\"\n"), ("", "`${\n"), ("", "- \n"), ("", "> "), ("", "a, b\n"), ("", "a@{"), ("", "a#{"), ("", "@{a"), ("", "#{a"), ("", "```md\n"), ("", "~~~css\n"),
+]
+
+fn hbt_code(unit : (String, String), size : Int) -> String {
+  let sb = StringBuilder()
+  sb.write_string(unit.0)
+  for _ in 0..<(size / unit.1.length()) {
+    sb.write_string(unit.1)
+  }
+  sb.to_string()
+}
+
+// (how many bytes were looked at)
+fn hbt_looks(code : String, lang : Lang) -> Int {
+  let state = LexState::new(lang)
+  let lines : Array[Array[(String, Tok)]] = [[]]
+  let _ = lex(code, 0, state, lines)
+  let said = StringBuilder()
+  for i, line in lines {
+    if i > 0 {
+      said.write_string("\n")
+    }
+    for piece in line {
+      said.write_string(piece.0)
+    }
+  }
+  debug_assert(said.to_string() == code, "every byte is there: \{code.view(0, 12)}")
+  // (what a line leaves open is copied for each chunk that streams in)
+  debug_assert(state.stack.length() <= 200, "\{state.stack.length()} frames open: \{code.view(0, 12)}")
+  state.looks
+}
+
+test "code of one mark over and over: twice as long is twice the work, in every language" {
+  for l, lang in hst_langs {
+    for unit in hbt_units {
+      let half = hbt_looks(hbt_code(unit, 3000), lang)
+      let all = hbt_looks(hbt_code(unit, 6000), lang)
+      debug_assert(all <= 6000 * 400, "language \{l}, \"\{unit.0}\" then \"\{unit.1}\": \{all} looks at 6000 bytes")
+      debug_assert(all * 10 <= half * 25 + 60000, "language \{l}, \"\{unit.0}\" then \"\{unit.1}\": \{half} looks, then \{all}")
+    }
+  }
+}
+
+test "a line that begins with as many spaces: twice as long is twice the work, in every language" {
+  for l, lang in hst_langs {
+    for unit in hbt_units {
+      let code = fn(size : Int) { hbt_code(("", " "), size) + hbt_code(unit, size) }
+      let half = hbt_looks(code(3000), lang)
+      let all = hbt_looks(code(6000), lang)
+      debug_assert(all <= 12000 * 400, "language \{l}, spaces, \"\{unit.0}\" then \"\{unit.1}\": \{all} looks at 12000 bytes")
+      debug_assert(all * 10 <= half * 25 + 60000, "language \{l}, spaces, \"\{unit.0}\" then \"\{unit.1}\": \{half} looks, then \{all}")
+    }
+  }
+}
+
+test "brackets past the deepest are counted: as many closed again leave those outside them open" {
+  let state = LexState::new(Lang::Ts)
+  let _ = lex(hbt_code(("", "("), 150) + hbt_code(("", ")"), 30), 0, state, [[]])
+  debug_assert(state.stack.length() == 121 && state.over == 0, "150 opened, 30 closed: \{state.stack.length()} frames, \{state.over} more")
+}
+
+test "a line of 1 MB, a comment and a string never closed: their one colour to the end" {
+  let size = 1048576
+  for x in [("/* ", "word ", Lang::Go, Tok::Comment), ("s = \"\"\"", "word ", Lang::Python, Tok::Str), ("<!-- ", "word ", Lang::Html, Tok::Comment), ("/* ", "word\n", Lang::Css, Tok::Comment)] {
+    let code = hbt_code((x.0, x.1), size)
+    let lines = highlight(code, x.2)
+    let last = lines[lines.length() - 1]
+    let end = if last.length() == 0 { lines[lines.length() - 2] } else { last }
+    debug_assert(end[end.length() - 1].1 == x.3, "its colour at the end")
+    debug_assert(hbt_looks(code, x.2) < code.length() * 8, "a few looks at a byte")
+  }
+}

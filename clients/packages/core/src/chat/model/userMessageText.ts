@@ -40,6 +40,10 @@ export const PDF_REGION_CONTEXT_PATTERN =
 export const DOCUMENT_SELECTION_CONTEXT_PATTERN =
   /\s*<user-reminder>\s*<document_selection_context>[\s\S]*?<\/document_selection_context>\s*<\/user-reminder>\s*$/u;
 
+/** Whiteboard items a person asked about or had edited in their Task: their place on the board is for the model. */
+export const WHITEBOARD_CONTEXT_PATTERN =
+  /(?:\s*<user-reminder>\s*<whiteboard_(?:edit|selection)_context\b[\s\S]*?<\/user-reminder>)+\s*$/u;
+
 const COMMAND_PATTERN = /^\s*<salix-command>([^<]{0,256})<\/salix-command>\s*$/u;
 
 /**
@@ -57,6 +61,7 @@ export function decodeUserMessage(text: string): UserMessageDisplay {
     )
       // A document's passages come before an element's block, so they are the end once that is off.
       .replace(DOCUMENT_SELECTION_CONTEXT_PATTERN, "")
+      .replace(WHITEBOARD_CONTEXT_PATTERN, "")
       .trimEnd()
   );
   const texts = parseAttachedTextBlocks(quoted.body);

@@ -473,9 +473,14 @@ pub struct PresetRow {
 #derive(Eq)
 pub struct ProfileRow {
   id : String
+  // What it goes by ("" none: the page says its provider's), and what the tray tells two plans of one title apart by.
   name : String
+  account : String
   source : String
+  // Who provides it (`providerName`; "" a Custom endpoint's, the page's own word) and what its source is called
+  // (`sourceName`: Anthropic's Claude, OpenAI's ChatGPT).
   provider : String
+  source_name : String
   models : Array[String]
   subscription : Bool
   disabled : Bool
@@ -498,7 +503,7 @@ pub struct ProfileRow {
 }
 
 ///|
-/// A model the Agents may run: its id, name, family ("" its name), maker, efforts and the usable profiles serving it.
+/// A model the Agents may run: its id, name, family ("" none), maker, efforts and the usable profiles serving it.
 #derive(Eq)
 pub struct PickModel {
   id : String
@@ -509,6 +514,34 @@ pub struct PickModel {
   serving : Array[String]
   // Whether the catalog still offers it (`listed`): an unlisted one shows only where it is chosen.
   listed : Bool
+}
+
+///|
+/// The models an Agent's picker offers, in its order (useModelsCategory.tsx `pickerModels`): the one `chosen` there,
+/// else those the catalog still lists that some account serves; families in catalog order (`familyKey`: a maker's
+/// family, a model of none by itself), the newest of each first.
+pub fn picker_models(all : Array[PickModel], chosen : String) -> Array[PickModel] {
+  let family = fn(pm : PickModel) { pm.vendor + ":" + (if pm.family == "" { pm.id } else { pm.family }) }
+  let served : Array[PickModel] = []
+  let families : Array[String] = []
+  for pm in all {
+    if pm.id == chosen || (pm.serving.length() > 0 && pm.listed) {
+      served.push(pm)
+      if !families.contains(family(pm)) {
+        families.push(family(pm))
+      }
+    }
+  }
+  let out : Array[PickModel] = []
+  for fam in families {
+    for j in 0..<served.length() {
+      let pm = served[served.length() - 1 - j]
+      if family(pm) == fam {
+        out.push(pm)
+      }
+    }
+  }
+  out
 }
 
 ///|
@@ -545,7 +578,7 @@ pub struct CatalogRow {
 
 ///|
 /// A profile with nothing of its own yet (for building one field by field).
-pub let profile_row_empty : ProfileRow = ProfileRow::{ id: "", name: "", source: "", provider: "", models: [], subscription: false, disabled: false, status: "active", key_hint: "", plan: "", observed_at: "", windows: [], preset: "", token_dance: false, use_credits: false, credits: None, resets: [], reset_credits: -1, reset_attempt: "", servable: [] }
+pub let profile_row_empty : ProfileRow = ProfileRow::{ id: "", name: "", account: "", source: "", provider: "", source_name: "", models: [], subscription: false, disabled: false, status: "active", key_hint: "", plan: "", observed_at: "", windows: [], preset: "", token_dance: false, use_credits: false, credits: None, resets: [], reset_credits: -1, reset_attempt: "", servable: [] }
 
 ///|
 /// Model & API with nothing read: Comma's built-in for both Agents, Tasks in Salix, no profiles, not listed yet.
@@ -634,14 +667,16 @@ pub struct SentRequestRow {
 }
 
 ///|
-/// Where an accepted request's Task runs: where the workspace's default puts it, or in Comma's cloud on a model (a
-/// catalog model's id; "" Comma's built-in one).
+/// Where an accepted request's Task runs: in Comma's cloud on its default model or on one (a catalog model's id; ""
+/// Comma's built-in one), on a computer, or in a coding sandbox.
 #derive(Eq)
 pub enum RequestPlace {
-  RequestDefault
   RequestCloudImplicit
   RequestCloud(String, String)
   RequestStation(String, String, String, String)
+  // (a coding sandbox: repository owner and name, base branch ("" not said), runtime, model ("" its default), effort
+  // ("" its default) and subscription ("" none))
+  RequestSandbox(String, String, String, String, String, String, String)
 }
 
 ///|
@@ -836,8 +871,9 @@ pub struct SettingsFeed {
   people_failed : String
   // The grants the workspace gave, as Settings › Requests lists them (None: not read).
   grants : Option[Array[GrantRow]]
-  // The targets the person may ask; the Tasks together others host (None: not read).
+  // The targets the person may ask, and whether they were read; the Tasks together others host (None: not read).
   targets : Array[TargetRow]
+  targets_read : Bool
   collabs : Option[Array[CollabRow]]
   // Active grants accepted via an invite link (`joinedGrants`, TaskRequestInbox.tsx:90-98): (grant_id, person_id, name).
   joined_grants : Option[Array[(String, String, String)]]
@@ -962,6 +998,7 @@ pub let settings_feed_empty : SettingsFeed = SettingsFeed::{
   people_failed: "",
   grants: None,
   targets: [],
+  targets_read: false,
   collabs: None,
   joined_grants: None,
   condensed: None,
@@ -1973,6 +2010,14 @@ fn AppModel::apply_settings(self : AppModel, a : SettingsAction) -> Array[Effect
         SettingsDialog::DeleteAccount => [Effect::Settings(SettingsCmd::ResetFlow("deletion"))]
         // (a reset dialog opens on no outcome yet: `resetting` starts over; a rename's last refusal is not said again)
         SettingsDialog::ResetQuota(_) => [Effect::Settings(SettingsCmd::ClearReset)]
+        // (Invite says the bot's name; opened away from Settings › Meeting (the palette, the recorder), nothing has read
+        // it yet, where Electron's `personalMeetings` topic always has)
+        SettingsDialog::MeetingBotJoin =>
+          if signals::untracked(fn() { self.settings_feed.get() }).meeting_bot is None {
+            [Effect::Settings(SettingsCmd::OpenArea("meeting"))]
+          } else {
+            none
+          }
         SettingsDialog::RenameAgent => {
           let fd = signals::untracked(fn() { self.settings_feed.get() })
           match fd.failed {
@@ -2116,7 +2161,8 @@ fn AppModel::apply_settings(self : AppModel, a : SettingsAction) -> Array[Effect
         // (a dialog that sent what it asked closes; AddProfile waits for server settlement so errors stay visible)
         SettingsCmd::SaveName(_) | SettingsCmd::SendRequest(_, _, _) =>
           self.settings_dialog.set(SettingsDialog::NoDialog)
-        SettingsCmd::ArchiveTask(id) =>
+        SettingsCmd::ArchiveTask(id) => {
+          self.more.archiving_set(id, true)
           match f.failed {
             Some((k, _)) =>
               if k == "archive:" + id {
@@ -2124,6 +2170,7 @@ fn AppModel::apply_settings(self : AppModel, a : SettingsAction) -> Array[Effect
               }
             None => ()
           }
+        }
         SettingsCmd::ClearEnrollment =>
           if f.enrollment.is_some() || f.enrollment_failed || f.linux_command.is_some() || f.linux_command_failed {
             self.settings_feed.set(SettingsFeed::{ ..f, enrollment: None, enrollment_failed: false, linux_command: None, linux_command_failed: false })
@@ -3082,6 +3129,10 @@ pub let notch_side_width_default : Int = 156
 
 ///|
 pub let notch_side_width_most : Int = 240
+
+///|
+/// Whether Comma shows around the Mac's notch where nobody has said (capability-leaves.ts `showInNotch`).
+pub let show_in_notch_default : Bool = true
 
 ///|
 /// The `notchSideWidth` preference as a width in its range: unset or unreadable, the default; past an end, that end.

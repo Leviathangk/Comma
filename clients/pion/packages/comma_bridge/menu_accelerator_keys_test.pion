@@ -1,0 +1,469 @@
+// The application menu's accelerators through the window's own handler (application-menu.ts over
+// useAppShortcutListener's published chords, Electron 45.0.0's order: the page first, then the menu): a chord runs from
+// a field, letters and what the field edits with stay the field's, nothing runs while an input method composes or keys
+// are recorded; off macOS Ctrl+W closes the window where no sidebar tab is, and Ctrl+M minimizes it.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_core"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+struct MenuKeysRun {
+  b : Bridge
+  t : ui::Tester
+}
+
+fn menu_keys_run(platform : comma_app_state::Platform, menu~ : Bool = true, keys~ : String = "", role~ : (Int, Int) -> Bool = fn(_c : Int, _m : Int) { false }) -> MenuKeysRun {
+  let app = DemoApp::new(test_info(), fn(_s : comma_core::Settings) { () })
+  let b = Bridge::new(BridgePorts::{
+    core: app.host.core,
+    signals: app.signals,
+    dispatch: fn(c : comma_core::CoreCmd) { app.dispatch(c) },
+    open_url: fn(_u : String) { () },
+    platform,
+    traffic_lights: false,
+  })
+  app.on_step(fn() { b.sync() })
+  app.start()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  b.model.more.abilities.set(if menu { [comma_app_state::app_menu] } else { [] })
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::shortcuts_pref, keys))))
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  let mac = platform == comma_app_state::Platform::MacOS
+  let t = ui::Tester::tree(fn(root : view::View) {
+    render_app(root, b)
+    install_keys(root, b, after=role)
+  }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=if mac { 0 } else { 3 })
+  t.run_shown(400.0)
+  MenuKeysRun::{ b, t }
+}
+
+fn MenuKeysRun::route(self : MenuKeysRun) -> comma_app_state::Route {
+  signals::untracked(fn() { self.b.model.route.get() })
+}
+
+fn MenuKeysRun::side_open(self : MenuKeysRun) -> Bool {
+  signals::untracked(fn() { self.b.model.right_sidebar_open.get() })
+}
+
+// (Home's composer with the focus, its words `s`)
+fn MenuKeysRun::write(self : MenuKeysRun, s : String) -> Unit {
+  self.t.click(view::Role::TextField, label=comma_app::msg("chat_composer_placeholder"))
+  self.t.type_text(s)
+  self.t.run_shown(50.0)
+  debug_assert(ui::field_has_focus(), "a field has the focus")
+}
+
+// (a character's key down and up again)
+fn MenuKeysRun::press(self : MenuKeysRun, c : Char, mods : Int) -> Unit {
+  self.t.key(ui::key_of_char(c), mods~)
+  self.t.key_release(ui::key_of_char(c), mods~)
+}
+
+let menu_drive : comma_app_state::Route = comma_app_state::Route::Place(comma_app_state::Nav::Drive)
+
+test "menu accelerators: Back, Forward, the right sidebar and a chord set by hand run from a field, once each" {
+  for platform in [comma_app_state::Platform::MacOS, comma_app_state::Platform::Windows, comma_app_state::Platform::Linux] {
+    let mac = platform == comma_app_state::Platform::MacOS
+    let primary = if mac { ui::mod_cmd } else { ui::mod_ctrl }
+    let r = menu_keys_run(platform, keys=if mac { "go-tasks=chord:cmd+shift:KeyT" } else { "go-tasks=chord:ctrl+shift:KeyT" })
+    r.write("hello")
+    let open = r.side_open()
+    r.press('b', primary + ui::mod_alt)
+    debug_assert(r.side_open() != open, "the right sidebar toggled once")
+    r.press('b', primary + ui::mod_alt)
+    r.t.run_shown(300.0)
+    r.press('[', primary)
+    debug_assert(r.route() == menu_drive, "Back")
+    r.t.dispose()
+    let r = menu_keys_run(platform, keys=if mac { "go-tasks=chord:cmd+shift:KeyT" } else { "go-tasks=chord:ctrl+shift:KeyT" })
+    r.write("hello")
+    r.press('t', primary + ui::mod_shift_key)
+    debug_assert(r.route() is comma_app_state::Route::Tasks(_, _, _), "the chord set by hand")
+    r.t.dispose()
+  }
+}
+
+test "menu accelerators: letters, sequences and the keys a field edits with stay the field's" {
+  let r = menu_keys_run(comma_app_state::Platform::Windows, keys="go-drive=chord:ctrl:KeyZ")
+  r.write("hello")
+  r.press('g', 0)
+  r.press('d', 0)
+  debug_assert(r.route() == comma_app_state::Route::Home, "G then D writes")
+  r.press('z', ui::mod_ctrl)
+  debug_assert(r.route() == comma_app_state::Route::Home, "Ctrl+Z undoes")
+  r.t.dispose()
+}
+
+test "menu accelerators: a shortcut given keys a field edits with, though this field has no use for them, runs outside a field alone" {
+  let mac = comma_app_state::Platform::MacOS
+  let windows = comma_app_state::Platform::Windows
+  for way in [(mac, "ctrl:KeyT", ui::mod_ctrl, 't'), (mac, "cmd:KeyZ", ui::mod_cmd, 'z'), (windows, "ctrl:KeyY", ui::mod_ctrl, 'y')] {
+    let (platform, chord, mods, c) = way
+    for typing in [false, true] {
+      let r = menu_keys_run(platform, keys="go-tasks=chord:" + chord)
+      if typing { r.write("") }
+      r.press(c, mods)
+      let went = r.route() is comma_app_state::Route::Tasks(_, _, _)
+      debug_assert(went == !typing, "\{chord}, typing \{typing}: the shortcut \{went}")
+      r.t.dispose()
+    }
+  }
+  // (held outside a field: the page's once, then the menu's at each repeat)
+  let r = menu_keys_run(mac, keys="toggle-right-sidebar=chord:ctrl:KeyT")
+  let open = r.side_open()
+  r.hold('t', ui::mod_ctrl, 2)
+  debug_assert(r.side_open() == open, "toggled and back")
+  r.hold('t', ui::mod_ctrl, 1)
+  debug_assert(r.side_open() != open, "toggled")
+  r.t.dispose()
+}
+
+test "menu accelerators: a shortcut given Ctrl+W leaves it to the sidebar's tab while there is one, in a field or not" {
+  for typing in [false, true] {
+    let r = menu_keys_run(comma_app_state::Platform::Windows, keys="go-tasks=chord:ctrl:KeyW")
+    r.b.act(comma_app_state::AppAction::SetSidebarTab(comma_app_state::SidebarTab::Files))
+    r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::PreviewOpen("a.pdf")))
+    r.t.run_shown(400.0)
+    if typing { r.write("hello") }
+    let tabs = fn() { signals::untracked(fn() { r.b.model.more.preview_tabs.get() }).tabs.length() }
+    debug_assert(tabs() == 1, "a tab of the sidebar")
+    r.press('w', ui::mod_ctrl)
+    debug_assert(tabs() == 0 && r.route() == comma_app_state::Route::Home, "typing \{typing}: the tab closed, the shortcut not run: \{tabs()}")
+    r.press('w', ui::mod_ctrl)
+    debug_assert(r.route() is comma_app_state::Route::Tasks(_, _, _) && r.t.window_acts().length() == 0, "typing \{typing}: then the shortcut, the window kept")
+    r.t.dispose()
+  }
+}
+
+test "menu accelerators: nothing runs while an input method composes, then the same key does" {
+  for platform in [comma_app_state::Platform::MacOS, comma_app_state::Platform::Windows] {
+    let primary = if platform == comma_app_state::Platform::MacOS { ui::mod_cmd } else { ui::mod_ctrl }
+    let r = menu_keys_run(platform)
+    r.write("")
+    r.t.compose("ni")
+    let open = r.side_open()
+    r.press('[', primary)
+    r.press('b', primary + ui::mod_alt)
+    r.press(',', primary)
+    r.press('g', 0)
+    r.press('d', 0)
+    debug_assert(r.route() == comma_app_state::Route::Home && r.side_open() == open && signals::untracked(fn() { r.b.model.settings.get() }) == None, "composing: none")
+    r.t.compose("")
+    r.press('[', primary)
+    debug_assert(r.route() == menu_drive, "composed: Back")
+    r.t.dispose()
+  }
+}
+
+test "menu accelerators: they run while a dialog is open, from its field too, and never as its field composes" {
+  let r = menu_keys_run(comma_app_state::Platform::Windows, keys="go-tasks=chord:ctrl+shift:KeyT")
+  r.b.act(comma_app_state::AppAction::OpenPalette)
+  r.t.run_shown(400.0)
+  debug_assert(ui::field_has_focus(), "the palette's field has the focus")
+  r.t.compose("ni")
+  r.press('m', ui::mod_ctrl)
+  debug_assert(r.t.window_acts().length() == 0, "composing: none")
+  r.t.compose("")
+  r.press('m', ui::mod_ctrl)
+  debug_assert(r.t.window_acts() == [1], "minimized from the palette's field")
+  r.press('t', ui::mod_ctrl + ui::mod_shift_key)
+  debug_assert(r.route() is comma_app_state::Route::Tasks(_, _, _), "the chord set by hand")
+  r.t.dispose()
+  let r = menu_keys_run(comma_app_state::Platform::Windows)
+  r.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::KeyboardShortcuts))
+  r.t.run_shown(300.0)
+  r.press('w', ui::mod_ctrl)
+  debug_assert(r.t.window_acts() == [3], "closed under Settings")
+  r.t.dispose()
+}
+
+test "menu accelerators: a recorder takes the chord; without a menu (Web) it stays the field's" {
+  let r = menu_keys_run(comma_app_state::Platform::Windows)
+  r.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::KeyboardShortcuts))
+  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::Recording("open_comma"))))
+  r.t.run_shown(300.0)
+  r.press('w', ui::mod_ctrl)
+  debug_assert(r.t.window_acts().length() == 0 && r.route() == comma_app_state::Route::Home, "recorded, not run")
+  r.t.dispose()
+  let web = menu_keys_run(comma_app_state::Platform::Windows, menu=false)
+  web.write("hello")
+  web.press('[', ui::mod_ctrl)
+  web.press('w', ui::mod_ctrl)
+  web.press('m', ui::mod_ctrl)
+  debug_assert(web.route() == comma_app_state::Route::Home && web.t.window_acts().length() == 0, "no menu")
+  web.press(',', ui::mod_ctrl)
+  debug_assert(signals::untracked(fn() { web.b.model.settings.get() }) != None, "Settings as before")
+  web.t.dispose()
+}
+
+test "menu accelerators: Ctrl+W closes the window only with no sidebar tab, Ctrl+M minimizes it, in a field or not; macOS leaves both to its menu" {
+  for typing in [false, true] {
+    let r = menu_keys_run(comma_app_state::Platform::Windows)
+    if typing { r.write("hello") }
+    r.press('m', ui::mod_ctrl)
+    r.press('w', ui::mod_ctrl)
+    debug_assert(r.t.window_acts() == [1, 3], "minimized, closed")
+    r.t.dispose()
+  }
+  let r = menu_keys_run(comma_app_state::Platform::Windows)
+  r.b.act(comma_app_state::AppAction::SetSidebarTab(comma_app_state::SidebarTab::Files))
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::PreviewOpen("a.pdf")))
+  r.t.run_shown(400.0)
+  r.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::KeyboardShortcuts))
+  r.t.run_shown(300.0)
+  r.press('w', ui::mod_ctrl)
+  debug_assert(r.t.window_acts().length() == 0, "a tab under Settings keeps the window")
+  r.b.act(comma_app_state::AppAction::CloseSettings)
+  r.t.run_shown(300.0)
+  r.press('w', ui::mod_ctrl)
+  debug_assert(r.t.window_acts().length() == 0 && signals::untracked(fn() { r.b.model.more.preview_tabs.get() }).tabs.length() == 0, "the tab closed, the window kept")
+  r.t.dispose()
+  let mac = menu_keys_run(comma_app_state::Platform::MacOS)
+  mac.press('m', ui::mod_ctrl)
+  mac.press('w', ui::mod_ctrl)
+  debug_assert(mac.t.window_acts().length() == 0, "none of ours")
+  mac.t.dispose()
+}
+
+// (the menu's Actual Size, its keys ⌘0 or Ctrl+0: how many times it ran)
+fn menu_role(primary : Int, ran : signals::Ref[Int]) -> (Int, Int) -> Bool {
+  fn(code : Int, mods : Int) -> Bool {
+    if code != ui::key_of_char('0') || mods != primary { return false }
+    ran.v = ran.v + 1
+    true
+  }
+}
+
+// (the key held down: `n` keys down, then up)
+fn MenuKeysRun::hold(self : MenuKeysRun, c : Char, mods : Int, n : Int) -> Unit {
+  for _ in 0..<n { self.t.key(ui::key_of_char(c), mods~) }
+  self.t.key_release(ui::key_of_char(c), mods~)
+}
+
+test "menu accelerators: a shortcut given a menu role's keys: the page has them first, then the menu's item, the first on the Mac and the last elsewhere, at each repeat" {
+  for platform in [comma_app_state::Platform::MacOS, comma_app_state::Platform::Windows] {
+    let mac = platform == comma_app_state::Platform::MacOS
+    let primary = if mac { ui::mod_cmd } else { ui::mod_ctrl }
+    for typing in [false, true] {
+      let ran = signals::ref_new(0)
+      let r = menu_keys_run(platform, keys=if mac { "go-tasks=chord:cmd:Digit0" } else { "go-tasks=chord:ctrl:Digit0" }, role=menu_role(primary, ran))
+      if typing { r.write("hello") }
+      r.hold('0', primary, 4)
+      let went = r.route() is comma_app_state::Route::Tasks(_, _, _)
+      let (goes, runs) = if mac { (true, 0) } else if typing { (false, 4) } else { (true, 3) }
+      debug_assert(went == goes && ran.v == runs, "mac \{mac}, typing \{typing}: the shortcut \{went}, the role \{ran.v} times")
+      r.t.dispose()
+    }
+  }
+}
+
+test "menu accelerators: a shortcut held runs again at each repeat, from a field and outside one; one without a menu item runs once" {
+  for typing in [false, true] {
+    let r = menu_keys_run(comma_app_state::Platform::Windows)
+    if typing { r.write("hello") }
+    let open = r.side_open()
+    r.hold('b', ui::mod_ctrl + ui::mod_alt, 3)
+    debug_assert(r.side_open() != open, "three times")
+    r.hold('b', ui::mod_ctrl + ui::mod_alt, 2)
+    debug_assert(r.side_open() != open, "and twice more")
+    r.t.dispose()
+  }
+  let web = menu_keys_run(comma_app_state::Platform::Windows, menu=false)
+  let open = web.side_open()
+  web.hold('b', ui::mod_ctrl + ui::mod_alt, 4)
+  debug_assert(web.side_open() != open, "no menu: once")
+  web.t.dispose()
+}
+
+test "menu accelerators: Ctrl+W held closes the sidebar's tabs one by one, then the window" {
+  let r = menu_keys_run(comma_app_state::Platform::Windows)
+  r.b.act(comma_app_state::AppAction::SetSidebarTab(comma_app_state::SidebarTab::Files))
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::PreviewOpen("a.pdf")))
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::PreviewOpen("b.pdf")))
+  r.t.run_shown(400.0)
+  let tabs = fn() { signals::untracked(fn() { r.b.model.more.preview_tabs.get() }).tabs.length() }
+  debug_assert(tabs() == 2, "two tabs")
+  r.hold('w', ui::mod_ctrl, 2)
+  debug_assert(tabs() == 0 && r.t.window_acts().length() == 0, "both closed, the window kept: \{tabs()}")
+  r.hold('w', ui::mod_ctrl, 1)
+  debug_assert(r.t.window_acts() == [3], "then the window")
+  r.t.dispose()
+}
+
+test "menu accelerators: a shortcut that has nothing to do still keeps its keys from the menu's role" {
+  let ran = signals::ref_new(0)
+  let r = menu_keys_run(comma_app_state::Platform::Windows, keys="go-comma-assistant=chord:ctrl:Digit0", role=menu_role(ui::mod_ctrl, ran))
+  r.press('0', ui::mod_ctrl)
+  debug_assert(r.route() == comma_app_state::Route::Home && ran.v == 0, "Home at Home: \{ran.v}")
+  r.t.dispose()
+}
+
+test "menu accelerators: a menu role runs at each repeat, under a dialog too; not while composing, nor as the key just recorded repeats" {
+  let ran = signals::ref_new(0)
+  let r = menu_keys_run(comma_app_state::Platform::Windows, role=menu_role(ui::mod_ctrl, ran))
+  r.write("")
+  r.hold('0', ui::mod_ctrl, 3)
+  debug_assert(ran.v == 3, "each repeat: \{ran.v}")
+  r.t.compose("ni")
+  r.hold('0', ui::mod_ctrl, 3)
+  debug_assert(ran.v == 3, "composing: none")
+  r.t.compose("")
+  r.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::KeyboardShortcuts))
+  r.t.run_shown(300.0)
+  r.hold('0', ui::mod_ctrl, 1)
+  debug_assert(ran.v == 4, "under Settings: \{ran.v}")
+  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::Recording("app:go-tasks"))))
+  r.t.run_shown(300.0)
+  r.hold('0', ui::mod_ctrl, 4)
+  debug_assert(signals::untracked(fn() { r.b.model.settings_dialog.get() }) == comma_app_state::SettingsDialog::NoDialog, "recorded")
+  debug_assert(ran.v == 4, "the recorder's, its repeats too: \{ran.v}")
+  // (kept as its modifiers were let go, its key still down)
+  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::Recording("app:go-inbox"))))
+  r.t.run_shown(300.0)
+  r.t.key(ui::key_of_char('8'), mods=ui::mod_ctrl)
+  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::ShortcutModifiers(comma_app_state::key(""))))
+  debug_assert(signals::untracked(fn() { r.b.model.settings_dialog.get() }) == comma_app_state::SettingsDialog::NoDialog, "recorded by its modifiers")
+  r.t.key(ui::key_of_char('8'), mods=ui::mod_ctrl)
+  debug_assert(r.route() == comma_app_state::Route::Home, "the key still down is the recorder's")
+  r.t.key_release(ui::key_of_char('8'), mods=ui::mod_ctrl)
+  r.press('8', ui::mod_ctrl)
+  debug_assert(r.route() == comma_app_state::Route::Place(comma_app_state::Nav::Inbox), "pressed anew: the shortcut")
+  r.t.dispose()
+}
+
+test "menu accelerators: New Task's keys with New Task open, from its field: the page's still, never the menu's role" {
+  let ran = signals::ref_new(0)
+  let r = menu_keys_run(comma_app_state::Platform::Windows, keys="new-task=chord:ctrl:Digit0", role=menu_role(ui::mod_ctrl, ran))
+  r.press('0', ui::mod_ctrl)
+  r.t.run_shown(400.0)
+  debug_assert(signals::untracked(fn() { r.b.model.new_task.get() }) is Some(_) && ui::field_has_focus(), "open, its field with the focus")
+  r.press('0', ui::mod_ctrl)
+  debug_assert(signals::untracked(fn() { r.b.model.new_task.get() }) is Some(_) && ran.v == 0, "still open, the role not run: \{ran.v}")
+  r.t.dispose()
+}
+
+test "menu accelerators: Back with nowhere to go keeps its keys from the menu's role" {
+  let ran = signals::ref_new(0)
+  let r = menu_keys_run(comma_app_state::Platform::Windows, keys="history-back=chord:ctrl:Digit0", role=menu_role(ui::mod_ctrl, ran))
+  for _ in 0..<8 { r.press('0', ui::mod_ctrl) }
+  debug_assert(!r.b.model.can_back() && ran.v == 0, "back to the first page, then nothing: \{ran.v}")
+  r.t.dispose()
+}
+
+test "menu accelerators: a shortcut given Ctrl+M leaves it to Minimize in a field" {
+  for typing in [false, true] {
+    let r = menu_keys_run(comma_app_state::Platform::Windows, keys="go-tasks=chord:ctrl:KeyM")
+    if typing { r.write("hello") }
+    r.press('m', ui::mod_ctrl)
+    let went = r.route() is comma_app_state::Route::Tasks(_, _, _)
+    debug_assert(went == !typing && r.t.window_acts() == (if typing { [1] } else { [] }), "typing \{typing}: the shortcut \{went}")
+    r.t.dispose()
+  }
+}
+
+test "menu accelerators: Ctrl+W closes the window while the sidebar is closed, its tabs kept" {
+  let r = menu_keys_run(comma_app_state::Platform::Windows)
+  r.b.act(comma_app_state::AppAction::SetSidebarTab(comma_app_state::SidebarTab::Files))
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::PreviewOpen("a.pdf")))
+  r.t.run_shown(400.0)
+  if r.side_open() { r.b.act(comma_app_state::AppAction::ToggleRightSidebar) }
+  r.t.run_shown(400.0)
+  r.press('w', ui::mod_ctrl)
+  debug_assert(r.t.window_acts() == [3], "the window closed")
+  debug_assert(signals::untracked(fn() { r.b.model.more.preview_tabs.get() }).tabs.length() == 1, "the tab kept")
+  r.t.dispose()
+}
+
+test "menu accelerators: Search's and New Task's chords open them while a field composes (useAppShortcutListener asks no isComposing)" {
+  for platform in [comma_app_state::Platform::MacOS, comma_app_state::Platform::Windows] {
+    let primary = if platform == comma_app_state::Platform::MacOS { ui::mod_cmd } else { ui::mod_ctrl }
+    for c in ['k', 'n'] {
+      let r = menu_keys_run(platform)
+      r.write("")
+      r.t.compose("ni")
+      r.press(c, primary)
+      let (palette, task) = signals::untracked(fn() { (r.b.model.palette.get() is Some(_), r.b.model.new_task.get() is Some(_)) })
+      debug_assert(palette == (c == 'k') && task == (c == 'n'), "\{c}: the palette \{palette}, New Task \{task}")
+      r.t.dispose()
+    }
+  }
+}
+
+test "menu accelerators: a shortcut's keys are Electron's: letters, digits, comma and the brackets; ⌘- and ⌘= record nothing" {
+  let mut names = ""
+  for code in 1033..<1127 {
+    if key_press_of(code, ui::mod_cmd) is Some(k) { names = names + comma_app_state::code_cap(k.code) }
+  }
+  debug_assert(names == ",0123456789[]ABCDEFGHIJKLMNOPQRSTUVWXYZ", names)
+  let ran = signals::ref_new(0)
+  let r = menu_keys_run(comma_app_state::Platform::MacOS, role=fn(_c : Int, _m : Int) { ran.v = ran.v + 1; true })
+  r.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::KeyboardShortcuts))
+  let recording = comma_app_state::SettingsDialog::Recording("app:go-tasks")
+  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(recording)))
+  r.t.run_shown(300.0)
+  for c in ['-', '='] {
+    r.press(c, ui::mod_cmd)
+    debug_assert(signals::untracked(fn() { r.b.model.settings_dialog.get() }) == recording, "\{c}: still recording")
+  }
+  r.t.key(ui::key_code_f11)
+  debug_assert(ran.v == 0, "nor is a menu's role run: \{ran.v}")
+  r.press('u', ui::mod_cmd)
+  debug_assert(signals::untracked(fn() { r.b.model.settings_dialog.get() }) == comma_app_state::SettingsDialog::NoDialog, "⌘U is recorded")
+  r.t.dispose()
+}
+
+// (a key pressed in a web page with the focus: whether the window took it)
+fn MenuKeysRun::page(self : MenuKeysRun, c : Char, mods : Int) -> Bool {
+  self.t.page_key(ui::key_of_char(c), mods~)
+}
+
+test "menu accelerators: a web page with the focus: the menu's keys run at once, one time each press; the page keeps its own" {
+  for platform in [comma_app_state::Platform::MacOS, comma_app_state::Platform::Windows] {
+    let mac = platform == comma_app_state::Platform::MacOS
+    let primary = if mac { ui::mod_cmd } else { ui::mod_ctrl }
+    // (the canvas' field left with the focus or not: the page has the keys)
+    for typing in [false, true] {
+      let ran = signals::ref_new(0)
+      let r = menu_keys_run(platform, keys=if mac { "go-tasks=chord:cmd+shift:KeyT" } else { "go-tasks=chord:ctrl+shift:KeyT" }, role=menu_role(primary, ran))
+      if typing { r.write("hello") }
+      debug_assert(r.page('0', primary) && r.page('0', primary) && ran.v == 2, "the role, at each press: \{ran.v}")
+      let open = r.side_open()
+      debug_assert(r.page('b', primary + ui::mod_alt) && r.side_open() != open, "the right sidebar")
+      debug_assert(r.page('b', primary + ui::mod_alt) && r.side_open() == open, "and back, no key up between")
+      for c in ['c', 'v', 'a', 'z', 'x', '-'] {
+        debug_assert(!r.page(c, primary), "\{c}: the page's")
+      }
+      debug_assert(!r.page('g', 0) && !r.page('d', 0) && r.route() == comma_app_state::Route::Home, "letters: the page's")
+      debug_assert(r.page('[', primary) && r.route() == menu_drive, "Back")
+      debug_assert(r.page('t', primary + ui::mod_shift_key) && r.route() is comma_app_state::Route::Tasks(_, _, _), "the chord set by hand")
+      debug_assert(r.page('k', primary) && signals::untracked(fn() { r.b.model.palette.get() }) is Some(_), "Search")
+      r.t.dispose()
+    }
+  }
+}
+
+test "menu accelerators: a web page with the focus: Ctrl+W closes the sidebar's tab, then the window; Ctrl+M minimizes it" {
+  let mac = menu_keys_run(comma_app_state::Platform::MacOS)
+  let open = mac.side_open()
+  mac.t.page_key(ui::key_of_char('b'), mods=ui::mod_cmd + ui::mod_alt, page_takes=true)
+  debug_assert(mac.side_open() == open, "a key the page takes is its own")
+  mac.t.dispose()
+  let r = menu_keys_run(comma_app_state::Platform::Windows)
+  r.b.act(comma_app_state::AppAction::SetSidebarTab(comma_app_state::SidebarTab::Files))
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::PreviewOpen("a.pdf")))
+  r.t.run_shown(400.0)
+  debug_assert(r.page('w', ui::mod_ctrl) && r.t.window_acts().length() == 0, "the tab")
+  debug_assert(signals::untracked(fn() { r.b.model.more.preview_tabs.get() }).tabs.length() == 0, "closed")
+  debug_assert(r.page('w', ui::mod_ctrl) && r.page('m', ui::mod_ctrl) && r.t.window_acts() == [3, 1], "the window, then minimized")
+  r.t.dispose()
+  let web = menu_keys_run(comma_app_state::Platform::Windows, menu=false)
+  debug_assert(!web.page('w', ui::mod_ctrl) && web.t.window_acts().length() == 0, "no menu")
+  web.t.dispose()
+}

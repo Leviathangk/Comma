@@ -1,0 +1,47 @@
+// The documents that come while a conversation is seen (more_wire.pion `documents_came`; ConversationView.test.tsx).
+
+import "comma_app_state"
+import "comma_core"
+import "comma_protocol"
+import "json"
+
+fn dcm_file(message : String) -> comma_app_state::ChatFile {
+  comma_app_state::ChatFile::{ message, index: 0, kind: "file", name: "plan-\{message}.md", mime: "text/markdown", size: 40L, local: false, path: "", hosted: false }
+}
+
+// (conversation `t` with these messages: id, who wrote it; numbered from 1)
+fn dcm_came(b : Bridge, messages : Array[(String, String)]) -> Unit {
+  let rows : Array[comma_core::ChatRow] = []
+  for i, r in messages {
+    let v = match json::parse("{\"message_id\":\"\{r.0}\",\"kind\":\"message\",\"actor_type\":\"\{r.1}\",\"seq\":\{i + 1},\"content\":[]}") { Ok(j) => j; _ => abort("message") }
+    rows.push(comma_core::ChatRow::Message(match comma_protocol::decode_message(v, "$") { Ok(x) => x; _ => abort("decode") }))
+  }
+  b.documents_came([("g", "t", comma_core::ChatView::{ ..summary_fixture_chat("g", ""), rows }, true)])
+}
+
+test "P-566 came: a document opens where its conversation is seen, not later for one that came unseen, nor for a system message's" {
+  let (_, _, b) = ntd_rig([])
+  let m = b.model
+  let files = [dcm_file("m1"), dcm_file("m2"), dcm_file("m3"), dcm_file("m4")]
+  b.wire.files = files
+  let tabs = fn() { m.more.preview_tabs.get().tabs }
+  let task = comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t"))
+  // (gone to, and its files told, as they are after each page)
+  let goes = fn(to : comma_app_state::Route) -> Unit {
+    let _ = m.dispatch(comma_app_state::AppAction::Navigate(to))
+    let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatFiles(files))))
+  }
+  goes(task)
+  dcm_came(b, [("m1", "agent")])
+  debug_assert(tabs().length() == 0, "what was there as it was first read")
+  goes(comma_app_state::Route::Home)
+  dcm_came(b, [("m1", "agent"), ("m2", "agent")])
+  debug_assert(tabs().length() == 0, "not seen")
+  goes(task)
+  dcm_came(b, [("m1", "agent"), ("m2", "agent")])
+  debug_assert(tabs().length() == 0, "nor as it is looked at again")
+  dcm_came(b, [("m1", "agent"), ("m2", "agent"), ("m3", "system")])
+  debug_assert(tabs().length() == 0, "a system message's")
+  dcm_came(b, [("m1", "agent"), ("m2", "agent"), ("m3", "system"), ("m4", "agent")])
+  debug_assert(tabs() == [comma_app_state::chat_file_key(files[3])], "an Agent's: \{tabs().join(" ")}")
+}

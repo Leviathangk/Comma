@@ -1,0 +1,408 @@
+// The panel over the composer against ChatTaskPanel.tsx, ChatTaskDock.tsx and useChatCreatedTasks.ts: which Tasks it docks,
+// the one its bar shows, what a row says and offers, and what is left once a Task is acknowledged, archived or its
+// workspace left.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_protocol"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn ctd_task(id : String, title : String, state : comma_app_state::TaskState) -> comma_app_state::TaskItem {
+  comma_app_state::TaskItem::{ id, title, state, assignee: "", priority: 0, updated_ms: 10L, report: "" }
+}
+
+fn ctd_meta(id : String, status : String, repeats~ : Option[comma_app_state::TaskLoop] = None) -> comma_app_state::TaskMeta {
+  comma_app_state::TaskMeta::{ ..tbp_meta(id), activity: status, repeats }
+}
+
+fn ctd_fed(m : comma_app_state::AppModel, f : comma_app_state::MoreFeed) -> Unit {
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(f)))
+}
+
+fn ctd_said(id : String, from : String, parts : Array[comma_app_state::Part]) -> comma_app_state::Message {
+  comma_app_state::Message::{ id, from, at_ms: comma_app_state::fixture_now_ms, parts }
+}
+
+// (Home, its chat having asked once and announced `made` in one reply)
+fn ctd_home(tasks : Array[comma_app_state::TaskItem], made : Array[String], metas~ : Array[comma_app_state::TaskMeta] = []) -> comma_app_state::AppModel {
+  let cards : Array[comma_app_state::Part] = []
+  for id in made {
+    cards.push(comma_app_state::Part::TaskCard(id))
+  }
+  let chat = [ctd_said("u1", "", [comma_app_state::Part::Said("please")]), ctd_said("a1", "Comma", cards)]
+  let m = comma_app_state::AppModel::new(tasks~, chat~, route=comma_app_state::Route::Home)
+  let runs : Array[(String, Int64)] = []
+  for t in tasks {
+    runs.push((t.id, 100L))
+  }
+  ctd_fed(m, comma_app_state::MoreFeed::TaskMeta(metas))
+  ctd_fed(m, comma_app_state::MoreFeed::TaskRuns(runs))
+  ctd_fed(m, comma_app_state::MoreFeed::TaskArchiveBans([]))
+  m
+}
+
+fn ctd_ids(m : comma_app_state::AppModel) -> String {
+  let ids : Array[String] = []
+  for x in m.home_dock(signals::untracked(fn() { m.chat.get() })) {
+    ids.push(x.item.id)
+  }
+  ids.join(",")
+}
+
+fn ctd_open(title : String) -> String {
+  msg("tasks_open", args=[("title", title)])
+}
+
+fn ctd_more(n : Int) -> String {
+  msg("chat_dock_attention_more_aria", args=[("formattedCount", "\{n}")])
+}
+
+// (the pointer put on the middle of the button `label`)
+fn ctd_over(t : ui::Tester, label : String) -> (Double, Double, Double, Double) {
+  let r = t.get(view::Role::Button, label=label).rect
+  t.move_to(r.0 + r.2 / 2.0, r.1 + r.3 / 2.0)
+  t.run_for(300.0)
+  r
+}
+
+// (how strongly `words` are drawn: 0 not at all)
+fn ctd_seen(t : ui::Tester, words : String) -> Double {
+  let mut most = 0.0
+  for d in t.drawn() {
+    if d.words == words && d.alpha > most {
+      most = d.alpha
+    }
+  }
+  most
+}
+
+test "chat Task panel: a failed Task the chat made stays docked until acknowledged, and docks again once it runs again" {
+  let tasks = [
+    ctd_task("t-fail", "Send the invoice", comma_app_state::TaskState::Cancelled),
+    ctd_task("t-err", "Sync the sheet", comma_app_state::TaskState::Cancelled),
+    ctd_task("t-off", "Old plan", comma_app_state::TaskState::Cancelled),
+    ctd_task("t-done", "Finished one", comma_app_state::TaskState::Done),
+    ctd_task("t-else", "Somebody's failure", comma_app_state::TaskState::Cancelled),
+  ]
+  let m = ctd_home(tasks, ["t-fail", "t-err", "t-off", "t-done"], metas=[ctd_meta("t-fail", "failed"), ctd_meta("t-err", "error"), ctd_meta("t-off", "cancelled"), ctd_meta("t-done", "completed"), ctd_meta("t-else", "failed")])
+  debug_assert(ctd_ids(m) == "t-fail,t-err", "only the two that failed here: " + ctd_ids(m))
+  let t = page(m)
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::Button, label=ctd_open("Send the invoice")) is Some(_), "the first of them in the bar")
+  t.click(view::Role::Button, label=ctd_more(2))
+  t.run_for(400.0)
+  let cancelled = comma_ui::TaskStatus::Cancelled.label(comma_i18n::Locale::En)
+  let red = comma_ui::colors().fg_error_primary
+  // (the chat's own cards of the three that ended have it too)
+  let reds : Array[Double] = []
+  for d in t.drawn() {
+    if d.tint == red && d.image is Some(_) && (d.w - comma_tokens::space_xl).abs() < 0.1 && !reds.contains(d.y) { reds.push(d.y) }
+  }
+  debug_assert(reds.length() == 6, "their glyphs in fg-error-primary, in the bar, on both rows and on three cards: \{reds.length()}")
+  debug_assert(shows(t, "Sync the sheet") && ctd_seen(t, cancelled) > 0.9, "both in the popover, named by their status")
+  t.click(view::Role::Button, label=msg("chat_dock_close"))
+  t.run_for(300.0)
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::DismissPanelTask("t-err", 100L))))
+  t.run_for(400.0)
+  debug_assert(ctd_ids(m) == "t-fail", "one acknowledged")
+  // (one left: Dismiss over the bubble's edge, seen under the pointer)
+  debug_assert(ctd_seen(t, msg("chat_task_dismiss")) < 0.1, "nothing over the bubble at rest")
+  let _ = ctd_over(t, ctd_open("Send the invoice"))
+  debug_assert(ctd_seen(t, msg("chat_task_dismiss")) > 0.9, "Dismiss under the pointer")
+  t.click(view::Role::Button, label=msg("chat_task_dismiss_aria", args=[("title", "Send the invoice")]))
+  t.run_for(500.0)
+  debug_assert(ctd_ids(m) == "" && t.query(view::Role::Group, label=msg("chat_task_panel_label")) is None, "no panel left")
+  ctd_fed(m, comma_app_state::MoreFeed::TaskRuns([("t-fail", 200L)]))
+  t.run_for(400.0)
+  debug_assert(ctd_ids(m) == "t-fail" && t.query(view::Role::Button, label=ctd_open("Send the invoice")) is Some(_), "it ran again and failed again")
+  t.dispose()
+}
+
+test "chat Task panel: docked in the order the chat announced them, then the workspace's others to review" {
+  let m = ctd_home([
+    ctd_task("t-w1", "Other 1", comma_app_state::TaskState::NeedsReview),
+    ctd_task("t-2", "Second", comma_app_state::TaskState::NeedsReview),
+    ctd_task("t-1", "First", comma_app_state::TaskState::InProgress),
+    ctd_task("t-w2", "Other 2", comma_app_state::TaskState::InProgress),
+  ], ["t-1", "t-2", "t-none"])
+  debug_assert(ctd_ids(m) == "t-1,t-2,t-w1", ctd_ids(m))
+  // (another's summary, newer than the list, is not taken for it: only an announced one's is)
+  ctd_fed(m, comma_app_state::MoreFeed::TaskRefFacts([comma_app_state::TaskRefFact::{ item: ctd_task("t-w1", "Other 1", comma_app_state::TaskState::Done), meta: ctd_meta("t-w1", "completed"), run_ms: 50L }]))
+  debug_assert(ctd_ids(m) == "t-1,t-2,t-w1", "as the list has it: " + ctd_ids(m))
+  // (only one a person's turn came before can be shown in the chat)
+  let by = fn(id : String) {
+    for x in m.home_dock([ctd_said("a0", "Comma", [comma_app_state::Part::TaskCard("t-1")]), ctd_said("u1", "", [comma_app_state::Part::TaskCard("t-2")])]) {
+      if x.item.id == id { return (x.message, x.reveals) }
+    }
+    ("none", false)
+  }
+  debug_assert(by("t-1") == ("a0", false) && by("t-2") == ("u1", true) && by("t-w1") == ("", false), "each one's announcement")
+}
+
+test "chat Task panel: the bar shows the one waiting for input, else the first not seen, else the first" {
+  let mk = fn(id : String, needs : Bool, unseen : Bool) {
+    comma_app_state::DockTask::{ ..comma_app_state::dock_task(ctd_task(id, id, comma_app_state::TaskState::NeedsReview)), needs_input: needs, unseen }
+  }
+  let first = fn(xs : Array[comma_app_state::DockTask]) { match comma_app_state::dock_focus(xs) { Some(x) => x.item.id; None => "" } }
+  debug_assert(first([mk("a", false, false), mk("b", false, true), mk("c", true, true), mk("d", true, false)]) == "c", "waiting for input first")
+  debug_assert(first([mk("a", false, false), mk("b", false, true), mk("c", false, true)]) == "b", "then unseen")
+  debug_assert(first([mk("a", false, false), mk("b", false, false)]) == "a" && first([]) == "", "then the first")
+  // (in the panel, as the facts come and go)
+  let tasks = [ctd_task("t-1", "One", comma_app_state::TaskState::NeedsReview), ctd_task("t-2", "Two", comma_app_state::TaskState::NeedsReview), ctd_task("t-3", "Three", comma_app_state::TaskState::NeedsReview)]
+  let m = ctd_home(tasks, ["t-1", "t-2", "t-3"])
+  let t = page(m)
+  t.run_for(400.0)
+  let leads = fn(title : String) { t.query(view::Role::Button, label=ctd_open(title)) is Some(_) }
+  debug_assert(leads("One") && !leads("Two"), "the first")
+  ctd_fed(m, comma_app_state::MoreFeed::TaskReviewUnseen(["t-2"]))
+  t.run_for(400.0)
+  debug_assert(leads("Two") && !leads("One"), "the unseen one")
+  ctd_fed(m, comma_app_state::MoreFeed::TaskMeta([ctd_meta("t-3", "escalated")]))
+  t.run_for(400.0)
+  debug_assert(leads("Three") && !leads("Two"), "the one waiting for input")
+  t.dispose()
+}
+
+test "chat Task panel: a row says what its Task waits for, why its Loop stopped, what wakes it, else its status" {
+  set_locale(comma_i18n::Locale::En)
+  let daily = comma_app_state::LoopCadence::EveryMinutes(60)
+  let looped = fn(state : String, reason : String) { Some(comma_app_state::TaskLoop::{ state, reason, cadence: daily, next_run_ms: comma_app_state::fixture_now_ms }) }
+  let said = fn(state : comma_app_state::TaskState, meta : comma_app_state::TaskMeta) {
+    dock_status(comma_app_state::DockTask::{ ..comma_app_state::dock_task(ctd_task("t", "T", state)), meta: Some(meta), needs_input: meta.activity == "escalated" })
+  }
+  let label = fn(s : comma_ui::TaskStatus) { s.label(comma_i18n::Locale::En) }
+  debug_assert(said(comma_app_state::TaskState::NeedsReview, ctd_meta("t", "escalated")) == (msg("tasks_needs_input"), false), "Needs input")
+  debug_assert(said(comma_app_state::TaskState::NeedsReview, ctd_meta("t", "needs_review")) == (label(comma_ui::TaskStatus::NeedsReview), false), "Needs review")
+  debug_assert(said(comma_app_state::TaskState::InProgress, ctd_meta("t", "running")) == (label(comma_ui::TaskStatus::InProgress), true), "In progress shimmers")
+  debug_assert(said(comma_app_state::TaskState::Loops, ctd_meta("t", "running", repeats=looped("paused", "quota"))) == (msg("task_loop_paused_quota"), false), "why it stopped")
+  debug_assert(said(comma_app_state::TaskState::Loops, ctd_meta("t", "running", repeats=looped("active", ""))) == (loop_rule_words(daily), false), "what wakes it")
+  debug_assert(said(comma_app_state::TaskState::Cancelled, ctd_meta("t", "failed")) == (label(comma_ui::TaskStatus::Cancelled), false), "failed: its status's name")
+}
+
+test "chat Task panel: a row's words follow its name, its dot is there only while unseen, its actions only under the pointer" {
+  let m = ctd_home([ctd_task("t-1", "One", comma_app_state::TaskState::NeedsReview), ctd_task("t-2", "Two", comma_app_state::TaskState::NeedsReview)], ["t-1", "t-2"], metas=[ctd_meta("t-1", "escalated"), ctd_meta("t-2", "needs_review")])
+  ctd_fed(m, comma_app_state::MoreFeed::TaskReviewUnseen(["t-2"]))
+  let t = page(m)
+  t.run_for(400.0)
+  t.click(view::Role::Button, label=ctd_more(2))
+  t.run_for(500.0)
+  t.move_to(5.0, 5.0)
+  t.run_for(300.0)
+  let row = t.get(view::Role::Button, label=ctd_open("Two")).rect
+  debug_assert((row.3 - comma_tokens::type_small.line - 2.0 * comma_tokens::space_xs).abs() < 0.1, "a row's height: \{row.3}")
+  let at = fn(words : String) {
+    let mut found = (0.0, 0.0)
+    for d in t.drawn() {
+      if d.words == words && d.y >= row.1 - 1.0 && d.y < row.1 + row.3 { found = (d.x, d.w) }
+    }
+    found
+  }
+  let dots = fn() {
+    let mut n = 0
+    for d in t.drawn() {
+      if d.ground == comma_ui::colors().bg_brand_solid && d.alpha > 0.9 && d.x >= row.0 && d.x < row.0 + row.2 && d.y >= row.1 - 60.0 && d.y < row.1 + row.3 + 60.0 && (d.w - comma_tokens::space_md).abs() < 0.1 { n = n + 1 }
+    }
+    n
+  }
+  let status = comma_ui::TaskStatus::NeedsReview.label(comma_i18n::Locale::En)
+  let name = at("Two")
+  debug_assert((at(status).0 - name.0 - name.1 - comma_tokens::space_sm).abs() < 1.0, "the status right after the name: \{at(status).0} vs \{name.0 + name.1}")
+  debug_assert(shows(t, msg("tasks_needs_input")), "Needs input on the other")
+  debug_assert(dots() == 1, "one dot: \{dots()}")
+  // (the name moves back over the dot's room once it is seen)
+  ctd_fed(m, comma_app_state::MoreFeed::TaskReviewUnseen([]))
+  t.run_for(500.0)
+  debug_assert(dots() == 0 && (name.0 - at("Two").0 - comma_tokens::space_md - comma_tokens::space_sm).abs() < 0.6, "seen: \{name.0} to \{at("Two").0}")
+  debug_assert(ctd_seen(t, msg("chat_task_reveal")) < 0.1, "no actions at rest")
+  let _ = ctd_over(t, ctd_open("Two"))
+  debug_assert(ctd_seen(t, msg("chat_task_reveal")) > 0.9 && ctd_seen(t, msg("chat_task_dismiss")) > 0.9, "they show under the pointer")
+  debug_assert((at("Two").0 - name.0).abs() < 20.0 && (t.get(view::Role::Button, label=ctd_open("Two")).rect.2 - row.2).abs() < 0.1, "and move nothing")
+  // (Dismiss clears the row out where it is)
+  t.click(view::Role::Button, label=msg("chat_task_dismiss_aria", args=[("title", "Two")]))
+  t.run_for(400.0)
+  debug_assert(ctd_ids(m) == "t-1" && t.query(view::Role::Button, label=msg("chat_dock_close")) is None, "one left: the popover goes")
+  t.dispose()
+}
+
+test "chat Task panel: Reveal in Chat shows the announcing message and acknowledges a settled Task, never one under way" {
+  let m = ctd_home([ctd_task("t-1", "One", comma_app_state::TaskState::NeedsReview), ctd_task("t-2", "Two", comma_app_state::TaskState::NeedsReview), ctd_task("t-3", "Three", comma_app_state::TaskState::InProgress), ctd_task("t-w", "Elsewhere", comma_app_state::TaskState::NeedsReview)], ["t-1", "t-2", "t-3"])
+  let t = page(m)
+  t.run_for(400.0)
+  let reveal = fn(title : String) { msg("chat_task_reveal_aria", args=[("title", title)]) }
+  let asked = fn() { signals::untracked(fn() { m.more.step_reveal.get() }) }
+  t.click(view::Role::Button, label=ctd_more(3))
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::Button, label=reveal("Elsewhere")) is None, "one the chat did not announce has nothing to show")
+  let _ = ctd_over(t, ctd_open("Two"))
+  t.click(view::Role::Button, label=reveal("Two"))
+  t.run_for(400.0)
+  debug_assert(asked().0 == "home" && asked().1 == "a1", "its message shown: \{asked().1}")
+  debug_assert(ctd_ids(m) == "t-1,t-3,t-w", "acknowledged: " + ctd_ids(m))
+  debug_assert(t.query(view::Role::Button, label=msg("chat_dock_close")) is None, "the popover closed")
+  debug_assert(m.side_task() == "", "not opened")
+  let n = asked().2
+  t.tap_text("1 in progress")
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::Button, label=msg("chat_task_dismiss_aria", args=[("title", "Three")])) is None, "one under way is not dismissed")
+  let _ = ctd_over(t, ctd_open("Three"))
+  t.click(view::Role::Button, label=reveal("Three"))
+  t.run_for(400.0)
+  debug_assert(asked().2 == n + 1 && ctd_ids(m) == "t-1,t-3,t-w", "shown, and still docked")
+  // (its result comes in the same run: nothing acknowledged it)
+  let after = fn(three : comma_app_state::TaskState) {
+    m.act(comma_app_state::AppAction::TasksLoaded([ctd_task("t-1", "One", comma_app_state::TaskState::NeedsReview), ctd_task("t-3", "Three", three)]))
+  }
+  after(comma_app_state::TaskState::NeedsReview)
+  debug_assert(ctd_ids(m) == "t-1,t-3", "its result docks: " + ctd_ids(m))
+  // (one acknowledged that is under way in the same run is docked while it is)
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::DismissPanelTask("t-3", 100L))))
+  debug_assert(ctd_ids(m) == "t-1", "acknowledged: " + ctd_ids(m))
+  after(comma_app_state::TaskState::InProgress)
+  debug_assert(ctd_ids(m) == "t-1,t-3", "under way: " + ctd_ids(m))
+  t.dispose()
+}
+
+test "chat Task panel: a press opens the Task beside the chat, with Cmd or Ctrl its page; the popover stays" {
+  for held in [0, ui::mod_cmd, ui::mod_ctrl] {
+    for folded in [true, false] {
+      let m = ctd_home([ctd_task("t-1", "One", comma_app_state::TaskState::NeedsReview), ctd_task("t-2", "Two", comma_app_state::TaskState::NeedsReview)], ["t-1", "t-2"])
+      let t = page(m)
+      t.run_for(400.0)
+      if !folded {
+        t.click(view::Role::Button, label=ctd_more(2))
+        t.run_for(400.0)
+      }
+      let title = if folded { "One" } else { "Two" }
+      let id = if folded { "t-1" } else { "t-2" }
+      t.hold_mods(held)
+      t.click(view::Role::Button, label=ctd_open(title))
+      t.hold_mods(0)
+      t.run_for(400.0)
+      let page_of = match m.route.get() { comma_app_state::Route::Tasks(_, _, Some(x)) => x; _ => "" }
+      if held == 0 {
+        debug_assert(m.side_task() == id && page_of == "", "beside: \{m.side_task()} \{page_of}")
+        debug_assert(folded || t.query(view::Role::Button, label=msg("chat_dock_close")) is Some(_), "the list stays open")
+      } else {
+        debug_assert(page_of == id && m.side_task() == "", "its page: \{page_of} \{m.side_task()}")
+      }
+      t.dispose()
+    }
+  }
+}
+
+test "chat Task panel: Archive is in the More button's menu, and a right press opens it; gone, the Task leaves nothing" {
+  let m = ctd_home([ctd_task("t-1", "One", comma_app_state::TaskState::NeedsReview)], ["t-1"])
+  let t = page(m)
+  t.run_for(400.0)
+  let bar = ctd_over(t, ctd_open("One"))
+  t.click(view::Role::Button, label=msg("tasks_archive"))
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::MenuItem, label=msg("tasks_archive")) is Some(_), "Archive in the menu")
+  t.key(ui::key_escape)
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::MenuItem, label=msg("tasks_archive")) is None && ctd_ids(m) == "t-1", "closed, nothing archived")
+  t.right_click(bar.0 + 40.0, bar.1 + bar.3 / 2.0)
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::MenuItem, label=msg("tasks_archive")) is Some(_), "a right press opens it")
+  // (archived elsewhere while the menu is open)
+  m.act(comma_app_state::AppAction::TasksLoaded([]))
+  t.run_for(500.0)
+  debug_assert(ctd_ids(m) == "" && t.query(view::Role::MenuItem, label=msg("tasks_archive")) is None && t.query(view::Role::Group, label=msg("chat_task_panel_label")) is None, "neither the menu nor the panel")
+  t.dispose()
+  // (one that may not be archived offers no menu)
+  let m2 = ctd_home([ctd_task("t-1", "One", comma_app_state::TaskState::NeedsReview)], ["t-1"])
+  ctd_fed(m2, comma_app_state::MoreFeed::TaskArchiveBans([("t-1", comma_app_state::archive_not_finished)]))
+  let t2 = page(m2)
+  t2.run_for(400.0)
+  let bar2 = ctd_over(t2, ctd_open("One"))
+  t2.right_click(bar2.0 + 40.0, bar2.1 + bar2.3 / 2.0)
+  t2.run_for(400.0)
+  debug_assert(t2.query(view::Role::Button, label=msg("tasks_archive")) is None && t2.query(view::Role::MenuItem, label=msg("tasks_archive")) is None, "no Archive")
+  t2.dispose()
+}
+
+test "chat Task panel: a Task the list lacks docks by its summary, and a workspace left leaves nothing docked" {
+  let m = ctd_home([ctd_task("t-1", "One", comma_app_state::TaskState::InProgress)], ["t-1", "t-far"])
+  debug_assert(ctd_ids(m) == "t-1", "not known: not docked")
+  let far = ctd_task("t-far", "Far one", comma_app_state::TaskState::Cancelled)
+  ctd_fed(m, comma_app_state::MoreFeed::TaskRefFacts([comma_app_state::TaskRefFact::{ item: far, meta: ctd_meta("t-far", "failed"), run_ms: 50L }, comma_app_state::TaskRefFact::{ item: ctd_task("t-1", "One", comma_app_state::TaskState::NeedsReview), meta: ctd_meta("t-1", "escalated"), run_ms: 300L }]))
+  ctd_fed(m, comma_app_state::MoreFeed::TaskReviewUnseen(["t-1"]))
+  let docked = m.home_dock(m.chat.get())
+  debug_assert(ctd_ids(m) == "t-1,t-far" && docked[0].needs_input && docked[0].unseen && docked[0].run_ms == 300L && docked[1].run_ms == 50L, "the summary's word over the list's: " + ctd_ids(m))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::DismissPanelTask("t-1", 200L))))
+  debug_assert(ctd_ids(m) == "t-1,t-far", "an older run's Dismiss clears nothing")
+  // (Archive of one the list lacks is not offered: this client cannot carry it out)
+  let t = page(m)
+  t.run_for(400.0)
+  t.click(view::Role::Button, label=ctd_more(2))
+  t.run_for(400.0)
+  let mut archives = 0
+  for _b in t.all(view::Role::Button, label=msg("tasks_archive")) { archives = archives + 1 }
+  debug_assert(archives == 1, "the listed one's alone: \{archives}")
+  t.dispose()
+  m.act(comma_app_state::AppAction::WorkspaceSwitched)
+  debug_assert(m.more.task_ref_facts.get().length() == 0 && m.more.task_review_unseen.get().length() == 0, "left behind")
+}
+
+test "chat Task panel: the pill turns while a Task runs, and shows a lone Loop's own glyph still" {
+  let count = fn(tasks : Array[comma_app_state::TaskItem], metas : Array[comma_app_state::TaskMeta]) {
+    let made : Array[String] = []
+    for x in tasks { made.push(x.id) }
+    let m = ctd_home(tasks, made, metas~)
+    let t = page(m)
+    t.run_for(400.0)
+    let r = t.get(view::Role::Group, label=msg("chat_task_panel_label")).rect
+    let glyphs : Array[Int64] = []
+    for d in t.drawn() {
+      if d.y >= r.1 && d.y < r.1 + r.3 && (d.w - comma_tokens::space_xl).abs() < 0.5 && d.image is Some(_) { glyphs.push(d.tint) }
+    }
+    t.dispose()
+    glyphs
+  }
+  let paused = Some(comma_app_state::TaskLoop::{ state: "paused", reason: "failed", cadence: comma_app_state::LoopCadence::NoCadence, next_run_ms: 0L })
+  let failed = count([ctd_task("t-1", "One", comma_app_state::TaskState::InProgress)], [ctd_meta("t-1", "running", repeats=paused)])
+  let running = count([ctd_task("t-1", "One", comma_app_state::TaskState::InProgress)], [ctd_meta("t-1", "running")])
+  debug_assert(running.contains(comma_ui::colors().sidebar_icon_secondary), "the loader while it runs")
+  debug_assert(failed != running, "a stopped Loop's own glyph instead")
+}
+
+test "chat Task panel: a list shows five rows at most, four each where Tasks in progress and Loops both have one" {
+  let tall = fn(running : Int, loops : Int) {
+    let tasks : Array[comma_app_state::TaskItem] = []
+    let made : Array[String] = []
+    for i in 0..<running { tasks.push(ctd_task("r\{i}", "Run \{i}", comma_app_state::TaskState::InProgress)); made.push("r\{i}") }
+    for i in 0..<loops { tasks.push(ctd_task("l\{i}", "Loop \{i}", comma_app_state::TaskState::Loops)); made.push("l\{i}") }
+    let t = page(ctd_home(tasks, made))
+    t.run_for(400.0)
+    t.tap_text(if running > 0 { "\{running} in progress" } else { "\{loops} Loops" })
+    t.run_for(500.0)
+    let h = t.get(view::Role::Region, label=msg("chat_dock_active_title")).rect.3
+    t.dispose()
+    h
+  }
+  let row = comma_tokens::type_small.line + 2.0 * comma_tokens::space_xs + comma_tokens::space_xxs
+  let near = fn(a : Double, b : Double) { (a - b).abs() < 0.6 }
+  let three = tall(3, 0)
+  debug_assert(near(tall(5, 0) - three, 2.0 * row) && near(tall(9, 0) - three, 2.0 * row) && near(tall(0, 9) - three, 2.0 * row), "five at most")
+  let split = tall(3, 3)
+  debug_assert(near(tall(4, 4) - split, 2.0 * row) && near(tall(9, 9) - split, 2.0 * row), "four each: \{tall(9, 9) - split}")
+}
+
+test "chat Task panel: on a touch screen what a row offers stands after its words, always seen" {
+  let m = ctd_home([ctd_task("t-1", "One", comma_app_state::TaskState::NeedsReview), ctd_task("t-2", "Two", comma_app_state::TaskState::NeedsReview)], ["t-1", "t-2"])
+  let t = page(m)
+  ui::set_pointing(Some(ui::Pointing::Finger))
+  t.run_for(400.0)
+  t.click(view::Role::Button, label=ctd_more(2))
+  t.run_for(500.0)
+  let name = t.get(view::Role::Button, label=ctd_open("Two")).rect
+  let dismiss = t.get(view::Role::Button, label=msg("chat_task_dismiss_aria", args=[("title", "Two")])).rect
+  ui::set_pointing(None)
+  debug_assert(ctd_seen(t, msg("chat_task_reveal")) > 0.9, "seen with nothing pointed at")
+  debug_assert(dismiss.0 >= name.0 + name.2 - 0.1, "beside the row's button, not over it: \{dismiss.0} vs \{name.0 + name.2}")
+  t.dispose()
+}

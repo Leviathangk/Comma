@@ -1,0 +1,236 @@
+// The Accessibility and Screen Recording grants of the Computer Use helper, asked of the helper itself (the Electron
+// app's `connector.ts` `runComputerUsePermissionCommand`). macOS keeps a grant for the program that uses it: the helper
+// operates the computer, not Comma, so Comma's own grants say nothing about it and Comma's own prompt would grant the
+// wrong program.
+//
+// - Read (`--permissions-status`) and asked for (`--permissions-ui`, the helper's window: both grants, each with its
+//   pane) through `open`, so that the helper runs as the app macOS knows, never as a child of Comma's. `--prepare-app`
+//   first installs its standalone copy and says where; the copy inside Comma refuses to run.
+// - Each command ends within `computer_use_command_ms` or is killed, and at once when Comma quits. No helper, no
+//   answer, one that is not understood: an error, never a grant made up.
+// - One thread reads and another opens: Allow is not kept waiting by a read under way.
+
+import "json"
+import "proc"
+import "ui"
+
+///|
+/// The longest one of the helper's commands may take (connector.ts `timeout: 15_000`).
+pub let computer_use_command_ms : Int64 = 15000L
+
+///|
+/// How a command ended (`code` 1 where it could not start or was stopped) and what it wrote.
+pub struct CuRun {
+  pub code : Int
+  pub stdout : String
+  pub stderr : String
+}
+
+///|
+/// The system as the helper's grants reach it: its app ("" where it is not there), a command run to its end, a private
+/// directory for what `open` writes, a file read from it, and that directory put away with what is in it.
+pub struct CuPorts {
+  helper : () -> String
+  run : (Array[String]) -> CuRun
+  temp_dir : () -> Option[String]
+  read : (String) -> Option[String]
+  put_away : (String) -> Unit
+}
+
+///|
+pub enum CuCmd {
+  Read
+  // (the grant it was asked for as: what is told when it opened)
+  Open(String)
+}
+
+///|
+pub enum CuEv {
+  // (whether the helper has Accessibility, and Screen Recording; or why it could not be told)
+  Grants(Result[(Bool, Bool), String])
+  // (the grant asked for, and why nothing opened: "" it did)
+  Opened(String, String)
+}
+
+///|
+/// Runs `argv` to its end, for at most `ms`: killed with what it started when its time is up or `stop` is set (never
+/// started once it is).
+pub fn cu_run(w : World, argv : Array[String], stop : AtomicInt, ms~ : Int64 = computer_use_command_ms) -> CuRun {
+  if stop.load() != 0 {
+    return CuRun::{ code: 1, stdout: "", stderr: "Command stopped." }
+  }
+  // (a group of its own: killed with whatever it started)
+  let opts = proc::SpawnOptions::{ ..proc::spawn_options(), new_process_group: true, stdin: proc::Stdio::Null, stdout: proc::Stdio::Pipe, stderr: proc::Stdio::Pipe }
+  let ch = match proc::start(w, argv, opts) {
+    Ok(c) => c
+    Err(e) => return CuRun::{ code: 1, stdout: "", stderr: e.to_string() }
+  }
+  let until = proc::monotonic_ms(w) + ms
+  let (out, err) = (StringBuilder::new(), StringBuilder::new())
+  let mut out_open = true
+  let mut err_open = true
+  let mut ended : Option[proc::ExitStatus] = None
+  while ended is None && stop.load() == 0 && proc::monotonic_ms(w) < until {
+    // (waited on: its output, then its errors, then its end; each for a moment, so that `stop` is seen)
+    if out_open {
+      match proc::child_read_stdout_timeout(w, ch, 65536, 50) {
+        Ok(proc::ReadChunk::Data(b)) => out.write_string(b.to_string())
+        Ok(proc::ReadChunk::Timeout) => ()
+        _ => out_open = false
+      }
+    }
+    if err_open {
+      match proc::child_read_stderr_timeout(w, ch, 65536, if out_open { 0 } else { 50 }) {
+        Ok(proc::ReadChunk::Data(b)) => err.write_string(b.to_string())
+        Ok(proc::ReadChunk::Timeout) => ()
+        _ => err_open = false
+      }
+    }
+    if !out_open && !err_open {
+      match proc::child_wait_timeout(w, ch, 50) {
+        Ok(st) => ended = st
+        Err(_) => break
+      }
+    }
+  }
+  if ended is None {
+    let _ = proc::child_kill_tree(w, ch)
+    let _ = proc::child_wait_timeout(w, ch, 1000)
+  }
+  proc::child_close(w, ch)
+  match ended {
+    Some(proc::ExitStatus::Exited(code)) => CuRun::{ code, stdout: out.to_string(), stderr: err.to_string() }
+    _ => CuRun::{ code: 1, stdout: out.to_string(), stderr: "Command stopped." }
+  }
+}
+
+fn cu_error(what : String, r : CuRun) -> String {
+  let said = r.stderr.trim().to_string()
+  let said = if said != "" { said } else { r.stdout.trim().to_string() }
+  what + " failed with code " + r.code.to_string() + ": " + (if said != "" { said } else { "no output" })
+}
+
+// (the helper's standalone app, installed where it is not yet)
+fn cu_prepare(p : CuPorts) -> Result[String, String] {
+  let helper = (p.helper)()
+  if helper == "" {
+    return Err("ComputerUse helper is missing.")
+  }
+  let r = (p.run)([helper + "/Contents/MacOS/CommaComputerUseDaemon", "--prepare-app"])
+  if r.code != 0 {
+    return Err(cu_error("ComputerUse installation", r))
+  }
+  let app = r.stdout.trim().to_string()
+  if app == "" { Err("ComputerUse returned no application path.") } else { Ok(app) }
+}
+
+// (`open -W` on an app that has already ended: it did what it was opened for)
+fn cu_ended_before_waited(r : CuRun) -> Bool {
+  r.code == 1 && r.stderr.trim() == "Unable to block on applications (initial call to kevent() failed: No such process)"
+}
+
+///|
+/// The grants in what `--permissions-status` wrote: both told, by a helper that says it could.
+pub fn cu_grants_of(text : String) -> Result[(Bool, Bool), String] {
+  if text.trim() == "" {
+    return Err("ComputerUse returned an empty response.")
+  }
+  let j = match json::parse(text.trim().to_string()) {
+    Ok(j) => j
+    Err(_) => return Err("ComputerUse returned a response that is not JSON.")
+  }
+  if j.get_bool("ok") != Some(true) {
+    for k in ["error", "text", "message"] {
+      match j.get_str(k) {
+        Some(s) if s != "" => return Err(s)
+        _ => ()
+      }
+    }
+    return Err("ComputerUse permission flow failed.")
+  }
+  match j.get("permissions") {
+    Some(g) =>
+      match (g.get_bool("accessibility"), g.get_bool("screenRecording")) {
+        (Some(a), Some(s)) => Ok((a, s))
+        _ => Err("ComputerUse returned no permission status.")
+      }
+    None => Err("ComputerUse returned no permission status.")
+  }
+}
+
+///|
+/// The helper's grants as it says them now.
+pub fn cu_read_grants(p : CuPorts) -> Result[(Bool, Bool), String] {
+  let app = match cu_prepare(p) {
+    Ok(a) => a
+    Err(e) => return Err(e)
+  }
+  let dir = match (p.temp_dir)() {
+    Some(d) => d
+    None => return Err("No private directory for the permission status.")
+  }
+  let status = dir + "/status.json"
+  let r = (p.run)(["/usr/bin/open", "-n", "-g", "-W", "--stdout", status, "--stderr", dir + "/stderr", app, "--args", "--permissions-status"])
+  let text = if r.code == 0 || cu_ended_before_waited(r) { (p.read)(status) } else { None }
+  (p.put_away)(dir)
+  match text {
+    Some(t) => cu_grants_of(t)
+    None => Err(if r.code == 0 || cu_ended_before_waited(r) { "ComputerUse wrote no permission status." } else { cu_error("ComputerUse permissions", r) })
+  }
+}
+
+///|
+/// The helper's own window opened, where both grants are given: why it did not open, "" once it has.
+pub fn cu_open_flow(p : CuPorts) -> String {
+  match cu_prepare(p) {
+    Ok(app) => {
+      let r = (p.run)(["/usr/bin/open", "-n", app, "--args", "--permissions-ui"])
+      if r.code == 0 { "" } else { cu_error("ComputerUse permissions", r) }
+    }
+    Err(e) => e
+  }
+}
+
+///|
+pub fn cu_grants_step(p : CuPorts, cmd : CuCmd, emit : (CuEv) -> Unit) -> Unit {
+  match cmd {
+    CuCmd::Read => emit(CuEv::Grants(cu_read_grants(p)))
+    CuCmd::Open(id) => emit(CuEv::Opened(id, cu_open_flow(p)))
+  }
+}
+
+fn cu_temp_dir() -> Option[String] {
+  let cap = 1024
+  let buf = unsafe { ptr_alloc(cap.to_int64()) }
+  let prefix = "comma-permissions-"
+  let n = unsafe { comma_fs_mkdtemp_private(prefix.as_cstr(), buf, cap.to_int64()) }
+  let _ = prefix.length()
+  let dir = if n > 0 && n < cap { Some(unsafe { bytes_from_ptr(buf, n) }.to_string()) } else { None }
+  unsafe { ptr_free(buf) }
+  dir
+}
+
+///|
+/// The Mac's own: `helper` finds the helper's app each time it is needed; every command stops as `stop` is set.
+pub fn cu_ports(w : World, helper : () -> String, stop : AtomicInt) -> CuPorts {
+  CuPorts::{
+    helper,
+    run: fn(argv : Array[String]) { cu_run(w, argv, stop) },
+    temp_dir: fn() { cu_temp_dir() },
+    read: fn(path : String) { ls_fs_read_text(path) },
+    put_away: fn(dir : String) {
+      native_unlink(dir + "/status.json")
+      native_unlink(dir + "/stderr")
+      let _ = native_rmdir_ok(dir)
+    },
+  }
+}
+
+///|
+/// One of the two threads: the helper is looked for in Comma's `resources` (or where its variable says) each time.
+pub fn cu_grants_run(w : World, ctx : ui::WorkerCtx[CuCmd, CuEv], resources : String, inherit : Bool, stop : AtomicInt) -> Unit {
+  let env = env_get(w, Helper::ComputerUseDaemon.env_name()).unwrap_or("")
+  let darwin_major = host_darwin_major(w, DesktopOs::MacOS)
+  let ports = cu_ports(w, fn() { resolve_bundled_computer_use_helper(resources, DesktopOs::MacOS, ls_fs_exists, env_override=env, inherit~, darwin_major~) }, stop)
+  ctx.run_loop(fn(cmd : CuCmd, emit : (CuEv) -> Unit) { cu_grants_step(ports, cmd, emit) })
+}

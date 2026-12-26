@@ -26,6 +26,16 @@ import "hostapi"
 import "signals"
 import "ui"
 
+// (a Drive upload begun, kept to be sent again (core drive/transfers.ts `#uploads`): its transfer, the file, and the
+// space and folder it was begun for)
+struct KeptUpload {
+  id : Int
+  name : String
+  bytes : Bytes
+  space : String
+  path : Array[String]
+}
+
 ///|
 /// What the bridge keeps of the surfaces: the bytes picked waiting for their ids, the attachments sent (model id to
 /// the core's key), the saves waiting on a read (transfer, file, name), the Drive version and workspaces last given.
@@ -66,9 +76,9 @@ pub struct SurfaceLink {
   drive_uploads_waiting : Array[(String, Int, String, Bytes)]
   // The file "Show in Drive" looks for (space, path), whether Drive was seen being read since, how often it looked.
   mut drive_find : Option[(String, String, Bool, Int)]
-  // The bytes of the Drive uploads begun (transfer id, name, bytes), oldest first, kept for a retry within
-  // `BYTE_BUFFER_MAX` (the oldest let go past it): a retry of one let go asks for the file again (#6931).
-  uploads_kept : Array[(Int, String, Bytes)]
+  // The Drive uploads begun, oldest first, kept for a retry within `BYTE_BUFFER_MAX` (the oldest let go past it): a
+  // retry of one let go asks for the file again (#6931).
+  uploads_kept : Array[KeptUpload]
   // Documents being saved over their files: (core write key, what to tell once written or refused).
   doc_saves : Array[(String, (Int, String) -> Unit)]
   mut doc_save_serial : Int
@@ -84,6 +94,7 @@ pub struct SurfaceLink {
   mut local_drive_upload : Option[(String, Array[String], Array[(Int, String, Bytes)]) -> Bool]
   mut local_drive_drop_paths : Option[(String, Array[String], Array[String]) -> Bool]
   mut local_drive_read : Option[(Int, String, String, String) -> Bool]
+  mut local_drive_reads_dropped : Option[(Int) -> Unit]
   mut local_drive_delete : Option[(Int, Array[String]) -> Bool]
   // The confirmed deletions under way (drive_delete.pion).
   drive_deletes : Array[DriveDeleting]
@@ -128,6 +139,7 @@ pub fn SurfaceLink::new() -> SurfaceLink {
     local_drive_upload: None,
     local_drive_drop_paths: None,
     local_drive_read: None,
+    local_drive_reads_dropped: None,
     local_drive_delete: None,
     drive_deletes: [],
     drive_delete_serial: 0,
@@ -247,6 +259,21 @@ pub fn Bridge::on_local_drive_read(self : Bridge, f : (Int, String, String, Stri
 }
 
 ///|
+/// Told when the reads asked by `on_local_drive_read` up to a request id are no longer waited on (signed out, another
+/// workspace, local Drive off or on again): the host stops them. Request ids only rise.
+pub fn Bridge::on_local_drive_reads_dropped(self : Bridge, f : (Int) -> Unit) -> Unit {
+  self.surf.local_drive_reads_dropped = Some(f)
+}
+
+// (their answers fenced off by `MoreWire::forget` or the local Drive's switch: told to the host)
+fn Bridge::drop_local_drive_reads(self : Bridge) -> Unit {
+  match self.surf.local_drive_reads_dropped {
+    Some(f) => f(self.wire.local_drive_attach_seq)
+    None => ()
+  }
+}
+
+///|
 /// Whether the host has a local Drive dropped-path handler installed for the currently selected Drive space.
 pub fn Bridge::has_local_drive_drop_paths(self : Bridge) -> Bool {
   if self.surf.local_drive_drop_paths is None {
@@ -293,13 +320,20 @@ pub fn Bridge::picked(self : Bridge, p : comma_app_state::PickFor, files : Array
 
 ///|
 /// Files picked for `p` explicitly bound to `thread` (never relying on whichever route is open when the picker returns).
-pub fn Bridge::picked_for(self : Bridge, thread : String, p : comma_app_state::PickFor, files : Array[(String, Bytes)]) -> Unit {
+pub fn Bridge::picked_for(self : Bridge, thread : String, p : comma_app_state::PickFor, picked : Array[(String, Bytes)]) -> Unit {
+  let onto = match p {
+    comma_app_state::PickFor::PickCardImages(card) => comma_app_state::card_thread(card)
+    comma_app_state::PickFor::PickNewTask => comma_app_state::new_task_thread
+    comma_app_state::PickFor::PickAttach => thread
+    _ => ""
+  }
+  let files = if onto == "" || self.holds_photos(onto) { picked } else { self.photos_taken(onto, picked, fn(f : (String, Bytes)) { f.0 }, fn(f : (String, Bytes)) { f.1 }) }
   match p {
     // (a question card's Other images: the pictures among them, held under the card, never a composer's)
     comma_app_state::PickFor::PickCardImages(card) => {
       let images : Array[(String, String, Bytes)] = []
       for f in files {
-        if comma_app_state::kind_of_name(f.0) == comma_app_state::FileKind::KindImage {
+        if comma_app_state::kind_of_name(f.0) == comma_app_state::FileKind::KindImage || (comma_app_state::is_camera_photo(f.0) && self.holds_photos(onto)) {
           card_pick_serial.v = card_pick_serial.v + 1
           images.push(("card-pick-" + card_pick_serial.v.to_string(), f.0, f.1))
         }
@@ -328,7 +362,7 @@ pub fn Bridge::picked_for(self : Bridge, thread : String, p : comma_app_state::P
       }
       return
     }
-    comma_app_state::PickFor::PickAttach if thread == comma_app_state::new_task_thread || self.attachment_station(thread) != "" => {
+    comma_app_state::PickFor::PickAttach if thread == comma_app_state::new_task_thread || thread.starts_with(comma_app_state::card_thread("")) || self.attachment_station(thread) != "" => {
       let held : Array[(String, String, Bytes)] = []
       for f in files {
         card_pick_serial.v = card_pick_serial.v + 1
@@ -352,7 +386,7 @@ pub fn Bridge::picked_for(self : Bridge, thread : String, p : comma_app_state::P
   let mut used_bytes = self.more.buffered_bytes()
   let mut skipped_mem = 0
   let failures : Array[(String, String)] = []
-  let used = signals::untracked(fn() { self.model.attachment_count(thread) })
+  let used = signals::untracked(fn() { self.model.uploads_count(thread) })
   for f in files {
     let sz = f.1.length().to_int64()
     if p == comma_app_state::PickFor::PickAttach && used_bytes + sz > BYTE_BUFFER_MAX {
@@ -362,7 +396,7 @@ pub fn Bridge::picked_for(self : Bridge, thread : String, p : comma_app_state::P
     }
     if p == comma_app_state::PickFor::PickAttach {
       if used + listed.length() >= comma_app_state::ATTACHMENTS_MAX {
-        failures.push((f.0, comma_app::msg("chat_attach_refused_many", args=[("count", "1")])))
+        failures.push((f.0, comma_app::msg("chat_too_many_attachments")))
         continue
       }
       used_bytes = used_bytes + sz
@@ -398,7 +432,7 @@ fn Bridge::attachment_still_missing(self : Bridge, target_conv : String, crid : 
 /// disk file streamed to the conversation's destination.
 pub fn Bridge::rebind_send_attachment_path(self : Bridge, conv : String, crid : String, att_id : String, name : String, path : String, size : Int64) -> Unit {
   let target = self.resolve_thread_conv(conv)
-  if target == "" || crid == "" || att_id == "" || path == "" || size <= 0L || !self.attachment_still_missing(target, crid, att_id) {
+  if target == "" || crid == "" || att_id == "" || path == "" || !self.attachment_still_missing(target, crid, att_id) {
     return
   }
   let ws = self.ports.core.current_workspace().unwrap_or("")
@@ -418,7 +452,7 @@ pub fn Bridge::rebind_send_attachment_path(self : Bridge, conv : String, crid : 
 /// uploaded to the same destination as the original message.
 pub fn Bridge::rebind_send_attachment_bytes(self : Bridge, conv : String, crid : String, att_id : String, name : String, bytes : Bytes) -> Unit {
   let target = self.resolve_thread_conv(conv)
-  if target == "" || crid == "" || att_id == "" || bytes.length() == 0 || !self.attachment_still_missing(target, crid, att_id) {
+  if target == "" || crid == "" || att_id == "" || !self.attachment_still_missing(target, crid, att_id) {
     return
   }
   card_pick_serial.v = card_pick_serial.v + 1
@@ -453,41 +487,30 @@ fn upload_words(code : String) -> String {
   }
 }
 
-// (an upload's name and bytes: the `i`th of those just picked, kept for a retry within `BYTE_BUFFER_MAX`; else, a
-// retry, what was kept for transfer `id`)
-fn Bridge::upload_source(self : Bridge, i : Int, id : Int) -> Option[(String, Bytes, String)] {
-  if i < self.surf.waiting.length() {
-    let (name, bytes, ws) = self.surf.waiting[i]
-    self.surf.uploads_kept.push((id, name, bytes))
-    let mut total = 0L
-    for k in self.surf.uploads_kept {
-      total = total + k.2.length().to_int64()
-    }
-    let mut drop = 0
-    while total > BYTE_BUFFER_MAX && drop < self.surf.uploads_kept.length() {
-      total = total - self.surf.uploads_kept[drop].2.length().to_int64()
-      drop += 1
-    }
-    if drop > 0 {
-      let rest : Array[(Int, String, Bytes)] = []
-      for j, k in self.surf.uploads_kept {
-        if j >= drop {
-          rest.push(k)
-        }
-      }
-      self.surf.uploads_kept.clear()
-      for k in rest {
-        self.surf.uploads_kept.push(k)
-      }
-    }
-    return Some((name, bytes, ws))
-  }
+// (an upload begun: its bytes and where it goes kept for a retry within `BYTE_BUFFER_MAX`)
+fn Bridge::keep_upload(self : Bridge, up : KeptUpload) -> Unit {
+  self.surf.uploads_kept.push(up)
+  let mut total = 0L
   for k in self.surf.uploads_kept {
-    if k.0 == id {
-      return Some((k.1, k.2, ""))
+    total = total + k.bytes.length().to_int64()
+  }
+  let mut drop = 0
+  while total > BYTE_BUFFER_MAX && drop < self.surf.uploads_kept.length() {
+    total = total - self.surf.uploads_kept[drop].bytes.length().to_int64()
+    drop += 1
+  }
+  if drop > 0 {
+    let rest : Array[KeptUpload] = []
+    for j, k in self.surf.uploads_kept {
+      if j >= drop {
+        rest.push(k)
+      }
+    }
+    self.surf.uploads_kept.clear()
+    for k in rest {
+      self.surf.uploads_kept.push(k)
     }
   }
-  None
 }
 
 ///|
@@ -505,9 +528,9 @@ pub fn Bridge::upload_retry_expired(self : Bridge, id : Int) -> Unit {
 
 // (an upload written: its bytes let go)
 fn Bridge::upload_done(self : Bridge, id : Int) -> Unit {
-  let next : Array[(Int, String, Bytes)] = []
+  let next : Array[KeptUpload] = []
   for k in self.surf.uploads_kept {
-    if k.0 != id {
+    if k.id != id {
       next.push(k)
     }
   }
@@ -530,6 +553,69 @@ pub fn Bridge::drive_upload_failed(self : Bridge) -> Unit {
 pub let HOSTED_BATCH_FILES : Int = 16
 
 pub let HOSTED_BATCH_BYTES : Int = 33554432
+
+// (uploads sent to a Drive space's folder: this device's node's, else the hosted Drive's where it is written)
+fn Bridge::upload_to_drive(self : Bridge, space : String, path : Array[String], ups : Array[KeptUpload]) -> Unit {
+  let mut is_local_space = false
+  for sp in signals::untracked(fn() { self.model.drive_spaces.get() }) {
+    if sp.id == space && !sp.remote && sp.writable {
+      is_local_space = true
+      break
+    }
+  }
+  let mut handled = false
+  if is_local_space {
+    match self.surf.local_drive_upload {
+      Some(upload) => {
+        let batch : Array[(Int, String, Bytes)] = []
+        for up in ups {
+          batch.push((up.id, up.name, up.bytes))
+        }
+        if batch.length() > 0 {
+          handled = upload(space, path, batch)
+        }
+      }
+      None => ()
+    }
+  }
+  if !handled {
+    let mut hosted_writable = false
+    if space == "comma-drive" {
+      for sp in self.ports.core.drive().spaces {
+        if sp.id == "comma-drive" && sp.writable {
+          hosted_writable = true
+          break
+        }
+      }
+    }
+    if !hosted_writable {
+      for up in ups {
+        self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::TransferSaid(up.id, comma_app_state::TransferStage::Refused(comma_app::msg("drive_read_only_agents_publish")))))
+      }
+    } else {
+      let dir = path.join("/")
+      let mut too_large = false
+      for up in ups {
+        let id = up.id
+        let name = up.name.trim("/").to_string()
+        let rel_path = if dir != "" { dir + "/" + name } else { name }
+        if up.bytes.length() > comma_protocol::DRIVE_HOSTED_UPLOAD_MAX {
+          // (left out before it begins: no row of its own)
+          too_large = true
+          self.upload_done(id)
+          self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DropTransfer(id)))
+        } else {
+          self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::TransferSaid(id, comma_app_state::TransferStage::Moving)))
+          self.surf.drive_uploads_waiting.push(("drv-up:" + id.to_string(), id, rel_path, up.bytes))
+        }
+      }
+      self.send_drive_uploads()
+      if too_large {
+        self.drive_upload_failed()
+      }
+    }
+  }
+}
 
 // (the next batch of the hosted uploads waiting sent, once the one before it is through (driveTransfers.ts
 // `uploadDriveFiles` awaits each))
@@ -567,11 +653,15 @@ pub let drive_find_most : Int = 600
 
 ///|
 /// The file "Show in Drive" looks for, once the Drive it is in is listed (useDriveFileReveal.ts): its folder opened, the
-/// file told to the list; no such file, or a path no file can be at, said.
+/// file told to the list; no such file, or a path no file can be at, said. Drive left meanwhile, it is let go, unsaid.
 pub fn Bridge::drive_find_step(self : Bridge) -> Unit {
   let (space, path, seen, looked) = match self.surf.drive_find {
     Some(x) => x
     None => return
+  }
+  if signals::untracked(fn() { self.model.route.get() }) != comma_app_state::Route::Place(comma_app_state::Nav::Drive) {
+    self.surf.drive_find = None
+    return
   }
   let parts : Array[String] = []
   let mut good = path != ""
@@ -655,82 +745,33 @@ pub fn Bridge::surface_effect(self : Bridge, fx : comma_app_state::SurfaceFx) ->
       }
       send(comma_core::CoreCmd::CancelGroupUpload(key))
     }
-    comma_app_state::SurfaceFx::UploadFiles(space, path, ids0) => {
-      // (each upload's bytes: the ones just picked, by their place, kept for a retry; a retry's from what was kept, or,
-      // let go, the transfer refused with the words that ask for the file again (driveTransfers.ts
-      // `isRetryExpiredError`))
-      let ids : Array[Int] = []
-      let sources : Array[(String, Bytes, String)] = []
-      for i, id in ids0 {
-        match self.upload_source(i, id) {
-          Some(src) => {
-            ids.push(id)
-            sources.push(src)
-          }
-          None => self.upload_retry_expired(id)
-        }
-      }
-      let mut is_local_space = false
-      for sp in signals::untracked(fn() { self.model.drive_spaces.get() }) {
-        if sp.id == space && !sp.remote && sp.writable {
-          is_local_space = true
-          break
-        }
-      }
-      let mut handled = false
-      if is_local_space {
-        match self.surf.local_drive_upload {
-          Some(upload) => {
-            let batch : Array[(Int, String, Bytes)] = []
-            for i, id in ids {
-              let (name, bytes, _) = sources[i]
-              batch.push((id, name, bytes))
-            }
-            if batch.length() > 0 {
-              handled = upload(space, path, batch)
-            }
-          }
-          None => ()
-        }
-      }
-      if !handled {
-        let mut hosted_writable = false
-        if space == "comma-drive" {
-          for sp in self.ports.core.drive().spaces {
-            if sp.id == "comma-drive" && sp.writable {
-              hosted_writable = true
-              break
-            }
-          }
-        }
-        if !hosted_writable {
-          for id in ids {
-            self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::TransferSaid(id, comma_app_state::TransferStage::Refused(comma_app::msg("drive_read_only_agents_publish")))))
-          }
+    comma_app_state::SurfaceFx::UploadFiles(space, path, ids) => {
+      // (each upload's bytes: the ones just picked, by their place)
+      let ups : Array[KeptUpload] = []
+      for i, id in ids {
+        if i < self.surf.waiting.length() {
+          let (name, bytes, _) = self.surf.waiting[i]
+          let up = KeptUpload::{ id, name, bytes, space, path }
+          self.keep_upload(up)
+          ups.push(up)
         } else {
-          let dir = path.join("/")
-          let mut too_large = false
-          for i, id in ids {
-            if i < sources.length() {
-              let (raw_name, bytes, _) = sources[i]
-              let name = raw_name.trim("/").to_string()
-              let rel_path = if dir != "" { dir + "/" + name } else { name }
-              if bytes.length() > comma_protocol::DRIVE_HOSTED_UPLOAD_MAX {
-                // (left out before it begins: no row of its own)
-                too_large = true
-                self.upload_done(id)
-                self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DropTransfer(id)))
-              } else {
-                self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::TransferSaid(id, comma_app_state::TransferStage::Moving)))
-                self.surf.drive_uploads_waiting.push(("drv-up:" + id.to_string(), id, rel_path, bytes))
-              }
-            }
-          }
-          self.send_drive_uploads()
-          if too_large {
-            self.drive_upload_failed()
-          }
+          self.upload_retry_expired(id)
         }
+      }
+      self.upload_to_drive(space, path, ups)
+    }
+    // (core drive/transfers.ts `retry`: the row's own upload again, to the space and folder it was begun for whatever
+    // Drive shows now; its bytes let go, refused with the words that ask for the file again (`isRetryExpiredError`))
+    comma_app_state::SurfaceFx::RetryUpload(id) => {
+      let mut kept : Option[KeptUpload] = None
+      for k in self.surf.uploads_kept {
+        if k.id == id {
+          kept = Some(k)
+        }
+      }
+      match kept {
+        Some(up) => self.upload_to_drive(up.space, up.path, [up])
+        None => self.upload_retry_expired(id)
       }
     }
     comma_app_state::SurfaceFx::SaveFile(tid, fid, name) => {
@@ -825,33 +866,54 @@ fn Bridge::no_host(self : Bridge, fx : comma_app_state::SurfaceFx) -> Unit {
 
 // (chat file `key`, saved at `path`, put on the clipboard as a file: nothing is said where the copy was stopped meanwhile
 // (`StopChatCopy`); refused, its file is no more counted on; fileClipboard.ts `copyDownloadToClipboard`)
-fn Bridge::copy_chat_file(self : Bridge, key : String, path : String, name : String) -> Unit {
+// (said by the name it was saved under, `saved.fileName`; `task`: a Task's file, in its own words)
+fn Bridge::copy_chat_file(self : Bridge, key : String, path : String, task : Bool) -> Unit {
   let x = self.wire
-  self.copy_saved([path], name, fn(ok : Bool) {
+  self.copy_saved([path], saved_name(path), task~, fn(ok : Bool) {
     if !ok {
       x.copies.remove(key)
     }
-    let said = x.copying.contains(key)
-    drop_key(x.copying, key)
+    let said = x.copying.contains((key, task))
+    drop_copy(x.copying, (key, task))
     said
   })
 }
 
+// (the last part of a saved file's path, as either system writes it)
+fn saved_name(path : String) -> String {
+  let mut from = 0
+  for i in 0..<path.length() {
+    if path.code_unit_at(i) == 0x2F || path.code_unit_at(i) == 0x5C {
+      from = i + 1
+    }
+  }
+  path.slice(from, path.length())
+}
+
 // (the files at `paths` put on the clipboard: said as the system answers the write, where `over` says it is to be)
-fn Bridge::copy_saved(self : Bridge, paths : Array[String], name : String, over : (Bool) -> Bool) -> Unit {
+fn Bridge::copy_saved(self : Bridge, paths : Array[String], name : String, over : (Bool) -> Bool, task~ : Bool = false) -> Unit {
   hostapi::host().clipboard_set_files_then(paths, fn(ok : Bool) {
     if !over(ok) {
       return
     }
-    if ok {
+    if ok && task {
+      self.model.say("", said="file_copied", detail=comma_app::msg("video_context_file_copied_description", args=[("name", name)]), tone=comma_app_state::NoticeTone::NoticeDone, key="file-file-copy")
+    } else if ok {
       self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(comma_app::msg("video_context_file_copied"), comma_app::msg("video_context_file_copied_description", args=[("name", name)]), comma_app_state::NoticeTone::NoticeDone)))
     } else {
-      self.copy_failed()
+      self.copy_failed(task~)
     }
   })
 }
 
-fn Bridge::copy_failed(self : Bridge) -> Unit {
+// (the notice a Task's file's failures share: TaskFileMenu.tsx `failed`, a second in the first one's place)
+let TASK_FILE_FAILED : String = "task-file-action-failed"
+
+fn Bridge::copy_failed(self : Bridge, task~ : Bool = false) -> Unit {
+  if task {
+    self.model.say("", said="task_panel_file_copy_failed", tone=comma_app_state::NoticeTone::NoticeFailed, key=TASK_FILE_FAILED)
+    return
+  }
   self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(comma_app::msg("video_context_file_copy_failed"), "", comma_app_state::NoticeTone::NoticeFailed)))
 }
 
@@ -1059,12 +1121,23 @@ pub fn Bridge::surfaces_from_core(self : Bridge) -> Unit {
   let team = now != "" && comma_workspace::is_team(core.workspace_kind(now))
   let local_drive = core.workspace_local_drive(now)
   let (prev_team, prev_local_drive) = signals::untracked(fn() { (self.model.workspace_team.get(), self.model.workspace_local_drive.get()) })
+  let mut ask_dropped = false
   if prev_local_drive != local_drive {
     self.wire.local_drive_attach_epoch = self.wire.local_drive_attach_epoch + 1
+    for d in self.wire.local_drive_attach {
+      if d.2 == drive_ask_thread {
+        ask_dropped = true
+      }
+    }
     self.wire.local_drive_attach = []
+    self.drop_local_drive_reads()
   }
   if (prev_team, prev_local_drive) != (team, local_drive) {
     self.model_do(comma_app_state::AppAction::WorkspaceKind(team, local_drive))
+  }
+  // (an Ask Comma Agent waiting on a dropped read: that file left out, so the asks behind it go on)
+  if ask_dropped {
+    self.drive_ask_read(None)
   }
   self.drive_node_enroll(now)
 }

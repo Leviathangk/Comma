@@ -11,6 +11,7 @@ import {
   type SyntheticEvent,
 } from "react";
 import { MediaMenuContext } from "../../../../file-preview/useMediaContextMenu";
+import { WHITEBOARD_MEDIA_DRAG_MIME } from "../../../../whiteboard/mediaDrop";
 import { copyImageBlob } from "../../../../../runtime-files/imageClipboard";
 import {
   isGroupImagePreviewPath,
@@ -33,6 +34,7 @@ type PreviewRequest = { key: string; previewRef: ChatImagePreviewRef };
 
 export function useImagePreviews({
   attachments,
+  fromAgent = false,
   messageId,
   nearViewport,
   onPreviewLocalFile,
@@ -41,6 +43,8 @@ export function useImagePreviews({
   targets: { imagePositions, previewImages },
 }: {
   attachments: ChatAttachment[];
+  /** The message is an agent's. */
+  fromAgent?: boolean | undefined;
   messageId: string;
   nearViewport: boolean;
   onPreviewLocalFile: LocalFilePreviewLoader | undefined;
@@ -150,6 +154,23 @@ export function useImagePreviews({
               onCopy: async () => copyImageBlob(await read()),
               src: preview.url,
               ...(attachment.uploadingId ? { uploading: true } : {}),
+              ...(sourceContext && attachment.attachmentIndex !== undefined
+                ? {
+                    onDragStart: (event) => {
+                      event.dataTransfer?.setData(
+                        WHITEBOARD_MEDIA_DRAG_MIME,
+                        JSON.stringify({
+                          kind: "image",
+                          groupId: sourceContext.groupId,
+                          conversationId: sourceContext.conversationId,
+                          messageId,
+                          attachmentIndex: attachment.attachmentIndex,
+                          fileName: attachmentLabel(attachment, messagesApi),
+                        })
+                      );
+                    },
+                  }
+                : {}),
               ...(openImageMenu
                 ? {
                     onContextMenu: (event) =>
@@ -168,6 +189,7 @@ export function useImagePreviews({
                                   ? { size: attachment.size }
                                   : {}),
                               },
+                              ...(fromAgent ? { fromAgent: true } : {}),
                             }
                           : {}),
                         resolve: read,
@@ -184,6 +206,7 @@ export function useImagePreviews({
     [
       attachments,
       call,
+      fromAgent,
       openImageMenu,
       sourceContext,
       imagePositions,

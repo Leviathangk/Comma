@@ -139,3 +139,60 @@ test "P-523 bridge: a kept chat being prepared, or not this account's, is said w
   debug_assert(b.model.home_chat.get() == "ready" && b.model.ui.notice.get() is None, "the chat stays, nothing said")
   b.assert_current()
 }
+
+test "P-538 bridge: a chat the server confirmed and now refuses leaves Home and is said with Retry; found again, the notice goes" {
+  let path = "/v1/comma/groups/g_p/assistant-chat"
+  let ready = "{\"group_id\":\"g_p\",\"id\":\"r_home\",\"title\":\"Comma\",\"status\":\"active\",\"kind\":\"user_chat\"}"
+  let retry = ("common_retry", comma_app_state::AppAction::RetryHomeChat)
+  let (host, b, settle) = hr_kept()
+  let m = b.model
+  debug_assert(host.respond("POST", path, 200, ready), "confirmed")
+  settle()
+  debug_assert(m.home_chat.get() == "ready" && !host.core.home_chat().kept, "confirmed")
+  host.cmd(comma_core::CoreCmd::OpenHomeChat)
+  settle()
+  debug_assert(m.home_chat.get() == "ready", "shown while it is asked again")
+  debug_assert(host.respond("POST", path, 403, "{\"error\":{\"code\":\"forbidden\"}}"), "refused")
+  settle()
+  debug_assert(m.home_chat.get() == "hidden" && m.thread_messages("home").length() == 0, "not shown: " + m.home_chat.get())
+  debug_assert(match m.ui.notice.get() { Some(n) => n.said == "home_no_workspace" && n.actions.contains(retry); None => false }, "said, with Retry")
+  b.act(comma_app_state::AppAction::RetryHomeChat)
+  settle()
+  debug_assert(host.respond("POST", path, 200, ready), "Retry asked")
+  settle()
+  debug_assert(m.home_chat.get() == "ready" && m.ui.notices_gone.get().contains(comma_app_state::home_resolution_notice), "found, the notice let go")
+  b.assert_current()
+}
+
+test "P-538 bridge: the Team workspace lost, Home says it has none instead of loading; another chosen, its chat resolves" {
+  let team = "{\"group_id\":\"g_p\",\"id\":\"ws_p\",\"name\":\"Team\",\"kind\":\"team\",\"org_name\":\"Acme\",\"status\":\"ready\"}"
+  let mine = "{\"group_id\":\"g_m\",\"id\":\"ws_m\",\"name\":\"Mine\",\"kind\":\"standard\",\"status\":\"ready\"}"
+  let (host, b, settle) = hr_kept()
+  let m = b.model
+  let list = fn(rows : String) {
+    host.cmd(comma_core::CoreCmd::Team(comma_core::TeamCmd::AcceptInvitation("inv_" + host.sent.length().to_string(), 1L)))
+    debug_assert(host.respond("POST", "/v1/comma/me/team-workspace-invitations/", 200, "{\"workspace\":{\"group_id\":\"g_x\",\"id\":\"ws_x\",\"name\":\"X\"}}"), "accepted")
+    let mut listed = false
+    for r in host.waiting() {
+      if r.req.method == "GET" && r.req.path == "/v1/comma/workspaces" {
+        host.answer_id(r.id, 200, [], ("{\"data\":[" + rows + "]}").to_bytes())
+        listed = true
+      }
+    }
+    debug_assert(listed, "listed")
+    settle()
+  }
+  list(team + "," + mine)
+  debug_assert(m.home_chat.get() == "ready", "in the Team workspace: " + m.home_chat.get())
+  list(mine)
+  debug_assert(host.core.lost_workspace() is Some(_) && m.home_chat.get() == "hidden", "lost: " + m.home_chat.get())
+  debug_assert(m.thread_messages("home").length() == 0, "none of its chat")
+  debug_assert(match m.ui.notice.get() { Some(n) => n.said == "home_no_workspace"; None => false }, "said")
+  host.cmd(comma_core::CoreCmd::SelectWorkspace("ws_m"))
+  settle()
+  debug_assert(m.home_chat.get() == "loading", "its own, asked: " + m.home_chat.get())
+  debug_assert(host.respond("POST", "/v1/comma/groups/g_m/assistant-chat", 200, "{\"group_id\":\"g_m\",\"id\":\"r_m\",\"title\":\"Comma\",\"status\":\"active\",\"kind\":\"user_chat\"}"), "asked")
+  settle()
+  debug_assert(m.home_chat.get() == "ready", "ready")
+  b.assert_current()
+}

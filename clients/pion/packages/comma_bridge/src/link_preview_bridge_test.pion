@@ -330,3 +330,53 @@ test "link tab: a page read through the connection its card came from is shown, 
   ctw_sync(h, s, b)
   debug_assert(b.model.link_view(href) is None, "let go with its tab")
 }
+
+test "P-166 bridge: a pull request's preview is what its card is given, its author's picture read only while it is shown; a read that fails ends the wait at once" {
+  let (h, s, b) = lpb_boot()
+  let path = "/v1/comma/workspaces/ws_1/recommendations/link-preview"
+  let href = "https://github.com/acme/web/pull/42"
+  b.model.ask_work(comma_app_state::WorkCmd::HoverLink(href, ""))
+  ctw_sync(h, s, b)
+  debug_assert(b.model.link_view(href) == Some(comma_app_state::LinkView::LinkLoading), "asked")
+  debug_assert(h.respond("GET", path, 200, "{\"kind\":\"github_pull_request\",\"href\":\"" + href + "\",\"title\":\"Fix sign-in\",\"repository\":\"acme/web\",\"number\":42,\"state\":\"open\",\"author\":{\"login\":\"lin\",\"avatarUrl\":null,\"avatarRef\":\"ref_1\"},\"additions\":1,\"deletions\":2,\"changedFiles\":3,\"updatedAt\":null}"), "answered")
+  ctw_sync(h, s, b)
+  match b.model.link_view(href) {
+    Some(comma_app_state::LinkView::LinkPreview(comma_protocol::LinkTabPreview::PullTab(p))) => debug_assert(p.title == "Fix sign-in" && p.number == 42L, "as it was read")
+    _ => debug_assert(false, "the pull request")
+  }
+  debug_assert(b.media_source("link-avatar:ref_1") == Some(comma_protocol::FileSource::LinkPreviewAvatar("ref_1")), "its author's picture")
+  debug_assert(b.media_source("link-avatar:ref_2") is None, "no other's")
+  b.model.ask_work(comma_app_state::WorkCmd::CloseLink(href, ""))
+  ctw_sync(h, s, b)
+  debug_assert(b.model.link_view(href) is None && b.media_source("link-avatar:ref_1") is None, "let go with its card")
+  let gone = "https://github.com/acme/web/pull/43"
+  b.model.ask_work(comma_app_state::WorkCmd::HoverLink(gone, ""))
+  ctw_sync(h, s, b)
+  debug_assert(h.respond("GET", path, 404, "{\"error\":\"not_found\"}"), "refused")
+  ctw_sync(h, s, b)
+  debug_assert(b.model.link_view(gone) == Some(comma_app_state::LinkView::LinkGone), "the plain card")
+}
+
+test "P-166 bridge: a link pointed at with no workspace is the plain card at once and stays so as one comes; pointed at again it is read" {
+  let (h, s, b) = ctw_rig()
+  h.seed_credential("tok_lpb", "s_lpb", "u_1", "lin@example.com")
+  h.start()
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, ctw_probe("s_lpb", "u_1", "lin@example.com")), "session")
+  ctw_sync(h, s, b)
+  debug_assert(h.core.current_workspace() is None, "no workspace yet")
+  let href = "https://example.com/a"
+  let gone = Some(comma_app_state::LinkView::LinkGone)
+  b.model.ask_work(comma_app_state::WorkCmd::HoverLink(href, ""))
+  ctw_sync(h, s, b)
+  debug_assert(b.model.link_view(href) == gone, "the plain card, not a wait")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, ctw_page([ctw_ws("ws_1", "One", "standard")])), "workspaces")
+  // (the core forgets what it knew without one as it is next asked something)
+  h.cmd(comma_core::CoreCmd::TaskWork(comma_core::TaskWorkCmd::ReadMemberships))
+  ctw_sync(h, s, b)
+  debug_assert(b.model.link_view(href) == gone, "still the plain card")
+  b.model.ask_work(comma_app_state::WorkCmd::CloseLink(href, ""))
+  ctw_sync(h, s, b)
+  b.model.ask_work(comma_app_state::WorkCmd::HoverLink(href, ""))
+  ctw_sync(h, s, b)
+  debug_assert(b.model.link_view(href) == Some(comma_app_state::LinkView::LinkLoading) && lpb_count(h, "/v1/comma/workspaces/ws_1/recommendations/link-preview") == 1, "read once there is one")
+}

@@ -1,0 +1,158 @@
+// A Mini App's run address the sidebar browser's page would go to opens in Comma (browser_app_links.pion).
+
+import "comma_app"
+import "comma_app_state"
+import "comma_bridge"
+import "signals"
+import "ui"
+import "view"
+
+let bal_run : String = "https://app.comma.surf/#/apps/w_2/a_1/run"
+
+fn bal_word(url : String, landed : Bool) -> String {
+  "{\"commaAppLink\":1,\"url\":\"" + url + "\",\"landed\":" + (if landed { "true" } else { "false" }) + "}"
+}
+
+// (tab 7 on `url`, its page as the host shows it)
+fn bal_rig(url : String, open_url~ : (String) -> Unit = fn(_) { () }) -> (comma_bridge::Bridge, ui::Tester, BrowserView) {
+  let b = bh_signed_in_bridge([bh_ws("w_1", "Personal", "personal"), bh_ws("w_2", "Team", "team")], open_url~)
+  for hook in browser_tidy_hook {
+    ui::remove_before_frame(hook)
+  }
+  browser_tidy_hook.clear()
+  for w in browser_views {
+    browser_close(w)
+  }
+  browser_views.clear()
+  let files = BrowserDownloads::new(b, fn() { "/downloads" }, fn(_) { false }, fn(_, _) { () }, None)
+  let made : signals::Ref[Option[BrowserView]] = signals::ref_new(None)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    made.v = browser_view_at(b, 7, url, files)
+    match made.v {
+      Some(v) => { let _ = ui::native(root, v.view).fill() }
+      None => ()
+    }
+  }, w=320.0, h=240.0)
+  t.frame()
+  match made.v {
+    Some(v) => (b, t, v)
+    None => panic("no web view")
+  }
+}
+
+fn bal_done(t : ui::Tester) -> Unit {
+  for w in browser_views {
+    browser_close(w)
+  }
+  browser_views.clear()
+  t.dispose()
+}
+
+// (the app open here and its Workspace: "" none)
+fn bal_open(b : comma_bridge::Bridge) -> String {
+  signals::untracked(fn() {
+    match b.model.app_running.get() {
+      Some(app) => b.model.ui.workspace_id.get() + "/" + app
+      None => ""
+    }
+  })
+}
+
+fn bal_page(v : BrowserView) -> String {
+  signals::untracked(fn() { v.view.page_at() }).0
+}
+
+// Old: the address opened in the tab, a second Comma in the browser. New (main/index.ts `handleAppLink`): the app here.
+test "browser app links: P-529 every web view of the sidebar runs what stops a run address" {
+  for platform in [0, 1, 3] {
+    debug_assert(browser_page_preload(platform, agent="n").contains(browser_app_links_preload(platform)), "platform \{platform}")
+  }
+}
+
+test "browser app links: P-529 a run address stopped in the page opens the app here, the page left as it is" {
+  let outside : Array[String] = []
+  let (b, t, v) = bal_rig("https://shop.example/a", open_url=fn(u) { outside.push(u) })
+  let id = v.view.id()
+  t.browser_page_says(id, bal_word("https://shop.example/b", false))
+  t.browser_page_says(id, bal_word("https://evil.example/#/apps/w_2/a_1/run", false))
+  t.frame()
+  debug_assert(bal_open(b) == "" && outside.is_empty(), "another address opens nothing, here or in the system's browser: " + outside.join(","))
+  // (a frame of the page has links too)
+  t.browser_page_says(id, bal_word(bal_run, false), main_frame=false)
+  t.frame()
+  debug_assert(bal_open(b) == "w_2/a_1", "the app, in its Workspace: " + bal_open(b))
+  debug_assert(bal_page(v) == "https://shop.example/a", "the page stays: " + bal_page(v))
+  bal_done(t)
+}
+
+test "browser app links: P-529 a run address whose ids do not hold is said, the person left where they are" {
+  let (b, t, v) = bal_rig("https://shop.example/a")
+  let was = signals::untracked(fn() { b.model.route.get() })
+  t.browser_page_says(v.view.id(), bal_word("https://app.comma.surf/#/apps/%20/a_1/run", false))
+  t.frame()
+  debug_assert(signals::untracked(fn() { b.model.route.get() }) == was && bal_open(b) == "", "nothing opened")
+  match signals::untracked(fn() { b.model.ui.notice.get() }) {
+    Some(n) => debug_assert(n.title == comma_app::msg("mini_app_unavailable_title"), "said: " + n.title)
+    None => debug_assert(false, "nothing said")
+  }
+  bal_done(t)
+}
+
+test "browser app links: P-529 a page that got to a run address by a redirect goes back; the address asked for stays" {
+  let (b, t, v) = bal_rig("https://shop.example/a")
+  let id = v.view.id()
+  t.browser_follows(id, bal_run)
+  t.frame()
+  debug_assert(bal_page(v) == bal_run, "there")
+  t.browser_page_says(id, bal_word(bal_run, true), main_frame=false)
+  t.frame()
+  debug_assert(bal_open(b) == "", "a frame's own address is not the tab's")
+  t.browser_page_says(id, bal_word(bal_run, true))
+  t.frame()
+  debug_assert(bal_page(v) == "https://shop.example/a", "the tab back where it was: " + bal_page(v))
+  debug_assert(bal_open(b) == "w_2/a_1", "the app opened here: " + bal_open(b))
+  bal_done(t)
+  // (typed in the bar: a load of the app's own, shown as any page is)
+  let (b2, t2, v2) = bal_rig("https://shop.example/a")
+  browser_go_to(v2, bal_run)
+  t2.frame()
+  t2.browser_page_says(v2.view.id(), bal_word(bal_run, true))
+  t2.frame()
+  debug_assert(bal_page(v2) == bal_run && bal_open(b2) == "", "the address asked for is shown")
+  bal_done(t2)
+}
+
+// Old: an address once typed in a tab stayed its own for good, so a later redirect to it opened a second Comma there.
+test "browser app links: P-529 the address asked for, once left, is stopped as any when a redirect gets there" {
+  let rig = browser_rig(bridge=bh_signed_in_bridge([bh_ws("w_1", "Personal", "personal"), bh_ws("w_2", "Team", "team")]))
+  let tab = rig.open("https://shop.example/a")
+  let id = rig.view(tab)
+  (rig.port.load)(tab, bal_run)
+  // (its host still says the page before)
+  rig.t.browser_follows(id, "https://shop.example/a")
+  rig.t.frame()
+  rig.t.browser_follows(id, bal_run)
+  rig.t.browser_page_says(id, bal_word(bal_run, true))
+  rig.t.frame()
+  debug_assert(rig.now(tab).url == bal_run && bal_open(rig.b) == "", "the address asked for is shown: " + rig.now(tab).url)
+  rig.t.browser_page_says(id, bal_word(bal_run, true))
+  rig.t.frame()
+  debug_assert(rig.now(tab).url == bal_run && bal_open(rig.b) == "", "loaded again: shown still")
+  // (another typed there: the page before it said once more too)
+  let other = "https://app.comma.surf/#/apps/w_2/a_2/run"
+  (rig.port.load)(tab, other)
+  rig.t.browser_follows(id, bal_run)
+  rig.t.frame()
+  rig.t.browser_follows(id, other)
+  rig.t.browser_page_says(id, bal_word(other, true))
+  rig.t.frame()
+  debug_assert(rig.now(tab).url == other && bal_open(rig.b) == "", "the other asked for is shown: " + rig.now(tab).url)
+  rig.t.browser_follows(id, "https://shop.example/b")
+  rig.t.frame()
+  rig.t.browser_follows(id, other)
+  rig.t.browser_page_says(id, bal_word(other, true))
+  rig.t.frame()
+  debug_assert(rig.now(tab).url == "https://shop.example/b", "the tab back where it was: " + rig.now(tab).url)
+  debug_assert(bal_open(rig.b) == "w_2/a_2", "the app opened here: " + bal_open(rig.b))
+  rig.done()
+}

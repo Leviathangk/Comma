@@ -71,6 +71,11 @@ fn settings_pages() -> Array[(String, Double, Double, Int)] {
     ("36-settings-briefing-sources", 1440.0, 900.0, 374),
     ("36-settings-briefing-unread", 1440.0, 900.0, 375),
     ("36-plugins-account-labels", 1440.0, 900.0, 174),
+    // (Settings › Team › Plugins: the workspace's and the catalog's rows, one signing in and one installing; an installed
+    // plugin's page with an MCP to reconnect, Skills, a key and tool groups; one with personal sources, one reconnecting)
+    ("36-settings-team-plugins", 1440.0, 900.0, 17401),
+    ("36-settings-team-plugin", 1440.0, 900.0, 17402),
+    ("36-settings-team-plugin-sources", 1440.0, 900.0, 17403),
   ]
 }
 
@@ -151,6 +156,7 @@ fn settings_state(root : view::View, m : comma_app_state::AppModel, which : Int)
         camera: comma_app_state::PermStatus::PermUnknown,
         calendar: comma_app_state::PermStatus::PermDenied,
         location: comma_app_state::PermStatus::PermGranted,
+        reading: false,
       }))
       let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Permissions))
     }
@@ -455,8 +461,98 @@ fn settings_state(root : view::View, m : comma_app_state::AppModel, which : Int)
         sources_pending: None,
       }))))
     }
+    17401 | 17402 | 17403 => settings_team_plugins(m, which)
     _ => ()
   }
+}
+
+// (Team › Plugins: its list (17401), Linear's page (17402), Google's (17403))
+fn settings_team_plugins(m : comma_app_state::AppModel, which : Int) -> Unit {
+  let ps : Array[comma_app_state::Plugin] = []
+  let row = fn(id : String, name : String, summary : String, icon : String, installed : Bool) {
+    comma_app_state::Plugin::{
+      id,
+      name,
+      summary,
+      description: summary,
+      icon,
+      kind: comma_app_state::PluginKind::Mcp,
+      category: "plugins_category_integrations",
+      status: if installed { comma_app_state::PluginStatus::Connected } else { comma_app_state::PluginStatus::Available },
+      installed,
+      tools: [],
+      mcp_ids: [],
+      skills: [],
+      stations: false,
+      tool_groups: false,
+      locked: false,
+      credential: "",
+    }
+  }
+  if which != 17402 {
+    ps.push(row("google", "Google", "Gmail, Drive and Calendar for your agents.", "brand:google", true))
+  }
+  if which != 17403 {
+    ps.push(comma_app_state::Plugin::{
+      ..row("linear", "Linear", "Plan and track product work.", "LinearBrandIcon", true),
+      tools: ["Linear tools"],
+      mcp_ids: ["linear-mcp"],
+      skills: ["Triage issues", "Plan a cycle"],
+      tool_groups: true,
+      credential: "API key",
+    })
+  }
+  ps.push(row("notion", "Notion", "Search and write pages.", "NotionBrandIcon", false))
+  ps.push(row("github", "GitHub", "Repositories, issues and pull requests.", "GithubBrandIcon", false))
+  let _ = m.dispatch(comma_app_state::AppAction::PluginsFed(ps, comma_app_state::PluginsFeed::{ load: comma_app_state::PluginsLoad::PluginsReady, acting: [] }))
+  let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::TeamAdminLoaded(comma_app_state::TeamAdminView::{
+    ..comma_app_state::team_admin_none,
+    workspace: "ws-team-1",
+    loaded: true,
+    name: "Acme Labs",
+    slug: "acme-labs",
+    role: "owner",
+    can_update_org: true,
+    can_manage_members: true,
+    can_manage_models: true,
+    mcp_read: "ready",
+    plugins_read: "ready",
+    plugins_busy: match which {
+      17401 => [("linear", comma_app_state::TeamPluginBusy::BusySigningIn), ("github", comma_app_state::TeamPluginBusy::BusyInstalling)]
+      17403 => [("google", comma_app_state::TeamPluginBusy::BusyReconnecting)]
+      _ => []
+    },
+  })))
+  let source = fn(kind : String, id : String, toolkit : String, state : String) {
+    comma_app_state::PluginSourceRow::{ connection_id: id, binding_id: "", toolkit, kind, state, selected_account_id: "", account_labels: [], accounts: [], candidates: [], mcp_ids: [], missing_scopes: [], ccu_balance: None, active_vm_count: 0, account: None }
+  }
+  let group = fn(id : String, name : String, category : String, enabled : Bool) { comma_app_state::PluginToolGroupRow::{ id, name, category, enabled } }
+  let account = fn(id : String, label : String, state : String) { comma_app_state::PluginSourceAccountRow::{ id, label, state } }
+  let linear = which == 17402
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PluginDetail(comma_app_state::PluginDetailFeed::{
+    plugin_id: if linear { "linear" } else { "google" },
+    stations: [],
+    stations_loaded: true,
+    stations_error: "",
+    stations_busy: false,
+    tool_groups: if linear { [group("i", "Issues", "Planning", true), group("p", "Projects", "Planning", false), group("c", "Comments", "Team", true)] } else { [] },
+    tool_groups_error: "",
+    tool_groups_busy: false,
+    sources: if linear {
+      [comma_app_state::PluginSourceRow::{ ..source("native_mcp_oauth", "c-lin", "linear", "needs_reauthorization"), mcp_ids: ["linear-mcp"] }]
+    } else {
+      [
+        comma_app_state::PluginSourceRow::{ ..source("composio", "c-gmail", "gmail", "ready"), selected_account_id: "a1", account_labels: ["lin@example.com"], accounts: [account("a1", "lin@example.com", "ready"), account("a2", "mei@example.com", "needs_reauthorization")] },
+        comma_app_state::PluginSourceRow::{ ..source("composio", "c-drive", "googledrive", "needs_reauthorization"), missing_scopes: ["drive.readonly"] },
+        comma_app_state::PluginSourceRow::{ ..source("composio", "c-cal", "googlecalendar", "ready"), selected_account_id: "acc_b1", candidates: ["acc_b1", "acc_b2"] },
+      ]
+    },
+    sources_error: "",
+    sources_busy: if linear { "" } else { "c-drive" },
+    confirmation: None,
+    sources_pending: None,
+  }))))
+  let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::TeamPlugins))
 }
 
 // (what is done to picture `name` before it is taken, as a person would; "" nothing)

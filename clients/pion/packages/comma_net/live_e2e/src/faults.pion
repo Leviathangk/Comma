@@ -1,0 +1,404 @@
+// The app when the server refuses, is still setting a workspace up, or answers late (COMMA_LIVE_PART=faults), as app.pion
+// runs it: gate.mjs stands between the two and holds or answers the requests a step names; all else is the real
+// server's. Such an answer shows what the app does with one, not when the server gives it; the bodies are the server's
+// own, asked for beside the app where it can be made to give them. The app starts twice over one cache and one vault.
+
+import "comma_app_state"
+import "comma_core"
+import "comma_net"
+import "comma_protocol"
+import "json"
+import "signals"
+
+let PREPARING_S : Int64 = 2L
+// Longer than that wait: a read still coming would have come.
+let QUIET_MS : Int64 = 5000L
+
+fn no_path_query(path : String) -> String {
+  match path.index_of("?") {
+    -1 => path
+    i => path.slice(0, i)
+  }
+}
+
+struct Gate {
+  run : Run
+  at : comma_net::Origin
+  // (the rules set and not taken away yet)
+  set : Array[String]
+}
+
+fn Gate::ask(self : Gate, http_method : String, rule : String, body : Option[json::Json]) -> (Int, Int) {
+  let (st, answer) = ask(self.run.w, self.at, http_method, "/__gate/" + self.run.mark + "-" + rule, None, match body { Some(b) => Some(comma_protocol::encode(b)); None => None })
+  let v = json::parse(answer).unwrap_or(json::Json::Null)
+  if st != 200 { return (-1, -1) }
+  (v.get_i64("hits").unwrap_or(-1L).to_int(), v.get_i64("held").unwrap_or(-1L).to_int())
+}
+
+// Takes the app's next `times` requests of `path`: holds them, or gives them `answer` (both: once let go).
+fn Gate::take(self : Gate, rule : String, http_method : String, path : String, times~ : Int = 1000000, hold~ : Bool = false, answer~ : Option[(Int, json::Json)] = None) -> Unit {
+  let pairs = [
+    ("bearer", comma_protocol::jstr(self.run.bearer)),
+    ("method", comma_protocol::jstr(http_method)),
+    ("path", comma_protocol::jstr(no_path_query(path))),
+    ("times", comma_protocol::jint(times.to_int64())),
+    ("hold", json::Json::Bool(hold)),
+  ]
+  match answer {
+    Some((st, body)) => pairs.push(("answer", comma_protocol::jobj([("status", comma_protocol::jint(st.to_int64())), ("body", body)])))
+    None => ()
+  }
+  if self.ask("PUT", rule, Some(comma_protocol::jobj(pairs))) != (0, 0) { self.run.check(false, "the gate took the rule " + rule) }
+  self.set.push(rule)
+}
+
+// How many requests the rule met.
+fn Gate::met(self : Gate, rule : String) -> Int { self.ask("GET", rule, None).0 }
+
+fn Gate::holds(self : Gate, rule : String) -> Int { self.ask("GET", rule, None).1 }
+
+// The rule ends, what it held goes on; how many it met.
+fn Gate::end(self : Gate, rule : String) -> Int {
+  let i = self.set.index_of(rule).unwrap_or(-1)
+  if i < 0 { return -1 }
+  let _ = self.set.remove(i)
+  self.ask("DELETE", rule, None).0
+}
+
+// (a section left halfway leaves no rule to the next)
+fn Gate::clear(self : Gate) -> Unit {
+  for rule in self.set.copy() { let _ = self.end(rule) }
+}
+
+fn model_ids(m : comma_app_state::AppModel) -> Array[String] {
+  let out : Array[String] = []
+  for x in signals::untracked(fn() { m.new_task_models.get() }) { out.push(if x.id == "" { "(" + x.vendor + ")" } else { x.id }) }
+  out
+}
+
+// The words of the person shown over the Task's first message.
+fn origin_said(m : comma_app_state::AppModel, conv : String) -> Array[String] {
+  let out : Array[String] = []
+  for x in signals::untracked(fn() { m.task_origin(conv) }) {
+    for p in x.parts {
+      match p {
+        comma_app_state::Part::Said(t) => out.push(t)
+        _ => ()
+      }
+    }
+  }
+  out
+}
+
+pub fn faults_part(w : World, gate_url : String, at : comma_net::Origin, api : comma_net::Origin, mail : comma_net::Origin, cache : String) -> Int {
+  let run = new_run(w, "faults", gate_url, api, mail, cache)
+  let gate = Gate::{ run, at, set: [] }
+  let words = "LOCAL_CREATE_TASK " + run.mark
+  let reply = "answered as the workspace was left " + run.mark
+  let mut task = ""
+  let mut models : Array[String] = []
+  let mut second = ""
+  let mut since = 0L
+  let reads = fn() -> Array[(String, String)] {
+    [("catalog", comma_protocol::MODEL_CATALOG_PATH), ("profiles", comma_protocol::model_profiles_path(run.ws)), ("agents", comma_protocol::agent_models_path(run.ws))]
+  }
+  let met_all = fn(n : Int) -> Bool {
+    let mut all = true
+    run.why = "the reads of the models met:"
+    for r in reads() {
+      let met = gate.met(r.0)
+      run.why = run.why + " " + r.0 + " " + met.to_string()
+      if met != n { all = false }
+    }
+    all
+  }
+  let preparing = Some((202, comma_protocol::jobj([("error", comma_protocol::jstr("workspace_provisioning")), ("retry_after_seconds", comma_protocol::jint(PREPARING_S))])))
+
+  // === The first start =================================================================================================
+  let l = run.launch()
+  let m = l.m
+  let new_task = fn(open : Bool) { l.act(if open { comma_app_state::AppAction::OpenNewTask } else { comma_app_state::AppAction::CloseNewTask }) }
+  let loading = fn() -> Bool { signals::untracked(fn() { m.new_task_models_loading.get() }) }
+  l.sign_in_steps()
+
+  l.section = "made"
+  l.step("the Task the Router made", WORK_MS, fn(f : Bool) -> Bool {
+    if f {
+      l.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+      l.act(comma_app_state::AppAction::SendTo("home", words))
+    }
+    for row in run.server_tasks() {
+      let id = row.get_str("id").unwrap_or("")
+      if row.get_str("status") == Some("ready_for_review") && l.core.listed_task(id) is Some(_) {
+        task = id
+        return true
+      }
+    }
+    false
+  }, late=fn() { run.tasks_told() })
+
+  // --- #9125: what a Task was delegated for ----------------------------------------------------------------------------
+  l.section = "origin"
+  l.step("the words from Home over the Task", STEP_MS, fn(f : Bool) -> Bool {
+    if f { l.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some(task)))) }
+    let detail = run.get_json(comma_protocol::conversation_detail_path(run.group, task, None))
+    let mut there = 0
+    for x in detail.get_array("parent_messages").unwrap_or([]) { if comma_protocol::encode(x).contains(words) { there += 1 } }
+    let said = origin_said(m, task)
+    run.why = "the server says them " + there.to_string() + " times; here: " + said.join(" | ")
+    if there != 1 || said != [words] { return false }
+    let mut own = 0
+    for x in signals::untracked(fn() { m.thread_messages(task) }) {
+      for p in x.parts { if p == comma_app_state::Part::Said(words) { own += 1 } }
+    }
+    run.check(own == 0, "what the person said in Home stands over the Task, once, and is none of its own messages")
+    true
+  })
+  l.step("the Task kept on this device", STEP_MS, fn(_f : Bool) -> Bool { kept_text(l.core, run.group, task) != "" })
+
+  // --- #9057: the models while the workspace is still being set up ------------------------------------------------------
+  l.section = "setup"
+  l.step("the models' reads while it is set up", STEP_MS, fn(f : Bool) -> Bool {
+    if f {
+      gate.clear()
+      // (an endpoint of the account's own, as Settings adds one, so that there are more models than Comma's built-in
+      // one. The server looks its host up when it is added, and there is no DNS here: an address, of a range that was
+      // given back and that no one has. Nothing calls it)
+      let (st, answer) = run.write("POST", comma_protocol::model_profiles_path(run.ws), comma_protocol::create_profile_body("custom", "", "Local", base_url="https://[3ffe::1]/v1", protocol="chat_completions", models=["local-model"]))
+      run.check(st >= 200 && st < 300, "a model endpoint is added (" + st.to_string() + (if st >= 300 { " " + answer } else { "" }) + ")")
+      for r in reads() { gate.take(r.0, "GET", r.1, times=1, answer=preparing) }
+      new_task(true)
+      since = clock_now_ms(w)
+    }
+    if !met_all(1) { return false }
+    run.check(model_ids(m).length() == 0 && loading(), "it has no model yet, and says it is reading them")
+    true
+  })
+  l.step("the models once it is set up", STEP_MS, fn(_f : Bool) -> Bool {
+    models = model_ids(m)
+    run.why = "models: " + models.length().to_string() + ", reading: " + loading().to_string()
+    if models.length() == 0 || loading() { return false }
+    let took = clock_now_ms(w) - since
+    for r in reads() { let _ = gate.end(r.0) }
+    run.check(took >= PREPARING_S * 1000L, "read again by itself after the server's wait (" + took.to_string() + " ms): " + models.join(", "))
+    true
+  })
+  l.step("the reads while it is set up again", STEP_MS, fn(f : Bool) -> Bool {
+    if f {
+      new_task(false)
+      for r in reads() { gate.take(r.0, "GET", r.1, answer=preparing) }
+      new_task(true)
+    }
+    if !met_all(1) { return false }
+    since = clock_now_ms(w)
+    true
+  })
+  l.step("no read once the window is closed", QUIET_MS + STEP_MS, fn(_f : Bool) -> Bool {
+    // (the answers are taken within this second, and the next read is still a second away)
+    if clock_now_ms(w) - since < 800L { return false }
+    if signals::untracked(fn() { m.new_task_open.get() }) {
+      new_task(false)
+      return false
+    }
+    if clock_now_ms(w) - since < QUIET_MS { return false }
+    run.check(met_all(1), "closed, it reads them no more (" + run.why + ")")
+    gate.clear()
+    true
+  })
+
+  // --- #9054: one of the models' reads refused ---------------------------------------------------------------------------
+  l.section = "models"
+  l.step("the models read", STEP_MS, fn(f : Bool) -> Bool {
+    if f {
+      gate.clear()
+      new_task(false)
+      new_task(true)
+    }
+    models = model_ids(m)
+    models.length() > 1 && !loading()
+  })
+  l.step("the models after one read was refused", STEP_MS, fn(f : Bool) -> Bool {
+    if f {
+      new_task(false)
+      gate.take("profiles", "GET", comma_protocol::model_profiles_path(run.ws), times=1, answer=Some((500, comma_protocol::jobj([("error", comma_protocol::jstr("internal_error"))]))))
+      new_task(true)
+      since = 0L
+    }
+    let met = gate.met("profiles")
+    if since == 0L && met == 1 {
+      since = clock_now_ms(w)
+      run.say("the read of the keys was refused")
+    }
+    run.why = "refused " + met.to_string() + " times; models: " + model_ids(m).join(", ")
+    // (the other two answers have come by then)
+    if met != 1 || clock_now_ms(w) - since < 2000L || model_ids(m) != models { return false }
+    run.check(true, "the window still offers what it did: " + models.join(", "))
+    new_task(false)
+    gate.clear()
+    true
+  })
+
+  l.section = "second"
+  // (whatever that read left is kept here; the second start must find what a whole read says)
+  l.step("the models read once more", STEP_MS, fn(f : Bool) -> Bool {
+    if f {
+      gate.clear()
+      new_task(false)
+      new_task(true)
+    }
+    run.why = "models: " + model_ids(m).join(", ")
+    if model_ids(m) != models || loading() { return false }
+    new_task(false)
+    true
+  })
+  l.step("a second workspace", STEP_MS, fn(f : Bool) -> Bool {
+    if f { io_println("NEED_WORKSPACE " + l.core.session_user_id()) }
+    for x in run.get_json(comma_protocol::WORKSPACES_PATH).get_array("data").unwrap_or([]) {
+      let id = x.get_str("id").unwrap_or("")
+      if id != "" && id != run.ws { second = id }
+    }
+    second != ""
+  })
+  l.go(["sign-in", "made", "second"])
+  gate.clear()
+  if second == "" { return run.ended() }
+
+  // === The second start, over what the first kept ======================================================================
+  run.say("the app starts again")
+  let l = run.launch()
+  let (m, first) = (l.m, run.ws)
+  let replies = fn() -> comma_app_state::TaskFeedData { signals::untracked(fn() { m.more.task_feed.get() }) }
+  let notice = fn() -> Option[comma_app_state::Notice] {
+    let mut out : Option[comma_app_state::Notice] = None
+    for n in signals::untracked(fn() { m.ui.notice_queue.get() }) { if n.key == comma_app_state::home_resolution_notice { out = Some(n) } }
+    out
+  }
+  l.section = "again"
+  l.step("the sign-in kept", WORK_MS, fn(_f : Bool) -> Bool { l.core.workspaces().length() == 2 && l.at_home() })
+
+  l.section = "setup"
+  l.step("the models kept on this device", STEP_MS, fn(f : Bool) -> Bool {
+    if f {
+      gate.take("catalog", "GET", comma_protocol::MODEL_CATALOG_PATH, hold=true)
+      l.act(comma_app_state::AppAction::OpenNewTask)
+    }
+    let here = model_ids(m)
+    run.why = "models: " + here.join(", ")
+    if gate.holds("catalog") != 1 { return false }
+    if here != models { return false }
+    run.check(true, "started again, the window offers them before the server answers")
+    l.act(comma_app_state::AppAction::CloseNewTask)
+    gate.clear()
+    true
+  })
+
+  // --- #9162: a reply from the feed that fails once its workspace is left -----------------------------------------------
+  l.section = "reply"
+  let mut why_not = ""
+  let send = fn(group : String, conv : String) -> String { comma_protocol::send_message_path(group, conv) }
+  l.step("the reply on its way", STEP_MS, fn(f : Bool) -> Bool {
+    if f {
+      gate.clear()
+      // (the server's own refusal of a chat that is not there)
+      let (st, body) = run.write("POST", send(run.group, "cnv1_not-there-" + run.mark), comma_protocol::send_text_body(reply, "gone-" + run.mark, None, None))
+      let said = json::parse(body).unwrap_or(json::Json::Null)
+      why_not = said.get_str("error").unwrap_or("")
+      run.check(st >= 400 && st < 500 && why_not != "", "the server refuses a reply into no chat (" + st.to_string() + " " + body + ")")
+      gate.take("reply", "POST", send(run.group, task), hold=true, answer=Some((st, said)))
+      l.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Feed, None, None)))
+      l.do_(comma_app_state::MoreCmd::FeedShow(false))
+      since = 0L
+    }
+    if since == 0L {
+      for e in replies().entries { if e.conversation == task { since = clock_now_ms(w) } }
+      if since == 0L { return false }
+      l.do_(comma_app_state::MoreCmd::FeedReply(run.group, task, reply))
+    }
+    run.why = "reply " + comma_app_state::feed_status_of(replies().replies, task)
+    gate.holds("reply") == 1 && comma_app_state::feed_status_of(replies().replies, task) == "sending"
+  })
+  l.step("the other workspace's feed", STEP_MS, fn(f : Bool) -> Bool {
+    if f { l.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::SelectWorkspace(second))) }
+    if signals::untracked(fn() { m.ui.workspace_id.get() }) != second || replies().entries.length() > 0 { return false }
+    run.check(comma_app_state::feed_status_of(replies().replies, task) == "" && gate.end("reply") == 1, "the other workspace says nothing of it; there the reply is refused")
+    since = clock_now_ms(w)
+    true
+  })
+  l.step("why the reply failed", STEP_MS, fn(f : Bool) -> Bool {
+    if clock_now_ms(w) - since < 1000L { return false }
+    if signals::untracked(fn() { m.ui.workspace_id.get() }) != first {
+      l.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::SelectWorkspace(first)))
+      return false
+    }
+    let _ = f
+    let mut entry = false
+    for e in replies().entries { if e.conversation == task { entry = true } }
+    let said = comma_app_state::feed_status_of(replies().replies, task)
+    run.why = "entry " + entry.to_string() + ", reply \"" + said + "\""
+    if !entry || said != why_not { return false }
+    run.check(run.server_says(task, reply) == 0, "back in its workspace, the feed says it failed, and why (" + said + "); the server never had it")
+    true
+  })
+
+  l.section = "origin"
+  l.step("the words from Home kept with the Task", STEP_MS, fn(f : Bool) -> Bool {
+    if f {
+      gate.clear()
+      gate.take("task", "GET", comma_protocol::conversation_detail_path(run.group, task, None), hold=true)
+      l.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some(task))))
+    }
+    let said = origin_said(m, task)
+    run.why = "held " + gate.holds("task").to_string() + "; here: " + said.join(" | ")
+    if gate.holds("task") < 1 || said != [words] { return false }
+    run.check(true, "started again, they stand over the Task before the server answers")
+    gate.clear()
+    true
+  })
+
+  // --- #9086: Home's chat refused ------------------------------------------------------------------------------------------
+  l.section = "home"
+  l.step("Home's chat there", WORK_MS, fn(f : Bool) -> Bool {
+    if f {
+      gate.clear()
+      l.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+    }
+    let home = l.core.home_chat()
+    run.why = home.status + ", kept " + home.kept.to_string()
+    home.status == "ready" && !home.kept && home.workspace_id == Some(first) && signals::untracked(fn() { m.chat.get() }).length() > 0
+  })
+  l.step("the refused chat gone", STEP_MS, fn(f : Bool) -> Bool {
+    if f {
+      let other = run.group.slice(0, run.group.length() - 1) + (if run.group.ends_with("A") { "B" } else { "A" })
+      let (st, body) = run.write("POST", comma_protocol::assistant_chat_path(other), comma_protocol::assistant_chat_body())
+      run.check(st == 403 || st == 404, "the server refuses the chat of a group that is not the account's (" + st.to_string() + " " + body + ")")
+      gate.take("home", "POST", comma_protocol::assistant_chat_path(run.group), answer=Some((st, json::parse(body).unwrap_or(json::Json::Null))))
+      l.act(comma_app_state::AppAction::RetryHomeChat)
+    }
+    let shown = signals::untracked(fn() { m.chat.get() }).length()
+    let said = match notice() { Some(n) => n.said; None => "nothing" }
+    run.why = "refused " + gate.met("home").to_string() + " times; " + shown.to_string() + " messages shown; said: " + said
+    if gate.met("home") < 1 || shown > 0 || said != "home_no_workspace" { return false }
+    run.check(signals::untracked(fn() { m.home_chat.get() }) == "hidden", "Home shows its chat no more, and says why, with Retry")
+    true
+  })
+  l.step("Home's chat back", WORK_MS, fn(f : Bool) -> Bool {
+    if f {
+      let met = gate.end("home")
+      let mut retry : Option[comma_app_state::AppAction] = None
+      match notice() {
+        Some(n) => { for a in n.actions { if a.0 == "common_retry" { retry = Some(a.1) } } }
+        None => ()
+      }
+      run.check(met == 1 && retry is Some(_), "it was asked once, and not again by itself")
+      match retry { Some(a) => l.act(a); None => () }
+    }
+    let mut said = false
+    for x in signals::untracked(fn() { m.chat.get() }) { if x.parts.contains(comma_app_state::Part::Said(words)) { said = true } }
+    if signals::untracked(fn() { m.home_chat.get() }) != "ready" || !said { return false }
+    run.check(true, "Retry brings it back, what was said there with it")
+    true
+  })
+  l.go(["again"])
+  gate.clear()
+  run.ended()
+}

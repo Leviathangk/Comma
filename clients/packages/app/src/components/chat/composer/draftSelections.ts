@@ -76,6 +76,20 @@ export type ChatDraftSelectionSubject =
       file: SelectionFile;
       /** The pictures the person put in the document, which it names by their file names: they go with it. */
       images?: readonly SelectionFile[] | undefined;
+    }
+  | {
+      kind: "whiteboard";
+      boardId: string;
+      boardTitle: string;
+      nodeId: string;
+      nodeKind?: "image" | "video" | undefined;
+      title: string;
+      filePath: string;
+      naturalWidth: number;
+      naturalHeight: number;
+      crop: { u0: number; v0: number; u1: number; v1: number };
+      durationMs?: number | undefined;
+      trim?: { startMs: number; endMs: number } | undefined;
     };
 
 export type SelectionPictureType = "image/png" | "image/jpeg" | "image/webp";
@@ -122,6 +136,13 @@ export function pictureDataUrl(bytes: Uint8Array, type: SelectionPictureType): s
  * one, numbered as its note is where there are several.
  */
 function pictureName(selection: ChatDraftSelection, index: number, count: number) {
+  if (selection.about.kind === "whiteboard") {
+    const extension = EXTENSIONS[selection.picture?.type ?? "image/png"];
+    const raw =
+      selection.about.title.trim().replace(/[\\/:*?"<>|]+/g, "_") || "whiteboard-node";
+    const base = raw.replace(/\.[a-z0-9]+$/i, "");
+    return count === 1 ? `${base}.${extension}` : `${base}-${index + 1}.${extension}`;
+  }
   const base = selection.about.kind === "element" ? "inspected-element" : "screen";
   const extension = EXTENSIONS[selection.picture?.type ?? "image/png"];
   return count === 1 ? `${base}.${extension}` : `${base}-${index + 1}.${extension}`;
@@ -149,19 +170,24 @@ export function composeMessageWithSelections(
   const selections = asked(staged);
   const count = selections.length;
   // A passage of a document staged without a note is asked about as itself.
-  const notes = selections.map((selection) =>
-    clipped(
-      selection.note.trim() ||
-        (selection.about.kind === "document"
-          ? `“${clipped(selection.about.quote.trim(), maxPassageNoteLength)}”`
-          : ""),
-      maxNoteLength
-    )
-  );
+  const notes = selections
+    .filter((selection) => selection.about.kind !== "whiteboard")
+    .map((selection) =>
+      clipped(
+        selection.note.trim() ||
+          (selection.about.kind === "document"
+            ? `“${clipped(selection.about.quote.trim(), maxPassageNoteLength)}”`
+            : ""),
+        maxNoteLength
+      )
+    );
+  const nonWhiteboardCount = notes.length;
   const said =
-    count <= 1
-      ? notes[0]
-      : notes.map((note, index) => `${index + 1}. ${note}`).join("\n");
+    nonWhiteboardCount === 0
+      ? undefined
+      : nonWhiteboardCount <= 1
+        ? notes[0]
+        : notes.map((note, index) => `${index + 1}. ${note}`).join("\n");
   const screens = new Map<string, string>();
   for (const { about } of selections) {
     if (about.kind !== "screen") continue;
@@ -231,7 +257,67 @@ export function composeMessageWithSelections(
           "</document_selection_context>",
           "</user-reminder>",
         ].join("\n");
-  return [text.trim(), said, [...screens.values()].join("\n"), documents, context]
+  const whiteboardNodes = selections.flatMap((selection) =>
+    selection.about.kind === "whiteboard" ? [selection.about] : []
+  );
+  const whiteboardContext =
+    whiteboardNodes.length === 0
+      ? undefined
+      : (() => {
+          const byBoard = new Map<
+            string,
+            { boardTitle: string; nodes: typeof whiteboardNodes }
+          >();
+          for (const node of whiteboardNodes) {
+            const entry = byBoard.get(node.boardId) ?? {
+              boardTitle: node.boardTitle,
+              nodes: [],
+            };
+            entry.nodes.push(node);
+            byBoard.set(node.boardId, entry);
+          }
+          const blocks: string[] = [];
+          for (const [boardId, group] of byBoard) {
+            blocks.push(
+              [
+                "<user-reminder>",
+                `<whiteboard_selection_context board_id="${escapedAttribute(boardId)}" board_title="${escapedAttribute(group.boardTitle)}">`,
+                ...group.nodes.map((node) => {
+                  if (node.nodeKind === "video") {
+                    const trimAttr = node.trim
+                      ? ` trim="${Math.round(node.trim.startMs)},${Math.round(node.trim.endMs)}"`
+                      : "";
+                    const durAttr =
+                      node.durationMs !== undefined
+                        ? ` duration_ms="${Math.round(node.durationMs)}"`
+                        : "";
+                    return `  <node id="${escapedAttribute(node.nodeId)}" kind="video" title="${escapedAttribute(node.title)}" file_path="${escapedAttribute(node.filePath)}" size="${Math.round(node.naturalWidth)}x${Math.round(node.naturalHeight)}"${durAttr}${trimAttr}/>`;
+                  }
+                  const cropStr = [
+                    node.crop.u0,
+                    node.crop.v0,
+                    node.crop.u1,
+                    node.crop.v1,
+                  ]
+                    .map((v) => v.toFixed(2))
+                    .join(",");
+                  return `  <node id="${escapedAttribute(node.nodeId)}" title="${escapedAttribute(node.title)}" file_path="${escapedAttribute(node.filePath)}" size="${Math.round(node.naturalWidth)}x${Math.round(node.naturalHeight)}" crop="${cropStr}"/>`;
+                }),
+                "</whiteboard_selection_context>",
+                "</user-reminder>",
+              ].join("\n")
+            );
+          }
+          return blocks.join("\n\n");
+        })();
+  return [
+    text.trim(),
+    said,
+    [...screens.values()].join("\n"),
+    documents,
+    whiteboardContext,
+    context,
+  ]
     .filter((part) => part !== undefined && part !== "")
     .join("\n\n");
 }

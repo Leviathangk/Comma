@@ -23,7 +23,7 @@ let MAX_READ_FILE_BYTES : Int64 = 1048576L
 
 fn say(text : String) -> Bool {
   let line = text + "\n"
-  send_line(line.as_cstr(), line.length()) == 1
+  unsafe { send_line(line.as_cstr(), line.length()) } == 1
 }
 
 fn flag(args : Array[String], key : String) -> String {
@@ -228,96 +228,100 @@ struct ProbeResult {
 }
 
 fn probe_cpu_ticks() -> Option[host_runtime::CpuTicks] {
-  let ints = ptr_alloc(32L)
-  let rc = station_cpu_ticks_probe(ints)
-  if rc != 1 {
+  unsafe {
+    let ints = ptr_alloc(32L)
+    let rc = station_cpu_ticks_probe(ints)
+    if rc != 1 {
+      ptr_free(ints)
+      return Option::None
+    }
+    let checked_at_ms = ptr_read_i64(ints, 0L)
+    let ticks_valid = ptr_read_i64(ints, 8L) != 0L
+    let busy_ticks = ptr_read_i64(ints, 16L)
+    let total_ticks = ptr_read_i64(ints, 24L)
     ptr_free(ints)
-    return Option::None
-  }
-  let checked_at_ms = ptr_read_i64(ints, 0L)
-  let ticks_valid = ptr_read_i64(ints, 8L) != 0L
-  let busy_ticks = ptr_read_i64(ints, 16L)
-  let total_ticks = ptr_read_i64(ints, 24L)
-  ptr_free(ints)
-  if ticks_valid {
-    Option::Some(host_runtime::CpuTicks::{ busy: busy_ticks, total: total_ticks, at_ms: checked_at_ms })
-  } else {
-    Option::None
+    if ticks_valid {
+      Option::Some(host_runtime::CpuTicks::{ busy: busy_ticks, total: total_ticks, at_ms: checked_at_ms })
+    } else {
+      Option::None
+    }
   }
 }
 
 fn probe_host(data_dir : String, prev_ticks : Option[host_runtime::CpuTicks]) -> Option[ProbeResult] {
-  let ints = ptr_alloc(104L)
-  let hostname_buf = ptr_alloc(256L)
-  let os_buf = ptr_alloc(128L)
-  let arch_buf = ptr_alloc(32L)
-  let model_buf = ptr_alloc(256L)
-  let rc = station_host_probe(
-    data_dir.as_cstr(),
-    ints,
-    hostname_buf, 256,
-    os_buf, 128,
-    arch_buf, 32,
-    model_buf, 256,
-  )
-  if rc != 1 {
+  unsafe {
+    let ints = ptr_alloc(104L)
+    let hostname_buf = ptr_alloc(256L)
+    let os_buf = ptr_alloc(128L)
+    let arch_buf = ptr_alloc(32L)
+    let model_buf = ptr_alloc(256L)
+    let rc = station_host_probe(
+      data_dir.as_cstr(),
+      ints,
+      hostname_buf, 256,
+      os_buf, 128,
+      arch_buf, 32,
+      model_buf, 256,
+    )
+    if rc != 1 {
+      ptr_free(ints)
+      ptr_free(hostname_buf)
+      ptr_free(os_buf)
+      ptr_free(arch_buf)
+      ptr_free(model_buf)
+      return Option::None
+    }
+    let cpus = ptr_read_i64(ints, 0L).to_int()
+    let load_pct100 = ptr_read_i64(ints, 8L)
+    let uptime_sec = ptr_read_i64(ints, 16L)
+    let mem_total = ptr_read_i64(ints, 24L)
+    let mem_used = ptr_read_i64(ints, 32L)
+    let swap_raw = ptr_read_i64(ints, 40L)
+    let disk_total = ptr_read_i64(ints, 48L)
+    let disk_free = ptr_read_i64(ints, 56L)
+    let rss_bytes = ptr_read_i64(ints, 64L)
+    let checked_at_ms = ptr_read_i64(ints, 72L)
+    let ticks_valid = ptr_read_i64(ints, 80L) != 0L
+    let busy_ticks = ptr_read_i64(ints, 88L)
+    let total_ticks = ptr_read_i64(ints, 96L)
+    let hostname = cstr_to_str(hostname_buf)
+    let os_name = cstr_to_str(os_buf)
+    let arch_name = cstr_to_str(arch_buf)
+    let cpu_model = cstr_to_str(model_buf)
     ptr_free(ints)
     ptr_free(hostname_buf)
     ptr_free(os_buf)
     ptr_free(arch_buf)
     ptr_free(model_buf)
-    return Option::None
+    let ticks = if ticks_valid {
+      Option::Some(host_runtime::CpuTicks::{ busy: busy_ticks, total: total_ticks, at_ms: checked_at_ms })
+    } else {
+      Option::None
+    }
+    let cpu_busy = match ticks {
+      Option::Some(now_t) => host_runtime::compute_cpu_busy_pct100(prev_ticks, now_t)
+      Option::None => Option::None
+    }
+    let sample = host_runtime::HostSample::{
+      hostname: hostname,
+      os: os_name,
+      arch: arch_name,
+      cpus: cpus,
+      cpu_model: cpu_model,
+      load_pct100: load_pct100,
+      cpu_busy_pct100: cpu_busy,
+      uptime_sec: uptime_sec,
+      mem_total_bytes: mem_total,
+      mem_used_bytes: mem_used,
+      swap_used_bytes: if swap_raw >= 0L { Option::Some(swap_raw) } else { Option::None },
+      disk_path: data_dir,
+      disk_total_bytes: disk_total,
+      disk_free_bytes: disk_free,
+      rss_bytes: rss_bytes,
+      checked_at_ms: checked_at_ms,
+    }
+    Option::Some(ProbeResult::{ sample: sample, ticks: ticks })
   }
-  let cpus = ptr_read_i64(ints, 0L).to_int()
-  let load_pct100 = ptr_read_i64(ints, 8L)
-  let uptime_sec = ptr_read_i64(ints, 16L)
-  let mem_total = ptr_read_i64(ints, 24L)
-  let mem_used = ptr_read_i64(ints, 32L)
-  let swap_raw = ptr_read_i64(ints, 40L)
-  let disk_total = ptr_read_i64(ints, 48L)
-  let disk_free = ptr_read_i64(ints, 56L)
-  let rss_bytes = ptr_read_i64(ints, 64L)
-  let checked_at_ms = ptr_read_i64(ints, 72L)
-  let ticks_valid = ptr_read_i64(ints, 80L) != 0L
-  let busy_ticks = ptr_read_i64(ints, 88L)
-  let total_ticks = ptr_read_i64(ints, 96L)
-  let hostname = cstr_to_str(hostname_buf)
-  let os_name = cstr_to_str(os_buf)
-  let arch_name = cstr_to_str(arch_buf)
-  let cpu_model = cstr_to_str(model_buf)
-  ptr_free(ints)
-  ptr_free(hostname_buf)
-  ptr_free(os_buf)
-  ptr_free(arch_buf)
-  ptr_free(model_buf)
-  let ticks = if ticks_valid {
-    Option::Some(host_runtime::CpuTicks::{ busy: busy_ticks, total: total_ticks, at_ms: checked_at_ms })
-  } else {
-    Option::None
-  }
-  let cpu_busy = match ticks {
-    Option::Some(now_t) => host_runtime::compute_cpu_busy_pct100(prev_ticks, now_t)
-    Option::None => Option::None
-  }
-  let sample = host_runtime::HostSample::{
-    hostname: hostname,
-    os: os_name,
-    arch: arch_name,
-    cpus: cpus,
-    cpu_model: cpu_model,
-    load_pct100: load_pct100,
-    cpu_busy_pct100: cpu_busy,
-    uptime_sec: uptime_sec,
-    mem_total_bytes: mem_total,
-    mem_used_bytes: mem_used,
-    swap_used_bytes: if swap_raw >= 0L { Option::Some(swap_raw) } else { Option::None },
-    disk_path: data_dir,
-    disk_total_bytes: disk_total,
-    disk_free_bytes: disk_free,
-    rss_bytes: rss_bytes,
-    checked_at_ms: checked_at_ms,
-  }
-  Option::Some(ProbeResult::{ sample: sample, ticks: ticks })
 }
 
 struct ServerState {
@@ -546,7 +550,7 @@ fn serve(w : World, p : net::Poller, pipe : Bool, port : String, data_dir : Stri
     let n = net::poller_wait(w, p, timeout)
     if n < 0 { return 1 }
     while true {
-      let b = read_byte()
+      let b = unsafe { read_byte() }
       if b == -2 { break }
       if b < 0 { return 0 }
       if b == 10 {
@@ -693,7 +697,7 @@ pub fn main(w : World) -> Int {
   let name = flag(args, "--launcher-pipe")
   let ports = flag(args, "--launcher-ports").split(",")
   if name == "" && flag(args, "--launcher-fds") != "3,4,5" { return 2 }
-  if open_control(name.as_cstr()) != 1 { return 1 }
+  if unsafe { open_control(name.as_cstr()) } != 1 { return 1 }
   match net::poller_new(w) {
     Err(_) => 1
     Ok(p) => serve(w, p, name != "", if ports.length() == 2 { ports[1] } else { "" }, data_dir)

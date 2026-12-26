@@ -1,0 +1,201 @@
+// The Notch over an account of two workspaces: the rows of both, one's row opened in its own workspace, and a Quick
+// Chat row that takes its Task in the workspace it was sent to.
+
+import "comma_app_state"
+import "comma_bridge"
+import "comma_core"
+import "comma_protocol"
+import "signals"
+import "ui"
+import "view"
+
+let NW_LIST_2 : String = "/v1/comma/groups/g_2/conversations?archive=include"
+
+struct NwRig {
+  host : comma_core::FakeHost
+  b : comma_bridge::Bridge
+  nh : NotchHost
+  t : ui::Tester
+  settle : () -> Unit
+}
+
+fn nw_data(rows : Array[String]) -> String {
+  "{\"data\":[" + rows.join(",") + "]}"
+}
+
+fn nw_task(group : String, id : String, at : Int, status~ : String = "active", more~ : String = "") -> String {
+  "{\"group_id\":\"" + group + "\",\"id\":\"" + id + "\",\"kind\":\"agent_task\",\"status\":\"" + status + "\",\"title\":\"Task " + id + "\",\"updated_at\":" + at.to_string() + more + "}"
+}
+
+// (signed in, working in ws_1 with one running Task, `theirs` ws_2's)
+fn nw_rig(theirs : Array[String]) -> NwRig {
+  let host = comma_core::FakeHost::new(host_info(comma_protocol::CommaChannel::Staging, 9L))
+  let sig = comma_core::CoreSignals::new(host.core)
+  let b = comma_bridge::Bridge::new(comma_bridge::BridgePorts::{
+    core: host.core,
+    signals: sig,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      host.cmd(c)
+      let _ = sig.apply(host.core)
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::MacOS,
+    traffic_lights: true,
+  })
+  let nh = NotchHost::new(None, supported=true)
+  host.start()
+  b.sync()
+  let t = ui::Tester::tree(fn(r : view::View) { notch_follow(nh, b, None, r) })
+  let settle = fn() {
+    let _ = sig.apply(host.core)
+    b.sync()
+    t.frame(ms=16.0)
+  }
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  debug_assert(host.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\",\"expires_in\":600}"), "login")
+  settle()
+  b.act(comma_app_state::AppAction::TypeCode("123456"))
+  debug_assert(host.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_1\",\"token\":\"tok_1\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}"), "verify")
+  settle()
+  debug_assert(host.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}"), "profile")
+  let ws = fn(n : String) { "{\"group_id\":\"g_" + n + "\",\"id\":\"ws_" + n + "\",\"name\":\"W" + n + "\",\"kind\":\"standard\",\"status\":\"ready\"}" }
+  debug_assert(host.respond("GET", "/v1/comma/workspaces", 200, nw_data([ws("1"), ws("2")])), "workspaces")
+  debug_assert(host.respond("POST", "/v1/comma/me/bootstrap", 200, "{\"status\":\"ready\",\"workspace\":{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"W1\"}}"), "bootstrap")
+  settle()
+  debug_assert(host.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 200, nw_data([nw_task("g_1", "a", 100)])), "ws_1's Tasks")
+  settle()
+  debug_assert(host.respond("GET", NW_LIST_2, 200, nw_data(theirs)), "ws_2's Tasks")
+  settle()
+  NwRig::{ host, b, nh, t, settle }
+}
+
+fn nw_row(r : NwRig, id : String) -> Option[comma_core::NotchTaskItem] {
+  for x in r.nh.service.current_tasks() {
+    if x.id == id {
+      return Some(x)
+    }
+  }
+  None
+}
+
+fn nw_ids(r : NwRig) -> Array[String] {
+  let out : Array[String] = []
+  for x in r.nh.service.current_tasks() {
+    out.push(x.id)
+  }
+  out
+}
+
+// (the row opened, as the Notch's click tells it)
+fn nw_open(r : NwRig, id : String) -> Unit {
+  match (nw_row(r, id), r.nh.on_open_task) {
+    (Some(task), Some(f)) => f(task)
+    _ => debug_assert(false, "a row to open: " + id)
+  }
+  (r.settle)()
+}
+
+// (Quick Chat's send qc_1 to ws_2, as the app lists it)
+fn nw_quick(r : NwRig, stage : comma_app_state::QuickChatSendStage) -> Unit {
+  r.b.model.quick_chat.sends.set([comma_app_state::QuickChatSend::{ request_id: "qc_1", workspace_id: "ws_2", text: "Plan the launch", title: "Plan the launch", files: [], stage, shown: 1, in_notch: false, before: "" }])
+}
+
+test "the Notch lists the running Tasks of every workspace; one opened shows in the Inbox of its own" {
+  let r = nw_rig([nw_task("g_2", "b", 200)])
+  debug_assert(nw_ids(r) == ["b", "a"], "both, as ws_2's list came: " + nw_ids(r).join(","))
+  nw_open(r, "a")
+  debug_assert(r.host.core.current_workspace() == Some("ws_1") && signals::untracked(fn() { r.b.model.route.get() }) == comma_app_state::Route::InboxOpen("a"), "this workspace's own, where it is")
+  nw_open(r, "b")
+  (r.settle)()
+  debug_assert(r.host.core.current_workspace() == Some("ws_2"), "worked in ws_2 now")
+  debug_assert(signals::untracked(fn() { r.b.model.route.get() }) == comma_app_state::Route::InboxOpen("b"), "its Task open in the Inbox once there")
+  debug_assert(r.host.has_request("GET", "/v1/comma/groups/g_2/conversations/b"), "read in its own group")
+  debug_assert(nw_ids(r) == ["b", "a"], "the list the same from there: " + nw_ids(r).join(","))
+  r.t.dispose()
+}
+
+test "a Task opened from the Notch in another workspace: what this workspace's deck waits to send goes to this one first" {
+  let r = nw_rig([nw_task("g_2", "b", 200)])
+  let row = comma_app_state::RoutineItem::{ id: "r1", title: "Reply to Dana", text: "", action: None, source_id: "s1", source_url: "https://example.com/r1", image_url: "", detail: comma_app_state::routine_detail_none }
+  let _ = r.b.model.dispatch(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{
+    ..comma_app_state::routines_none,
+    workspace: "ws_1",
+    state: "fresh",
+    has_snapshot: true,
+    cards: [comma_app_state::RoutineCard::{ id: "c1", title: "Today", template: "text-list@1", fallback_text: "", items: [row] }],
+  }))
+  let _ = r.b.model.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DismissDeck("r1", "Reply to Dana")))
+  let went : Array[String] = []
+  r.b.model.on_effect(fn(e : comma_app_state::Effect) {
+    match e {
+      comma_app_state::Effect::DismissRecommendation(_, _) => went.push("dismiss")
+      comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::SelectWorkspace(ws)) => went.push(ws)
+      _ => ()
+    }
+  })
+  nw_open(r, "b")
+  debug_assert(went == ["dismiss", "ws_2"], went.join(","))
+  r.t.dispose()
+}
+
+test "the Notch follows each workspace's Tasks as they start and end, with nothing else moving" {
+  let r = nw_rig([nw_task("g_2", "b", 200)])
+  (r.settle)()
+  let moved = fn(group : String, v : String, rows : Array[String]) {
+    debug_assert(r.host.stream_push("/v1/comma/groups/" + group + "/conversations/events?with=", "data: {\"type\":\"conversation_list_invalidated\",\"group_id\":\"" + group + "\",\"kind\":\"agent_task\",\"version\":\"" + v + "\"}\n\n"), group + " changed")
+    debug_assert(r.host.respond("GET", "/v1/comma/groups/" + group + "/conversations?archive=include", 200, nw_data(rows)), group + " read again")
+    (r.settle)()
+  }
+  moved("g_2", "v1", [nw_task("g_2", "b", 200, status="completed"), nw_task("g_2", "c", 300)])
+  debug_assert(nw_ids(r) == ["c", "a"], "ws_2's: " + nw_ids(r).join(","))
+  // (a name alone: no Worker starts or ends with it)
+  moved("g_2", "v2", [nw_task("g_2", "b", 200, status="completed"), nw_task("g_2", "c", 300).replace("Task c", "Launch plan")])
+  match nw_row(r, "c") {
+    Some(x) => debug_assert(x.title.contains("Launch plan"), "named again: " + x.title)
+    None => debug_assert(false, "c stays")
+  }
+  moved("g_1", "v1", [nw_task("g_1", "a", 100, status="completed"), nw_task("g_1", "d", 400)])
+  debug_assert(nw_ids(r) == ["d", "c"], "this one's: " + nw_ids(r).join(","))
+  r.t.dispose()
+}
+
+test "a Quick Chat row sent to another workspace takes the Task made there, and goes when it ends" {
+  let r = nw_rig([])
+  nw_quick(r, comma_app_state::QuickChatSendStage::QcUnderWay)
+  r.t.frame(ms=16.0)
+  match nw_row(r, "qc:qc_1") {
+    Some(x) => debug_assert(x.group_id == "g_2" && x.subtitle == "Personal · Sending…", "the row shows, and where it went: " + x.subtitle)
+    None => debug_assert(false, "the row shows")
+  }
+  r.host.cmd(comma_core::CoreCmd::QuickChatSend("ws_2", "qc_1", "Plan the launch"))
+  debug_assert(r.host.respond("POST", "/v1/comma/groups/g_2/assistant-chat", 200, "{\"group_id\":\"g_2\",\"id\":\"r_2\",\"title\":\"Home\",\"status\":\"active\",\"kind\":\"user_chat\"}"), "ws_2's chat")
+  debug_assert(r.host.respond("POST", "/v1/comma/groups/g_2/conversations/r_2/messages", 200, "{\"id\":\"r_2\",\"group_id\":\"g_2\",\"title\":\"Home\",\"status\":\"active\",\"kind\":\"user_chat\",\"accepted_message_id\":\"m_1\"}"), "receipt")
+  (r.settle)()
+  debug_assert(r.host.core.quick_chat_message_id("qc_1") == Some("m_1"), "its message known")
+  let ver = fn(v : String, rows : Array[String]) {
+    debug_assert(r.host.stream_push("/v1/comma/groups/g_2/conversations/events?with=", "data: {\"type\":\"conversation_list_invalidated\",\"group_id\":\"g_2\",\"kind\":\"agent_task\",\"version\":\"" + v + "\"}\n\n"), "ws_2 changed")
+    debug_assert(r.host.respond("GET", NW_LIST_2, 200, nw_data(rows)), "read again")
+    (r.settle)()
+  }
+  let made = ",\"parent_message_id\":\"m_1\""
+  ver("v1", [nw_task("g_2", "t-qc", 1720000000, more=made)])
+  match nw_row(r, "qc:qc_1") {
+    Some(x) => debug_assert(x.title == "Task t-qc" && x.conversation_id == "t-qc" && x.workspace_id == "ws_2", "the row is its Task now")
+    None => debug_assert(false, "the row stays")
+  }
+  debug_assert(!nw_ids(r).contains("t-qc"), "listed once")
+  ver("v2", [nw_task("g_2", "t-qc", 1720000001, status="completed", more=made)])
+  debug_assert(nw_ids(r) == ["a"], "gone with it: " + nw_ids(r).join(","))
+  r.t.dispose()
+}
+
+test "a Quick Chat row whose message made no Task yet opens Home of the workspace it was sent to" {
+  let r = nw_rig([])
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  nw_quick(r, comma_app_state::QuickChatSendStage::QcSent)
+  r.t.frame(ms=16.0)
+  nw_open(r, "qc:qc_1")
+  debug_assert(r.host.core.current_workspace() == Some("ws_2") && signals::untracked(fn() { r.b.model.route.get() }) == comma_app_state::Route::Home, "ws_2's Home")
+  r.t.dispose()
+}

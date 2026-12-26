@@ -183,7 +183,7 @@ test "P-393 the in-app recorder reports its actual dragged bounds until unmount"
   let layer = comma_ui::Layer::new()
   let t = ui::Tester::tree(fn(root : view::View) {
     comma_ui::layer_node(root, layer)
-    status_bars(Frame::{ layer, model: m })
+    recorder_host(root, Frame::{ layer, model: m })
   }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
   rw_meet(m, comma_app_state::MeetingEvent::MeetingFound("Zoom"))
   t.run_for(400.0)
@@ -192,14 +192,203 @@ test "P-393 the in-app recorder reports its actual dragged bounds until unmount"
   debug_assert(layer.recorder_bounds() == Some(first), "registered on appearance")
   let x = first.0 + comma_tokens::space_xl + 6.0
   let y = first.1 + first.3 / 2.0
-  t.drag(x, y, x - 120.0, y - 80.0)
+  t.drag(x, y, x + 120.0, y - 80.0)
   t.run_for(200.0)
   let moved = card()
-  debug_assert(moved.0 < first.0 && moved.1 < first.1 && layer.recorder_bounds() == Some(moved), "includes the drag offset")
+  debug_assert(moved.0 > first.0 && moved.1 < first.1 && layer.recorder_bounds() == Some(moved), "includes the drag offset")
   rw_meet(m, comma_app_state::MeetingEvent::StartManual(10000L))
   t.run_for(400.0)
   rw_meet(m, comma_app_state::MeetingEvent::Discard)
   t.run_for(400.0)
   debug_assert(layer.recorder_bounds() is None, "released on unmount")
   t.dispose()
+}
+
+// (the corners drawn on what lies exactly over `r`, none its radius alone)
+fn rw_corners(t : ui::Tester, r : (Double, Double, Double, Double)) -> Option[(Double, Double, Double, Double)] {
+  for d in t.drawn() {
+    if (d.x - r.0).abs() < 0.1 && (d.y - r.1).abs() < 0.1 && (d.w - r.2).abs() < 0.1 && (d.h - r.3).abs() < 0.1 && d.corners is Some(_) {
+      return d.corners
+    }
+  }
+  None
+}
+
+fn rw_has_bot(m : comma_app_state::AppModel, on : Bool) -> Unit {
+  m.act(comma_app_state::AppAction::PersonalMeetingFailedLoaded(None, false, on))
+}
+
+test "P-616 the recorder's window: Start's chevron only where the bot can be sent, joined to Start, its menu given room; Send puts the offer away and opens the join dialog in the app's window" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let m = rw_model()
+  let told : Array[(Double, Double, Bool, Option[(Double, Double)])] = []
+  let fx : Array[comma_app_state::Effect] = effects_of(m)
+  let side = RecorderWindowSide::{
+    drag: fn(_k : view::DragIs, _x : Double, _y : Double) { () },
+    card: fn(w : Double, h : Double, menu : Bool, laid : Option[(Double, Double)]) { told.push((w, h, menu, laid)) },
+    hit_card: fn(_w : Double, _h : Double) { () },
+    lies: fn() { view::Lies::Middle },
+  }
+  let t = ui::Tester::tree(fn(root : view::View) { meeting_recorder_window(root, m, side) }, w=480.0, h=420.0, theme=comma_ui::ui_theme, platform=0)
+  let more = msg("ui_meeting_recorder_start_options")
+  let send = msg("ui_meeting_recorder_send_bot")
+  rw_meet(m, comma_app_state::MeetingEvent::MeetingOffered("us.zoom.xos:1", "Zoom"))
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::Button, label=more) is None, "a workspace without the bot: Start alone")
+  let alone = t.get(view::Role::Button, label=msg("ui_meeting_recorder_start")).rect
+  debug_assert(rw_corners(t, alone) is None, "Start round all over")
+  rw_has_bot(m, true)
+  t.run_for(400.0)
+  let start = t.get(view::Role::Button, label=msg("ui_meeting_recorder_start")).rect
+  let chevron = t.get(view::Role::Button, label=more).rect
+  let no = t.get(view::Role::Button, label=msg("ui_meeting_recorder_not_now")).rect
+  let h = comma_tokens::meeting_recorder_start_button_height
+  debug_assert((start.2 - alone.2).abs() < 0.5, "Start as wide as alone")
+  debug_assert((chevron.2 - h).abs() < 0.1 && (chevron.3 - h).abs() < 0.1 && (chevron.1 - start.1).abs() < 0.1, "a square as high as Start: \{chevron.2} x \{chevron.3}")
+  debug_assert(chevron.0 < start.0 + start.2 - 0.1 && chevron.0 > start.0 + start.2 - 1.6, "over Start's edge, one line between: \{start.0 + start.2} \{chevron.0}")
+  let (a, b) = (comma_tokens::radius_md, comma_tokens::radius_sm)
+  debug_assert(rw_corners(t, start) == Some((a, 0.0, 0.0, a)) && rw_corners(t, chevron) == Some((0.0, b, b, 0.0)), "square where they join")
+  debug_assert((no.0 - (chevron.0 + chevron.2) - comma_tokens::space_xs).abs() < 0.6, "Not now `xs` after it")
+  // (the menu: one way more, at the chevron's end under it; the window told of it and its size)
+  t.click(view::Role::Button, label=more)
+  t.run_for(400.0)
+  let menu = t.get(view::Role::Menu, label=more).rect
+  debug_assert((menu.0 + menu.2 - (chevron.0 + chevron.2)).abs() < 0.6 && menu.1 >= chevron.1 + chevron.3 && menu.2 >= comma_ui::tw(44.0) - 0.1, "under the chevron's end: \{menu.0} \{menu.1} \{menu.2}")
+  match rw_last(told) {
+    Some((_, _, true, Some((mw, mh)))) => debug_assert((mw - menu.2).abs() < 0.6 && mh > 0.0 && mh < 80.0, "the open menu's size told: \{mw} x \{mh}")
+    _ => debug_assert(false, "the open menu and its size told")
+  }
+  // (Escape: the menu alone goes, the offer stays)
+  t.key(ui::key_escape)
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::Menu, label=more) is None && m.more.meeting.get() == comma_app_state::MeetingRecorder::Detected("Zoom") && (match rw_last(told) { Some((_, _, false, None)) => true; _ => false }), "closed, the offer still there")
+  t.click(view::Role::Button, label=more)
+  t.run_for(400.0)
+  t.click(view::Role::MenuItem, label=send)
+  t.run_for(600.0)
+  debug_assert(m.more.meeting.get() == comma_app_state::MeetingRecorder::NotRecording, "the offer put away")
+  debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::DismissMeetingFor("us.zoom.xos:1"))), "for this meeting, as Not now")
+  debug_assert(t.query(view::Role::Group, label=msg("ui_meeting_recorder_label")) is None && t.query(view::Role::Menu, label=more) is None, "its card and menu gone")
+  debug_assert(m.settings_dialog.get() == comma_app_state::SettingsDialog::MeetingBotJoin, "the join dialog asked for")
+  debug_assert(t.query(view::Role::Dialog, label=msg("personal_meeting_bot_join_title")) is None, "not in the recorder's window")
+  // (the next meeting: offered afresh, its menu closed)
+  rw_meet(m, comma_app_state::MeetingEvent::MeetingOffered("us.zoom.xos:2", "Zoom"))
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::Button, label=more) is Some(_) && t.query(view::Role::Menu, label=more) is None && (match rw_last(told) { Some((_, _, false, _)) => true; _ => false }), "asked again, no menu open")
+  t.dispose()
+  let app = ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
+  app.run_for(500.0)
+  debug_assert(app.query(view::Role::Dialog, label=msg("personal_meeting_bot_join_title")) is Some(_), "in the app's window")
+  app.dispose()
+}
+
+test "P-616 the start menu goes with what it is of: the workspace losing the bot, or the offer gone while it is open" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let m = rw_model()
+  let told : Array[Bool] = []
+  let side = RecorderWindowSide::{
+    drag: fn(_k : view::DragIs, _x : Double, _y : Double) { () },
+    card: fn(_w : Double, _h : Double, menu : Bool, _l : Option[(Double, Double)]) { told.push(menu) },
+    hit_card: fn(_w : Double, _h : Double) { () },
+    lies: fn() { view::Lies::Middle },
+  }
+  let t = ui::Tester::tree(fn(root : view::View) { meeting_recorder_window(root, m, side) }, w=480.0, h=420.0, theme=comma_ui::ui_theme, platform=0)
+  let more = msg("ui_meeting_recorder_start_options")
+  rw_has_bot(m, true)
+  rw_meet(m, comma_app_state::MeetingEvent::MeetingFound("Zoom"))
+  t.run_for(400.0)
+  t.click(view::Role::Button, label=more)
+  t.run_for(400.0)
+  debug_assert(rw_last(told) == Some(true), "open")
+  rw_has_bot(m, false)
+  t.run_for(500.0)
+  debug_assert(t.query(view::Role::Menu, label=more) is None && t.query(view::Role::Button, label=more) is None && rw_last(told) == Some(false), "a Team Workspace now: the chevron and its menu gone, no room kept for it")
+  debug_assert(t.query(view::Role::Button, label=msg("ui_meeting_recorder_start")) is Some(_), "Start still there")
+  rw_has_bot(m, true)
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=more)
+  t.run_for(400.0)
+  rw_meet(m, comma_app_state::MeetingEvent::StartManual(10000L))
+  t.run_for(600.0)
+  debug_assert(t.query(view::Role::Menu, label=more) is None && rw_last(told) == Some(false), "recording from elsewhere: no menu over it")
+  t.dispose()
+}
+
+test "P-616 the app's window where the recorder has none of its own: Send there too, the join dialog over the page" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let m = rw_model()
+  meeting_window_port.set(false)
+  let t = ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(500.0)
+  rw_has_bot(m, true)
+  let fx = effects_of(m)
+  rw_meet(m, comma_app_state::MeetingEvent::MeetingFound("Zoom"))
+  t.run_for(500.0)
+  t.click(view::Role::Button, label=msg("ui_meeting_recorder_start_options"))
+  t.run_for(400.0)
+  t.click(view::Role::MenuItem, label=msg("ui_meeting_recorder_send_bot"))
+  t.run_for(700.0)
+  debug_assert(!rw_drawn(t, msg("ui_meeting_recorder_detected_title")) && fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::DismissMeeting)), "the offer put away, no key of its own")
+  debug_assert(t.query(view::Role::Dialog, label=msg("personal_meeting_bot_join_title")) is Some(_), "the join dialog")
+  t.key(ui::key_tab)
+  t.run_for(100.0)
+  debug_assert((match t.focused() { Some(n) => n.label; None => "" }) == msg("personal_meeting_bot_url_label"), "the keys are the dialog's")
+  t.dispose()
+}
+
+test "P-616 the offer going keeps Start's chevron till it is gone, the workspace losing the bot meanwhile" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  // (lost as it starts going, and a little into it)
+  for after in [0.0, 32.0] {
+    let m = rw_model()
+    let side = RecorderWindowSide::{
+      drag: fn(_k : view::DragIs, _x : Double, _y : Double) { () },
+      card: fn(_w : Double, _h : Double, _menu : Bool, _l : Option[(Double, Double)]) { () },
+      hit_card: fn(_w : Double, _h : Double) { () },
+      lies: fn() { view::Lies::Middle },
+    }
+    let t = ui::Tester::tree(fn(root : view::View) {
+      // (a press moves the window as it does in the app)
+      follow_device_prefs(root, m)
+      meeting_recorder_window(root, m, side)
+    }, w=480.0, h=420.0, theme=comma_ui::ui_theme, platform=0)
+    // (Start square where the chevron joins it, the chevron square where it joins Start)
+    let joined_now = fn() {
+      let mut start = false
+      let mut chevron = false
+      for d in t.drawn() {
+        match d.corners {
+          Some((a, b, c, d)) if a > 0.0 && b == 0.0 && c == 0.0 && d > 0.0 => start = true
+          Some((a, b, c, d)) if a == 0.0 && b > 0.0 && c > 0.0 && d == 0.0 => chevron = true
+          _ => ()
+        }
+      }
+      start && chevron
+    }
+    rw_has_bot(m, true)
+    rw_meet(m, comma_app_state::MeetingEvent::MeetingFound("Zoom"))
+    t.run_for(500.0)
+    debug_assert(joined_now(), "Start and its chevron")
+    t.click(view::Role::Button, label=msg("ui_meeting_recorder_not_now"))
+    t.run_shown(after)
+    rw_has_bot(m, false)
+    let mut leaving = 0
+    for i in 0..<60 {
+      t.run_shown(16.0)
+      if rw_drawn(t, msg("ui_meeting_recorder_start")) {
+        leaving += 1
+        debug_assert(joined_now(), "still both on its way out, lost \{after} ms into it, frame \{i}")
+      }
+    }
+    debug_assert(leaving > 1 && !rw_drawn(t, msg("ui_meeting_recorder_start")), "it left over some frames, then gone: \{leaving}")
+    // (offered again in the workspace without the bot: Start alone)
+    rw_meet(m, comma_app_state::MeetingEvent::MeetingFound("Teams"))
+    t.run_for(500.0)
+    debug_assert(rw_drawn(t, msg("ui_meeting_recorder_start")) && !joined_now(), "Start alone")
+    t.dispose()
+  }
 }

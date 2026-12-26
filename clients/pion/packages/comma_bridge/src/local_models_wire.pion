@@ -14,6 +14,8 @@ pub struct MixedLocalSend {
   reply_to : Option[String]
   cloud_files : Array[(String, String)]
   cloud_orders : Array[Int]
+  // (of `cloud_files`, those from this computer that are no pictures (`DraftAttachment::is_local`), and their bytes)
+  cloud_disk : Map[String, Int64]
   local_items : Array[(String, String, String, String, Int64)]
   mut local_blocks : Option[Array[(String, String, String, Int64)]]
 }
@@ -124,7 +126,7 @@ fn Bridge::restore_local_items(self : Bridge, thread : String, items : Array[(St
     }
   }
   self.extra.local_models.staged_local_files.set(thread, cur)
-  let (with_added, _) = existing.add_uploads(to_add, false)
+  let (with_added, _) = existing.add_uploads(to_add, false, disk=true)
   let mut restored = with_added
   for item in items {
     restored = restored.mark_local_staged(item.0)
@@ -213,6 +215,7 @@ fn Bridge::restore_cloud_items(
   cloud_files : Array[(String, String)],
   cloud_orders : Array[Int],
   cloud_named : Array[(String, String)],
+  cloud_disk : Map[String, Int64],
 ) -> Unit {
   let existing = self.more.attachments.of(thread)
   let items = existing.items.copy()
@@ -238,8 +241,9 @@ fn Bridge::restore_cloud_items(
       items.push(comma_app_state::DraftAttachment::{
         key,
         name: pair.0,
-        size: 1L,
+        size: cloud_disk.get(key).unwrap_or(1L),
         pasted: false,
+        disk: cloud_disk.contains(key),
         status: comma_app_state::AttachmentStatus::Uploaded(pair.1),
       })
     }
@@ -260,12 +264,13 @@ fn Bridge::restore_unavailable_local_send(
   cloud_files~ : Array[(String, String)] = [],
   cloud_orders~ : Array[Int] = [],
   cloud_named~ : Array[(String, String)] = [],
+  cloud_disk~ : Map[String, Int64] = Map::new(),
 ) -> Unit {
   if self.can_restore_local_send(conv, thread, text, reply_to, local_items) {
     let cur_draft = signals::untracked(fn() { self.model.draft_for(thread) })
     self.restore_local_items(thread, local_items)
     if cloud_named.length() > 0 {
-      self.restore_cloud_items(thread, cloud_files, cloud_orders, cloud_named)
+      self.restore_cloud_items(thread, cloud_files, cloud_orders, cloud_named, cloud_disk)
     }
     if text != "" && cur_draft == "" {
       self.model_do(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::SetDraft(thread, text))))
@@ -335,6 +340,7 @@ fn Bridge::flush_mixed_local_sends(self : Bridge) -> Unit {
             cloud_files=ms.cloud_files,
             cloud_orders=ms.cloud_orders,
             cloud_named=cloud_named,
+            cloud_disk=ms.cloud_disk,
           )
           changed = true
           continue
@@ -598,6 +604,16 @@ fn Bridge::has_mixed_cloud_upload(self : Bridge, key : String) -> Bool {
   false
 }
 
+// (a file from this computer, `size` bytes, on its way only once its message had been sent)
+fn Bridge::note_mixed_disk_upload(self : Bridge, key : String, name : String, size : Int64) -> Unit {
+  if comma_app_state::is_upload_image(name) { return }
+  for ms in self.extra.local_models.mixed_sends {
+    for cf in ms.cloud_files {
+      if cf.1 == key { ms.cloud_disk.set(key, size) }
+    }
+  }
+}
+
 fn Bridge::try_send_mixed_local_files(
   self : Bridge,
   thread : String,
@@ -628,8 +644,12 @@ fn Bridge::try_send_mixed_local_files(
   }
   self.more.attachments = self.more.attachments.with(thread, atts)
   let cloud_orders : Array[Int] = []
+  let cloud_disk : Map[String, Int64] = Map::new()
   for cf in cloud_files {
     cloud_orders.push(self.model.attachment_order_of(cf.1))
+    for d in atts.items {
+      if d.key == cf.1 && d.disk { cloud_disk.set(d.key, d.size) }
+    }
   }
   self.extra.local_models.mixed_sends.push(MixedLocalSend::{
     req_id,
@@ -639,6 +659,7 @@ fn Bridge::try_send_mixed_local_files(
     reply_to,
     cloud_files: cloud_files.copy(),
     cloud_orders,
+    cloud_disk,
     local_items: staged,
     local_blocks: None,
   })

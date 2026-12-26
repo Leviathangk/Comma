@@ -32,19 +32,37 @@ pub struct NewTaskModel {
 
 ///|
 /// A Task being made after its window closed: its key, its words as typed, its words as sent (its files listed), and
-/// where it runs; whether its last try failed.
+/// where it runs, on the run and effort chosen (`new_task_sandbox_run`); whether its last try failed.
 #derive(Eq)
 pub struct NewTaskPending {
   pub key : String
   pub text : String
   pub words : String
   pub target : NewTaskTarget
+  pub run : (String, String)
   pub failed : Bool
 }
 
 ///|
 /// How many characters of a Task's words its toasts show (`CREATED_TOAST_WORDS`).
 pub let new_task_preview_chars : Int = 160
+
+///|
+/// `text` at most `n` characters (`Array.from(…).slice(0, n)`): a pair of surrogates kept whole.
+pub fn cut_chars(text : String, n : Int) -> String {
+  // (`n` characters, each a UTF-8 lead byte and what follows it)
+  let mut count = 0
+  let mut i = 0
+  while i < text.length() {
+    if count == n {
+      return text.slice(0, i).to_string()
+    }
+    let c = text.code_unit_at(i)
+    i += if c < 0x80 { 1 } else if c < 0xE0 { 2 } else if c < 0xF0 { 3 } else { 4 }
+    count += 1
+  }
+  text
+}
 
 ///|
 /// `text` cut to `limit` characters (code points: a cut falls only where one starts, never inside its UTF-8 bytes), "…"
@@ -253,13 +271,83 @@ pub fn AppModel::new_task_computer_run_shown(self : AppModel, station : String) 
   if c.station != station || c.runs.length() == 0 || c.failed != "" {
     return None
   }
-  let pick = self.new_task_computer_pick.get()
+  let (pick, _) = self.station_run_kept(station)
   for r in c.runs {
     if r.key == pick {
       return Some(r)
     }
   }
   Some(c.runs[0])
+}
+
+// (the run's key and the effort last chosen on `station`; ("", "") none)
+fn AppModel::station_run_kept(self : AppModel, station : String) -> (String, String) {
+  for x in self.new_task_station_runs.get() {
+    if x.0 == station {
+      return (x.1, x.2)
+    }
+  }
+  ("", "")
+}
+
+///|
+/// The reasoning effort of the run shown for computer `station`: the one chosen while that run offers it
+/// (`chosenEffort`), else "" (its default).
+pub fn AppModel::new_task_computer_effort_now(self : AppModel, station : String) -> String {
+  let (_, effort) = self.station_run_kept(station)
+  match self.new_task_computer_run_shown(station) {
+    Some(r) => if r.efforts.contains(effort) { effort } else { "" }
+    None => ""
+  }
+}
+
+// A run and its effort chosen (`selectRun`): the computer's whose runs the menu shows, kept with the place for the
+// workspace.
+fn AppModel::choose_computer_run(self : AppModel, key : String, effort : String) -> Array[Effect] {
+  let station = signals::untracked(fn() { self.new_task_computer.get() }).station
+  if station == "" {
+    return []
+  }
+  let next : Array[(String, String, String)] = []
+  for x in signals::untracked(fn() { self.new_task_station_runs.get() }) {
+    if x.0 != station {
+      next.push(x)
+    }
+  }
+  next.push((station, key, effort))
+  let kept : Array[(String, String, String)] = []
+  for i, x in next {
+    if i >= next.length() - station_choices_kept {
+      kept.push(x)
+    }
+  }
+  self.new_task_station_runs.set(kept)
+  let out : Array[Effect] = []
+  match signals::untracked(fn() { self.new_task.get() }) {
+    Some(d) =>
+      if d.target == NewTaskTarget::TargetComputer(station) {
+        for e in self.keep_new_task_choice(d) {
+          out.push(e)
+        }
+      }
+    None => ()
+  }
+  out.push(Effect::KeepNewTaskStationRun(station, key, effort))
+  out
+}
+
+// A coding sandbox's run and its effort chosen (`selectSandboxRun`), kept with the place for the workspace.
+fn AppModel::choose_sandbox_run(self : AppModel, key : String, effort : String) -> Array[Effect] {
+  self.new_task_sandbox_run.set((key, effort))
+  let place = match signals::untracked(fn() { self.new_task.get() }) {
+    Some(d) =>
+      match d.target {
+        NewTaskTarget::TargetRepo(_, _, _) => new_task_place_code(d.target)
+        _ => ""
+      }
+    None => ""
+  }
+  [Effect::KeepNewTaskSandboxRun(place, key, effort)]
 }
 
 ///|
@@ -390,7 +478,7 @@ fn AppModel::submit_new_task(self : AppModel) -> Array[Effect] {
         return none
       }
       // (a sandbox takes the longest to start: the window closes now and a toast stands for the Task)
-      let p = NewTaskPending::{ key: d.key, text: words, words: sent, target: d.target, failed: false }
+      let p = NewTaskPending::{ key: d.key, text: words, words: sent, target: d.target, run: signals::untracked(fn() { self.new_task_sandbox_run.get() }), failed: false }
       let now = signals::untracked(fn() { self.new_task_pending.get() }).copy()
       now.push(p)
       self.new_task_pending.set(now)
@@ -431,7 +519,7 @@ fn AppModel::submit_new_task(self : AppModel) -> Array[Effect] {
       match signals::untracked(fn() { self.new_task_computer_run_now(station) }) {
         Some(r) => {
           self.new_task.set(Some(NewTaskDraft::{ ..d, stage: NewTaskStage::NewTaskStarting }))
-          [Effect::StartComputerTask(d.key, words, station, r.runtime, r.profile, r.model)]
+          [Effect::StartComputerTask(d.key, words, station, r.runtime, r.profile, r.model, signals::untracked(fn() { self.new_task_computer_effort_now(station) }))]
         }
         None => none
       }
@@ -591,11 +679,12 @@ fn AppModel::new_task_act(self : AppModel, a : AppAction) -> Array[Effect] {
       match draft {
         Some(d) =>
           if editing {
-            self.new_task_cloud_effort.set("")
+            // (a coding sandbox's: its run)
             match d.target {
-              NewTaskTarget::TargetRepo(_, _, _) => self.new_task_sandbox_run.set(id)
+              NewTaskTarget::TargetRepo(_, _, _) => return self.choose_sandbox_run(id, "")
               _ => ()
             }
+            self.new_task_cloud_effort.set("")
             let next = NewTaskDraft::{ ..d, model: Some(id), stage: NewTaskStage::NewTaskEditing }
             self.new_task.set(Some(next))
             self.keep_new_task_choice(next)
@@ -733,7 +822,11 @@ fn AppModel::new_task_act(self : AppModel, a : AppAction) -> Array[Effect] {
             Some(d) => if d.text == "" { self.new_task.set(Some(NewTaskDraft::{ ..d, text: p.text, target: p.target })) }
             None => ()
           }
-          none
+          // (kept as the window remembers them, so it opens on them whatever was chosen since: `edit`)
+          let now = signals::untracked(fn() { self.new_task_sandbox_run.get() })
+          let run = (if p.run.0 != "" { p.run.0 } else { now.0 }, if p.run.1 != "" { p.run.1 } else { now.1 })
+          self.new_task_sandbox_run.set(run)
+          [Effect::KeepNewTaskSandboxRun(new_task_place_code(p.target), run.0, run.1)]
         }
         None => none
       }
@@ -880,6 +973,34 @@ fn AppModel::remember_slash_choice(self : AppModel, d : NewTaskDraft) -> Array[E
   self.apply_settings(SettingsAction::Do(SettingsCmd::SetPref(slash_new_task_choice_pref, lines.join("\n"))))
 }
 
+// (and where that Task runs and on what, picked by the person or not (`rememberCurrentChoice`): the next card then makes
+// its Task there by itself)
+fn AppModel::remember_task_place(self : AppModel, d : NewTaskDraft) -> Array[Effect] {
+  let team = signals::untracked(fn() { self.workspace_team.get() })
+  match d.target {
+    NewTaskTarget::TargetComputer(station) if !team =>
+      match signals::untracked(fn() { self.new_task_computer_run_now(station) }) {
+        Some(r) => self.choose_computer_run(r.key, signals::untracked(fn() { self.new_task_computer_effort_now(station) }))
+        None => self.keep_new_task_choice(d)
+      }
+    NewTaskTarget::TargetCloud | NewTaskTarget::TargetComputer(_) =>
+      match signals::untracked(fn() { self.new_task_model_now() }) {
+        Some(x) => [Effect::KeepNewTaskChoice(new_task_place_code(d.target), new_task_model_code_with_effort(Some(x.id), signals::untracked(fn() { self.new_task_effort_now() })))]
+        None => self.keep_new_task_choice(d)
+      }
+    NewTaskTarget::TargetStation(dev, _) => {
+      let out = self.keep_new_task_choice(d)
+      let (provider, model) = signals::untracked(fn() { self.stillfail_run_now(dev) })
+      if provider != "" {
+        self.remember_stillfail_model(dev, provider, model)
+        out.push(Effect::KeepNewTaskStillfailRun(dev, provider, model))
+      }
+      out
+    }
+    NewTaskTarget::TargetRepo(_, _, _) => [Effect::KeepNewTaskSandboxNow(d.target)]
+  }
+}
+
 ///|
 /// What `new_task_for` holds while Settings › General's editor of `/new-task`'s choices holds the draft
 /// (AppSettingsRoute.tsx `NewStationTaskDialog choiceEditor`).
@@ -963,6 +1084,11 @@ fn AppModel::create_from_card(self : AppModel, a : AgentAsk, target : String, mo
   if remember {
     for e in self.remember_slash_choice(d) {
       out.push(e)
+    }
+    if kind == "task" {
+      for e in self.remember_task_place(d) {
+        out.push(e)
+      }
     }
   }
   for e in made {

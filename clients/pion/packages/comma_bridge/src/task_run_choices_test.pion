@@ -1,0 +1,176 @@
+// Run on another model end to end: from what the server says a Task runs on, its workspace's models and the person's
+// computers, to the list on its page and the switch the server is asked for. Made-up data.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_core"
+import "comma_protocol"
+import "comma_ui"
+import "ui"
+import "view"
+
+let TRC_CATALOG : String = "{\"sources\":{\"claude\":{\"name\":\"Claude\",\"kind\":\"subscription\"}},\"models\":[{\"id\":\"claude-opus-5-5\",\"name\":\"Opus 5.5\",\"vendor\":\"anthropic\",\"efforts\":[],\"routes\":{\"claude\":{\"model\":\"claude-opus-5-5\",\"protocol\":\"anthropic\"}}}]}"
+
+let TRC_PROFILES : String = "{\"accounts\":[{\"id\":\"pf_cl\",\"name\":\"Lin's Claude\",\"credential_kind\":\"subscription_oauth\",\"source\":\"claude\",\"disabled\":false,\"status\":\"active\",\"version\":\"1\"}],\"next\":\"\"}"
+
+let TRC_AGENTS : String = "{\"workspace_id\":\"ws_1\",\"agents\":{\"router\":{\"agent_id\":\"ag_r\",\"name\":\"Comma\",\"role\":\"router\"}},\"task_model\":{\"selection\":{\"kind\":\"builtin\"}},\"task_place\":{\"place\":{\"kind\":\"salix\"},\"cloud_vm_station\":\"dev_vm\",\"cloud_vm_retired\":true}}"
+
+let TRC_MODELS : String = "/v1/comma/workspaces/ws_1/subscription-accounts?view=profiles&after="
+
+struct TrcRig {
+  h : comma_core::FakeHost
+  sigs : comma_core::CoreSignals
+  b : Bridge
+  t : ui::Tester
+}
+
+fn TrcRig::frame(self : TrcRig) -> Unit {
+  for _i in 0..<2 {
+    w31_sync(self.h, self.sigs, self.b)
+  }
+  self.t.run_for(400.0)
+  w31_sync(self.h, self.sigs, self.b)
+}
+
+fn TrcRig::says(self : TrcRig, words : String) -> Bool {
+  for d in self.t.drawn() {
+    if d.alpha > 0.5 && d.words == words {
+      return true
+    }
+  }
+  false
+}
+
+fn trc_open(place : String) -> TrcRig {
+  let (h, sigs, b) = w31_boot([])
+  let _ = h.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 200, "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"t_1\",\"kind\":\"agent_task\",\"status\":\"active\",\"title\":\"Compare staging\",\"labels\":[],\"updated_at\":1719999990123}],\"has_more\":false}")
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t_1"))))
+  w31_sync(h, sigs, b)
+  let detail = "{\"group_id\":\"g_1\",\"id\":\"t_1\",\"title\":\"Compare staging\",\"status\":\"active\",\"kind\":\"agent_task\",\"run\":{\"place\":" + place + ",\"model\":{\"kind\":\"platform\"}},\"message_count\":0,\"messages\":[]}"
+  debug_assert(w31_answer_exact(h, "GET", comma_protocol::conversation_path("g_1", "t_1"), 200, detail), "its detail")
+  let t = ui::Tester::tree(fn(root : view::View) { render_app(root, b) }, w=1920.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
+  let r = TrcRig::{ h, sigs, b, t }
+  r.frame()
+  r.t.click(view::Role::Button, label=comma_app::msg("task_panel_run_model_platform") + " · " + comma_app::msg("task_run_switch"))
+  r.frame()
+  r
+}
+
+// (every read of `path` out answered: the page may ask for more than one)
+fn TrcRig::answers(self : TrcRig, path : String, status : Int, body : String) -> Unit {
+  let mut n = 0
+  while n < 8 && w31_answer_exact(self.h, "GET", path, status, body) {
+    n += 1
+  }
+  debug_assert(n > 0, "asked for: " + path)
+}
+
+fn trc_offers(r : TrcRig) -> Array[String] {
+  let out : Array[String] = []
+  for o in r.t.all(view::Role::Option) {
+    out.push(o.label)
+  }
+  out
+}
+
+fn trc_list(r : TrcRig) -> Unit {
+  r.t.click(view::Role::Button, label=comma_app::msg("task_run_model") + ": " + comma_app::msg("task_run_pick"))
+  r.frame()
+}
+
+fn trc_choose(r : TrcRig, words : String) -> String {
+  r.t.click(view::Role::Option, label=words)
+  r.frame()
+  r.t.click(view::Role::Button, label=comma_app::msg("task_run_confirm"))
+  r.frame()
+  match r.h.find("PUT", "/v1/comma/groups/g_1/conversations/t_1/run") {
+    Some(s) => s.req.body.unwrap_or("")
+    None => ""
+  }
+}
+
+test "task run choices: the workspace's models and the computers read as the dialog opens, listed, and the one chosen asked for" {
+  let r = trc_open("{\"kind\":\"salix\"}")
+  trc_list(r)
+  debug_assert(r.says(comma_app::msg("common_loading")), "being read")
+  r.answers("/v1/comma/model-catalog", 200, TRC_CATALOG)
+  r.answers(TRC_MODELS, 200, TRC_PROFILES)
+  r.answers("/v1/comma/workspaces/ws_1/agent-models", 200, TRC_AGENTS)
+  let device = fn(id : String, name : String, status : String, models : String) { "{\"device_id\":\"" + id + "\",\"name\":\"" + name + "\",\"status\":\"" + status + "\",\"allows_operations\":true,\"access\":\"full\",\"device_kind\":\"computer\",\"tasks_readiness\":\"ready\",\"task_models\":" + models + "}" }
+  r.answers("/v1/comma/workspaces/ws_1/devices?limit=20", 200, "{\"devices\":[" + device("dev_1", "Studio", "connected", "{\"claude\":[\"opus\"]}") + "," + device("dev_2", "Old", "disconnected", "{\"codex\":[\"gpt-6.1\"]}") + "],\"cloud_vm\":" + device("dev_vm", "Cloud VM", "connected", "{\"codex\":[\"gpt-5.5\"]}") + ",\"next_cursor\":null}")
+  r.frame()
+  let own = comma_app::msg("task_run_default_model")
+  debug_assert(trc_offers(r) == [own, "Opus 5.5", own, "gpt-5.5", comma_app::msg("task_panel_run_model_runtime_default", args=[("runtime", "Claude Code")]), "opus"], "listed: \{trc_offers(r).join(" / ")}")
+  debug_assert(!r.says(comma_app::msg("common_loading")), "read")
+  let body = trc_choose(r, "opus")
+  debug_assert(body == "{\"runs_on\":{\"kind\":\"station\",\"device_id\":\"dev_1\"},\"model\":{\"kind\":\"runtime\",\"provider\":\"claude\",\"model\":\"opus\"}}", "asked for: " + body)
+  r.t.dispose()
+}
+
+test "task run choices: every read refused, the list still offers Comma's default and nothing spins; closed, no more is read" {
+  let r = trc_open("{\"kind\":\"salix\"}")
+  trc_list(r)
+  for p in ["/v1/comma/model-catalog", TRC_MODELS, "/v1/comma/workspaces/ws_1/agent-models", "/v1/comma/workspaces/ws_1/devices?limit=20"] {
+    debug_assert(r.says(comma_app::msg("common_loading")), "being read: " + p)
+    r.answers(p, 500, "{\"error\":\"internal_error\"}")
+    r.frame()
+  }
+  debug_assert(!r.says(comma_app::msg("common_loading")) && trc_offers(r) == [comma_app::msg("task_run_default_model")], "nothing more")
+  r.t.dispose()
+}
+
+test "task run choices: a sandbox Task's list is what its sandbox runs, as the server says it with the Task" {
+  let r = trc_open("{\"kind\":\"sandbox\",\"state\":\"ready\",\"task_models\":{\"claude\":[\"opus\",\"sonnet\"],\"codex\":[]}}")
+  trc_list(r)
+  debug_assert(trc_offers(r) == [comma_app::msg("task_panel_run_model_runtime_default", args=[("runtime", "Claude Code")]), "opus", "sonnet"], "its own: \{trc_offers(r).join(" / ")}")
+  debug_assert(!r.says(comma_app::msg("common_loading")), "nothing waited for")
+  let body = trc_choose(r, "sonnet")
+  debug_assert(body.contains("\"kind\":\"sandbox\"") && body.contains("\"provider\":\"claude\"") && body.contains("\"model\":\"sonnet\""), "asked for: " + body)
+  r.t.dispose()
+}
+
+test "task run choices: a workspace still being set up is asked again while the dialog is open, then its models are listed" {
+  let r = trc_open("{\"kind\":\"salix\"}")
+  trc_list(r)
+  let setup = "{\"error\":\"workspace_provisioning\",\"retry_after_seconds\":2}"
+  r.answers("/v1/comma/workspaces/ws_1/devices?limit=20", 200, "{\"devices\":[],\"next_cursor\":null}")
+  r.answers("/v1/comma/model-catalog", 200, TRC_CATALOG)
+  r.answers(TRC_MODELS, 202, setup)
+  r.answers("/v1/comma/workspaces/ws_1/agent-models", 202, setup)
+  r.frame()
+  debug_assert(r.says(comma_app::msg("common_loading")), "waited for")
+  r.h.advance(2000L)
+  r.frame()
+  r.answers("/v1/comma/model-catalog", 200, TRC_CATALOG)
+  r.answers(TRC_MODELS, 200, TRC_PROFILES)
+  r.answers("/v1/comma/workspaces/ws_1/agent-models", 200, TRC_AGENTS)
+  r.frame()
+  debug_assert(!r.says(comma_app::msg("common_loading")) && trc_offers(r) == [comma_app::msg("task_run_default_model"), "Opus 5.5"], "listed: \{trc_offers(r).join(" / ")}")
+  r.t.dispose()
+}
+
+test "task run choices: a Task a station hosts: the computers alone, and the other computer chosen looked up for its station, nothing asked of Salix" {
+  let (h, sigs, b) = w31_boot([])
+  let id = "station:mac-1:7"
+  debug_assert(w31_answer_exact(h, "GET", comma_protocol::station_tasks_path("g_1"), 200, "{\"tasks\":[{\"station_id\":\"mac-1\",\"device_id\":\"dev_1\",\"thread\":\"7\",\"task\":null,\"title\":\"Local build\",\"status\":\"active\",\"created_by\":\"u_1\",\"created_at\":100,\"last_activity_at\":500,\"runtime\":\"claude\",\"model\":\"sonnet\",\"labels\":[],\"url\":null,\"rev\":3}]}"), "its station's Tasks")
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some(id))))
+  w31_sync(h, sigs, b)
+  let t = ui::Tester::tree(fn(root : view::View) { render_app(root, b) }, w=1920.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
+  let r = TrcRig::{ h, sigs, b, t }
+  r.frame()
+  r.t.click(view::Role::Button, label="sonnet · " + comma_app::msg("task_run_switch"))
+  r.frame()
+  r.answers("/v1/comma/model-catalog", 200, TRC_CATALOG)
+  r.answers(TRC_MODELS, 200, TRC_PROFILES)
+  r.answers("/v1/comma/workspaces/ws_1/agent-models", 200, TRC_AGENTS)
+  let device = fn(dev : String, name : String, models : String) { "{\"device_id\":\"" + dev + "\",\"name\":\"" + name + "\",\"status\":\"connected\",\"allows_operations\":true,\"access\":\"full\",\"device_kind\":\"computer\",\"tasks_readiness\":\"ready\",\"task_models\":" + models + "}" }
+  r.answers("/v1/comma/workspaces/ws_1/devices?limit=20", 200, "{\"devices\":[" + device("dev_1", "Studio", "{\"claude\":[\"sonnet\"]}") + "," + device("dev_2", "Laptop", "{\"codex\":[\"gpt-6.1\"]}") + "],\"cloud_vm\":" + device("dev_vm", "Cloud VM", "{\"codex\":[\"gpt-5.5\"]}") + ",\"next_cursor\":null}")
+  r.frame()
+  trc_list(r)
+  let default_of = fn(name : String) { comma_app::msg("task_panel_run_model_runtime_default", args=[("runtime", name)]) }
+  debug_assert(trc_offers(r) == [default_of("Claude Code"), "sonnet", default_of("Codex"), "gpt-6.1"], "listed: \{trc_offers(r).join(" / ")}")
+  debug_assert(trc_choose(r, "gpt-6.1") == "", "no Salix route")
+  debug_assert(r.h.find("GET", "/v1/comma/workspaces/ws_1/devices/dev_2") is Some(_), "the computer's station asked for")
+  debug_assert(r.h.core.task_edit(id).switching && r.t.get(view::Role::Button, label=comma_app::msg("task_run_confirm")).disabled, "under way")
+  r.t.dispose()
+}

@@ -1156,13 +1156,15 @@ pub fn path_media_key(path : String) -> String {
 /// Whether a media key is an avatar's (useProfileAvatarUrl.ts `useAvatarUrl`): a person's (`team-avatar:…`, the
 /// bridge's `team_avatar_key`; one of People's, `person-avatar:…`, comma_app's `person_avatar_key`; a request's sender
 /// or recipient, `sender-avatar:…` and `recipient-avatar:…`, comma_app's `sender_avatar_key` and
-/// `recipient_avatar_key`) or a Team Workspace's org icon (`org-icon:…`, comma_app's `org_icon_key`).
+/// `recipient_avatar_key`; someone's a previewed link names, `link-avatar:…`, `link_avatar_key`) or a Team Workspace's
+/// org icon (`org-icon:…`, comma_app's `org_icon_key`).
 pub fn avatar_media_key(key : String) -> Bool {
   key.starts_with("team-avatar:") ||
   key.starts_with("org-icon:") ||
   key.starts_with("person-avatar:") ||
   key.starts_with("collab-avatar:") ||
   key.starts_with("sender-avatar:") ||
+  key.starts_with("link-avatar:") ||
   key.starts_with("recipient-avatar:")
 }
 
@@ -1281,6 +1283,11 @@ pub let app_menu : String = "app_menu"
 pub let loopback_sign_in : String = "loopback_sign_in"
 
 ///|
+/// The ability a host tells the model whose window can fill the display: the desktop's, and a browser that offers its
+/// page to. No phone's does, nor an iPhone's browser.
+pub let full_screen : String = "full_screen"
+
+///|
 /// The app's release channel ("dev", "staging", or "prod"), fed from `CommaChannel` via `MoreFeed::Channel`.
 pub fn AppModel::app_channel(self : AppModel) -> String {
   self.more.channel.get()
@@ -1329,6 +1336,10 @@ pub enum MoreFeed {
   // The chat Task panel's dismissals as the account keeps them; each Task's latest run's start.
   PanelDismissed(Array[(String, Int64)])
   TaskRuns(Array[(String, Int64)])
+  // The Tasks that wait for review and were not seen since they last changed (taskReviewAttention.ts); what the account's
+  // summaries say of the Tasks messages name past what the Task list does.
+  TaskReviewUnseen(Array[String])
+  TaskRefFacts(Array[TaskRefFact])
   Channels(ChannelsFeed)
   Share(ShareRow)
   // Settings › Shared tasks' Documents as the core now has them.
@@ -1377,6 +1388,8 @@ pub enum MoreFeed {
   // The messages the open threads' held messages begin at after messages read around one they did not hold
   // (`historyBoundaryMessageId`), one per thread that has one.
   HistoryBoundaries(Array[String])
+  // The person's words each Task shown was delegated for, by the Task (`MoreState::task_origins`).
+  TaskOrigins(Array[(String, Array[Message])])
   // How many times the connection came back (the core's `connection_back`).
   ConnectionBack(Int)
   DocumentSources(Array[(String, String, String)])
@@ -1430,6 +1443,8 @@ pub enum MoreFeed {
   ParticipantStatus(Option[ParticipantStatusFeed])
   // What each shown conversation's thread shows past its messages, by thread ("home" or a Task's id).
   ChatLive(Array[ChatLive])
+  // What each shown Task's status line stands on, by its thread.
+  TaskLines(Array[TaskLine])
   // Real participants reported by `task_participant_statuses` SSE across workspace tasks.
   TaskParticipants(Array[TaskParticipantRow])
   // Local WAV file path retained for the current/failed meeting recording (for RevealPath / offline recovery).
@@ -1442,6 +1457,9 @@ pub enum MoreFeed {
   MeetingFolderOpening(Bool)
   // Active detected meeting ended and 5 s auto-stop grace countdown is running.
   MeetingEnding(Bool)
+  // Whether a meeting detected after a restart is its app's earlier one, asked now: the question's id, the app (None: not
+  // asked, or answered).
+  MeetingResumeAsk(Option[(Int, String)])
   // Actual active capture tracks while recording: `(system_audio_active, mic_active)`.
   MeetingTracks(Bool, Bool)
   // Honest mid-recording interruption / zero-input issue message ("" when healthy).
@@ -1477,6 +1495,11 @@ pub enum MoreFeed {
   TaskRefSnapshots(Array[TaskItem])
   TaskRefMisses(Array[String])
   TaskRefArchived(Array[String])
+  // What the account knows of the Tasks messages mention, and the previews their open hover cards read (task_refs.pion).
+  TaskMentionFacts(Array[TaskMentionFacts])
+  TaskRefPreviews(Array[(String, TaskRefPreview)])
+  // A Task's archiving is over, done or refused.
+  TaskArchiveEnded(String)
   // Each followed running Task's Worker's latest step, in words, by Task (TaskSteps, taskSteps.tsx).
   TaskSteps(Array[(String, String)])
   TaskStepMarks(Array[(String, Int64, Bool)])
@@ -1511,6 +1534,9 @@ pub struct TaskRunView {
   pub model_name : String
   pub model_provider : String
   pub vendor : String
+  // The models its sandbox's station runs, by runtime (`place.taskModels`: none of any other place, or while it is not
+  // connected).
+  pub task_models : Array[(String, Array[String])]
 }
 
 ///|
@@ -1551,6 +1577,8 @@ pub struct TaskActivityRow {
 #derive(Eq)
 pub struct TaskDetail {
   pub id : String
+  // Archived: its conversation is only read (`AppModel::task_archived`).
+  pub archived : Bool
   pub status : String
   pub labels_busy : Bool
   pub labels_failed : Bool
@@ -1872,6 +1900,65 @@ pub struct ChatLive {
 }
 
 ///|
+/// Someone at work in a Task, as its status line names them: the name they joined with, and their canonical status.
+#derive(Eq)
+pub struct TaskLinePerson {
+  pub name : String
+  pub status : ParticipantStatusFeed
+}
+
+///|
+/// What a Task's newest message is (comma_core `TaskNewest`, workerStarting.ts).
+#derive(Eq)
+pub struct TaskNewest {
+  pub from_person : Bool
+  pub failed : Bool
+  pub from_router : Bool
+  pub continues_turn : Bool
+  pub asks : Bool
+  pub brief : Bool
+  pub router_request : Bool
+}
+
+///|
+/// What a Task's status line stands on (comma_core `TaskLineSaid`): its participants (None while none were told), its
+/// newest message, and whether it is in progress with no Loop to pace it.
+#derive(Eq)
+pub struct TaskLine {
+  pub thread : String
+  pub people : Option[Array[TaskLinePerson]]
+  pub newest : Option[TaskNewest]
+  pub in_progress : Bool
+}
+
+///|
+/// Whether a Task reads as started although nobody in it reports work yet (workerStarting.ts `workerStarting`): while
+/// it is in progress, its newest message its brief or a request the Router handed in; or its sandbox starting; or, a
+/// sandbox's Worker publishing nothing of its work, its sandbox up and its newest message a person's that went, the
+/// Router's, or its Worker's mid-turn, asking nothing still open (never so in a Task together, whose Worker wakes only
+/// when it is asked for). `place` and `sandbox` its run's ("" not known).
+pub fn worker_starting(in_progress : Bool, newest : Option[TaskNewest], place : String, sandbox : String, together : Bool) -> Bool {
+  if !in_progress {
+    return false
+  }
+  if place == "sandbox" {
+    match sandbox {
+      "starting" => return true
+      "stopped" | "lost" | "failed" | "ended" => return false
+      _ => ()
+    }
+    match newest {
+      Some(n) if !together && ((n.from_person && !n.failed) || ((n.from_router || n.continues_turn) && !n.asks)) => return true
+      _ => ()
+    }
+  }
+  match newest {
+    Some(n) => n.brief || n.router_request
+    None => false
+  }
+}
+
+///|
 /// Whether a conversation waits on a reply (conversationChannel.ts `reply`): not; on the conversation's own word; for a
 /// send begun on this device (its line thinks); or for 150 s and more, either way (its line says no reply came).
 #derive(Eq)
@@ -2003,7 +2090,7 @@ pub enum MoreCmd {
   // The messages around one a thread does not hold (thread, message id), so it is shown in place
   // (useReplyHistory.ts `loadReplyTarget`, `chat.messageContext`).
   MessageContext(String, String)
-  CancelStationPreview(String)
+  CancelPreview(String)
   LoadMedia(String)
   // A file a person's act is about to use, read again where its last read failed.
   ReadMediaAgain(String)
@@ -2017,13 +2104,21 @@ pub enum MoreCmd {
   CopyChatFile(String, String)
   // The conversation it was asked in closed: the file is not put on the clipboard any more, and nothing is said.
   StopChatCopy(String)
+  // A Task's file (its panel's menu: TaskFileMenu.tsx) put on the clipboard as a file, as `CopyChatFile` is, said as a
+  // file's (media_key, file_name).
+  CopyTaskFile(String, String)
+  // The panel it was asked in closed: a Task's file still being saved is neither put on the clipboard nor handed to an
+  // application, and nothing is said (media_key).
+  StopTaskFile(String)
   // A picture only here saved to Downloads (file_name, its bytes).
   SavePicture(String, Bytes)
   // A chat file handed to an application ("" shown in the system's file manager), saved to Downloads first, once:
-  // (media_key, file_name, application, whether a failure is said in a notice).
+  // (media_key, file_name, application, whether it is a Task's file from its panel's menu: its failure said in a
+  // notice and `file_open_of`, a message's card's, left as it is).
   OpenChatFile(String, String, String, Bool)
-  // The host's half of it: the saved file (media_key, path, application); told back by `MoreFeed::FileOpen`.
-  OpenSavedFile(String, String, String)
+  // The host's half of it: the saved file (the ask's number, path, application); told once, when the system answered, by
+  // comma_bridge's `Bridge::saved_file_opened` with that number.
+  OpenSavedFile(Int, String, String)
   // a file saved on this device opened by the system's application for it (its path)
   OpenPath(String)
   // (thread, query)
@@ -2071,6 +2166,9 @@ pub enum MoreCmd {
   // The documents a person edited, sent into the workspace's files for the thread's next message (documentCarry): the
   // thread, (the upload's key, name, bytes) each; the message names them by their keys (`QueueSend`).
   UploadCarried(String, Array[(String, String, Bytes)])
+  // Files already in the workspace's files (a whiteboard's pictures), for the next message to name by their keys
+  // (`QueueSend`) beside those still uploading: (key, path) each, nothing sent again.
+  HaveUploaded(Array[(String, String)])
   RemoveAttachment(String)
   // A passage shares the selection order but contributes no picture.
   StagePassage(String, DraftPassage, String)
@@ -2127,6 +2225,8 @@ pub enum MoreCmd {
   OpenRecordingsFolder
   RetryPendingSync(String, Bool)
   DiscardPendingSync(String)
+  // `MoreFeed::MeetingResumeAsk` answered (its id): the earlier meeting goes on (true), or this is a new one
+  AnswerMeetingResume(Int, Bool)
   ListMeetingMics
   SelectMeetingMic(String)
   // a recording kept on this device shown in the system's file manager (its path)
@@ -2161,6 +2261,8 @@ pub enum MoreCmd {
   // workspace of the page that asks first (`workspace`, never the one last read): disconnect a station, toggle a tool
   // group, reconnect a personal source.
   OpenPluginDetail(String)
+  // The plugin whose page Team › Plugins shows ("" none): its resources are the ones kept while it shows.
+  TeamPluginPage(String)
   // (workspace, plugin_id, station_id)
   DisconnectPluginStation(String, String, String)
   // (workspace, plugin_id, group_id, enabled)
@@ -2193,6 +2295,9 @@ pub enum MoreCmd {
   ReloadMcp
   // Home "To decide" lightweight per-task message preview load/retry (task_id).
   LoadTaskPreview(String)
+  // The hover card of a Task a message mentions opened, and closed (task_refs.pion).
+  ShowTaskRef(String)
+  LeaveTaskRef(String)
   // Command palette active preview slot: `(group, task_id, reveal, ver_hint)`, or `None` to blur/cancel.
   FocusTaskPreview(Option[(String, String, String, String)])
   // The command palette's words searched in the workspace's Group ("" let go).
@@ -2244,6 +2349,8 @@ pub enum MoreAct {
   // A preview's tab opened (its key), closed.
   PreviewOpen(String)
   PreviewClose(String)
+  // A version of a Markdown document came while the person is in its chat (its key; whether an Agent sent it).
+  DocCame(String, Bool)
   // Dictation's, the reset's, the recorder's, the call's events (the person's or the host's).
   Dictate(DictationEvent)
   Reset(ResetEvent)
@@ -2370,6 +2477,9 @@ pub struct MoreState {
   screen_app_icons : signals::Signal[Array[(String, Bytes)]]
   // Where held messages begin after messages read around one not held (`MoreFeed::HistoryBoundaries`).
   history_boundaries : signals::Signal[Array[String]]
+  // The person's words in Home each Task shown was delegated for, over its first message (useConversationThread.ts
+  // `visibleOriginMessages`): none where its thread shows none.
+  task_origins : signals::Signal[Array[(String, Array[Message])]]
   targets : signals::Signal[Array[CollabTarget]]
   // How that read stands: 0 being read, 1 read, 2 failed.
   targets_state : signals::Signal[Int]
@@ -2388,13 +2498,18 @@ pub struct MoreState {
   snippets : signals::Signal[Array[DraftSnippet]]
   passages : signals::Signal[Array[DraftPassage]]
   document_sources : signals::Signal[Array[(String, String, String)]]
+  // The versions of documents that came while their chat was open (document_arrival.pion).
+  arrivals : DocArrivals
   // Selection order across pictures, unpictured browser elements and document passages.
   screen_notes : signals::Signal[Array[DraftScreenNote]]
+  pub whiteboard : WhiteboardState
   // Whether the host has told the composers' files (MoreFeed::Attachments): a file attached is there once it took it.
   mut attachments_bridged : Bool
   // The Tasks together among the workspace's (their ids): a chat of one mentions its Worker alone (`@Comma`).
   together : signals::Signal[Array[String]]
   preview_tabs : signals::Signal[PreviewTabs]
+  // The files whose previews are shown now, the sidebar's and each document window's (media keys, once a preview).
+  previews_shown : Array[String]
   dictation : signals::Signal[Dictation]
   // Words dictation gave the composer (one more serial each time), taken once.
   dictated : signals::Signal[(Int, String)]
@@ -2415,6 +2530,8 @@ pub struct MoreState {
   meeting_selected_mic : signals::Signal[String]
   meeting_folder_opening : signals::Signal[Bool]
   meeting_ending : signals::Signal[Bool]
+  // The question of an earlier meeting asked now (its id, its app).
+  meeting_resume_ask : signals::Signal[Option[(Int, String)]]
   // Stable key of the currently displayed Detected offer (paired atomically with `meeting = Detected(app)`).
   meeting_detected_key : signals::Signal[String]
   // Upcoming calendar meeting occurrence key when local recording was started from its reminder card.
@@ -2452,6 +2569,7 @@ pub struct MoreState {
   public_share : signals::Signal[PublicShareState]
   participant_status : signals::Signal[Option[ParticipantStatusFeed]]
   chat_live : signals::Signal[Array[ChatLive]]
+  task_lines : signals::Signal[Array[TaskLine]]
   task_participants : signals::Signal[Array[TaskParticipantRow]]
   plugin_detail : signals::Signal[Option[PluginDetailFeed]]
   plugin_install : signals::Signal[Option[PluginInstallFeed]]
@@ -2468,6 +2586,8 @@ pub struct MoreState {
   // All concurrently visible conversations with a read refusal (main route, floating Home, sidebar Task).
   chat_errors : signals::Signal[Array[(String, String)]]
   task_runs : signals::Signal[Array[(String, Int64)]]
+  task_review_unseen : signals::Signal[Array[String]]
+  task_ref_facts : signals::Signal[Array[TaskRefFact]]
   mcp_load : signals::Signal[String]
   // The changes dialogs asked of MCP servers, each under its own ticket, the latest last; the last ticket given.
   mcp_changes : signals::Signal[Array[(Int, McpAdding)]]
@@ -2481,6 +2601,10 @@ pub struct MoreState {
   // The Tasks messages name that are archived.
   task_ref_archived : signals::Signal[Array[String]]
   task_ref_snapshots : signals::Signal[Array[TaskItem]]
+  task_mention_facts : signals::Signal[Array[TaskMentionFacts]]
+  task_ref_previews : signals::Signal[Array[(String, TaskRefPreview)]]
+  // The Tasks asked to be archived and not answered yet.
+  task_archiving : signals::Signal[Array[String]]
   task_steps : signals::Signal[Array[(String, String)]]
   // Of each of those steps: its Task, when it started (0 not said) and whether its Worker works now.
   task_step_marks : signals::Signal[Array[(String, Int64, Bool)]]
@@ -2559,30 +2683,33 @@ pub fn ThreadAttachments::remove(self : ThreadAttachments, key : String) -> Thre
 /// A refused selection has no upload to retry and occupies no upload slot.
 pub let intake_failure_prefix : String = "chat-intake-failure:"
 
+/// (`include_local=false`: its uploads alone, no file from this computer (`DraftAttachment::is_local`))
 pub fn Attachments::attachment_count(self : Attachments, include_local~ : Bool = true) -> Int {
   let mut count = 0
   for d in self.items {
     if d.key.starts_with(intake_failure_prefix) { continue }
-    if !include_local && d.status is AttachmentStatus::LocalStaged { continue }
+    if !include_local && d.is_local() { continue }
     count += 1
   }
   count
 }
 
-pub fn AppModel::attachment_count(self : AppModel, thread : String) -> Int {
-  self.attachments_for(thread).length() + self.pasted_for(thread).attachment_count()
+///|
+/// The uploads `thread`'s next message holds, of the `ATTACHMENTS_MAX` it takes: no file from this computer.
+pub fn AppModel::uploads_count(self : AppModel, thread : String) -> Int {
+  self.attachments_for(thread).length() + self.pasted_for(thread).attachment_count(include_local=false)
 }
 
 // Restoring or adding uploads must not spend a slot on an intake error.
-pub fn Attachments::add_uploads(self : Attachments, files : Array[(String, String, Int64)], pasted : Bool, max_bytes~ : Int64 = ATTACHMENT_MAX_BYTES) -> (Attachments, Array[String]) {
-  if self.attachment_count() == self.items.length() { return self.add(files, pasted, max_bytes~) }
+pub fn Attachments::add_uploads(self : Attachments, files : Array[(String, String, Int64)], pasted : Bool, max_bytes~ : Int64 = ATTACHMENT_MAX_BYTES, disk~ : Bool = false) -> (Attachments, Array[String]) {
+  if self.attachment_count() == self.items.length() { return self.add(files, pasted, max_bytes~, disk~) }
   let items : Array[DraftAttachment] = []
   let rejected : Array[DraftAttachment] = []
   for d in self.items {
     if d.key.starts_with(intake_failure_prefix) { rejected.push(d) } else { items.push(d) }
   }
   let uploads = Attachments::{ items, refused: None }
-  let (next, start) = uploads.add(files, pasted, max_bytes~)
+  let (next, start) = uploads.add(files, pasted, max_bytes~, disk~)
   next.items.extend(rejected)
   (next, start)
 }
@@ -2866,9 +2993,10 @@ fn element_lines(lines : Array[String], el : DraftElement, picture : String, cou
 /// note as it is, several numbered as their pictures are (`1. …`), then a line naming each screen once by its link
 /// (`shared_screen_line`, in the order first staged), and last, for the agent alone, what the picked elements are on
 /// their pages (`<browser_element_context>` in a `<user-reminder>`, which the chat takes off the message it shows),
-/// each part a blank line apart; none, the words.
-pub fn compose_with_screen_notes(words : String, notes : Array[DraftScreenNote], passages~ : Array[DraftPassage] = []) -> String {
-  if notes.length() == 0 {
+/// each part a blank line apart; none, the words. `versions`, the documents the person edited that go with it, say
+/// nothing of their own: the Agent is told what each replaces, beside the passages.
+pub fn compose_with_screen_notes(words : String, notes : Array[DraftScreenNote], passages~ : Array[DraftPassage] = [], versions~ : Array[DocCarry] = []) -> String {
+  if notes.length() == 0 && versions.length() == 0 {
     return words
   }
   let said : Array[String] = []
@@ -2897,7 +3025,7 @@ pub fn compose_with_screen_notes(words : String, notes : Array[DraftScreenNote],
   if screens.length() > 0 {
     parts.push(screens.join("\n"))
   }
-  let documents = passage_context(notes, passages)
+  let documents = document_context(notes, passages, versions)
   if documents != "" { parts.push(documents) }
   let elements : Array[(Int, DraftScreenNote, DraftElement)] = []
   for i, x in notes {
@@ -3166,6 +3294,7 @@ pub fn MoreState::new() -> MoreState {
     chat_sources: signals::signal([]),
     screen_app_icons: signals::signal([]),
     history_boundaries: signals::signal([]),
+    task_origins: signals::signal([]),
     targets: signals::signal([]),
     targets_state: signals::signal(0),
     roster: signals::signal([]),
@@ -3180,10 +3309,13 @@ pub fn MoreState::new() -> MoreState {
     snippets: signals::signal([]),
     passages: signals::signal([]),
     document_sources: signals::signal([]),
+    arrivals: DocArrivals::new(),
     screen_notes: signals::signal([]),
+    whiteboard: WhiteboardState::new(),
     attachments_bridged: false,
     together: signals::signal([]),
     preview_tabs: signals::signal(PreviewTabs::new()),
+    previews_shown: [],
     dictation: signals::signal(Dictation::DictationIdle),
     dictated: signals::signal((0, "")),
     dictation_for: signals::signal(0),
@@ -3202,6 +3334,7 @@ pub fn MoreState::new() -> MoreState {
     meeting_selected_mic: signals::signal(""),
     meeting_folder_opening: signals::signal(false),
     meeting_ending: signals::signal(false),
+    meeting_resume_ask: signals::signal(None),
     meeting_detected_key: signals::signal(""),
     meeting_occurrence_key: signals::signal(""),
     meeting_tracks_ready: signals::signal(false),
@@ -3228,6 +3361,7 @@ pub fn MoreState::new() -> MoreState {
     public_share: signals::signal(PublicShareState::PublicShareLoading),
     participant_status: signals::signal(None),
     chat_live: signals::signal([]),
+    task_lines: signals::signal([]),
     task_participants: signals::signal([]),
     plugin_detail: signals::signal(None),
     plugin_install: signals::signal(None),
@@ -3237,6 +3371,8 @@ pub fn MoreState::new() -> MoreState {
     chat_error: signals::signal(("", "")),
     chat_errors: signals::signal([]),
     task_runs: signals::signal([]),
+    task_review_unseen: signals::signal([]),
+    task_ref_facts: signals::signal([]),
     mcp_load: signals::signal(""),
     mcp_changes: signals::signal([]),
     mcp_tickets: 0,
@@ -3247,6 +3383,9 @@ pub fn MoreState::new() -> MoreState {
     task_ref_misses: signals::signal([]),
     task_ref_archived: signals::signal([]),
     task_ref_snapshots: signals::signal([]),
+    task_mention_facts: signals::signal([]),
+    task_ref_previews: signals::signal([]),
+    task_archiving: signals::signal([]),
     task_steps: signals::signal([]),
     task_step_marks: signals::signal([]),
     active_workers: signals::signal([]),
@@ -3264,7 +3403,9 @@ fn MoreState::forget_drafts(self : MoreState) -> Unit {
   self.snippets.set([])
   self.passages.set([])
   self.document_sources.set([])
+  self.task_origins.set([])
   self.screen_notes.set([])
+  self.whiteboard.selections.set([])
   self.attachments.set(ThreadAttachments::new())
   self.attach_pictures.set([])
   self.attach_progress.set([])
@@ -3273,8 +3414,28 @@ fn MoreState::forget_drafts(self : MoreState) -> Unit {
   self.drafts.set([])
 }
 
+// The meeting recorded, saving or failed let go, its account or its session gone: the host has cancelled it and tells no
+// more of it, so nothing else would end it.
+fn MoreState::forget_recorder(self : MoreState) -> Unit {
+  self.meeting.set(MeetingRecorder::NotRecording)
+  self.meeting_paused.set(false)
+  self.meeting_paused_at.set(None)
+  self.meeting_paused_total.set(0L)
+  self.meeting_local_path.set("")
+  self.meeting_ending.set(false)
+  self.meeting_resume_ask.set(None)
+  self.meeting_detected_key.set("")
+  self.meeting_occurrence_key.set("")
+  self.meeting_tracks_ready.set(false)
+  self.meeting_sys_active.set(false)
+  self.meeting_mic_active.set(false)
+  self.meeting_capture_issue.set("")
+  self.meeting_silent_denied.set(false)
+}
+
 // (the workspace's and the session's values let go; `all` this device's own too)
 fn MoreState::forget(self : MoreState, all : Bool) -> Unit {
+  self.whiteboard.forget()
   self.channels.set(channels_none)
   self.shares.set([])
   self.shared_docs.set(shared_docs_none)
@@ -3343,6 +3504,7 @@ fn MoreState::forget(self : MoreState, all : Bool) -> Unit {
   self.session_history_preview.set(None)
   self.participant_status.set(None)
   self.chat_live.set([])
+  self.task_lines.set([])
   self.task_participants.set([])
   self.plugin_detail.set(None)
   self.plugin_install.set(None)
@@ -3353,6 +3515,11 @@ fn MoreState::forget(self : MoreState, all : Bool) -> Unit {
   self.task_meta.set([])
   self.task_archive_bans.set(None)
   self.task_ref_snapshots.set([])
+  self.task_ref_facts.set([])
+  self.task_mention_facts.set([])
+  self.task_review_unseen.set([])
+  self.task_ref_previews.set([])
+  self.task_archiving.set([])
   self.task_ref_misses.set([])
   self.task_ref_archived.set([])
   self.task_steps.set([])
@@ -3366,23 +3533,11 @@ fn MoreState::forget(self : MoreState, all : Bool) -> Unit {
   self.work.forget()
   if all {
     self.reset.set(AppReset::Idle)
-    self.meeting.set(MeetingRecorder::NotRecording)
-    self.meeting_paused.set(false)
-    self.meeting_paused_at.set(None)
-    self.meeting_paused_total.set(0L)
-    self.meeting_local_path.set("")
+    self.forget_recorder()
     self.meeting_pending_syncs.set([])
     self.meeting_devices.set([])
     self.meeting_selected_mic.set("")
     self.meeting_folder_opening.set(false)
-    self.meeting_ending.set(false)
-    self.meeting_detected_key.set("")
-    self.meeting_occurrence_key.set("")
-    self.meeting_tracks_ready.set(false)
-    self.meeting_sys_active.set(false)
-    self.meeting_mic_active.set(false)
-    self.meeting_capture_issue.set("")
-    self.meeting_silent_denied.set(false)
     self.onboarding.set(None)
     self.pending_task_link = None
     let dc = signals::untracked(fn() { self.desktop_call.get() })
@@ -3622,6 +3777,13 @@ pub fn AppModel::files_of(self : AppModel, id : String) -> Array[ChatFile] {
     }
   }
   out
+}
+
+///|
+/// The person's words in Home the Task `thread` was delegated for, over its first message; none where none show.
+pub fn AppModel::task_origin(self : AppModel, thread : String) -> Array[Message] {
+  for t in self.more.task_origins.get() { if t.0 == thread { return t.1 } }
+  []
 }
 
 ///|
@@ -3924,16 +4086,24 @@ fn AppModel::more_fed(self : AppModel, f : MoreFeed) -> Array[Effect] {
     MoreFeed::ConnectionBack(n) => s.connection_back.set(n)
     MoreFeed::Media(key, st) => {
       let now = with_pair(signals::untracked(fn() { s.media.get() }), key, st)
+      // (a file a preview shows is kept whatever comes after it, and takes no room from the rest: up to 64 MB of an Office
+      // file is read for it, more than all of them may hold)
+      let open = signals::untracked(fn() { s.preview_tabs.get() }).active.unwrap_or("")
+      let stays = fn(k : String) -> Bool { k == open || s.previews_shown.contains(k) }
       let drop = if now.length() > media_kept { now.length() - media_kept } else { 0 }
       let mut total_bytes = 0
       for i, m in now {
-        if i >= drop {
+        if i >= drop && !stays(m.0) {
           total_bytes = total_bytes + media_state_bytes(m.1)
         }
       }
       let last = now.length() - 1
       let kept : Array[(String, MediaState)] = []
       for i, m in now {
+        if stays(m.0) {
+          kept.push(m)
+          continue
+        }
         if i < drop {
           continue
         }
@@ -3945,6 +4115,7 @@ fn AppModel::more_fed(self : AppModel, f : MoreFeed) -> Array[Effect] {
         kept.push(m)
       }
       s.media.set(kept)
+      if st != MediaState::MediaAsked { self.doc_read(key) }
     }
     MoreFeed::MediaSpan(key, offset, r) =>
       if s.media_asked.contains((key, offset)) {
@@ -3988,6 +4159,7 @@ fn AppModel::more_fed(self : AppModel, f : MoreFeed) -> Array[Effect] {
         s.screen_app_icons.set(next)
       }
     }
+    MoreFeed::TaskOrigins(xs) => s.task_origins.set(xs)
     MoreFeed::HistoryBoundaries(xs) => if signals::untracked(fn() { s.history_boundaries.get() }) != xs { s.history_boundaries.set(xs) }
     MoreFeed::Targets(xs) => {
       s.targets.set(xs)
@@ -4102,6 +4274,7 @@ fn AppModel::more_fed(self : AppModel, f : MoreFeed) -> Array[Effect] {
     MoreFeed::PublicShare(ps) => s.public_share.set(ps)
     MoreFeed::ParticipantStatus(ps) => s.participant_status.set(ps)
     MoreFeed::ChatLive(xs) => if signals::untracked(fn() { s.chat_live.get() }) != xs { s.chat_live.set(xs) }
+    MoreFeed::TaskLines(xs) => if signals::untracked(fn() { s.task_lines.get() }) != xs { s.task_lines.set(xs) }
     MoreFeed::TaskParticipants(ps) => s.task_participants.set(ps)
     MoreFeed::MeetingLocalPath(p) => s.meeting_local_path.set(p)
     MoreFeed::MeetingPendingSyncs(items) => s.meeting_pending_syncs.set(items)
@@ -4111,6 +4284,7 @@ fn AppModel::more_fed(self : AppModel, f : MoreFeed) -> Array[Effect] {
     }
     MoreFeed::MeetingFolderOpening(on) => s.meeting_folder_opening.set(on)
     MoreFeed::MeetingEnding(on) => s.meeting_ending.set(on)
+    MoreFeed::MeetingResumeAsk(ask) => s.meeting_resume_ask.set(ask)
     MoreFeed::MeetingTracks(sys_on, mic_on) => {
       if !signals::untracked(fn() { s.meeting_tracks_ready.get() }) { s.meeting_tracks_ready.set(true) }
       if signals::untracked(fn() { s.meeting_sys_active.get() }) != sys_on { s.meeting_sys_active.set(sys_on) }
@@ -4121,6 +4295,8 @@ fn AppModel::more_fed(self : AppModel, f : MoreFeed) -> Array[Effect] {
     MoreFeed::PluginDetail(pd) => s.plugin_detail.set(Some(pd))
     MoreFeed::PanelDismissed(xs) => if signals::untracked(fn() { s.panel_dismissed.get() }) != xs { s.panel_dismissed.set(xs) }
     MoreFeed::TaskRuns(xs) => if signals::untracked(fn() { s.task_runs.get() }) != xs { s.task_runs.set(xs) }
+    MoreFeed::TaskReviewUnseen(ids) => if signals::untracked(fn() { s.task_review_unseen.get() }) != ids { s.task_review_unseen.set(ids) }
+    MoreFeed::TaskRefFacts(xs) => if signals::untracked(fn() { s.task_ref_facts.get() }) != xs { s.task_ref_facts.set(xs) }
     MoreFeed::RuntimeUpdate(task, said) => {
       let now = signals::untracked(fn() { s.runtime_updates.get() })
       let next : Array[(String, RuntimeUpdateSaid)] = []
@@ -4141,6 +4317,9 @@ fn AppModel::more_fed(self : AppModel, f : MoreFeed) -> Array[Effect] {
     MoreFeed::TaskMeta(ms) => if signals::untracked(fn() { s.task_meta.get() }) != ms { s.task_meta.set(ms) }
     MoreFeed::TaskArchiveBans(bans) => if s.task_archive_bans.untracked() != Some(bans) { s.task_archive_bans.set(Some(bans)) }
     MoreFeed::TaskRefArchived(ids) => if signals::untracked(fn() { s.task_ref_archived.get() }) != ids { s.task_ref_archived.set(ids) }
+    MoreFeed::TaskMentionFacts(xs) => if s.task_mention_facts.untracked() != xs { s.task_mention_facts.set(xs) }
+    MoreFeed::TaskRefPreviews(xs) => if s.task_ref_previews.untracked() != xs { s.task_ref_previews.set(xs) }
+    MoreFeed::TaskArchiveEnded(id) => s.archiving_set(id, false)
     MoreFeed::TaskRefMisses(ids) => if signals::untracked(fn() { s.task_ref_misses.get() }) != ids { s.task_ref_misses.set(ids) }
     MoreFeed::TaskRefSnapshots(ss) => if signals::untracked(fn() { s.task_ref_snapshots.get() }) != ss { s.task_ref_snapshots.set(ss) }
     MoreFeed::TaskStepMarks(ms) => if signals::untracked(fn() { s.task_step_marks.get() }) != ms { s.task_step_marks.set(ms) }
@@ -4149,7 +4328,10 @@ fn AppModel::more_fed(self : AppModel, f : MoreFeed) -> Array[Effect] {
     MoreFeed::TasksLoad(l) => if signals::untracked(fn() { s.tasks_load.get() }) != l { s.tasks_load.set(l) }
     MoreFeed::RequestRuns(v) => s.request_runs.set(v)
     MoreFeed::TaskReviews(vs) => if s.task_reviews.untracked() != vs { s.task_reviews.set(vs) }
-    MoreFeed::TaskDetail(d) => if signals::untracked(fn() { s.task_detail.get() }) != d { s.task_detail.set(d) }
+    MoreFeed::TaskDetail(d) => if signals::untracked(fn() { s.task_detail.get() }) != d {
+      s.task_detail.set(d)
+      self.hold_archived()
+    }
     MoreFeed::TaskFeed(d) => if signals::untracked(fn() { s.task_feed.get() }) != d { s.task_feed.set(d) }
     MoreFeed::Work(w) => return self.work_fed(w)
   }
@@ -4244,10 +4426,11 @@ fn AppModel::more_do(self : AppModel, c : MoreCmd) -> Array[Effect] {
       s.media_spans.set(with_span(signals::untracked(fn() { s.media_spans.get() }), key, offset, None))
       return []
     }
-    MoreCmd::CancelStationPreview(key) => {
+    // (what is not here is as never asked: a file opened again is read anew, one refused as well)
+    MoreCmd::CancelPreview(key) => {
       let keep : Array[(String, MediaState)] = []
       for m in signals::untracked(fn() { s.media.get() }) {
-        if m.0 != key || m.1 != MediaState::MediaAsked { keep.push(m) }
+        if m.0 != key || m.1 is MediaState::MediaHere(_, _) { keep.push(m) }
       }
       s.media.set(keep)
     }
@@ -4563,16 +4746,20 @@ fn AppModel::more_life(self : AppModel, a : MoreAct) -> Array[Effect] {
   let s = self.more
   match a {
     MoreAct::PreviewOpen(k) => {
-      s.preview_tabs.set(signals::untracked(fn() { s.preview_tabs.get() }).open(k))
+      let turned = self.doc_opened(k)
+      if turned is None {
+        s.preview_tabs.set(signals::untracked(fn() { s.preview_tabs.get() }).open(k))
+      }
       self.sidebar_tab.set(SidebarTab::Files)
       // (a message's file keeps its name on its tab while its conversation's files are read again)
       match signals::untracked(fn() { self.chat_file_by_key(k) }) {
         Some(f) => self.note_preview_name(k, f.name)
         None => ()
       }
-      []
+      turned.unwrap_or([])
     }
     MoreAct::PreviewClose(k) => self.sidebar_close(["file:" + k])
+    MoreAct::DocCame(k, agent) => self.doc_came(k, agent)
     MoreAct::Dictate(e) => {
       let before = signals::untracked(fn() { s.dictation.get() })
       let (next, text) = dictation_step(before, e)
@@ -4642,7 +4829,7 @@ fn AppModel::more_life(self : AppModel, a : MoreAct) -> Array[Effect] {
         }
         MeetingEvent::MeetingOffered(key, app) => {
           let mode = signals::untracked(fn() { self.pref("meetingStartRecording", "reminder") })
-          if mode == "auto" && (before == MeetingRecorder::NotRecording || (match before { MeetingRecorder::Saved(_) | MeetingRecorder::Detected(_) => true; _ => false })) {
+          if mode == "auto" && (match before { MeetingRecorder::Recording(_, _) => false; _ => true }) {
             MeetingEvent::RecordDetected(signals::untracked(fn() { self.clock.get() }), key, app)
           } else {
             MeetingEvent::MeetingOffered(key, app)
@@ -4651,6 +4838,11 @@ fn AppModel::more_life(self : AppModel, a : MoreAct) -> Array[Effect] {
         _ => e
       }
       let next = meeting_step(before, effective)
+      // (the one stopped last not kept yet: nothing else starts, nor is offered)
+      match (before, next) {
+        (MeetingRecorder::Uploading(_), MeetingRecorder::Recording(_, _)) | (MeetingRecorder::Uploading(_), MeetingRecorder::Detected(_)) if !signals::untracked(fn() { self.meeting_can_start() }) => return []
+        _ => ()
+      }
       // (no recorder here: nothing starts that nobody would carry out)
       if !signals::untracked(fn() { s.abilities.get() }).contains("meeting") {
         match next {
@@ -4728,6 +4920,12 @@ fn AppModel::more_life(self : AppModel, a : MoreAct) -> Array[Effect] {
           [Effect::More(MoreCmd::DiscardMeeting)]
         }
         (MeetingRecorder::UploadFailed(_, _), MeetingRecorder::Uploading(_)) => [Effect::More(MoreCmd::RetryMeeting)]
+        // (off the queue: what sent it knows; nothing is asked of the host)
+        (_, MeetingRecorder::NotRecording) if e == MeetingEvent::Unqueued => {
+          s.meeting_local_path.set("")
+          s.meeting_capture_issue.set("")
+          []
+        }
         (MeetingRecorder::UploadFailed(_, _), MeetingRecorder::NotRecording) => {
           s.meeting_local_path.set("")
           s.meeting_capture_issue.set("")

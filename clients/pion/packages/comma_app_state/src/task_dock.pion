@@ -1,0 +1,188 @@
+// The Tasks the panel over a chat's composer docks (packages/app useChatCreatedTasks.ts): those the chat announced, in
+// the order it did (a Task's own chat docks those its Worker made), then, on Home, every other Task of the workspace that waits for review.
+//
+// A Task that is done, cancelled or archived leaves the panel by itself; one that failed (folded with the cancelled
+// ones, `taskStatusFailed`) stays, as one that waits for review or input does, until the reader acknowledges the run it
+// shows ("Dismiss", "Reveal in Chat") or it runs again. A running Task and a standing Loop always dock.
+
+import "comma_protocol"
+import "signals"
+
+///|
+/// What the account's summary says of a Task messages name, where the Task list has none of it or an older one: the
+/// Task, what its card wears, and when its latest run started (Unix ms, 0 not known).
+#derive(Eq)
+pub struct TaskRefFact {
+  pub item : TaskItem
+  pub meta : TaskMeta
+  pub run_ms : Int64
+}
+
+///|
+/// A Task in the panel.
+#derive(Eq)
+pub struct DockTask {
+  pub item : TaskItem
+  pub meta : Option[TaskMeta]
+  // It waits for its person (`escalated`), as a question its Worker asked.
+  pub needs_input : Bool
+  // It waits for review and was not seen since it last changed: the blue dot.
+  pub unseen : Bool
+  // The message that announced it; "" for one the chat did not.
+  pub message : String
+  // Whether a person asked before it was announced: only then is there a turn to show ("Reveal in Chat").
+  pub reveals : Bool
+  // When its latest run started (Unix ms, 0 not known): what acknowledging it acknowledges.
+  pub run_ms : Int64
+}
+
+///|
+/// `t` as the panel has it, said by nothing but the list.
+pub fn dock_task(t : TaskItem) -> DockTask {
+  DockTask::{ item: t, meta: None, needs_input: false, unseen: false, message: "", reveals: false, run_ms: 0L }
+}
+
+///|
+/// Whether it is under way or stands between runs (`isActiveTask`): it is in the panel's pill, and nothing clears it out.
+pub fn DockTask::active(self : DockTask) -> Bool {
+  self.item.state == TaskState::InProgress || self.item.state == TaskState::Loops
+}
+
+// (the Tasks `chat` announced, each with its message and whether a person asked before it: an agent's message's Task
+// cards and chips, and the Task cards of a person's Quick Chat (`createdTasksOf`); a person's mention of a Task is none)
+fn announced_tasks(chat : Array[Message]) -> Array[(String, String, Bool)] {
+  let seen : Map[String, Bool] = Map::new()
+  let out : Array[(String, String, Bool)] = []
+  let mut asked = false
+  for said in chat {
+    let agent = said.from != ""
+    if !agent {
+      asked = true
+    }
+    for p in said.parts {
+      let id = match p {
+        Part::TaskCard(id) => id
+        Part::TaskMention(_, id, _) => if agent { id } else { "" }
+        _ => ""
+      }
+      if id != "" && !seen.contains(id) {
+        seen.set(id, true)
+        out.push((id, said.id, asked))
+      }
+    }
+  }
+  out
+}
+
+///|
+/// The Tasks Home's panel docks for `chat`, its Router chat's messages: with every other Task of the workspace that
+/// waits for review (`includeWorkspaceReviewTasks`).
+pub fn AppModel::home_dock(self : AppModel, chat : Array[Message]) -> Array[DockTask] {
+  let out = self.chat_dock(chat)
+  let made : Map[String, Bool] = Map::new()
+  for a in announced_tasks(chat) {
+    made.set(a.0, true)
+  }
+  let more : Array[(String, String, Bool)] = []
+  for t in filter_tasks(self.tasks.get(), Some(TaskState::NeedsReview)) {
+    if !made.contains(t.id) {
+      more.push((t.id, "", false))
+    }
+  }
+  for t in self.docked(more, summaries=false) {
+    out.push(t)
+  }
+  out
+}
+
+///|
+/// The Tasks the panel of a conversation docks for `chat`, its messages: those it announced.
+pub fn AppModel::chat_dock(self : AppModel, chat : Array[Message]) -> Array[DockTask] {
+  self.docked(announced_tasks(chat), summaries=true)
+}
+
+// (those of `said`, each a Task, the message that announced it and whether a person asked before it, that dock now, in
+// its order; `summaries`: the account's newer word of one is taken over the list's)
+fn AppModel::docked(self : AppModel, said : Array[(String, String, Bool)], summaries~ : Bool) -> Array[DockTask] {
+  let tasks = self.tasks.get()
+  let listed : Map[String, TaskItem] = Map::new()
+  for t in tasks {
+    listed.set(t.id, t)
+  }
+  let facts : Map[String, TaskRefFact] = Map::new()
+  if summaries {
+    for f in self.more.task_ref_facts.get() {
+      facts.set(f.item.id, f)
+    }
+  }
+  let metas : Map[String, TaskMeta] = Map::new()
+  for x in self.more.task_meta.get() {
+    metas.set(x.id, x)
+  }
+  let runs : Map[String, Int64] = Map::new()
+  for x in self.more.task_runs.get() {
+    runs.set(x.0, x.1)
+  }
+  let dismissed : Map[String, Int64] = Map::new()
+  for x in self.more.panel_dismissed.get() {
+    dismissed.set(x.0, x.1)
+  }
+  let unseen : Map[String, Bool] = Map::new()
+  for id in self.more.task_review_unseen.get() {
+    unseen.set(id, true)
+  }
+  let out : Array[DockTask] = []
+  let dock = fn(item : TaskItem, meta : Option[TaskMeta], fact_run : Int64, message : String, reveals : Bool) {
+    let status = match meta {
+      Some(x) => comma_protocol::normalize_task_status(x.activity)
+      None => ""
+    }
+    let listed_run = runs.get(item.id).unwrap_or(0L)
+    let run_ms = if fact_run > listed_run { fact_run } else { listed_run }
+    let one = DockTask::{
+      item,
+      meta,
+      needs_input: status == "escalated",
+      unseen: item.state == TaskState::NeedsReview && unseen.contains(item.id),
+      message,
+      reveals,
+      run_ms,
+    }
+    let docks = match item.state {
+      TaskState::Done => false
+      TaskState::Cancelled => status == "failed" || status == "error"
+      _ => true
+    }
+    if docks && (one.active() || dismissed.get(item.id).unwrap_or(-1L) < run_ms) {
+      out.push(one)
+    }
+  }
+  for a in said {
+    match facts.get(a.0) {
+      Some(f) => dock(f.item, Some(f.meta), f.run_ms, a.1, a.2)
+      None =>
+        match listed.get(a.0) {
+          Some(t) => dock(t, metas.get(a.0), 0L, a.1, a.2)
+          None => ()
+        }
+    }
+  }
+  out
+}
+
+///|
+/// The one of the settled `tasks` the panel's bar shows (ChatTaskPanel.tsx `focusTask`): the first that waits for the
+/// person's input, else the first not seen yet, else the first.
+pub fn dock_focus(tasks : Array[DockTask]) -> Option[DockTask] {
+  for t in tasks {
+    if t.needs_input {
+      return Some(t)
+    }
+  }
+  for t in tasks {
+    if t.unseen {
+      return Some(t)
+    }
+  }
+  if tasks.length() > 0 { Some(tasks[0]) } else { None }
+}

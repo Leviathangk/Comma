@@ -1,0 +1,134 @@
+// The desktop's Google sign-in's listener over real loopback sockets (google-desktop-auth.test.ts): one return, told
+// again it was used while the sign-in goes on, and the port free once it ended, whichever way.
+
+import "comma_core"
+import "comma_store"
+import "comma_tls"
+
+struct GoogleRun {
+  host : NetHost
+  port : Int
+  state : String
+}
+
+fn gr_open(w : World, s : Scope, id : Int) -> GoogleRun {
+  let host = NetHost::new(Channel::new(16), MemorySecretStore::new(), comma_store::MemoryStore::new())
+  host.call(w, s, HostCall::GoogleSignIn(id, "cid", "n1", "zh-CN"))
+  let url = match gr_next(host) {
+    Some(NetEvent::OpenBrowser(u)) => u
+    _ => ""
+  }
+  let at = url.index_of("127.0.0.1%3A") + 12
+  let port = url.slice(at, at + url.slice(at, url.length()).index_of("%2F")).to_int().unwrap_or(0)
+  let st = url.index_of("&state=") + 7
+  debug_assert(port > 0, "the browser opened: " + url)
+  GoogleRun::{ host, port, state: url.slice(st, url.length()) }
+}
+
+// (what the host's thread hears next, given 5 s)
+fn gr_next(host : NetHost) -> Option[NetEvent] {
+  match host.events.recv_timeout(5000L) {
+    Ok(Some(ev)) => Some(host.receive(ev))
+    _ => None
+  }
+}
+
+fn gr_send(w : World, port : Int, method : String, target : String) -> Int {
+  let c = tcp_connect(w, "127.0.0.1", port)
+  debug_assert(c >= 0, "connected")
+  let _ = tcp_write(w, c, method + " " + target + " HTTP/1.1\r\nHost: 127.0.0.1:" + port.to_string() + "\r\n\r\n")
+  c
+}
+
+// (all of an answer, given up after 5 s)
+fn gr_read(w : World, c : Int) -> String {
+  let dl = comma_tls::SockDeadline::arm(c, 5000)
+  let sb = StringBuilder::new()
+  while true {
+    let chunk = tcp_read(w, c, 4096)
+    if chunk.length() == 0 { break }
+    sb.write_string(chunk)
+  }
+  let _ = dl.disarm()
+  tcp_close(w, c)
+  sb.to_string()
+}
+
+fn gr_ask(w : World, port : Int, target : String, method~ : String = "GET") -> String {
+  gr_read(w, gr_send(w, port, method, target))
+}
+
+fn gr_freed(w : World, port : Int) -> Bool {
+  for _ in 0..<200 {
+    let c = tcp_connect(w, "127.0.0.1", port)
+    if c < 0 { return true }
+    tcp_close(w, c)
+    sleep_ms(w, 10)
+  }
+  false
+}
+
+fn gr_status(page : String) -> String {
+  let end = page.index_of("\r\n")
+  if end < 0 { page } else { page.slice(0, end) }
+}
+
+test "google return: used once: again while it is asked about it is told so, then the first is told how it ended and the port is free" (w : World) {
+  scope(w, fn(s : Scope) -> Unit {
+    let r = gr_open(w, s, 7)
+    let back = GOOGLE_CALLBACK_PATH + "?code=c1&state=" + r.state
+    debug_assert(gr_status(gr_ask(w, r.port, "/favicon.ico")) == "HTTP/1.1 404 Not Found" && gr_status(gr_ask(w, r.port, back, method="POST")) == "HTTP/1.1 404 Not Found", "neither is the return")
+    let first = gr_send(w, r.port, "GET", back)
+    debug_assert(gr_next(r.host) is Some(NetEvent::GoogleGrant(7, "c1", _, _, _)), "the code")
+    for _ in 0..<2 {
+      let again = gr_ask(w, r.port, back)
+      debug_assert(gr_status(again) == "HTTP/1.1 409 Conflict" && again.contains("<h1>登录失败</h1><p>此登录回调已使用。</p>"), again)
+    }
+    r.host.call(w, s, HostCall::GoogleDone("g7", true))
+    let page = gr_read(w, first)
+    debug_assert(gr_status(page) == "HTTP/1.1 200 OK" && page.contains("<h1>已登录 Comma</h1>"), page)
+    debug_assert(gr_freed(w, r.port), "the port free")
+    r.host.shut(w)
+  })
+}
+
+test "google return: declined, or not this sign-in's, fails it at once and frees the port" (w : World) {
+  for q in ["?error=access_denied&state=", "?code=c&state=x"] {
+    scope(w, fn(s : Scope) -> Unit {
+      let r = gr_open(w, s, 1)
+      let page = gr_ask(w, r.port, GOOGLE_CALLBACK_PATH + q + r.state)
+      debug_assert(gr_status(page) == "HTTP/1.1 400 Bad Request" && page.contains("无法完成登录，请返回 Comma 后重试。"), page)
+      debug_assert(gr_next(r.host) is Some(NetEvent::GoogleFailed(1, _)) && gr_freed(w, r.port), "failed, the port free")
+      r.host.shut(w)
+    })
+  }
+}
+
+test "google return: given up, or the app quitting, frees the port though a browser holds a connection it says nothing on" (w : World) {
+  for quit in [false, true] {
+    scope(w, fn(s : Scope) -> Unit {
+      let r = gr_open(w, s, 2)
+      let silent = tcp_connect(w, "127.0.0.1", r.port)
+      debug_assert(silent >= 0 && gr_status(gr_ask(w, r.port, "/x")) == "HTTP/1.1 404 Not Found", "the next one is answered")
+      if quit { r.host.shut(w) } else { r.host.call(w, s, HostCall::CancelGoogle(2)) }
+      // (its thread ended before anything else connects)
+      debug_assert(quit || gr_next(r.host) is Some(NetEvent::GoogleFailed(2, "cancelled")), "given up")
+      debug_assert(gr_freed(w, r.port), "the port free")
+      tcp_close(w, silent)
+      if !quit { r.host.shut(w) }
+    })
+  }
+}
+
+test "google return: given up or quitting once the browser is back, its page is told and the port is free" (w : World) {
+  for quit in [false, true] {
+    scope(w, fn(s : Scope) -> Unit {
+      let r = gr_open(w, s, 3)
+      let first = gr_send(w, r.port, "GET", GOOGLE_CALLBACK_PATH + "?code=c1&state=" + r.state)
+      debug_assert(gr_next(r.host) is Some(NetEvent::GoogleGrant(3, _, _, _, _)), "back")
+      if quit { r.host.shut(w) } else { r.host.call(w, s, HostCall::GoogleDone("g3", false)) }
+      debug_assert(gr_status(gr_read(w, first)) == "HTTP/1.1 400 Bad Request" && gr_freed(w, r.port), "told, the port free")
+      if !quit { r.host.shut(w) }
+    })
+  }
+}

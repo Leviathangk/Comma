@@ -1,0 +1,117 @@
+// A document's version that comes into an open chat, and the tab it goes to (ConversationView.test.tsx,
+// ChatSidebarContext.test.tsx).
+
+fn da_file(message : String, name : String) -> ChatFile {
+  ChatFile::{ message, index: 0, name, mime: "text/markdown", kind: "file", path: "", size: 9L, local: false, hosted: false }
+}
+
+fn da_do(m : AppModel, a : MoreAct) -> Array[Effect] {
+  m.dispatch(AppAction::More(a))
+}
+
+fn da_model() -> AppModel {
+  let m = AppModel::new()
+  side_to(m, "t-1")
+  let _ = da_do(m, MoreAct::Fed(MoreFeed::DocumentSources([("m1", "g", "t-1"), ("m2", "g", "t-1"), ("m3", "g", "t-1"), ("o1", "g", "t-2")])))
+  let _ = da_do(m, MoreAct::Fed(MoreFeed::ChatFiles([da_file("o1", "plan.md"), da_file("m1", "plan.md"), da_file("m2", "plan.md"), da_file("m3", "plan.md")])))
+  m
+}
+
+fn da_here(m : AppModel, key : String) -> Unit {
+  let _ = da_do(m, MoreAct::Fed(MoreFeed::Media(key, MediaState::MediaHere("# Plan\n".to_bytes(), "text/markdown"))))
+}
+
+fn da_tabs(m : AppModel) -> String {
+  let t = m.more.preview_tabs.get()
+  t.tabs.join(" ") + " | " + t.active.unwrap_or("")
+}
+
+test "P-566 arrival: an Agent's new document opens its tab in front; a person's opens none" {
+  let m = da_model()
+  let _ = da_do(m, MoreAct::DocCame("att:m1:0", false))
+  debug_assert(!m.right_sidebar_open.get() && m.more.preview_tabs.get().tabs.length() == 0, "a person's")
+  let _ = da_do(m, MoreAct::DocCame("att:m1:0", true))
+  debug_assert(m.right_sidebar_open.get() && m.sidebar_view().active() == "file:att:m1:0", "an Agent's: " + m.sidebar_view().active())
+  match m.doc_shows("att:m1:0") {
+    Some(a) => debug_assert(a.agent && a.from == "" && !a.shown, "typed onto the empty page")
+    None => debug_assert(false, "came")
+  }
+  debug_assert(m.doc_shows("att:m1:0") is None, "once")
+}
+
+test "P-566 arrival: the document's tab takes the new version in its place once it is read, nothing blank between" {
+  let m = da_model()
+  side_file(m, "att:o1:0")
+  side_file(m, "att:m1:0")
+  side_file(m, "z.pdf")
+  let _ = da_do(m, MoreAct::PreviewOpen("att:m1:0"))
+  let fx = da_do(m, MoreAct::DocCame("att:m2:0", true))
+  debug_assert(da_tabs(m) == "att:o1:0 att:m1:0 z.pdf | att:m1:0", "still the one shown: " + da_tabs(m))
+  debug_assert(fx.contains(Effect::More(MoreCmd::LoadMedia("att:m2:0"))), "asked for")
+  da_here(m, "att:m2:0")
+  debug_assert(da_tabs(m) == "att:o1:0 att:m2:0 z.pdf | att:m2:0", "in its place, the other chat's document left: " + da_tabs(m))
+  match m.doc_shows("att:m2:0") {
+    Some(a) => debug_assert(a.agent && a.from == "att:m1:0" && a.shown, "from the one before")
+    None => debug_assert(false, "came")
+  }
+}
+
+test "P-566 arrival: a version for a tab behind another comes to it and brings nothing to the front" {
+  let m = da_model()
+  side_file(m, "att:m1:0")
+  let _ = m.dispatch(AppAction::Sidebar(SidebarAct::PinTab("file:att:m1:0", true)))
+  side_file(m, "z.pdf")
+  let _ = da_do(m, MoreAct::DocCame("att:m2:0", true))
+  debug_assert(da_tabs(m) == "att:m2:0 z.pdf | z.pdf", da_tabs(m))
+  debug_assert(m.sidebar_view().pinned == ["file:att:m2:0"], "still pinned")
+  // (the next before the person looked: both are in what is typed)
+  let _ = da_do(m, MoreAct::DocCame("att:m3:0", true))
+  debug_assert(da_tabs(m) == "att:m3:0 z.pdf | z.pdf", da_tabs(m))
+  match m.doc_shows("att:m3:0") {
+    Some(a) => debug_assert(!a.shown && a.from == "att:m1:0", "not in front, from the one last looked at: " + a.from)
+    None => debug_assert(false, "came")
+  }
+}
+
+test "P-566 arrival: of two versions one after the other the newest is taken; a tab closed meanwhile stays closed" {
+  let m = da_model()
+  side_file(m, "att:m1:0")
+  let _ = da_do(m, MoreAct::DocCame("att:m2:0", true))
+  let _ = da_do(m, MoreAct::DocCame("att:m3:0", false))
+  da_here(m, "att:m2:0")
+  debug_assert(da_tabs(m) == "att:m1:0 | att:m1:0", "the older is not shown: " + da_tabs(m))
+  let _ = da_do(m, MoreAct::Fed(MoreFeed::Media("att:m3:0", MediaState::MediaRefused("unavailable"))))
+  debug_assert(da_tabs(m) == "att:m3:0 | att:m3:0", "one that cannot be read says so: " + da_tabs(m))
+  let m = da_model()
+  side_file(m, "att:m1:0")
+  let _ = da_do(m, MoreAct::DocCame("att:m2:0", true))
+  let _ = da_do(m, MoreAct::PreviewClose("att:m1:0"))
+  da_here(m, "att:m2:0")
+  debug_assert(m.more.preview_tabs.get().tabs.length() == 0, "closed")
+  let _ = da_do(m, MoreAct::PreviewOpen("att:m2:0"))
+  debug_assert(m.doc_shows("att:m2:0") is None, "opened by hand later, it is not typed")
+}
+
+test "P-566 arrival: a document has one tab: a version picked, or an older card pressed, turns it" {
+  let m = da_model()
+  side_file(m, "att:m1:0")
+  side_file(m, "z.pdf")
+  let _ = da_do(m, MoreAct::PreviewOpen("att:m2:0"))
+  debug_assert(da_tabs(m) == "att:m2:0 z.pdf | att:m2:0", "the tab behind comes to the front on it: " + da_tabs(m))
+  debug_assert(m.doc_shows("att:m2:0") is Some(_), "its page shown")
+  let _ = da_do(m, MoreAct::PreviewOpen("att:m3:0"))
+  debug_assert(da_tabs(m) == "att:m2:0 z.pdf | att:m2:0", "the version shown stays till the next is read: " + da_tabs(m))
+  da_here(m, "att:m3:0")
+  debug_assert(da_tabs(m) == "att:m3:0 z.pdf | att:m3:0", da_tabs(m))
+  match m.doc_shows("att:m3:0") {
+    Some(a) => debug_assert(!a.agent && a.from == "att:m2:0" && a.shown, "nobody writes it")
+    None => debug_assert(false, "turned")
+  }
+}
+
+test "P-566 arrival: a version its tab already shows does not come again" {
+  let m = da_model()
+  side_file(m, "att:m1:0")
+  let fx = da_do(m, MoreAct::DocCame("att:m1:0", true))
+  debug_assert(fx.length() == 0 && da_tabs(m) == "att:m1:0 | att:m1:0" && m.doc_shows("att:m1:0") is None, "nothing to type")
+}

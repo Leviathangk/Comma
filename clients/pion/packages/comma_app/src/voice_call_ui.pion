@@ -62,17 +62,20 @@ fn current_active_delegation(
   found
 }
 
+// The name and payer of the call's workspace (`Acme · Company funded`, `Personal`) while the account has several, one it
+// just lost counted among them; "" with one (`callWorkspaceLabel`).
 fn call_workspace_label(m : comma_app_state::AppModel, ws_id : String) -> String {
   if ws_id == "" {
     return ""
   }
   let all = m.ui.workspaces.get()
-  if all.length() < 2 {
+  let lost = match m.more.lost.get() { comma_app_state::LostWorkspace::Clear => 0; _ => 1 }
+  if all.length() + lost < 2 {
     return ""
   }
   for w in all {
     if w.id == ws_id {
-      return if w.name != "" { w.name } else { msg("workspace_personal_label") }
+      return comma_workspace::workspace_funded_label(w.kind, w.name, w.org_name, msg("workspace_personal_label"), msg("workspace_company_funded"))
     }
   }
   ""
@@ -205,9 +208,9 @@ fn call_control_btn(
         if pressed() {
           col.fg_primary
         } else if c.pointed() {
-          col.bg_quaternary
+          col.bg_quaternary_hover
         } else {
-          col.bg_tertiary
+          col.bg_quaternary
         }
       } else {
         if c.pointed() { col.bg_quaternary } else { 0L }
@@ -225,7 +228,7 @@ fn call_control_btn(
     }
     let iv = comma_ui::icon_node(c, icon, comma_tokens::space_xl, ink)
     if rotate_deg != 0.0 {
-      let _ = iv.turn(view::Live::Is(rotate_deg))
+      let _ = iv.turn(view::Live::Is(rotate_deg * 3.141592653589793 / 180.0))
     }
   })
 }
@@ -292,7 +295,8 @@ fn call_mark_node(parent : view::View, m : comma_app_state::AppModel) -> Unit {
       .lines_up(view::Live::Is(Some(view::Along::Middle)))
       .lies_along(view::Live::Is(view::Lies::Middle))
       .ground(view::Live::By(fn() { comma_ui::colors().bg_tertiary }))
-      let _ = comma_mark_node(disc, comma_tokens::space_xl, fn() { comma_ui::colors().text_primary })
+      // (`viewBox="3.75 4.44 40.56 40.56"`: the mark fills its square)
+      let _ = comma_ui::icon_node(disc, upcoming_mark, comma_tokens::space_xl, fn() { comma_ui::colors().text_primary })
     })
   })
 }
@@ -484,6 +488,7 @@ pub fn desktop_call_surface(f : Frame) -> Unit {
 
   host.show(active, leave=comma_tokens::ms_toast_exit, fn(layer_slot : view::View) -> Unit {
     let e = comma_ui::opening(layer_slot, active, comma_tokens::ms_toast_enter, comma_tokens::ms_toast_exit)
+    screen_full_hides(layer_slot)
     let _ = layer_slot
     .over(view::Live::Is(true), edges=(None, Some(comma_tokens::space_5xl), Some(comma_tokens::space_xl), None))
     .shrink(view::Live::Is(0.0))
@@ -566,7 +571,7 @@ pub fn desktop_call_surface(f : Frame) -> Unit {
       .says(view::Live::By(fn() { Some(view::said(view::Role::Region, label=msg("voice_call_show"))) }))
       comma_ui::face(
         card,
-        fn() { comma_tokens::radius_xl },
+        fn() { comma_tokens::radius_2xl },
         fn() { comma_ui::colors().bg_popup_primary },
         edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) },
         shadow=fn() { comma_ui::elevation(comma_tokens::shadow_lg, comma_tokens::shadow_dark_lg) },
@@ -619,9 +624,12 @@ pub fn desktop_call_surface(f : Frame) -> Unit {
               let _ = words_node(ws_v, ws_text, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, max_lines=1)
             })
             sub.show(fn() { ws_text() != "" && st_text() != "" }, at_once=true, fn(dot_v : view::View) -> Unit {
+              let _ = dot_v.shrink(view::Live::Is(0.0))
               let _ = words_node(dot_v, fn() { "·" }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, max_lines=1)
             })
             sub.show(fn() { st_text() != "" }, at_once=true, fn(st_v : view::View) -> Unit {
+              // (`flex: 0 0 auto; max-width: 100%`: whole beside the workspace's name, which gives way to it)
+              let _ = st_v.shrink(view::Live::Is(0.0)).max_width(view::Live::Is(Some(comma_tokens::meeting_recorder_width)), within=true).min_width(view::Live::Is(Some(0.0)))
               let _ = words_node(
                 st_v,
                 st_text,
@@ -631,7 +639,7 @@ pub fn desktop_call_surface(f : Frame) -> Unit {
                   if call_waiting_state(dc) {
                     shine_ink(st_v, fn() { true })
                   } else {
-                    comma_ui::colors().text_tertiary
+                    comma_ui::colors().text_secondary
                   }
                 },
                 max_lines=1,
@@ -658,7 +666,7 @@ pub fn desktop_call_surface(f : Frame) -> Unit {
               let ms = if by_view > by_clock { by_view } else { by_clock }
               comma_app_state::format_call_elapsed(if ms > 0L { ms } else { 0L })
             }
-            let _ = words_node(tv, elapsed, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, max_lines=1)
+            let _ = words_node(tv, elapsed, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, max_lines=1, tabular=true)
           })
 
           acts.switch_by(fn() { m.more.desktop_call.get().expanded }, fn(ev : view::View, exp : Bool) -> Unit {
@@ -723,11 +731,15 @@ pub fn desktop_call_surface(f : Frame) -> Unit {
           current_active_delegation(dc.delegations)
         }
       }
-      card.switch_by(compact_work, fn(cw : view::View, item : Option[comma_app_state::DesktopCallDelegation]) -> Unit {
-        match item {
-          Some(d) => call_work_row(cw, m, d, true)
-          None => ()
-        }
+      // (there only while there is work: with none the card is its row alone, no gap under it)
+      card.show(fn() { compact_work() is Some(_) }, at_once=true, fn(work : view::View) -> Unit {
+        let _ = work.fills_across(view::Live::Is(true))
+        work.switch_by(compact_work, fn(cw : view::View, item : Option[comma_app_state::DesktopCallDelegation]) -> Unit {
+          match item {
+            Some(d) => call_work_row(cw, m, d, true)
+            None => ()
+          }
+        })
       })
 
       // Expanded panel: Delegations list + Live Captions + Audio device controls.
@@ -925,5 +937,116 @@ test "desktop voice call sidebar entry and floating card lifecycle" {
     }
   }
   debug_assert(saw_mute && saw_end, "mute and hangup buttons emit SetCallMuted and HangUpCall")
+  t.dispose()
+}
+
+// (a call of `call_ws` in `phase` while the account has `all` and works in ws-own)
+fn call_card_tester(all : Array[comma_app_state::WorkspaceRef], call_ws : String, phase : comma_app_state::DesktopCallPhase, state : String) -> (comma_app_state::AppModel, ui::Tester) {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, w=1280.0, h=820.0)
+  let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded(all, "ws-own")))
+  let t = ui::Tester::tree(fn(root : view::View) { app_frame(root, m, route_page) }, w=1280.0, h=820.0, theme=comma_ui::ui_theme, platform=0)
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(
+    comma_app_state::DesktopCallAct::FedCore(true, phase, call_ws, "sess-1", "Comma", state, false, m.clock.untracked() - 5000L, [], []),
+  )))
+  t.run_shown(300.0)
+  (m, t)
+}
+
+fn call_test_workspace(id : String, name : String, kind : String, org_name : String) -> comma_app_state::WorkspaceRef {
+  comma_app_state::WorkspaceRef::{ id, name, kind, org_name, icon_hash: "", status: "", org_status: None }
+}
+
+// (where `text` is drawn on the call's card, and how wide; `card`: where the card is, read before a dialog over it)
+fn call_card_text(t : ui::Tester, text : String, card? : (Double, Double, Double, Double)) -> Option[(Double, Double)] {
+  let (cx, cy, cw, ch) = match card {
+    Some(r) => r
+    None => t.get(view::Role::Region, label=msg("voice_call_show")).rect
+  }
+  for d in t.drawn() {
+    if d.words == text && d.alpha > 0.0 && d.x >= cx && d.x <= cx + cw && d.y >= cy && d.y <= cy + ch {
+      return Some((d.x, d.w))
+    }
+  }
+  None
+}
+
+test "P-507 the call card names its own workspace and who pays, while the account has several" {
+  let own = call_test_workspace("ws-own", "Lin's space", "standard", "")
+  let team = call_test_workspace("ws-team", "Design", "team", "Acme")
+  let connected = comma_app_state::DesktopCallPhase::CallConnected
+  let funded = "Acme · " + msg("workspace_company_funded")
+  let personal = msg("workspace_personal_label")
+
+  let (_, a) = call_card_tester([own, team], "ws-team", connected, "speaking")
+  debug_assert(call_card_text(a, funded) is Some(_) && call_card_text(a, "Design") is None && call_card_text(a, "·") is Some(_), "a team's organization, and that it pays")
+  a.dispose()
+
+  let (_, b) = call_card_tester([own, team], "ws-own", connected, "speaking")
+  debug_assert(call_card_text(b, personal) is Some(_) && call_card_text(b, "Lin's space") is None, "the person's own is Personal, nobody named as paying")
+  b.dispose()
+
+  let guest = call_test_workspace("ws-guest", "Lin's guests", "guest", "Acme")
+  let (_, g) = call_card_tester([own, guest], "ws-guest", connected, "speaking")
+  debug_assert(call_card_text(g, "Lin's guests") is Some(_), "a guest's own name alone")
+  g.dispose()
+
+  // One workspace: no name and no dot, the status alone. One just lost counts as another, whether or not its notice is closed.
+  let (m, c) = call_card_tester([own], "ws-own", connected, "speaking")
+  let card = c.get(view::Role::Region, label=msg("voice_call_show")).rect
+  let only_status = fn() { call_card_text(c, personal, card~) is None && call_card_text(c, "·", card~) is None && call_card_text(c, msg("voice_call_speaking"), card~) is Some(_) }
+  debug_assert(only_status(), "one workspace: unnamed")
+  let gone = comma_app_state::WorkspaceChoice::{ id: "ws-team", name: "Design", org_name: "Acme", own: false }
+  let fed = fn(l : comma_app_state::LostWorkspace) {
+    let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Lost(l))))
+    c.run_shown(300.0)
+  }
+  fed(comma_app_state::LostWorkspace::Lost(gone, None, false))
+  debug_assert(call_card_text(c, personal, card~) is Some(_), "one lost beside it: named")
+  fed(comma_app_state::LostWorkspace::Dismissed("ws-team"))
+  debug_assert(call_card_text(c, personal, card~) is Some(_), "its notice closed: still named")
+  fed(comma_app_state::LostWorkspace::Clear)
+  debug_assert(only_status(), "none lost: unnamed again")
+  c.dispose()
+}
+
+test "P-507 a long workspace name gives way to the call's status, on a card of one row" {
+  let own = call_test_workspace("ws-own", "Lin's space", "standard", "")
+  let org = "Acme International Research and Development"
+  let team = call_test_workspace("ws-team", "Design", "team", org)
+  let status = msg("voice_call_reconnecting")
+  let place = fn(t : ui::Tester, text : String) { call_card_text(t, text).unwrap_or((0.0, 0.0)) }
+  // (beside a short name nothing is short of room: the dot and the status as wide as they are)
+  let (_, short) = call_card_tester([own, team], "ws-own", comma_app_state::DesktopCallPhase::CallReconnecting, "")
+  let (_, dot_w) = place(short, "·")
+  let (_, status_w) = place(short, status)
+  short.dispose()
+  let (_, t) = call_card_tester([own, team], "ws-team", comma_app_state::DesktopCallPhase::CallReconnecting, "")
+  let (nx, nw) = place(t, org + " · " + msg("workspace_company_funded"))
+  let (dx, dw) = place(t, "·")
+  let (sx, sw) = place(t, status)
+  let (ex, _, _, _) = t.get(view::Role::Button, label=msg("voice_call_expand")).rect
+  let (_, _, _, card_h) = t.get(view::Role::Region, label=msg("voice_call_show")).rect
+  // The receiver lies on its side (`rotate(135deg)`).
+  let (bx, by, bw, bh) = t.get(view::Role::Button, label=msg("voice_call_end")).rect
+  let turns : Array[Double] = []
+  for d in t.drawn() {
+    if d.turn != 0.0 && d.x >= bx && d.x + d.w <= bx + bw && d.y >= by && d.y + d.h <= by + bh {
+      turns.push(d.turn)
+    }
+  }
+  debug_assert(turns.length() == 1 && (turns[0] - 2.356194490192345).abs() < 0.001, "the hang-up receiver is turned by 135 degrees")
+  let (qx, qy, _, _) = t.get(view::Role::Button, label=msg("voice_call_mute")).rect
+  let mut mute_ground = 0L
+  for d in t.drawn() {
+    if d.x == qx && d.y == qy && d.ground != 0L {
+      mute_ground = d.ground
+    }
+  }
+  debug_assert(mute_ground == comma_ui::colors().bg_quaternary, "the mute button's ground")
+  let row_h = comma_tokens::type_small.line + comma_tokens::space_xxs + comma_tokens::type_mini.line
+  debug_assert((card_h - row_h - comma_tokens::space_lg * 2.0).abs() < 0.5, "with no work the card is its row alone: \{card_h}")
+  debug_assert(nw > 0.0 && dot_w > 0.0 && status_w > 0.0, "all three show")
+  debug_assert((dw - dot_w).abs() < 0.5 && (sw - status_w).abs() < 0.5, "the dot and the status are whole: \{dw} of \{dot_w}, \{sw} of \{status_w}")
+  debug_assert(nx + nw <= dx && dx + dw <= sx && sx + sw <= ex, "side by side, clear of the controls: \{nx}+\{nw} \{dx}+\{dw} \{sx}+\{sw} \{ex}")
   t.dispose()
 }

@@ -643,6 +643,80 @@ pub fn decode_tailnet_peers(v : json::Json, path : String) -> Result[Array[Tailn
   Ok(out)
 }
 
+fn jtext(s : Option[String]) -> json::Json {
+  match s { Some(x) => jstr(x); None => json::Json::Null }
+}
+
+fn jtexts(xs : Array[String]) -> json::Json {
+  let out : Array[json::Json] = []
+  for x in xs {
+    out.push(jstr(x))
+  }
+  json::Json::Array(out)
+}
+
+///|
+/// What the device keeps of a workspace's Tailscale (`tailnet.ts` `putDoc`): the status and the devices as
+/// `decode_tailnet_doc` reads them. A waiting node's login link is never written: whoever opens it adds the node to
+/// their tailnet.
+pub fn tailnet_doc(workspace : String, t : TailnetStatus, peers : Option[Array[TailnetPeer]]) -> json::Json {
+  let rows : Array[json::Json] = []
+  for p in peers.unwrap_or([]) {
+    rows.push(jobj([
+      ("name", jstr(p.name)),
+      ("dns_name", jtext(p.dns_name)),
+      ("ips", jtexts(p.ips)),
+      ("os", jtext(p.os)),
+      ("online", json::Json::Bool(p.online)),
+      ("routes", jtexts(p.routes)),
+    ]))
+  }
+  jobj([
+    ("workspace", jstr(workspace)),
+    ("status", jobj([
+      ("enabled", json::Json::Bool(t.enabled)),
+      ("state", jstr(t.state)),
+      ("approved", json::Json::Bool(t.approved)),
+      ("login_url", json::Json::Null),
+      ("tailnet", jtext(t.tailnet)),
+      ("node_name", jtext(t.node_name)),
+      ("addresses", jtexts(t.addresses)),
+      ("key_expiry", jtext(t.key_expiry)),
+      ("error", if t.error_code.is_none() && t.error_message.is_none() { json::Json::Null } else { jobj([("code", jtext(t.error_code)), ("message", jtext(t.error_message))]) }),
+      ("settings", jobj([
+        ("tags", jtexts(t.settings.tags)),
+        ("accept_routes", json::Json::Bool(t.settings.accept_routes)),
+        ("expected_tailnet", jtext(t.settings.expected_tailnet)),
+      ])),
+    ])),
+    ("peers", if peers.is_some() { json::Json::Array(rows) } else { json::Json::Null }),
+  ])
+}
+
+///|
+/// `tailnet_doc`'s status and devices; None for another workspace's or one that does not read.
+pub fn decode_tailnet_doc(v : json::Json, workspace : String) -> Option[(TailnetStatus, Option[Array[TailnetPeer]])] {
+  if v.get_str("workspace") != Some(workspace) {
+    return None
+  }
+  let status = match v.get("status") {
+    Some(s) =>
+      match decode_tailnet_status(s, "$.status") {
+        Ok(t) => TailnetStatus::{ ..t, login_url: None }
+        Err(_) => return None
+      }
+    None => return None
+  }
+  match v.get("peers") {
+    Some(json::Json::Array(_)) =>
+      match decode_tailnet_peers(v, "$") {
+        Ok(p) => Some((status, Some(p)))
+        Err(_) => None
+      }
+    _ => Some((status, None))
+  }
+}
+
 // The node waits for the person or the server: read again (`WAITING`, tailnet.ts:17).
 pub fn tailnet_waiting(state : String) -> Bool {
   state == "starting" || state == "needs_login" || state == "needs_approval"

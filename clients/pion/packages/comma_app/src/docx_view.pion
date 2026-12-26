@@ -1,0 +1,567 @@
+// A Word document drawn (DocxFilePreview.tsx, `.comma-docx-pages` in documentPreview.css): its pages one under another in
+// the column that scrolls the preview, each white in either theme with its hairline and shadow, all of them made smaller
+// together where the widest is wider than the column. docx_set.pion says what goes where; here it is only drawn.
+//
+// Bounds: pages are set a part a frame (`docx_step`), those in view first, a chat card's until its picture is full
+// (`docx_card_most` at most); of what is set, only what is near the view is made (`docx_band`, a page's strip); a picture's
+// bytes are handed over as it is first made and let go with the document, and it is held no larger than it is worth
+// (`docx_shot_px`).
+
+import "comma_tokens"
+import "comma_ui"
+import "headless"
+import "hostapi"
+import "paint"
+import "signals"
+import "text"
+import "ui"
+import "view"
+
+// (how much is set as a document opens, and each frame after: the bytes of words measured and a little for each, the things
+// put and carried, `WordMeter::worked`)
+let docx_opens : Int = 24000
+
+let docx_step : Int = 16000
+
+// (how much of its first page a chat card sets in all: a page that takes more is shown as far as that goes)
+let docx_card_most : Int = 480000
+
+// (how long after one part the next is set: a frame)
+let docx_step_ms : Double = 16.0
+
+// (how tall a strip of a page is that is made at once, and how far past the view strips are made)
+let docx_band : Double = 512.0
+
+let docx_past : Double = 256.0
+
+// (how many things a strip has at most: more than a page can show there, words set over one another)
+let docx_band_most : Int = 6000
+
+// (how large a picture is held: as its room asks on a screen of two pixels to one, up to eight times that where most of it
+// is cut off, and no more than this many pixels on its long side)
+let docx_shot_px : Int = 4096
+
+// ---- Fonts
+
+// (the faces a document's own fonts are set in, the last of the ones a host keeps for families installed on the machine:
+// the settings' list of fonts takes them from the first)
+let docx_face_first : Int = 20
+
+let docx_faces_most : Int = 11
+
+// (each such face's family, and how many documents drawn use it)
+let docx_faces : Array[(String, Int)] = []
+
+// (the face `family` is set in, one more document using it; -1 where the machine has no such family, or no face is free)
+fn docx_face_take(family : String) -> Int {
+  while docx_faces.length() < docx_faces_most {
+    docx_faces.push(("", 0))
+  }
+  let mut free = -1
+  for i, f in docx_faces {
+    if f.0 == family && f.1 > 0 {
+      docx_faces[i] = (family, f.1 + 1)
+      return i
+    }
+    if f.1 == 0 && (free < 0 || f.0 == family) {
+      free = i
+    }
+  }
+  if free >= 0 && ui::face_add_family(docx_face_first + free, family) {
+    docx_faces[free] = (family, 1)
+    free
+  } else {
+    -1
+  }
+}
+
+// (the style bits each of the document's fonts is set with, and the faces taken for them. One the machine has none of is
+// set as a browser sets it, in its serif face)
+fn docx_fonts(file : WordFile) -> (Array[Int], Array[Int]) {
+  let bits : Array[Int] = []
+  let taken : Array[Int] = []
+  for families in file.fonts {
+    let mut b = hostapi::style_serif
+    for name in families {
+      let i = docx_face_take(name)
+      if i >= 0 {
+        taken.push(i)
+        b = hostapi::style_face(docx_face_first + i)
+        break
+      }
+    }
+    bits.push(b)
+  }
+  (bits, taken)
+}
+
+fn docx_faces_let_go(taken : Array[Int]) -> Unit {
+  for i in taken {
+    let (family, n) = docx_faces[i]
+    docx_faces[i] = (family, n - 1)
+  }
+}
+
+// ---- What is set of a document so far
+
+// A page's things as they are made: by strip, and what is taller than one, under them all.
+struct DocxPage {
+  mut set : Option[PageSet]
+  mut taken : Int
+  bands : Array[Array[SetItem]]
+  tall : Array[SetItem]
+}
+
+struct DocxSet {
+  file : WordFile
+  meter : WordMeter
+  pages : Array[DocxPage]
+  // Each page's top and size, the first `h` the file's own till it is set.
+  tops : Array[Double]
+  sizes : Array[(Double, Double)]
+  mut widest : Double
+  mut total : Double
+  // The places links go to: a page and how far down it.
+  places : Map[String, (Int, Double)]
+  // The first page not all set.
+  mut next : Int
+  // Told as more is set.
+  rev : signals::Signal[Int]
+  // What its pictures are kept by, and which of them are handed over.
+  key : String
+  given : Array[Bool]
+}
+
+let docx_drawn : signals::Ref[Int] = signals::ref_new(0)
+
+fn DocxSet::new(file : WordFile, faces : Array[Int]) -> DocxSet {
+  docx_drawn.v = docx_drawn.v + 1
+  let pages : Array[DocxPage] = []
+  for _p in file.pages {
+    pages.push(DocxPage::{ set: None, taken: 0, bands: [], tall: [] })
+  }
+  let given : Array[Bool] = Array::make(file.pictures.length(), false)
+  DocxSet::{ file, meter: WordMeter::{ file, faces, widths: Map::new(), metrics: Map::new(), paras: 0, worked: 0, work: [] }, pages, tops: [], sizes: [], widest: 0.0, total: 0.0, places: Map::new(), next: 0, rev: signals::signal(0), key: "mem:docx-\{docx_drawn.v}-", given }
+}
+
+// (each page's size as it is known before it is set, in a column `room` wide: one that says no width has all of it till it
+// is measured)
+fn DocxSet::starts(self : DocxSet, room : Double) -> Unit {
+  for p in self.file.pages {
+    self.sizes.push((if p.w > 0.0 { p.w } else { room }, p.h))
+    self.widest = most_of(self.widest, p.w)
+  }
+  self.places_pages()
+}
+
+fn DocxSet::places_pages(self : DocxSet) -> Unit {
+  self.tops.clear()
+  let mut y = 0.0
+  for i, s in self.sizes {
+    if i > 0 {
+      y = y + comma_tokens::space_xl
+    }
+    self.tops.push(y)
+    y = y + s.1
+  }
+  self.total = y
+}
+
+fn DocxSet::all_set(self : DocxSet) -> Bool {
+  self.next >= self.pages.length()
+}
+
+// (the next `most` bytes of words set, of the first page from `y0` until `y1` that lacks any, or else of the first of all)
+fn DocxSet::step(self : DocxSet, most : Int, y0 : Double, y1 : Double) -> Unit {
+  let from = self.meter.worked
+  // (the first page that is not all over `y0`)
+  let mut first = 0
+  let mut end = self.pages.length()
+  while first < end {
+    let mid = (first + end) / 2
+    if self.tops[mid] + self.sizes[mid].1 > y0 { end = mid } else { first = mid + 1 }
+  }
+  while !self.all_set() && self.meter.worked - from < most {
+    while first < self.pages.length() && self.pages[first].is_done() {
+      first = first + 1
+    }
+    let at = if first < self.pages.length() && self.tops[first] < y1 { first } else { self.next }
+    let page = self.pages[at]
+    let set = match page.set {
+      Some(s) => s
+      None => {
+        let s = PageSet::new(self.meter, self.file.pages[at], self.sizes[at].0)
+        page.set = Some(s)
+        s
+      }
+    }
+    set.step(most - (self.meter.worked - from))
+    self.takes(at, page, set)
+    while self.next < self.pages.length() && self.pages[self.next].is_done() {
+      self.next = self.next + 1
+    }
+  }
+  self.places_pages()
+  signals::untracked(fn() { self.rev.set(self.rev.get() + 1) })
+}
+
+fn DocxPage::is_done(self : DocxPage) -> Bool {
+  match self.set { Some(s) => s.done; None => false }
+}
+
+// (what was set of the page `at` since it was last asked put by strips: no more than one step sets)
+fn DocxSet::takes(self : DocxSet, at : Int, page : DocxPage, set : PageSet) -> Unit {
+  self.sizes[at] = (set.w, set.h)
+  if set.sized {
+    self.widest = most_of(self.widest, set.w)
+  }
+  while page.taken < set.items.length() {
+    let i = set.items[page.taken]
+    page.taken = page.taken + 1
+    match i.what {
+      SetWhat::SetPlace(name) => {
+        if self.places.get(name) is None {
+          self.places.set(name, (at, i.y))
+        }
+        continue
+      }
+      _ => ()
+    }
+    if i.h > docx_band {
+      page.tall.push(i)
+      continue
+    }
+    let k = if i.y > 0.0 { (i.y / docx_band).floor().to_int() } else { 0 }
+    while page.bands.length() <= k {
+      page.bands.push([])
+    }
+    if page.bands[k].length() < docx_band_most {
+      page.bands[k].push(i)
+    }
+  }
+  if set.done {
+    // (all of it is in the strips now)
+    set.items.clear()
+    page.taken = 0
+  }
+}
+
+// ---- Drawn
+
+fn docx_over(v : view::View, x : Double, y : Double, w : Double, h : Double) -> view::View {
+  v.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None)).offset(view::Live::Is((x, y))).width(view::Live::Is(Some(w))).height(view::Live::Is(Some(h)))
+}
+
+// (a line in the strip `v`, as a browser draws each style: dashes twice as long as they are thick, dots as wide)
+fn docx_rule_node(v : view::View, line : WordLine, ink : Int64, x : Double, y : Double, w : Double, h : Double) -> Unit {
+  let across = w >= h
+  let (long, thick) = if across { (w, h) } else { (h, w) }
+  match line {
+    WordLine::LineDashed | WordLine::LineDotted => {
+      let dot = line == WordLine::LineDotted
+      let dash = if dot { thick } else { 2.0 * thick }
+      let least = if dot { 2.0 * thick } else { 3.0 * thick }
+      // (as many as fit whole from end to end, no more than can be told apart)
+      let n = least_of(((long - dash) / least).floor(), 2000.0).to_int()
+      let step = if n > 0 { (long - dash) / n.to_double() } else { 0.0 }
+      let lines : Array[paint::Line] = []
+      for i in 0..<(n + 1) {
+        let a = i.to_double() * step + thick / 2.0
+        let b = most_of(a, i.to_double() * step + dash - thick / 2.0)
+        let m = thick / 2.0
+        lines.push(paint::line(if across { [(a, m), (b, m)] } else { [(m, a), (m, b)] }, width=thick, color=ink))
+      }
+      let _ = v.box(fn(r : view::View) -> Unit { let _ = docx_over(r, x, y, w, h).points(view::Live::Is(false)).lines(view::Live::Is(lines)) })
+    }
+    WordLine::LineDouble if thick >= 1.5 => {
+      let one = edge_px(thick / 3.0)
+      for d in [0.0, thick - one] {
+        let _ = v.box(fn(r : view::View) -> Unit {
+          let _ = (if across { docx_over(r, x, y + d, w, one) } else { docx_over(r, x + d, y, one, h) }).points(view::Live::Is(false)).ground(view::Live::Is(ink))
+        })
+      }
+    }
+    _ => { let _ = v.box(fn(r : view::View) -> Unit { let _ = docx_over(r, x, y, w, h).points(view::Live::Is(false)).ground(view::Live::Is(ink)) }) }
+  }
+}
+
+fn DocxSet::shot_node(self : DocxSet, v : view::View, s : WordShot) -> Unit {
+  if s.picture < 0 || s.picture >= self.given.length() {
+    return
+  }
+  let key = self.key + "\{s.picture}"
+  if !self.given[s.picture] {
+    self.given[s.picture] = true
+    ui::add_image(key, self.file.pictures[s.picture].to_bytes())
+  }
+  let (left, top, right, bottom) = s.crop
+  let _ = v.clips(view::Live::Is(true)).turn(view::Live::Is(s.turn * 3.141592653589793 / 180.0)).says(view::Live::Is(Some(view::said(view::Role::Image))))
+  let _ = v.box(fn(p : view::View) -> Unit {
+    let w = s.w / most_of(1.0 - left - right, 0.01)
+    let h = s.h / most_of(1.0 - top - bottom, 0.01)
+    let most = least_of(most_of(s.w, s.h) * 16.0, docx_shot_px.to_double()).to_int()
+    let _ = docx_over(p, -left * w, -top * h, w, h).image(view::Live::Is(Some((key, "", if most < 1 { 1 } else { most }))))
+  })
+}
+
+// (words in their look, on one line as tall as their font)
+fn DocxSet::words_node(self : DocxSet, v : view::View, words : String, look : Int, h : Double) -> Unit {
+  let l = self.file.looks[look]
+  let bits = self.meter.bits(l)
+  let slot = (bits / 256) % 32
+  let run = text::Run::{ ..text::plain(words), italic: l.italic, serif: (bits & hostapi::style_serif) != 0, face: if slot > 0 { Some(slot) } else { None } }
+  let _ = v.words_runs(view::Live::Is([run]), ink=l.ink, look=view::WordsLook::{ ..view::words_plain, size: l.size, weight: l.weight, line: h, wrap: false, max_lines: 1 })
+}
+
+// (`items` made in `v`, whose top is `top` down their page; `go`: a link pressed)
+fn DocxSet::items_node(self : DocxSet, v : view::View, items : Array[SetItem], top : Double, w : Double, h : Double, go : (Int) -> Unit) -> Unit {
+  let mut group = v
+  let mut para = -1
+  let mut linked = -1
+  for i in items {
+    // (a paragraph's words stand in one box, copied as one line)
+    if i.para >= 0 && i.para != para {
+      para = i.para
+      group = v.box(fn(g : view::View) -> Unit { let _ = ui::words_one_line(docx_over(g, 0.0, 0.0, w, h)) })
+    }
+    let y = i.y - top
+    match i.what {
+      SetWhat::SetGround(ink) => { let _ = group.box(fn(b : view::View) -> Unit { let _ = docx_over(b, i.x, y, i.w, i.h).points(view::Live::Is(false)).ground(view::Live::Is(ink)) }) }
+      SetWhat::SetRule(line, ink) => docx_rule_node(group, line, ink, i.x, y, i.w, i.h)
+      SetWhat::SetWords(words, look, link) =>
+        if link < 0 {
+          let _ = group.box(fn(b : view::View) -> Unit { self.words_node(docx_over(b, i.x, y, i.w, i.h), words, look, i.h) })
+        } else {
+          docx_link_node(group, words, self.file.links[link], link != linked, fn() { go(link) }, fn(b : view::View) { self.words_node(docx_over(b, i.x, y, i.w, i.h), words, look, i.h) })
+          linked = link
+        }
+      SetWhat::SetShot(s, link) => {
+        let draw = fn(b : view::View) { self.shot_node(docx_over(b, i.x, y, i.w, i.h), s) }
+        if link < 0 {
+          let _ = group.box(fn(b : view::View) -> Unit { draw(b) })
+        } else {
+          docx_link_node(group, self.file.links[link], self.file.links[link], link != linked, fn() { go(link) }, draw)
+          linked = link
+        }
+      }
+      SetWhat::SetPlace(_) => ()
+    }
+  }
+}
+
+// (a piece of a link, `first` of its pieces the one the keyboard comes to)
+fn docx_link_node(v : view::View, words : String, url : String, first : Bool, go : () -> Unit, draw : (view::View) -> Unit) -> Unit {
+  let _ = headless::link(v, fn() { words }, fn(_v : view::View) { go() }, fn(b : view::View, _l : headless::Link) -> Unit {
+    let _ = b.cursor(view::Live::Is(Some(view::Cursor::Hand)))
+    draw(b)
+    comma_ui::ring_node(b, ink=comma_ui::focus_ink_gray())
+  }, href=fn() { url }, focusable=first)
+}
+
+// (the page `at` in `card`, its strips from `y0` until `y1` of it made)
+fn DocxSet::page_node(self : DocxSet, card : view::View, at : Int, seen : () -> (Double, Double), go : (Int) -> Unit) -> Unit {
+  let page = self.pages[at]
+  let ground = self.file.pages[at].ground
+  // (`.comma-docx-pages > section`)
+  comma_ui::face(card, fn() { 0.0 }, fn() { if ground != 0L { ground } else { comma_tokens::palette_base_white } }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_secondary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_sm, comma_tokens::shadow_dark_sm) })
+  // (a strip is known by how much is in it: one that more was set in is made again)
+  card.each(fn() {
+    let _ = self.rev.get()
+    let (y0, y1) = seen()
+    let out : Array[(Int, Int)] = []
+    // (what is taller than a strip: each on its own, under them)
+    let mut n = 0
+    for i, t in page.tall {
+      if t.y < y1 && t.y + t.h > y0 && n < docx_band_most {
+        out.push((-1 - i, 1))
+        n = n + 1
+      }
+    }
+    let first = most_of((y0 / docx_band).floor(), 0.0).to_int() - 1
+    for k in (if first < 0 { 0 } else { first })..<page.bands.length() {
+      if k.to_double() * docx_band >= y1 {
+        break
+      }
+      if page.bands[k].length() > 0 {
+        out.push((k, page.bands[k].length()))
+      }
+    }
+    out
+  }, fn(b : (Int, Int)) { "\{b.0} \{b.1}" }, fn(strip : view::View, b : signals::Signal[(Int, Int)]) -> Unit {
+    let k = b.untracked().0
+    let items = if k < 0 { [page.tall[-1 - k]] } else { page.bands[k] }
+    let top = if k < 0 { items[0].y } else { k.to_double() * docx_band }
+    let mut foot = top + 1.0
+    for i in items {
+      foot = most_of(foot, i.y + i.h)
+    }
+    let w = self.sizes[at].0
+    let _ = docx_over(strip, 0.0, top, w, foot - top)
+    self.items_node(strip, items, top, w, foot - top, go)
+  }, at_once=true)
+}
+
+///|
+/// The Word document `file` in `parent`, a column that scrolls; `open`: a link in it that leaves it pressed.
+pub fn docx_node(parent : view::View, file : WordFile, open : (String) -> Unit) -> Unit {
+  if file.cut {
+    preview_notice_node(parent, fn() { msg("file_preview_docx_cut") })
+  }
+  let (faces, taken) = docx_fonts(file)
+  let d = DocxSet::new(file, faces)
+  let column = signals::signal(0.0)
+  // (what of the pages is in view, from the first one's top, at their own size)
+  let seen = signals::signal((0.0, 0.0))
+  let wanted = signals::ref_new("")
+  let zoom = fn() -> Double {
+    let _ = d.rev.get()
+    let w = column.get()
+    if w <= 0.0 || d.widest <= w { 1.0 } else { w / d.widest }
+  }
+  let body = parent.box(fn(b : view::View) -> Unit {
+    let _ = b.shrink(view::Live::Is(0.0)).height(view::Live::By(fn() { let _ = d.rev.get(); Some(d.total * zoom()) })).says(view::Live::Is(Some(view::said(view::Role::Group, label="office-preview"))))
+    ui::words_picked(b)
+  })
+  let _ = body.owns(fn() {
+    docx_faces_let_go(taken)
+    for i, g in d.given {
+      if g {
+        ui::forget_image(d.key + "\{i}")
+      }
+    }
+  })
+  let goes_to = fn(name : String) {
+    match (d.places.get(name), body.seen_place(), body.scroll_holding()) {
+      (Some((page, y)), Some(place), Some(scroll)) => {
+        wanted.v = ""
+        let top = match place.clear { Some(c) => c.0; None => 0.0 }
+        scroll.put(scroll.drawn_now() + place.box.1 + (d.tops[page] + y) * signals::untracked(zoom) - top)
+      }
+      // (gone to once it is set)
+      _ => wanted.v = if d.all_set() { "" } else { name }
+    }
+  }
+  let go = fn(link : Int) {
+    let url = file.links[link]
+    if url.starts_with("#") { goes_to(url.slice(1, url.length()).to_string()) } else { open(url) }
+  }
+  let step = fn(most : Int) {
+    let (y0, y1) = seen.untracked()
+    d.step(most, y0, y1)
+    if wanted.v != "" {
+      goes_to(wanted.v)
+    }
+  }
+  // (the rest a part a frame)
+  let goes_on : signals::Ref[() -> Unit] = signals::ref_new(fn() { })
+  goes_on.v = fn() {
+    if !d.all_set() {
+      let _ = body.at_moment(body.cause_at() + docx_step_ms, fn() {
+        step(docx_step)
+        goes_on.v()
+      })
+    }
+  }
+  let started = signals::ref_new(false)
+  let start = fn(room : Double) {
+    started.v = true
+    d.starts(room)
+    step(docx_opens)
+    goes_on.v()
+  }
+  let mut sized = true
+  for p in file.pages {
+    sized = sized && p.w > 0.0
+  }
+  if sized {
+    start(0.0)
+  }
+  let update = fn() {
+    guard body.seen_place() is Some(place) else { return }
+    column.set(place.box.2)
+    if !started.v {
+      start(place.box.2)
+    }
+    guard place.seen is Some(rect) else { return }
+    let k = signals::untracked(zoom)
+    let top = rect.1 - place.box.1
+    seen.set((top / k - docx_past, (top + rect.3) / k + docx_past))
+  }
+  let _ = body.on_layout(fn(_x, _y, w, _h) {
+    if w > 0.0 {
+      column.set(w)
+      if !started.v {
+        start(w)
+      }
+    }
+    update()
+  })
+  let _ = body.on_visibility(fn(_seen, _rect) { update() }, every_rect=true)
+  // (all of them made smaller as one, their gaps and lines too: `zoom` is the pages' own)
+  let _ = body.box(fn(sheet : view::View) -> Unit {
+    let _ = sheet.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None)).width(view::Live::By(fn() { Some(column.get() / zoom()) })).height(view::Live::By(fn() { let _ = d.rev.get(); Some(d.total) })).scale(view::Live::By(zoom), about=view::Pivot::At(0.0, 0.0))
+    sheet.each(fn() {
+      let _ = d.rev.get()
+      let (y0, y1) = seen.get()
+      let out : Array[Int] = []
+      for i, y in d.tops {
+        if y >= y1 {
+          break
+        }
+        if y + d.sizes[i].1 > y0 {
+          out.push(i)
+        }
+      }
+      out
+    }, fn(i : Int) { i }, fn(card : view::View, i : signals::Signal[Int]) -> Unit {
+      let at = i.untracked()
+      let _ = card.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+      .offset(view::Live::By(fn() { let _ = d.rev.get(); (most_of((column.get() / zoom() - d.sizes[at].0) / 2.0, 0.0), d.tops[at]) }))
+      .width(view::Live::By(fn() { let _ = d.rev.get(); Some(d.sizes[at].0) }))
+      .height(view::Live::By(fn() { let _ = d.rev.get(); Some(d.sizes[at].1) }))
+      d.page_node(card, at, fn() { let _ = d.rev.get(); let (y0, y1) = seen.get(); (y0 - d.tops[at], y1 - d.tops[at]) }, go)
+    }, at_once=true)
+  })
+}
+
+///|
+/// The first page of `file` as a chat card's picture (OfficeCover.tsx): as wide as the card, what is under its foot cut.
+pub fn docx_card_node(slot : view::View, file : WordFile, wide : () -> Double, tall : () -> Double) -> Unit {
+  if file.pages.length() == 0 {
+    return
+  }
+  let (faces, taken) = docx_fonts(file)
+  let d = DocxSet::new(file, faces)
+  let _ = slot.owns(fn() {
+    docx_faces_let_go(taken)
+    for i, g in d.given {
+      if g {
+        ui::forget_image(d.key + "\{i}")
+      }
+    }
+  })
+  // (Letter's width for one that says none)
+  d.starts(816.0)
+  let w = fn() -> Double { let _ = d.rev.get(); d.sizes[0].0 }
+  let k = fn() -> Double { most_of(wide(), 1.0) / w() }
+  // (a part a frame, as a preview: till the picture is full)
+  let full = fn() -> Bool {
+    let come = match d.pages[0].set { Some(s) => s.come; None => 0.0 }
+    d.all_set() || d.meter.worked >= docx_card_most || come * signals::untracked(k) > signals::untracked(tall)
+  }
+  d.step(docx_opens, 0.0, 1.0)
+  let goes_on : signals::Ref[() -> Unit] = signals::ref_new(fn() { })
+  goes_on.v = fn() {
+    if !full() {
+      let _ = slot.at_moment(slot.cause_at() + docx_step_ms, fn() {
+        d.step(docx_step, 0.0, 1.0)
+        goes_on.v()
+      })
+    }
+  }
+  goes_on.v()
+  drawn_smaller(slot, w, k, fn(card : view::View) {
+    let _ = card.height(view::Live::By(fn() { let _ = d.rev.get(); Some(d.sizes[0].1) })).points(view::Live::Is(false))
+    d.page_node(card, 0, fn() { let _ = d.rev.get(); (0.0, tall() / k()) }, fn(_link : Int) { () })
+  })
+}

@@ -15,7 +15,7 @@ import "signals"
 /// What the bridge last saw of it.
 struct WorkLink {
   // The core's versions and the Tasks shown its work was last read at, and what was last fed.
-  mut at : (Array[String], Int, Int, Int, Array[Bool])
+  mut at : (Array[String], Int, Int, Int, Array[Bool], Array[String])
   mut me : String
   mut coding : Array[comma_app_state::CodingTask]
   mut folders : Array[comma_app_state::TaskFilesView]
@@ -76,7 +76,7 @@ fn WorkLink::beside(self : WorkLink, task : String) -> Option[SideChat] {
 
 fn WorkLink::new() -> WorkLink {
   WorkLink::{
-    at: ([], -1, -1, -1, []),
+    at: ([], -1, -1, -1, [], []),
     me: "",
     coding: [],
     folders: [],
@@ -102,7 +102,7 @@ fn WorkLink::new() -> WorkLink {
 }
 
 fn WorkLink::forget(self : WorkLink) -> Unit {
-  self.at = ([], -1, -1, -1, [])
+  self.at = ([], -1, -1, -1, [], [])
   self.me = ""
   self.coding = []
   self.folders = []
@@ -192,7 +192,7 @@ fn Bridge::task_work_effect(self : Bridge, c : comma_app_state::WorkCmd) -> Unit
             }
           }
           w.files_watched.push(t)
-          w.at = ([], -1, -1, -1, [])
+          w.at = ([], -1, -1, -1, [], [])
         }
       }
       if core.together_role(t) != "" { go(comma_core::TaskWorkCmd::ReadFolder(t)) } else { (self.ports.dispatch)(comma_core::CoreCmd::LoadTaskFiles(t)) }
@@ -221,7 +221,7 @@ fn Bridge::task_work_effect(self : Bridge, c : comma_app_state::WorkCmd) -> Unit
         if !w.people_watched.contains(t) {
           w.people_watched.push(t)
           // Force work_from_core to re-evaluate people for the newly watched task.
-          w.at = ([], -1, -1, -1, [])
+          w.at = ([], -1, -1, -1, [], [])
         }
         if ws != "" && t != "" {
           people(comma_core::ChatMoreCmd::ReadMembers(ws, t))
@@ -283,6 +283,34 @@ fn Bridge::task_work_effect(self : Bridge, c : comma_app_state::WorkCmd) -> Unit
         }
       }
     }
+    comma_app_state::WorkCmd::LoadBoard(id) => go(comma_core::TaskWorkCmd::LoadBoard(id))
+    comma_app_state::WorkCmd::SaveBoard(id, rev, doc_json, base_json) => go(comma_core::TaskWorkCmd::SaveBoard(id, rev, doc_json, base_json))
+    comma_app_state::WorkCmd::PinBoardFile(pin_key, task, message, index) => go(comma_core::TaskWorkCmd::PinBoardFile(pin_key, task, message, index))
+    comma_app_state::WorkCmd::BoardImageOp(board_id, node_id, req_id, task, action, src_id, src_path, src_title) =>
+      go(comma_core::TaskWorkCmd::BoardImageOp(board_id, node_id, req_id, task, action, src_id, src_path, src_title))
+    comma_app_state::WorkCmd::UploadBoardFile(upload_key, filename, data) => {
+      let bytes_arr : Array[Byte] = []
+      for i in 0..<data.length() {
+        bytes_arr.push(data[i])
+      }
+      go(comma_core::TaskWorkCmd::UploadBoardFile(upload_key, filename, ImmArray::from_array(bytes_arr)))
+    }
+    comma_app_state::WorkCmd::UploadBoardFileStream(upload_key, filename, mime_type, data) => {
+      let bytes_arr : Array[Byte] = []
+      for i in 0..<data.length() {
+        bytes_arr.push(data[i])
+      }
+      go(comma_core::TaskWorkCmd::UploadBoardFileStream(upload_key, filename, mime_type, ImmArray::from_array(bytes_arr)))
+    }
+    comma_app_state::WorkCmd::NormalizeBoardMedia(upload_key, board_id, task_conversation_id, filename, mime_type, data) => {
+      let bytes_arr : Array[Byte] = []
+      for i in 0..<data.length() {
+        bytes_arr.push(data[i])
+      }
+      go(comma_core::TaskWorkCmd::NormalizeBoardMedia(upload_key, board_id, task_conversation_id, filename, mime_type, ImmArray::from_array(bytes_arr)))
+    }
+    comma_app_state::WorkCmd::ExportBoardVideo(export_key, board_id, task_conversation_id, source_file_path, source_title, trim_start_ms, trim_end_ms, muted, playback_rate) =>
+      go(comma_core::TaskWorkCmd::ExportBoardVideo(export_key, board_id, task_conversation_id, source_file_path, source_title, trim_start_ms, trim_end_ms, muted, playback_rate))
   }
 }
 
@@ -361,12 +389,12 @@ fn Bridge::task_working(self : Bridge, task : String) -> Bool {
   }
 }
 
-fn Bridge::coding_of(self : Bridge, task : String, working : Bool) -> Option[comma_app_state::CodingTask] {
+fn Bridge::coding_of(self : Bridge, task : String, working : Bool, turn_end : String) -> Option[comma_app_state::CodingTask] {
   let core = self.ports.core
   let sandbox = match core.task_edit(task).run {
     Some(r) =>
       match r.sandbox {
-        Some(s) => Some(comma_app_state::SandboxView::{ owner: s.owner, name: s.name, base: s.base_ref, branch: s.branch, state: s.state, reason: s.reason, screen_owner: s.screen_owner, totals: s.changes, pull: opt_pull(s.pull), usage: usage_view(s.usage) })
+        Some(s) => Some(comma_app_state::SandboxView::{ owner: s.owner, name: s.name, base: s.base_ref, branch: s.branch, state: s.state, reason: s.reason, screen_owner: s.screen_owner, screen_device: s.screen_device, screen_active: s.screen_active, totals: s.changes, pull: opt_pull(s.pull), usage: usage_view(s.usage) })
         None => None
       }
     None => None
@@ -391,6 +419,7 @@ fn Bridge::coding_of(self : Bridge, task : String, working : Bool) -> Option[com
     record: match w.history { Some(h) => Some(record_view(h)); None => None },
     record_failed: w.history_failed,
     record_earlier: w.history_earlier,
+    turn_end,
   })
 }
 
@@ -527,17 +556,18 @@ fn link_view_of(st : Option[comma_core::LinkTabState]) -> comma_app_state::LinkV
         }
         body.push(lines)
       }
-      comma_app_state::LinkView::LinkMail(comma_app_state::MailView::{ href: m.href, title: m.title, sender: m.sender, recipients: m.recipients, at_ms: m.at_ms, body })
+      comma_app_state::LinkView::LinkMail(comma_app_state::MailView::{ kind: m.kind, excerpt: m.excerpt, received_ms: m.received_ms, starts_ms: m.starts_ms, href: m.href, title: m.title, sender: m.sender, recipients: m.recipients, at_ms: m.at_ms, body })
     }
     Some(comma_core::LinkTabState::LinkReady(comma_protocol::LinkTabPreview::StillfailTab(s))) => {
       let messages : Array[comma_app_state::StillfailRow] = []
       for x in s.messages {
         messages.push(comma_app_state::StillfailRow::{ seq: x.seq, person: x.person, text: x.text, at_ms: x.at_ms, card: x.card })
       }
-      comma_app_state::LinkView::LinkStillfail(comma_app_state::StillfailView::{ href: s.href, title: s.title, station: s.station, status: s.status, note: s.note, offline: s.offline, messages })
+      comma_app_state::LinkView::LinkStillfail(comma_app_state::StillfailView::{ href: s.href, title: s.title, station: s.station, status: s.status, note: s.note, offline: s.offline, updated_ms: s.updated_ms, messages })
     }
+    Some(comma_core::LinkTabState::LinkReady(p)) => comma_app_state::LinkView::LinkPreview(p)
     Some(comma_core::LinkTabState::LinkMissing) => comma_app_state::LinkView::LinkGone
-    _ => comma_app_state::LinkView::LinkLoading
+    Some(comma_core::LinkTabState::LinkReading) | None => comma_app_state::LinkView::LinkLoading
   }
 }
 
@@ -639,11 +669,17 @@ fn Bridge::task_work_from_core(self : Bridge) -> Unit {
   self.side_chat_from_core()
   let shown = self.work_shown()
   let working : Array[Bool] = []
+  // (the message that ended each one's turn, looked for only while something is on its sandbox's screen)
+  let ends : Array[String] = []
   for t in shown {
     working.push(self.task_working(t))
+    ends.push(match core.task_edit(t).run {
+      Some(r) => match r.sandbox { Some(s) if s.screen_active => core.task_turn_end(t); _ => "" }
+      None => ""
+    })
   }
   // (the account's own picture, a hosted Task together's first face, is the workspace's extra: read again as it changes)
-  let at = (shown, core.version_task_work(), core.version_task_edits(), core.version_chat_more() + self.tasks_ver + core.version_extra(), working)
+  let at = (shown, core.version_task_work(), core.version_task_edits(), core.version_chat_more() + self.tasks_ver + core.version_extra(), working, ends)
   if at != w.at {
     let moved = at.1 != w.at.1
     w.at = at
@@ -656,7 +692,7 @@ fn Bridge::task_work_from_core(self : Bridge) -> Unit {
         w.roster_asked.push(t)
         (self.ports.dispatch)(comma_core::CoreCmd::ChatMore(comma_core::ChatMoreCmd::ReadMembers(ws, t)))
       }
-      match self.coding_of(t, working[i]) {
+      match self.coding_of(t, working[i], ends[i]) {
         Some(c) => coding.push(c)
         None => ()
       }
@@ -757,7 +793,10 @@ fn Bridge::task_work_from_core(self : Bridge) -> Unit {
       }
     }
     if !seen_href {
-      links.push((href, link_view_of(core.link_tab(href, source))))
+      // (a hovered link was asked for: one the core knows nothing of now was asked for before there was a workspace, and
+      // let go as one came: no answer comes)
+      let st = core.link_tab(href, source)
+      links.push((href, if st is None && w.hovered_links.contains(pair) { comma_app_state::LinkView::LinkGone } else { link_view_of(st) }))
     }
   }
   if links != w.links {

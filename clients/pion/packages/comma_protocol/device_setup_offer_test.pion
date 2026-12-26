@@ -1,0 +1,116 @@
+// P-506: a device setup offer read from an agent's message and from its later updates (conversationChannel.ts
+// `withLatestSetupOffers`, inlineElementContract.ts `deviceSetupOfferValue`).
+
+import "json"
+
+fn dso_json(more : String, name~ : String = "Comma Mini") -> String {
+  "{\"type\":\"device_setup_offer\",\"offer_id\":\"off_1\",\"name\":\"" + name + "\",\"model\":\"mini\",\"short_id\":\"a1b2\",\"reporter_device_id\":\"dev_phone\",\"status\":\"open\",\"expires_at\":2000000000" + more + "}"
+}
+
+fn dso_read(text : String) -> Option[DeviceSetupOffer] {
+  match json::parse(text) {
+    Ok(j) => decode_device_setup_offer(j)
+    Err(_) => {
+      debug_assert(false, "not JSON: " + text)
+      None
+    }
+  }
+}
+
+fn dso_msg(text : String) -> SalixMessage {
+  match decode_message(json::parse(text).unwrap_or(json::Json::Null), "$") {
+    Ok(m) => m
+    Err(e) => {
+      debug_assert(false, "decode_message: " + e.to_string())
+      panic("unreachable")
+    }
+  }
+}
+
+fn dso_update(seq : Int, offer : String, actor~ : String = "system", kind~ : String = "app_event", event~ : String = "device_setup_offer.updated") -> SalixMessage {
+  dso_msg("{\"message_id\":\"u\{seq}\",\"seq\":\{seq},\"kind\":\"" + kind + "\",\"actor_type\":\"" + actor + "\",\"content\":[],\"metadata\":{\"event_type\":\"" + event + "\",\"offer\":" + offer + "}}")
+}
+
+// (a message's pieces: its words as they are, an offer as its name between marks)
+fn dso_pieces(m : SalixMessage) -> Array[String] {
+  let out : Array[String] = []
+  for p in m.visible_pieces() {
+    match p {
+      MessagePiece::Words(t) => out.push(t)
+      MessagePiece::SetupOffer(o) => out.push("<" + o.name + ">")
+    }
+  }
+  out
+}
+
+test "P-506: an offer's fields are read as written, its short id in upper case, a revision only when a whole number above zero" {
+  match dso_read(dso_json(",\"revision\":3")) {
+    Some(o) => debug_assert(o == DeviceSetupOffer::{ offer_id: "off_1", name: "Comma Mini", model: "mini", short_id: "A1B2", reporter_device_id: "dev_phone", status: "open", expires_at: 2000000000L, revision: 3L }, "every field")
+    None => debug_assert(false, "read")
+  }
+  for r in ["", ",\"revision\":0", ",\"revision\":-1", ",\"revision\":1.5", ",\"revision\":\"2\"", ",\"revision\":9007199254740992"] {
+    debug_assert(match dso_read(dso_json(r)) { Some(o) => o.revision == 0L; None => false }, "no revision, still an offer: " + r)
+  }
+}
+
+test "P-506: an offer missing a field, or with one that is not what it should be, is none" {
+  let whole = dso_json("")
+  for x in [
+    ("\"offer_id\":\"off_1\"", "\"offer_id\":\"\""),
+    ("\"name\":\"Comma Mini\"", "\"name\":\"  \""),
+    ("\"name\":\"Comma Mini\"", "\"name\":7"),
+    ("\"model\":\"mini\"", "\"model\":null"),
+    ("\"reporter_device_id\":\"dev_phone\"", "\"reporter_device_id\":\"\""),
+    ("\"status\":\"open\"", "\"status\":\"\""),
+    ("\"short_id\":\"a1b2\"", "\"short_id\":\"a1b\""),
+    ("\"short_id\":\"a1b2\"", "\"short_id\":\"a1b2c\""),
+    ("\"short_id\":\"a1b2\"", "\"short_id\":\"a1g2\""),
+    ("\"short_id\":\"a1b2\"", "\"short_id\":\"a1:2\""),
+    ("\"expires_at\":2000000000", "\"expires_at\":0"),
+    ("\"expires_at\":2000000000", "\"expires_at\":\"2000000000\""),
+    ("\"expires_at\":2000000000", "\"expires_at\":1.5"),
+  ] {
+    let changed = whole.replace(x.0, x.1)
+    debug_assert(changed != whole && dso_read(changed) is None, "none: " + x.1)
+  }
+  debug_assert(dso_read(whole) is Some(_), "whole")
+  debug_assert(dso_read("null") is None && dso_read("[]") is None, "no object")
+}
+
+test "P-506: only an agent's message offers a setup, in its place among the words" {
+  let blocks = "\"content\":[{\"type\":\"text\",\"text\":\"Found \"}," + dso_json("") + ",{\"type\":\"text\",\"text\":\" nearby\"},{\"type\":\"device_setup_offer\",\"offer_id\":\"off_2\"}]"
+  let agent = dso_msg("{\"message_id\":\"m\",\"kind\":\"message\",\"actor_type\":\"agent\",\"agent_id\":\"ag_1\"," + blocks + "}")
+  debug_assert(dso_pieces(agent) == ["Found ", "<Comma Mini>", " nearby"], "in its place; one that cannot be read is not there")
+  debug_assert(agent.visible_text() == "Found  nearby", "the words alone")
+  for who in ["\"actor_type\":\"user\",\"user_id\":\"u_1\"", "\"actor_type\":\"user\",\"agent_id\":\"ag_1\"", "\"actor_type\":\"agent\"", "\"actor_type\":\"system\",\"agent_id\":\"ag_1\""] {
+    debug_assert(dso_pieces(dso_msg("{\"message_id\":\"m\",\"kind\":\"message\"," + who + "," + blocks + "}")) == ["Found ", " nearby"], "no agent's: " + who)
+  }
+  let platform = fn(agent_id : String) -> SalixMessage {
+    dso_msg("{\"message_id\":\"m\",\"kind\":\"message\",\"actor_type\":\"agent\",\"agent_id\":\"ag_1\",\"content\":[],\"platform_message\":{\"platform\":\"slack\"" + agent_id + "," + blocks + "}}")
+  }
+  debug_assert(dso_pieces(platform(",\"agent_id\":\"ag_2\"")) == ["Found ", "<Comma Mini>", " nearby"], "a platform message's own agent")
+  debug_assert(dso_pieces(platform("")) == ["Found ", " nearby"], "a platform message with no agent")
+}
+
+test "P-506: the latest update is the one of the highest revision, in the order of seq, one without a revision always taken" {
+  let latest = fn(ms : Array[SalixMessage]) -> String {
+    match latest_setup_offers(ms).get("off_1") { Some(o) => o.name; None => "" }
+  }
+  let named = fn(name : String, revision : Int) -> String { dso_json(if revision == 0 { "" } else { ",\"revision\":\{revision}" }, name~) }
+  debug_assert(latest([]) == "", "none")
+  debug_assert(latest([dso_update(5, named("Two", 2)), dso_update(6, named("Three", 3))]) == "Three", "a higher one replaces")
+  debug_assert(latest([dso_update(5, named("Three", 3)), dso_update(6, named("Two", 2))]) == "Three", "a late older one does not")
+  debug_assert(latest([dso_update(5, named("Two", 2)), dso_update(6, named("Two again", 2))]) == "Two", "nor one of the same revision")
+  debug_assert(latest([dso_update(6, named("Unnumbered", 0)), dso_update(5, named("Nine", 9))]) == "Unnumbered", "by seq, not as they came")
+  debug_assert(latest([dso_update(5, named("Unnumbered", 0)), dso_update(6, named("One", 1))]) == "One", "after one without a revision, any")
+  debug_assert(latest([dso_update(5, named("X", 1), actor="agent")]) == "" && latest([dso_update(5, named("X", 1), kind="message")]) == "" && latest([dso_update(5, named("X", 1), event="device_setup_offer.made")]) == "", "only the system's own event")
+  debug_assert(latest([dso_update(5, "{\"offer_id\":\"off_1\"}")]) == "", "one that cannot be read changes nothing")
+  let update = dso_update(5, named("Two", 2))
+  debug_assert(update.is_runtime_hidden() && !update.shown_in_transcript(), "the event itself never shows")
+}
+
+test "P-506: an offer's name stays itself where Markdown is read" {
+  debug_assert(setup_offer_name_markdown("Comma Mini 客厅 🏠") == "Comma Mini 客厅 🏠", "plain words untouched")
+  debug_assert(setup_offer_name_markdown("a \n\t b") == "a b", "white space is one space")
+  debug_assert(setup_offer_name_markdown("Living-room (2nd) v1") == "Living-room (2nd) v1", "no mark where none is needed")
+}

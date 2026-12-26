@@ -935,6 +935,7 @@ pub enum Dictation {
   Requesting
   // final text so far, the words still changing
   Listening(String, String)
+  // the words heard live so far: more may come, and they are what is left where nothing better does
   Finishing(String)
   Transcribing
   DictationFailed(String)
@@ -945,7 +946,7 @@ pub enum DictationEvent {
   Start
   // the ticket came: the capture starts
   Ticket
-  // words heard: final (true) or still changing
+  // words heard: final ones (true) added to those before; still changing ones (false), all of them each time
   Heard(String, Bool)
   Stop
   // the capture ended: its last words
@@ -954,13 +955,30 @@ pub enum DictationEvent {
   Dismiss
   // cancelled by the person (the strip's ×, Escape): nothing goes in
   Cancel
-  // the recording's transcription: its words, or why there are none
+  // what was said, whole (the recording's transcription, or the live words once the server is done), or why there is none
   Transcribed(String)
   TranscribeFailed(String)
 }
 
+///|
+/// The words heard live so far, those still changing too; "" where there are none, or it is over.
+pub fn Dictation::words(self : Dictation) -> String {
+  match self {
+    Dictation::Listening(done, partial) => join_words(done, partial)
+    Dictation::Finishing(done) => done
+    _ => ""
+  }
+}
+
 fn join_words(a : String, b : String) -> String {
   if a == "" { b } else if b == "" { a } else { a + " " + b }
+}
+
+// It ended with nothing more to come: the words heard live, if any, go in all the same and it is said to have been cut
+// short (dictationController.ts `onInsert(partial)`, `onError("interrupted")`); with none, why.
+fn dictation_cut_short(heard : String, why : String) -> (Dictation, Option[String]) {
+  let words = heard.trim(" \t\r\n").to_string()
+  if words == "" { (Dictation::DictationFailed(why), None) } else { (Dictation::DictationFailed("interrupted"), Some(words)) }
 }
 
 ///|
@@ -975,6 +993,7 @@ pub fn dictation_step(s : Dictation, e : DictationEvent) -> (Dictation, Option[S
     // (confirmed, or let go, before the microphone was on: nothing was heard, and that is said (dictationController.ts))
     (Dictation::Requesting, DictationEvent::Stop) => (Dictation::DictationFailed("transcribe:empty"), None)
     (Dictation::Finishing(done), DictationEvent::Heard(w, true)) => (Dictation::Finishing(join_words(done, w)), None)
+    (Dictation::Finishing(_), DictationEvent::Heard(w, false)) | (Dictation::Transcribing, DictationEvent::Heard(w, false)) => (Dictation::Finishing(w), None)
     (Dictation::Finishing(done), DictationEvent::Ended(last)) | (Dictation::Listening(done, _), DictationEvent::Ended(last)) => {
       let text = join_words(done, last)
       // (nothing heard live: the recording is transcribed, its words come then)
@@ -982,14 +1001,14 @@ pub fn dictation_step(s : Dictation, e : DictationEvent) -> (Dictation, Option[S
     }
     (Dictation::Finishing(_), DictationEvent::Transcribed(t)) | (Dictation::Transcribing, DictationEvent::Transcribed(t)) => {
       let text = t.trim(" \t\r\n").to_string()
-      if text == "" { (Dictation::DictationFailed("transcribe:empty"), None) } else { (Dictation::DictationIdle, Some(text)) }
+      if text == "" { dictation_cut_short(s.words(), "transcribe:empty") } else { (Dictation::DictationIdle, Some(text)) }
     }
     (Dictation::Finishing(_), DictationEvent::TranscribeFailed(why)) | (Dictation::Transcribing, DictationEvent::TranscribeFailed(why)) =>
-      (Dictation::DictationFailed("transcribe:" + why), None)
+      dictation_cut_short(s.words(), "transcribe:" + why)
     (Dictation::Requesting, DictationEvent::Cancel) | (Dictation::Listening(_, _), DictationEvent::Cancel) | (Dictation::Finishing(_), DictationEvent::Cancel) | (Dictation::Transcribing, DictationEvent::Cancel) =>
       (Dictation::DictationIdle, None)
     (Dictation::Requesting, DictationEvent::Error(why)) | (Dictation::Listening(_, _), DictationEvent::Error(why)) | (Dictation::Finishing(_), DictationEvent::Error(why)) | (Dictation::Transcribing, DictationEvent::Error(why)) =>
-      (Dictation::DictationFailed(why), None)
+      dictation_cut_short(s.words(), why)
     (Dictation::DictationFailed(_), DictationEvent::Dismiss) => (Dictation::DictationIdle, None)
     _ => (s, None)
   }
@@ -1076,6 +1095,17 @@ pub fn recorder_window_shows(r : MeetingRecorder, hide_recorder : Bool) -> Bool 
   }
 }
 
+// (the browsers among the apps a meeting is detected in: `kind: "browser"` of MEETING_APPS, meeting-presence/index.ts)
+let meeting_browsers : Array[String] = ["com.google.Chrome", "com.apple.Safari", "company.thebrowser.Browser", "com.microsoft.edgemac", "com.brave.Browser", "org.mozilla.firefox"]
+
+///|
+/// The app a detected meeting of `key` (`<app>:<since>`) is in, by its bundle identifier; "" for one in a browser, whose
+/// name says no meeting app (MeetingRecorderWindowApp.tsx: `state.meeting?.kind === "native"`).
+pub fn meeting_native_app(key : String) -> String {
+  let parts = key.split(":")
+  if parts.length() != 2 || meeting_browsers.contains(parts[0].to_string()) { "" } else { parts[0].to_string() }
+}
+
 #derive(Eq)
 pub enum MeetingEvent {
   // a meeting app (its name) came up, or went
@@ -1102,6 +1132,8 @@ pub enum MeetingEvent {
   UploadError(String)
   Retry
   Discard
+  // the stopped recording was taken off the queue (Settings' Discard): nothing of it is left to save or send
+  Unqueued
   Acknowledge
 }
 
@@ -1110,6 +1142,10 @@ pub fn meeting_step(s : MeetingRecorder, e : MeetingEvent) -> MeetingRecorder {
     (MeetingRecorder::NotRecording, MeetingEvent::MeetingFound(app)) | (MeetingRecorder::Saved(_), MeetingEvent::MeetingFound(app)) | (MeetingRecorder::Detected(_), MeetingEvent::MeetingFound(app)) => MeetingRecorder::Detected(app)
     (MeetingRecorder::NotRecording, MeetingEvent::MeetingOffered(_, app)) | (MeetingRecorder::Saved(_), MeetingEvent::MeetingOffered(_, app)) | (MeetingRecorder::Detected(_), MeetingEvent::MeetingOffered(_, app)) => MeetingRecorder::Detected(app)
     (MeetingRecorder::Detected(_), MeetingEvent::MeetingGone) | (MeetingRecorder::Detected(_), MeetingEvent::DismissDetected) | (MeetingRecorder::Detected(_), MeetingEvent::DismissOffer(_)) => MeetingRecorder::NotRecording
+    // (one kept goes on being sent behind it: another is offered, or recorded, meanwhile, as Electron's recorder is idle
+    // again once a stopped one's file is kept (recorder.ts `#stopped`); before that `AppModel::meeting_can_start` holds it)
+    (MeetingRecorder::Uploading(_), MeetingEvent::MeetingOffered(_, app)) | (MeetingRecorder::UploadFailed(_, _), MeetingEvent::MeetingOffered(_, app)) => MeetingRecorder::Detected(app)
+    (MeetingRecorder::Uploading(_), MeetingEvent::RecordDetected(at, _, _)) | (MeetingRecorder::UploadFailed(_, _), MeetingEvent::RecordDetected(at, _, _)) | (MeetingRecorder::Uploading(_), MeetingEvent::StartManual(at)) | (MeetingRecorder::Uploading(_), MeetingEvent::StartManualFor(at, _)) => MeetingRecorder::Recording(at, false)
     (MeetingRecorder::NotRecording, MeetingEvent::Record(at)) | (MeetingRecorder::Detected(_), MeetingEvent::Record(at)) | (MeetingRecorder::Saved(_), MeetingEvent::Record(at)) => MeetingRecorder::Recording(at, false)
     (MeetingRecorder::NotRecording, MeetingEvent::RecordDetected(at, _, _)) | (MeetingRecorder::Detected(_), MeetingEvent::RecordDetected(at, _, _)) | (MeetingRecorder::Saved(_), MeetingEvent::RecordDetected(at, _, _)) => MeetingRecorder::Recording(at, false)
     (MeetingRecorder::NotRecording, MeetingEvent::StartManual(at)) | (MeetingRecorder::Detected(_), MeetingEvent::StartManual(at)) | (MeetingRecorder::Saved(_), MeetingEvent::StartManual(at)) | (MeetingRecorder::UploadFailed(_, _), MeetingEvent::StartManual(at)) | (MeetingRecorder::NotRecording, MeetingEvent::StartManualFor(at, _)) | (MeetingRecorder::Detected(_), MeetingEvent::StartManualFor(at, _)) | (MeetingRecorder::Saved(_), MeetingEvent::StartManualFor(at, _)) | (MeetingRecorder::UploadFailed(_, _), MeetingEvent::StartManualFor(at, _)) => MeetingRecorder::Recording(at, false)
@@ -1121,9 +1157,11 @@ pub fn meeting_step(s : MeetingRecorder, e : MeetingEvent) -> MeetingRecorder {
     (MeetingRecorder::Recording(_, _), MeetingEvent::Uploaded(path)) => MeetingRecorder::Saved(path)
     (MeetingRecorder::Recording(_, _), MeetingEvent::UploadError(why)) => MeetingRecorder::UploadFailed(why, 0L)
     (MeetingRecorder::Recording(_, _), MeetingEvent::Discard) => MeetingRecorder::NotRecording
-    (MeetingRecorder::Uploading(_), MeetingEvent::Uploaded(task)) => MeetingRecorder::Saved(task)
+    // (a failed one its Task took after all, sent again from Settings or by itself: saved, never left failed)
+    (MeetingRecorder::Uploading(_), MeetingEvent::Uploaded(task)) | (MeetingRecorder::UploadFailed(_, _), MeetingEvent::Uploaded(task)) => MeetingRecorder::Saved(task)
     (MeetingRecorder::Uploading(len), MeetingEvent::UploadError(why)) => MeetingRecorder::UploadFailed(why, len)
     (MeetingRecorder::UploadFailed(_, len), MeetingEvent::Retry) => MeetingRecorder::Uploading(len)
+    (MeetingRecorder::Uploading(_), MeetingEvent::Unqueued) | (MeetingRecorder::UploadFailed(_, _), MeetingEvent::Unqueued) => MeetingRecorder::NotRecording
     (MeetingRecorder::UploadFailed(_, _), MeetingEvent::Discard) | (MeetingRecorder::Saved(_), MeetingEvent::Acknowledge) => MeetingRecorder::NotRecording
     _ => s
   }
@@ -1132,9 +1170,49 @@ pub fn meeting_step(s : MeetingRecorder, e : MeetingEvent) -> MeetingRecorder {
 // --- The composer's attachments from a paste or a drop -------------------------------------------------------------------------
 
 ///|
-/// At most this many attachments in one draft (matching Electron's `MAX_LOCAL_FILES = 50`), each at most 512 MiB
-/// (`Comma.GroupFiles.@max_stream_upload_bytes` / `MAX_UPLOAD_BYTES`).
-pub let ATTACHMENTS_MAX : Int = 50
+/// The most uploads a message carries (protocol.ts `MAX_ATTACHMENTS_PER_MESSAGE`): pictures, files given as bytes, and
+/// what its selections and documents add; each at most 512 MiB (`Comma.GroupFiles.@max_stream_upload_bytes` /
+/// `MAX_UPLOAD_BYTES`). A conversation's files from this computer count on their own (`LOCAL_FILES_MAX`,
+/// `takes_local_files`).
+pub let ATTACHMENTS_MAX : Int = 8
+
+///|
+/// Files from this computer that are no pictures a draft takes beside its uploads, and the bytes of those not named by
+/// their path together (attachmentQuota.ts `MAX_LOCAL_FILES`, `MAX_LOCAL_BYTES`).
+pub let LOCAL_FILES_MAX : Int = 50
+pub let LOCAL_FILES_BYTES_MAX : Int64 = 1073741824L
+
+///|
+/// The files one message of a Task a station hosts carries, uploaded or named by their path, all together
+/// (stations/composer.ts `MAX_FILES`).
+pub let STATION_FILES_MAX : Int = 8
+
+///|
+/// Whether `thread`'s message counts its files from this computer that are no pictures on their own
+/// (attachmentQuota.ts `pickQuota`): a conversation's does. A new Task's (useTaskAttachments.ts `attach`) and a question
+/// card's (`attachFiles`) are uploads each, whatever they are.
+pub fn takes_local_files(thread : String) -> Bool {
+  thread != new_task_thread && !thread.starts_with(card_thread(""))
+}
+
+///|
+/// A picture the server takes as an image (React's `CHAT_UPLOAD_IMAGE_EXTENSIONS`).
+pub fn is_upload_image(name : String) -> Bool {
+  let n = ascii_lower(name)
+  n.ends_with(".gif") || n.ends_with(".jpeg") || n.ends_with(".jpg") || n.ends_with(".png") || n.ends_with(".webp")
+}
+
+///|
+/// A camera's photo no server or model reads (HEIC, HEIF: protocol.ts `isTranscodedImageAttachment`).
+pub fn is_camera_photo(name : String) -> Bool {
+  let n = ascii_lower(name)
+  n.ends_with(".heic") || n.ends_with(".heif")
+}
+
+///|
+/// The most bytes a camera photo to be made a JPEG has (protocol.ts `MAX_ATTACHMENT_BYTES`).
+pub let CAMERA_PHOTO_MAX_BYTES : Int64 = 10000000L
+
 pub let ATTACHMENT_MAX_BYTES : Int64 = 536870912L
 
 #derive(Eq)
@@ -1146,6 +1224,9 @@ pub enum AttachmentStatus {
   Uploaded(String)
   // staged for local-file snapshot & opaque `lfi1_` ref registration (never interpolated into message text)
   LocalStaged
+  // on this computer, for the agent to read at this path: ready at once, listed in the message (`(local path: …)`),
+  // never uploaded
+  LocalPath(String)
   AttachFailed(String)
 }
 
@@ -1157,13 +1238,21 @@ pub struct DraftAttachment {
   pub size : Int64
   // pasted (an image from the clipboard) or dropped (a file)
   pub pasted : Bool
+  // a file from this computer that is no picture, taken by its path (`LOCAL_FILES_MAX` counts it, however it goes)
+  pub disk : Bool
   pub status : AttachmentStatus
+}
+
+///|
+/// Whether it counts as a file from this computer (attachmentQuota.ts `pickQuota`), not as an upload.
+pub fn DraftAttachment::is_local(self : DraftAttachment) -> Bool {
+  self.disk || self.status is AttachmentStatus::LocalStaged || self.status is AttachmentStatus::LocalPath(_)
 }
 
 #derive(Eq)
 pub struct Attachments {
   pub items : Array[DraftAttachment]
-  // What was refused last: too_many | too_large | empty.
+  // What was refused last: too_many (uploads) | too_many_local (files from this computer) | too_large.
   pub refused : Option[String]
 }
 
@@ -1172,9 +1261,10 @@ pub fn Attachments::new() -> Attachments {
 }
 
 ///|
-/// Pasted bytes or dropped files (key, name, size each) added: each one at most 10 MB and not empty, all of them at most
-/// 10; what would pass the bound is refused and said. Answers the keys to upload now.
-pub fn Attachments::add(self : Attachments, files : Array[(String, String, Int64)], pasted : Bool, max_bytes~ : Int64 = ATTACHMENT_MAX_BYTES) -> (Attachments, Array[String]) {
+/// Pasted bytes or dropped files (key, name, size each) added: each one at most `max_bytes`, `ATTACHMENTS_MAX` uploads
+/// and `LOCAL_FILES_MAX` files from this computer (`disk`, no picture); what would pass a bound is refused and said.
+/// Answers the keys to upload now.
+pub fn Attachments::add(self : Attachments, files : Array[(String, String, Int64)], pasted : Bool, max_bytes~ : Int64 = ATTACHMENT_MAX_BYTES, disk~ : Bool = false) -> (Attachments, Array[String]) {
   let items = self.items.copy()
   let start : Array[String] = []
   let mut refused : Option[String] = None
@@ -1188,19 +1278,20 @@ pub fn Attachments::add(self : Attachments, files : Array[(String, String, Int64
     if known {
       continue
     }
-    if f.2 <= 0L {
-      refused = Some("empty")
-      continue
-    }
     if f.2 > max_bytes {
       refused = Some("too_large")
       continue
     }
-    if items.length() >= ATTACHMENTS_MAX {
-      refused = Some("too_many")
+    let local = disk && !is_upload_image(f.1)
+    let mut there = 0
+    for it in items {
+      if it.is_local() == local { there = there + 1 }
+    }
+    if there >= (if local { LOCAL_FILES_MAX } else { ATTACHMENTS_MAX }) {
+      refused = Some(if local { "too_many_local" } else { "too_many" })
       continue
     }
-    items.push(DraftAttachment::{ key: f.0, name: f.1, size: f.2, pasted, status: AttachmentStatus::Uploading })
+    items.push(DraftAttachment::{ key: f.0, name: f.1, size: f.2, pasted, disk: local, status: AttachmentStatus::Uploading })
     start.push(f.0)
   }
   (Attachments::{ items, refused }, start)
@@ -1230,9 +1321,59 @@ pub fn Attachments::mark_local_staged(self : Attachments, key : String) -> Attac
 }
 
 ///|
+/// Files of this computer the message names by their path (key, name, path, size each), ready at once
+/// (attachments.ts `attachLocalPaths`): a path already there is left as it is, and past `room` none is taken.
+/// Answers the names of those left out for want of room.
+pub fn Attachments::add_local_paths(self : Attachments, files : Array[(String, String, String, Int64)], room~ : Int) -> (Attachments, Array[String]) {
+  let items = self.items.copy()
+  let over : Array[String] = []
+  let mut left = room
+  for f in files {
+    let mut known = false
+    for it in items {
+      if it.status == AttachmentStatus::LocalPath(f.2) { known = true }
+    }
+    if known {
+      continue
+    }
+    if left <= 0 {
+      over.push(f.1)
+      continue
+    }
+    left = left - 1
+    items.push(DraftAttachment::{ key: f.0, name: f.1, size: f.3, pasted: false, disk: true, status: AttachmentStatus::LocalPath(f.2) })
+  }
+  (Attachments::{ ..self, items }, over)
+}
+
+///|
+/// The files from this computer it holds (`DraftAttachment::is_local`): how many, and the bytes of those not named by
+/// their path.
+pub fn Attachments::local_files(self : Attachments) -> (Int, Int64) {
+  let mut count = 0
+  let mut bytes = 0L
+  for d in self.items {
+    if !d.is_local() { continue }
+    count = count + 1
+    if !(d.status is AttachmentStatus::LocalPath(_)) { bytes = bytes + d.size }
+  }
+  (count, bytes)
+}
+
+///|
 /// Marks `key` as in-flight while local-file snapshotting/registration runs.
 pub fn Attachments::mark_uploading(self : Attachments, key : String) -> Attachments {
   self.set(key, AttachmentStatus::Uploading)
+}
+
+///|
+/// `key`'s file replaced by what it was made (a camera photo's JPEG): its name and size.
+pub fn Attachments::remade(self : Attachments, key : String, name : String, size : Int64) -> Attachments {
+  let items : Array[DraftAttachment] = []
+  for it in self.items {
+    items.push(if it.key == key { DraftAttachment::{ ..it, name, size } } else { it })
+  }
+  Attachments::{ ..self, items }
 }
 
 ///|
@@ -1264,7 +1405,7 @@ pub fn Attachments::remove(self : Attachments, key : String) -> Attachments {
 pub fn Attachments::ready(self : Attachments) -> Bool {
   for it in self.items {
     match it.status {
-      AttachmentStatus::Uploaded(_) | AttachmentStatus::LocalStaged => ()
+      AttachmentStatus::Uploaded(_) | AttachmentStatus::LocalStaged | AttachmentStatus::LocalPath(_) => ()
       _ => return false
     }
   }

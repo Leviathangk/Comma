@@ -216,3 +216,30 @@ test "files: segmented binary 206 preserves every byte" {
     _ => debug_assert(false, "missing file")
   }
 }
+
+test "signed media: a part let go of stops its request, or its wait for the link, and no other's" {
+  for direct in [false, true] {
+    let h = wx_host(direct_media=direct)
+    let path = if direct { DIRECT_URL } else { MX_ATT_PATH }
+    h.cmd(mx(ChatMoreCmd::LoadMediaRange(MX_ATT, 0L, 2L)))
+    h.cmd(mx(ChatMoreCmd::LoadMediaRange(MX_ATT, 2L, 2L)))
+    if direct { mint_file(h, DIRECT_URL) }
+    let first = match h.find("GET", path) { Some(r) => r.id; None => -1 }
+    h.cmd(mx(ChatMoreCmd::ForgetMediaRange(MX_ATT, 0L)))
+    debug_assert(h.core.media_span_read(MX_ATT, 0L) is MediaRead::MediaNone, "no longer read")
+    let left = match h.find("GET", path) { Some(r) => r.id; None => -1 }
+    debug_assert(first >= 0 && left >= 0 && left != first, "its request alone stopped")
+    // (its answer, already on its way)
+    h.answer_id(first, 206, [("content-range", "bytes 0-1/4")], "ab".to_bytes())
+    debug_assert(h.core.media_span_read(MX_ATT, 0L) is MediaRead::MediaNone, "a late answer is no one's")
+    debug_assert(h.respond_with("GET", path, 206, [("content-range", "bytes 2-3/4")], "cd"), "the other part")
+    debug_assert(h.core.media_span_read(MX_ATT, 2L) is MediaRead::MediaReady(_), "read")
+  }
+  let h = wx_host(direct_media=true)
+  h.cmd(mx(ChatMoreCmd::LoadMedia(MX_ATT)))
+  h.cmd(mx(ChatMoreCmd::LoadMediaRange(MX_ATT, 0L, 2L)))
+  h.cmd(mx(ChatMoreCmd::ForgetMediaRange(MX_ATT, 0L)))
+  mint_file(h, DIRECT_URL)
+  debug_assert(wx_count(h, "GET", DIRECT_URL) == 1 && h.core.media(MX_ATT) is MediaRead::MediaLoading, "only the whole file still waited for the link")
+  debug_assert(h.core.media_span_read(MX_ATT, 0L) is MediaRead::MediaNone, "not the part")
+}

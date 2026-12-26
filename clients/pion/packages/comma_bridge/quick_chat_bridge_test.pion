@@ -752,3 +752,60 @@ test "quick chat bridge R9/R10 P2-4 & P2-3: stored Quick Chat user message retai
   let rows_plain = preview_thread_of([msg_plain])
   debug_assert(rows_plain.length() == 1 && rows_plain[0].parts.length() == 1, "plain user message unchanged")
 }
+
+// P-527 QC-2: the notice and the kept draft's banner name what refused the message.
+test "quick chat bridge: P-527 a Team's spent budget and a refusal each say so" {
+  let cases : Array[(Int, String, String)] = [
+    (402, "{\"error\":\"budget_exhausted\"}", "quick_chat_task_budget"),
+    (402, "{\"error\":\"budget_exhausted\",\"exhaustion_scope\":\"team_member_cap\"}", "billing_team_member_cap_title"),
+    (402, "{\"error\":\"budget_exhausted\",\"exhaustion_scope\":\"team_pool_exhausted\"}", "billing_team_pool_exhausted_title"),
+    (402, "{\"error\":\"budget_exhausted\",\"exhaustion_scope\":\"org_spend_cap_exceeded\"}", "billing_team_pool_exhausted_title"),
+    (403, "{\"error\":\"forbidden\"}", "quick_chat_task_refused"),
+  ]
+  for each in cases {
+    let (status, body, key) = each
+    let r = qc_run()
+    r.app.host.cmd(comma_core::CoreCmd::OpenHomeChat)
+    let _ = r.app.host.respond("POST", "/v1/comma/groups/g_demo/assistant-chat", 200, "{\"id\":\"conv_home\",\"group_id\":\"g_demo\",\"title\":\"Home\",\"status\":\"active\",\"kind\":\"user_chat\",\"messages\":[]}")
+    let _ = r.app.signals.apply(r.app.host.core)
+    r.b.sync()
+    r.b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Open))
+    r.b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SetText("ship it")))
+    r.b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Submit))
+    debug_assert(r.app.host.respond("POST", "/v1/comma/groups/g_demo/conversations/", status, body), "refused")
+    let _ = r.app.signals.apply(r.app.host.core)
+    r.b.sync()
+    let want = comma_app::msg(key)
+    let st = qc_state(r)
+    debug_assert(want != "" && st.error_banner == key && st.kept_draft == "ship it", "\{key}: banner \{st.error_banner}")
+    match signals::untracked(fn() { r.b.model.ui.notice.get() }) {
+      Some(n) => debug_assert(n.title == want, "\{key}: said \{n.title}")
+      None => debug_assert(false, "\{key}: nothing said")
+    }
+  }
+}
+
+// M-44: Home's own failed message tried again there: the row the Notch keeps for it hears it went.
+test "quick chat bridge: M-44 a failed send tried again from Home is sent in the Notch too" {
+  let r = qc_run()
+  r.b.model.quick_chat.set_notch(fn(_id : String) { true })
+  r.app.host.cmd(comma_core::CoreCmd::OpenHomeChat)
+  let _ = r.app.host.respond("POST", "/v1/comma/groups/g_demo/assistant-chat", 200, "{\"id\":\"conv_home\",\"group_id\":\"g_demo\",\"title\":\"Home\",\"status\":\"active\",\"kind\":\"user_chat\",\"messages\":[]}")
+  let after = fn() { let _ = r.app.signals.apply(r.app.host.core); r.b.sync() }
+  after()
+  r.b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Open))
+  r.b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SetText("ship it")))
+  r.b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Submit))
+  for i in 0..<2 {
+    if i == 1 { r.app.host.advance(1000L) }
+    debug_assert(r.app.host.respond("POST", "/v1/comma/groups/g_demo/conversations/", 503, "{}"), "unanswered")
+    after()
+  }
+  let send = fn() -> comma_app_state::QuickChatSend { signals::untracked(fn() { r.b.model.quick_chat.sends.get() })[0] }
+  debug_assert(send().in_notch && send().stage is comma_app_state::QuickChatSendStage::QcFailed(_), "waits in the Notch")
+  r.app.host.cmd(comma_core::CoreCmd::RetrySend("conv_home", send().request_id))
+  after()
+  debug_assert(r.app.host.respond("POST", "/v1/comma/groups/g_demo/conversations/", 200, "{\"id\":\"conv_home\",\"group_id\":\"g_demo\",\"title\":\"Home\",\"status\":\"active\",\"kind\":\"user_chat\",\"accepted_message_id\":\"m_1\"}"), "taken")
+  after()
+  debug_assert(send().stage == comma_app_state::QuickChatSendStage::QcSent, "sent")
+}

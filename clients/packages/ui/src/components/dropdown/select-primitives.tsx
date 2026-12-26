@@ -66,6 +66,18 @@ export const selectRowHeightClassName = {
   md: "h-[calc(var(--text-sm--line-height)+((var(--spacing-md)+var(--spacing-xxs))*2))]",
 } as const;
 
+export const selectTriggerHeightClassName = {
+  xs: "h-7",
+  sm: "h-7",
+  md: "h-8",
+} as const;
+
+export const selectTriggerRadiusClassName = {
+  xs: "rounded-sm",
+  sm: "rounded-sm",
+  md: "rounded-md",
+} as const;
+
 export const SelectRowContent = ({
   className,
   indicator,
@@ -119,11 +131,35 @@ type SelectPopoverProps = Omit<AriaPopoverProps, "children"> & {
 
 type ContentRevealMode = "idle" | "full" | "scroll";
 
-export const selectItemHeight = {
-  xs: typeScale.textSm.lineHeight + spacing.sm * 2,
-  sm: typeScale.textSm.lineHeight + spacing.md * 2,
-  md: typeScale.textSm.lineHeight + (spacing.md + spacing.xxs) * 2,
+const readRootFontSizePx = (doc?: Document | null) => {
+  const targetDoc = doc ?? (typeof document === "undefined" ? null : document);
+  if (!targetDoc) return 16;
+  const view = targetDoc.defaultView ?? (typeof window === "undefined" ? null : window);
+  if (!view) return 16;
+  const rootFontSize = Number.parseFloat(
+    view.getComputedStyle(targetDoc.documentElement).fontSize
+  );
+  return Number.isFinite(rootFontSize) && rootFontSize > 0 ? rootFontSize : 16;
+};
+
+const selectItemPaddingY = {
+  xs: spacing.sm * 2,
+  sm: spacing.md * 2,
+  md: (spacing.md + spacing.xxs) * 2,
 } as const;
+
+export const selectItemHeight = {
+  xs: typeScale.textSm.lineHeight + selectItemPaddingY.xs,
+  sm: typeScale.textSm.lineHeight + selectItemPaddingY.sm,
+  md: typeScale.textSm.lineHeight + selectItemPaddingY.md,
+} as const;
+
+export const readSelectItemHeightPx = (
+  size: "xs" | "sm" | "md",
+  doc?: Document | null
+) =>
+  (typeScale.textSm.lineHeight / 16) * readRootFontSizePx(doc) +
+  selectItemPaddingY[size];
 
 const selectPopoverMaxHeight = {
   xs: { className: "max-h-80", rem: 20 },
@@ -132,16 +168,8 @@ const selectPopoverMaxHeight = {
 } as const;
 
 /** The tallest a selection popover of `size` grows, in pixels. */
-const readSelectPopoverMaxHeightPx = (size: "xs" | "sm" | "md") => {
-  const rootFontSize =
-    typeof document === "undefined"
-      ? Number.NaN
-      : Number.parseFloat(window.getComputedStyle(document.documentElement).fontSize);
-  return (
-    selectPopoverMaxHeight[size].rem *
-    (Number.isFinite(rootFontSize) ? rootFontSize : 16)
-  );
-};
+const readSelectPopoverMaxHeightPx = (size: "xs" | "sm" | "md") =>
+  selectPopoverMaxHeight[size].rem * readRootFontSizePx();
 
 export const selectSeparatorHeight = spacing.xs * 2 + borderWidth["0-5"];
 
@@ -277,10 +305,7 @@ export const readOverlaySafeTopPx = (element: Element | null) => {
   const value = Number.parseFloat(raw);
   if (!Number.isFinite(value) || value < 0) return 0;
   if (raw.endsWith("rem")) {
-    const rootFontSize = Number.parseFloat(
-      getComputedStyle(document.documentElement).fontSize
-    );
-    return value * (Number.isFinite(rootFontSize) ? rootFontSize : 16);
+    return value * readRootFontSizePx(element.ownerDocument);
   }
   return value;
 };
@@ -853,11 +878,15 @@ export const SelectPopover = ({
     selectState?.selectedKey != null
       ? items.findIndex((item) => item.id === String(selectState.selectedKey))
       : 0;
+  const popoverRowHeight = isOpen
+    ? readSelectItemHeightPx(size, triggerRef?.current?.ownerDocument)
+    : selectItemHeight[size];
   const aligned = useSelectionAlignedPopover({
     containerPadding,
     isOpen: selectState?.isOpen ?? false,
     items,
     offset,
+    rowHeight: popoverRowHeight,
     selectedIndex,
     size,
     triggerRef,

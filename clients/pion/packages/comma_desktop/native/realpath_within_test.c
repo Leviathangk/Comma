@@ -2,7 +2,8 @@
  *
  * An ask that a path answers is given its real path; one that is held ends in its time and says none, whatever is
  * answered later; no more than RP_THREADS threads are ever made, an ask past them ends in its time and is never
- * followed; once the volume answers again, so do the asks. Last, the process ends while every thread is held.
+ * followed; once the volume answers again, so do the asks. No time at all is none, and more than a clock can hold is
+ * waited in full. Last, the process ends while every thread is held.
  *
  *   cc -std=gnu11 -Wall -Wextra -Werror -pthread realpath_within_test.c -o <dir>/realpath_within_test
  *   <dir>/realpath_within_test
@@ -44,8 +45,9 @@ static char *test_realpath(const char *p) {
 }
 
 /* (the test's own clock, `t_ahead` seconds on; with rp_mu held, or while nobody asks) */
-static int t_ahead = 0;
+static int t_ahead = 0, t_asked = 0;
 static void test_clock(struct timespec *t) {
+  __atomic_add_fetch(&t_asked, 1, __ATOMIC_RELAXED);
   clock_gettime(CLOCK_MONOTONIC, t);
   t->tv_sec += t_ahead;
 }
@@ -117,6 +119,22 @@ int main(void) {
   answers("/none", NULL);
   answers("", NULL);
   assert(rp_threads == 1);
+
+  /* no time: not asked at all; more than fits: asked, never taken for a time already past */
+  const int64_t none[] = { 0, -1, INT64_MIN };
+  int before = calls(), clock = __atomic_load_n(&t_asked, __ATOMIC_RELAXED);
+  for (int i = 0; i < 3; i++) {
+    int64_t n = -1;
+    assert(!comma_proactivity_realpath_within("/a", none[i], &n) && n == 0);
+  }
+  assert(calls() == before && __atomic_load_n(&t_asked, __ATOMIC_RELAXED) == clock);
+  const int64_t much[] = { INT64_MAX, INT64_MAX / 1000000 };
+  for (int i = 0; i < 2; i++) {
+    int64_t n = -1;
+    char *r = comma_proactivity_realpath_within("/a", much[i], &n);
+    assert(r && strcmp(r, "/real/a") == 0 && n == 7);
+    free(r);
+  }
 
   /* each held path takes a thread, up to four; its asker goes on in its time */
   hold(1);

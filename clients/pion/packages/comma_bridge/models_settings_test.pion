@@ -394,3 +394,230 @@ test "P-522: leaving Settings stops the wait" {
   debug_assert(r.asked("GET", MS_WS + "/agent-models") == asked, "nothing asked with the page gone")
   r.t.dispose()
 }
+
+test "a plan's windows under the provider's names of one window: the row meters it once, its page keeps them all" {
+  let r = ms_open()
+  let window = fn(period : String, percent : Int, model : String) {
+    "{\"period\":\"\{period}\",\"remaining_percent\":\{percent},\"reset_at\":null,\"model\":\{model}}"
+  }
+  let windows = [
+    window(" Session ", 81, "null"),
+    window("5h", 31, "null"),
+    window("\\u00a0seven_day", 62, "\" \""),
+    window("secondary", 12, "null"),
+    window("weekly", 44, "\" fable \""),
+    window("7D", 23, "\"Fable\""),
+    window(" billing ", 55, "null"),
+  ]
+  let plan = "{\"accounts\":[{\"id\":\"pf_plan\",\"credential_kind\":\"subscription_oauth\",\"source\":\"claude\",\"name\":\"Lin plan\",\"disabled\":false,\"status\":\"active\",\"version\":\"v1\",\"quota\":{\"plan_type\":\"max\",\"windows\":[" + windows.join(",") + "]}}],\"next\":\"\"}"
+  r.answer("GET", MS_WS + "/agent-models", 200, MS_AGENTS)
+  r.answer("GET", MS_WS + "/subscription-accounts", 200, plan)
+  r.answer("GET", "/v1/comma/model-catalog", 200, MS_CATALOG)
+  debug_assert(r.says("81%") && r.says("62%") && r.says("44%") && r.says("Fable"), "5-hour, Weekly and Fable's")
+  debug_assert(!r.says("31%") && !r.says("12%") && !r.says("23%"), "each once")
+  match signals::untracked(fn() { r.b.model.settings_feed.get() }).models {
+    Some(v) => {
+      let kept : Array[String] = []
+      for w in v.profiles[0].windows { kept.push(w.period + ":" + w.model + ":" + w.percent.to_string()) }
+      debug_assert(kept == ["5h::81", "5h::31", "week::62", "week::12", "week:fable:44", "week:Fable:23", "billing::55"], kept.join(" "))
+    }
+    None => debug_assert(false, "the page's profiles")
+  }
+  r.t.dispose()
+  r.b.assert_current()
+}
+
+let MS_NAMES_CATALOG : String = "{\"sources\":{\"claude\":{\"name\":\"Claude\",\"kind\":\"subscription\"},\"anthropic\":{\"name\":\"Anthropic\",\"kind\":\"api_key\"},\"codex\":{\"name\":\"ChatGPT\",\"kind\":\"subscription\"},\"openai\":{\"name\":\"OpenAI\",\"kind\":\"api_key\"},\"google\":{\"name\":\"Google\",\"kind\":\"api_key\"},\"custom\":{\"name\":\"OpenAI-compatible\",\"kind\":\"api_key\",\"base_url\":null}},\"models\":[]}"
+
+let MS_NAMES_PROFILES : String = "{\"accounts\":[{\"id\":\"a1\",\"credential_kind\":\"subscription_oauth\",\"source\":\"claude\",\"name\":\"Lin plan\",\"disabled\":false,\"status\":\"active\",\"version\":\"v1\",\"quota\":{\"plan_type\":\"max\",\"windows\":[{\"period\":\"5h\",\"remaining_percent\":80,\"reset_at\":null}]}},{\"id\":\"a2\",\"credential_kind\":\"subscription_oauth\",\"source\":\"claude\",\"name\":\"New plan\",\"disabled\":false,\"status\":\"active\",\"version\":\"v1\",\"quota\":{\"windows\":[{\"period\":\"5h\",\"remaining_percent\":80,\"reset_at\":null}]}},{\"id\":\"a3\",\"credential_kind\":\"subscription_oauth\",\"source\":\"codex\",\"name\":\"Work plan\",\"disabled\":false,\"status\":\"active\",\"version\":\"v1\",\"quota\":{\"plan_type\":\"plus\",\"windows\":[{\"period\":\"5h\",\"remaining_percent\":80,\"reset_at\":null}]}},{\"id\":\"a4\",\"credential_kind\":\"subscription_oauth\",\"source\":\"gemini\",\"name\":\"Old plan\",\"disabled\":false,\"status\":\"active\",\"version\":\"v1\"},{\"id\":\"a5\",\"credential_kind\":\"provider_api_key\",\"source\":\"anthropic\",\"name\":\"Work key\",\"disabled\":false,\"status\":\"active\",\"version\":\"v1\",\"key_hint\":\"sk-9\"},{\"id\":\"a6\",\"credential_kind\":\"provider_api_key\",\"source\":\"custom\",\"name\":\"My server\",\"disabled\":false,\"status\":\"active\",\"version\":\"v1\",\"key_hint\":\"sk-8\",\"connection\":{\"endpoint\":\"https://llm.example.com/v1\",\"protocol\":\"chat_completions\"}},{\"id\":\"a7\",\"credential_kind\":\"provider_api_key\",\"source\":\"custom\",\"name\":\"Dance key\",\"disabled\":false,\"status\":\"active\",\"version\":\"v1\",\"key_hint\":\"sk-7\",\"connection\":{\"endpoint\":\"https://tokendance.space/v1\",\"protocol\":\"chat_completions\"}},{\"id\":\"a8\",\"credential_kind\":\"provider_api_key\",\"source\":\"newlab\",\"name\":\"Lab key\",\"disabled\":false,\"status\":\"active\",\"version\":\"v1\"}],\"next\":\"\"}"
+
+test "a profile is said by its provider and its plan, or by its source where no plan is reported; the tray's by its source" {
+  let r = ms_open()
+  r.answer("GET", MS_WS + "/agent-models", 200, MS_AGENTS)
+  r.answer("GET", MS_WS + "/subscription-accounts", 200, MS_NAMES_PROFILES)
+  r.answer("GET", "/v1/comma/model-catalog", 200, MS_NAMES_CATALOG)
+  // (Custom is the page's own word; a retired plan is its provider's still; a source no catalog names is its id)
+  for line in ["Anthropic · Max", "Anthropic · Claude", "OpenAI · Plus", "Google · Gemini", "Anthropic · API key", "Custom · API key", "TokenDance · API key", "newlab · API key"] {
+    debug_assert(r.says(line), line)
+  }
+  for line in ["Claude · Max", "Claude · Claude", "ChatGPT · Plus", "OpenAI-compatible"] {
+    debug_assert(!r.says(line), "not " + line)
+  }
+  let heads : Array[String] = []
+  let extras = comma_app::TrayMenuExtras::{ product_name: "Comma", open_keys: "", point_to_ask_enabled: false, point_to_ask_hint: "", quick_chat_enabled: false, quick_chat_hint: "", quick_cua: None, usage_refreshing: false, usage_refresh_failed: false, now_ms: 0L }
+  for row in comma_app::tray_menu_snapshot(r.b.model, extras).rows {
+    match row {
+      comma_app::TrayRowKind::SectionHeader(h) => heads.push(h)
+      _ => ()
+    }
+  }
+  for h in ["CLAUDE · MAX", "CLAUDE", "CHATGPT · PLUS"] {
+    debug_assert(heads.contains(h), h + " in " + heads.join(" | "))
+  }
+  r.t.dispose()
+}
+
+// (an account as the server says it: its kind, source, name and email (each raw JSON), and what else it says)
+fn ms_account(id : String, kind : String, source : String, name : String, email : String, rest~ : String = "") -> String {
+  "{\"id\":\"\{id}\",\"credential_kind\":\"\{kind}\",\"source\":\"\{source}\",\"name\":\{name},\"email\":\{email},\"disabled\":false,\"status\":\"active\",\"version\":\"v1\"" + rest + "}"
+}
+
+fn ms_accounts(r : MsRun, agents : String, accounts : Array[String]) -> Unit {
+  let catalog = "\"models\":[{\"id\":\"claude-opus\",\"name\":\"Claude Opus\",\"family\":\"Claude\",\"vendor\":\"anthropic\",\"efforts\":[],\"routes\":{\"claude\":{\"model\":\"claude-opus\",\"protocol\":\"anthropic\"},\"openai\":{\"model\":\"claude-opus\",\"protocol\":\"responses\"},\"newlab\":{\"model\":\"claude-opus\",\"protocol\":\"responses\"}}}]}"
+  r.answer("GET", MS_WS + "/agent-models", 200, agents)
+  r.answer("GET", MS_WS + "/subscription-accounts", 200, "{\"accounts\":[" + accounts.join(",") + "],\"next\":\"\"}")
+  r.answer("GET", "/v1/comma/model-catalog", 200, MS_NAMES_CATALOG.replace("\"models\":[]}", catalog).to_string())
+}
+
+// (how many times these very words are drawn)
+fn ms_drawn(r : MsRun, words : String) -> Int {
+  let mut n = 0
+  for x in r.t.drawn() {
+    if x.alpha > 0.5 && x.words == words {
+      n += 1
+    }
+  }
+  n
+}
+
+test "a profile with no name goes by its email, else by who provides it; never by a raw id or its source's" {
+  let r = ms_open()
+  let plan = "subscription_oauth"
+  let key = "provider_api_key"
+  let endpoint = fn(url : String) { ",\"connection\":{\"endpoint\":\"" + url + "\",\"protocol\":\"chat_completions\"}" }
+  ms_accounts(r, MS_AGENTS, [
+    ms_account("a1", plan, "claude", "null", "\"id:sub-1\""),
+    ms_account("a2", plan, "codex", "\"  \"", "\" studio@example.com \""),
+    ms_account("a3", plan, "gemini", "\"id:sub-3\"", "null"),
+    ms_account("a4", key, "custom", "null", "null", rest=endpoint("https://llm.example.com/v1")),
+    ms_account("a5", key, "openai", "\" Work key \"", "\"work@example.com\""),
+    ms_account("a6", key, "custom", "\"\"", "null", rest=endpoint("https://tokendance.space/v1")),
+    ms_account("a7", key, "newlab", "null", "null"),
+  ])
+  for name in ["Anthropic", "studio@example.com", "Google", "Custom", "Work key", "TokenDance", "newlab"] {
+    debug_assert(ms_drawn(r, name) == 1 && r.t.query(view::Role::Button, label=comma_app::msg("settings_providers_open_named", args=[("name", name)])) is Some(_), "a row of " + name)
+  }
+  for raw in ["id:sub-1", "id:sub-3", "claude", "codex", "gemini", "custom", "work@example.com"] {
+    debug_assert(!r.says(raw), "not " + raw)
+  }
+  r.t.dispose()
+  r.b.assert_current()
+}
+
+test "a profile with no name is its provider's on its own pages, in what they ask, and in the Router's accounts" {
+  let r = ms_open()
+  ms_accounts(r, MS_AGENTS, [
+    ms_account("a1", "subscription_oauth", "claude", "null", "\"id:sub-1\""),
+    ms_account("a2", "provider_api_key", "openai", "null", "null"),
+  ])
+  let go = fn(a : comma_app_state::SettingsAction) {
+    r.b.act(comma_app_state::AppAction::Settings(a))
+    r.settle()
+  }
+  r.t.click(view::Role::Button, label="Comma")
+  r.settle()
+  r.t.click(view::Role::Button, label=comma_app::msg("settings_providers_picker_account"))
+  r.settle()
+  debug_assert(r.t.query(view::Role::Button, label="Anthropic") is Some(_) && r.t.query(view::Role::Button, label="OpenAI") is Some(_), "the accounts the Router may take")
+  r.t.key(ui::key_escape)
+  r.settle()
+  go(comma_app_state::SettingsAction::ModelsPage(comma_app_state::ModelsPage::ModelsProfile("a1")))
+  debug_assert(ms_drawn(r, "Anthropic") == 2, "its page's head and its Rename row: \{ms_drawn(r, "Anthropic")}")
+  go(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::RenameProfile("a1")))
+  let field = r.t.get(view::Role::TextField, label=comma_app::msg("settings_providers_profile_name")).value
+  debug_assert(field == "Anthropic", "renamed from what it goes by: " + field)
+  go(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::RemoveProfileConfirm("a1")))
+  debug_assert(r.t.query(view::Role::Dialog, label=comma_app::msg("settings_providers_remove_title", args=[("name", "Anthropic")])) is Some(_), "Remove asks of it")
+  go(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::ResetQuota("a1")))
+  debug_assert(r.t.query(view::Role::Dialog, label=comma_app::msg("settings_providers_reset_title", args=[("name", "Anthropic")])) is Some(_), "Reset asks of it")
+  go(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::NoDialog))
+  go(comma_app_state::SettingsAction::ModelsPage(comma_app_state::ModelsPage::ModelsReauth("a1")))
+  debug_assert(r.says(comma_app::msg("settings_providers_reauth_title", args=[("name", "Anthropic")])), "signing in again")
+  go(comma_app_state::SettingsAction::ModelsPage(comma_app_state::ModelsPage::ModelsReplaceKey("a2")))
+  debug_assert(r.says("OpenAI"), "replacing its key")
+  r.t.dispose()
+}
+
+test "a picked profile with no name that is off, and the keys a model is left with, are said by their provider" {
+  let r = ms_open()
+  let agents = "{\"workspace_id\":\"ws_m\",\"agents\":{\"router\":{\"agent_id\":\"ag_r\",\"name\":\"Comma\",\"role\":\"router\",\"selection\":{\"kind\":\"catalog\",\"model\":\"claude-opus\",\"reasoning_effort\":null,\"allow_paid\":true,\"profile_id\":\"a1\"}}},\"task_model\":{\"selection\":{\"kind\":\"catalog\",\"model\":\"claude-opus\",\"reasoning_effort\":null,\"allow_paid\":false,\"profile_id\":null}}}"
+  ms_accounts(r, agents, [
+    ms_account("a1", "subscription_oauth", "claude", "null", "\"id:sub-1\"").replace("\"disabled\":false", "\"disabled\":true").to_string(),
+    ms_account("a2", "provider_api_key", "openai", "null", "null"),
+  ])
+  debug_assert(r.says(comma_app::msg("settings_providers_allow_paid_none", args=[("names", "OpenAI")])), "the Worker's model has a key alone")
+  r.t.click(view::Role::Button, label="Comma")
+  r.settle()
+  r.t.click(view::Role::Button, label=comma_app::msg("settings_providers_picker_account"))
+  r.settle()
+  debug_assert(r.t.query(view::Role::Button, label="Anthropic") is Some(_), "the account picked, off now")
+  r.t.dispose()
+}
+
+test "the tray tells two plans of one title apart by name, else email, else id" {
+  let r = ms_open()
+  let quota = ",\"quota\":{\"plan_type\":\"max\",\"windows\":[{\"period\":\"5h\",\"remaining_percent\":80,\"reset_at\":null}]}"
+  ms_accounts(r, MS_AGENTS, [
+    ms_account("a1", "subscription_oauth", "claude", "\" Studio \"", "\"studio@example.com\"", rest=quota),
+    ms_account("a2", "subscription_oauth", "claude", "\" \"", "\"id:sub-2\"", rest=quota),
+    ms_account("a3", "subscription_oauth", "claude", "null", "null", rest=quota),
+  ])
+  let heads : Array[String] = []
+  let extras = comma_app::TrayMenuExtras::{ product_name: "Comma", open_keys: "", point_to_ask_enabled: false, point_to_ask_hint: "", quick_chat_enabled: false, quick_chat_hint: "", quick_cua: None, usage_refreshing: false, usage_refresh_failed: false, now_ms: 0L }
+  for row in comma_app::tray_menu_snapshot(r.b.model, extras).rows {
+    match row {
+      comma_app::TrayRowKind::SectionHeader(h) => heads.push(h)
+      _ => ()
+    }
+  }
+  for h in ["CLAUDE · STUDIO", "CLAUDE · ID:SUB-2", "CLAUDE · A3"] {
+    debug_assert(heads.contains(h), h + " in " + heads.join(" | "))
+  }
+  r.t.dispose()
+}
+
+test "a profile's mark with no logo is its provider's first letter, never its own name's; a plan with no windows is summed up in the Router's accounts" {
+  let r = ms_open()
+  ms_accounts(r, MS_AGENTS, [
+    ms_account("a1", "subscription_oauth", "claude", "\"Studio\"", "null", rest=",\"quota\":{\"plan_type\":\"max\",\"windows\":[]}"),
+    ms_account("a2", "provider_api_key", "newlab", "\"Zed key\"", "null"),
+  ])
+  debug_assert(ms_drawn(r, "n") == 1 && ms_drawn(r, "Z") == 0, "its row's mark")
+  r.t.click(view::Role::Button, label="Comma")
+  r.settle()
+  r.t.click(view::Role::Button, label=comma_app::msg("settings_providers_picker_account"))
+  r.settle()
+  debug_assert(ms_drawn(r, "n") == 2 && ms_drawn(r, "Z") == 0, "and the picker's: \{ms_drawn(r, "n")}")
+  debug_assert(ms_drawn(r, "Anthropic · Claude Max subscription") == 1, "the plan by its provider, source and plan")
+  r.t.key(ui::key_escape)
+  r.settle()
+  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::ModelsPage(comma_app_state::ModelsPage::ModelsProfile("a2"))))
+  r.settle()
+  debug_assert(ms_drawn(r, "n") == 1 && ms_drawn(r, "Z") == 0, "and its page's: \{ms_drawn(r, "n")}")
+  r.t.dispose()
+}
+
+test "a Custom endpoint's refused key is said of Custom; a plan signed in again, of its provider" {
+  let r = ms_open()
+  ms_accounts(r, MS_AGENTS, [
+    ms_account("a1", "subscription_oauth", "claude", "\"Studio\"", "null"),
+    ms_account("a2", "provider_api_key", "custom", "\"My server\"", "null", rest=",\"connection\":{\"endpoint\":\"https://llm.example.com/v1\",\"protocol\":\"chat_completions\"}"),
+  ])
+  let go = fn(p : comma_app_state::ModelsPage) {
+    r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::ModelsPage(p)))
+    r.settle()
+  }
+  go(comma_app_state::ModelsPage::ModelsReplaceKey("a2"))
+  r.t.click(view::Role::TextField, label=comma_app::msg("settings_providers_key"))
+  r.t.type_text("sk-new")
+  r.t.click(view::Role::Button, label=comma_app::msg("settings_providers_save"))
+  r.settle()
+  r.answer("PATCH", MS_WS + "/subscription-accounts/a2", 400, "{\"error\":\"key_rejected\"}")
+  debug_assert(r.says(comma_app::msg("settings_providers_key_error", args=[("name", "Custom")])), "the refusal names Custom")
+  go(comma_app_state::ModelsPage::ModelsReauth("a1"))
+  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SignInBegin("claude", "a1", ""))))
+  r.settle()
+  r.answer("POST", MS_WS + "/subscription-accounts/oauth", 200, "{\"id\":\"att_1\",\"url\":\"https://claude.ai/oauth/authorize?state=st_1\",\"expires_at\":\"2026-12-20T00:00:00Z\",\"mode\":\"callback\"}")
+  debug_assert(r.says(comma_app::msg("settings_providers_open_signin", args=[("name", "Anthropic")])), "the provider's sign-in page")
+  r.t.dispose()
+}

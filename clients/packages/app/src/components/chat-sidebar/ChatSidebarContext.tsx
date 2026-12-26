@@ -205,6 +205,16 @@ export type ChatSidebarAscPage = {
 export const ascPageId = (workspaceId: string, view: AscViewName) =>
   JSON.stringify([workspaceId, view]);
 
+/** A Figma-grade whiteboard tab beside the chat: `id` is `boardId`. */
+export type ChatSidebarWhiteboardPage = {
+  id: string;
+  boardId: string;
+  title: string;
+  groupId: string;
+  conversationId: string;
+  workspaceId: string;
+};
+
 export type ChatSidebarSurface =
   | "agentBrowser"
   | "app"
@@ -217,7 +227,8 @@ export type ChatSidebarSurface =
   | "screen"
   | "changes"
   | "stillfail"
-  | "mail";
+  | "mail"
+  | "whiteboard";
 
 export type ChatSidebarSession = {
   activeBrowserPageId?: string | undefined;
@@ -245,6 +256,8 @@ export type ChatSidebarSession = {
   activeAgentBrowserId?: string | undefined;
   ascPages?: ChatSidebarAscPage[];
   activeAscPageId?: string | undefined;
+  whiteboardPages?: ChatSidebarWhiteboardPage[];
+  activeWhiteboardPageId?: string | undefined;
   /** Tabs the reader pinned, by tab id, in the order they were pinned: they lead the strip. */
   pinnedTabIds?: string[] | undefined;
 };
@@ -272,6 +285,17 @@ export type ChatSidebarContextValue = {
   /** Closes an agent browser's tab; the browser itself keeps running. */
   closeAgentBrowser: (host: ChatSidebarHost, id: string) => void;
   closeAscPage: (host: ChatSidebarHost, pageId: string) => void;
+  openWhiteboard: (
+    host: ChatSidebarHost,
+    target: Omit<ChatSidebarWhiteboardPage, "id">
+  ) => void;
+  selectWhiteboard: (host: ChatSidebarHost, boardId: string) => void;
+  closeWhiteboard: (host: ChatSidebarHost, boardId: string) => void;
+  updateWhiteboardTitle: (
+    host: ChatSidebarHost,
+    boardId: string,
+    title: string
+  ) => void;
   /** Opens a web page's address again in a new tab right after it, and selects it. */
   duplicateBrowserPage: (host: ChatSidebarHost, pageId: string) => void;
   getNativeBrowserCapacityBlockedEpoch: (sessionId: string) => number | undefined;
@@ -432,6 +456,7 @@ const emptySession = (): ChatSidebarSession => ({
   mailPreviews: [],
   agentBrowsers: [],
   ascPages: [],
+  whiteboardPages: [],
 });
 
 export function activeSidebarChat(session: ChatSidebarSession | undefined) {
@@ -1323,7 +1348,8 @@ export function ChatSidebarProvider({ children }: { children: ReactNode }) {
           !session.stillfailPreviews?.length &&
           !session.mailPreviews?.length &&
           !session.agentBrowsers?.length &&
-          !session.ascPages?.length
+          !session.ascPages?.length &&
+          !session.whiteboardPages?.length
         ) {
           touchSidebarSession(sessions, key, emptySession());
           return finishSidebarTabClose(current, sessions, host);
@@ -2006,6 +2032,102 @@ export function ChatSidebarProvider({ children }: { children: ReactNode }) {
     []
   );
 
+  const openWhiteboard = useCallback<ChatSidebarContextValue["openWhiteboard"]>(
+    (host, target) => {
+      setRegistry((current) => {
+        const id = target.boardId;
+        const sessions = updateSidebarSession(current.sessions, host, (session) => {
+          const existing = session.whiteboardPages ?? [];
+          const shown = existing.some((page) => page.id === id);
+          return {
+            ...session,
+            activeSurface: "whiteboard",
+            activeWhiteboardPageId: id,
+            whiteboardPages: shown
+              ? existing.map((page) =>
+                  page.id === id ? { ...page, title: target.title || page.title } : page
+                )
+              : [...existing, { ...target, id }],
+          };
+        });
+        return {
+          ...current,
+          activeHost: current.activeHost ?? host,
+          sessions,
+          openSessionKeys: openSidebarSession(current.openSessionKeys, sessions, host),
+        };
+      });
+    },
+    []
+  );
+
+  const selectWhiteboard = useCallback<ChatSidebarContextValue["selectWhiteboard"]>(
+    (host, boardId) => {
+      setRegistry((current) => {
+        const key = chatSidebarHostKey(host);
+        const session = current.sessions.get(key);
+        if (!session?.whiteboardPages?.some((page) => page.id === boardId)) {
+          return current;
+        }
+        const sessions = new Map(current.sessions);
+        touchSidebarSession(sessions, key, {
+          ...session,
+          activeSurface: "whiteboard",
+          activeWhiteboardPageId: boardId,
+        });
+        return { ...current, sessions };
+      });
+    },
+    []
+  );
+
+  const closeWhiteboard = useCallback<ChatSidebarContextValue["closeWhiteboard"]>(
+    (host, boardId) => {
+      setRegistry((current) => {
+        const key = chatSidebarHostKey(host);
+        const session = current.sessions.get(key);
+        const index =
+          session?.whiteboardPages?.findIndex((page) => page.id === boardId) ?? -1;
+        if (!session || index < 0) return current;
+        const whiteboardPages = session.whiteboardPages!.filter(
+          (page) => page.id !== boardId
+        );
+        const activeWhiteboardPageId =
+          session.activeWhiteboardPageId === boardId
+            ? whiteboardPages[Math.min(index, whiteboardPages.length - 1)]?.id
+            : session.activeWhiteboardPageId;
+        const sessions = new Map(current.sessions);
+        touchSidebarSession(sessions, key, {
+          ...session,
+          whiteboardPages,
+          activeWhiteboardPageId,
+        });
+        return finishSidebarTabClose(current, sessions, host);
+      });
+    },
+    []
+  );
+
+  const updateWhiteboardTitle = useCallback<
+    ChatSidebarContextValue["updateWhiteboardTitle"]
+  >((host, boardId, title) => {
+    setRegistry((current) => {
+      const key = chatSidebarHostKey(host);
+      const session = current.sessions.get(key);
+      if (!session?.whiteboardPages?.some((page) => page.id === boardId)) {
+        return current;
+      }
+      const sessions = new Map(current.sessions);
+      touchSidebarSession(sessions, key, {
+        ...session,
+        whiteboardPages: session.whiteboardPages.map((page) =>
+          page.id === boardId ? { ...page, title } : page
+        ),
+      });
+      return { ...current, sessions };
+    });
+  }, []);
+
   const selectHistoryPage = useCallback<ChatSidebarContextValue["selectHistoryPage"]>(
     (host, pageId) => {
       setRegistry((current) => {
@@ -2146,6 +2268,7 @@ export function ChatSidebarProvider({ children }: { children: ReactNode }) {
       openMailPreview,
       openAgentBrowser,
       openAscPage,
+      openWhiteboard,
       registerHost,
       registerPendingHost,
       recordNativeBrowserState,
@@ -2160,6 +2283,8 @@ export function ChatSidebarProvider({ children }: { children: ReactNode }) {
       selectMailPreview,
       selectAgentBrowser,
       selectAscPage,
+      selectWhiteboard,
+      closeWhiteboard,
       setTabPinned,
       toggle,
       toggleActive,
@@ -2168,6 +2293,7 @@ export function ChatSidebarProvider({ children }: { children: ReactNode }) {
       updateBrowserPageMetadata,
       updateStillfailPreviewTitle,
       updateMailPreviewTitle,
+      updateWhiteboardTitle,
     }),
     [
       addBrowserTab,
@@ -2182,6 +2308,7 @@ export function ChatSidebarProvider({ children }: { children: ReactNode }) {
       closeMailPreview,
       closeAgentBrowser,
       closeAscPage,
+      closeWhiteboard,
       duplicateBrowserPage,
       getActiveHost,
       getSessionForHost,
@@ -2200,6 +2327,7 @@ export function ChatSidebarProvider({ children }: { children: ReactNode }) {
       openMailPreview,
       openAgentBrowser,
       openAscPage,
+      openWhiteboard,
       registerHost,
       registerPendingHost,
       recordNativeBrowserState,
@@ -2214,10 +2342,12 @@ export function ChatSidebarProvider({ children }: { children: ReactNode }) {
       selectMailPreview,
       selectAgentBrowser,
       selectAscPage,
+      selectWhiteboard,
       setTabPinned,
       toggle,
       toggleActive,
       updateBrowserPage,
+      updateWhiteboardTitle,
       updateBrowserPageMetadata,
       updateStillfailPreviewTitle,
       updateMailPreviewTitle,
@@ -2463,7 +2593,8 @@ function closeBrowserPageInRegistry(
     !session.stillfailPreviews?.length &&
     !session.mailPreviews?.length &&
     !session.agentBrowsers?.length &&
-    !session.ascPages?.length
+    !session.ascPages?.length &&
+    !session.whiteboardPages?.length
   ) {
     touchSidebarSession(sessions, key, emptySession());
     return finishSidebarTabCloseForKey(current, sessions, key);
@@ -2664,7 +2795,8 @@ function finishSidebarTabCloseForKey(
       (session.stillfailPreviews?.length ?? 0) > 0 ||
       (session.mailPreviews?.length ?? 0) > 0 ||
       (session.agentBrowsers?.length ?? 0) > 0 ||
-      (session.ascPages?.length ?? 0) > 0);
+      (session.ascPages?.length ?? 0) > 0 ||
+      (session.whiteboardPages?.length ?? 0) > 0);
   if (hasTabs || !current.openSessionKeys.has(key)) return { ...current, sessions };
   const openSessionKeys = new Set(current.openSessionKeys);
   openSessionKeys.delete(key);
@@ -2850,7 +2982,8 @@ function limitBrowserPageSessions(
       !session.stillfailPreviews?.length &&
       !session.mailPreviews?.length &&
       !session.agentBrowsers?.length &&
-      !session.ascPages?.length
+      !session.ascPages?.length &&
+      !session.whiteboardPages?.length
     ) {
       sessions.delete(hostKey);
       continue;

@@ -1,0 +1,500 @@
+// Files picked or dropped for a conversation, named by their path where Electron's picker names them so (chat/index.ts
+// `#localPathMode`, picker.ts `routesByLocalPath`, `localPathFile`), else uploaded as before.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_bridge"
+import "comma_core"
+import "hostapi"
+import "signals"
+import "ui"
+import "view"
+
+// (this computer connected to the workspace open now)
+fn lph_connected(b : comma_bridge::Bridge) -> Unit {
+  let ws = signals::untracked(fn() { b.model.ui.workspace_id.get() })
+  debug_assert(ws != "", "a workspace open")
+  b.dispatch_host_rpc(comma_core::HostRpcCmd::SetClientDevice(ws, Some("dev-here")))
+}
+
+fn lph_drop(name : String, size : Double) -> ui::DroppedPath {
+  ui::DroppedPath::{ path: "/fixture/" + name, dir: false, size }
+}
+
+// (each file of `thread`'s message in the order its tiles stand, and where it is named by its path)
+fn lph_files(b : comma_bridge::Bridge, thread : String) -> Array[(String, String)] {
+  let out : Array[(Int, String, String)] = []
+  for d in signals::untracked(fn() { b.model.pasted_for(thread) }).items {
+    out.push((b.model.attachment_order_of(d.key), d.name, match d.status { comma_app_state::AttachmentStatus::LocalPath(p) => p; comma_app_state::AttachmentStatus::AttachFailed(_) => "failed"; _ => "" }))
+  }
+  let named : Array[(String, String)] = []
+  while out.length() > 0 {
+    let mut first = 0
+    for i, x in out { if x.0 < out[first].0 { first = i } }
+    let x = out.remove(first)
+    named.push((x.1, x.2))
+  }
+  named
+}
+
+// (what the worker says is heard on the next frame)
+fn HeldWorker::looked(self : HeldWorker, t : ui::Tester, sizes : Array[Int64]) -> Unit {
+  let (c, emit) = self.held[self.held.length() - 1]
+  match c {
+    FilesCmd::Look(id, _) => emit(FilesEv::Looked(id, sizes.to_imm()))
+    _ => debug_assert(false, "asked to look")
+  }
+  frames(t, 2)
+}
+
+test "local paths: a connected computer's archives, large and other files go by their path; the rest upload; in the order chosen" {
+  let b = signed_in()
+  let t = blank()
+  let w = held_worker()
+  let h = install_files(b, w.worker)
+  lph_connected(b)
+  let ended : Array[(Bool, Array[Refusal])] = []
+  let waits = fn(any : Bool, r : Array[Refusal]) { ended.push((any, r)) }
+  // (a link's own size, and none for what a drop could not look at, are no reason to refuse)
+  take_dropped_paths(b, "home", [
+    lph_drop("notes.txt", 3.0), lph_drop("huge.iso", 900000000.0), lph_drop("small.zip", 0.0), lph_drop("table.parquet", 7.0),
+    lph_drop("long.pdf", 5.0), lph_drop("bad\nname.zip", 9.0), lph_drop("gone.zip", 4.0), lph_drop("folder-link", 4.0),
+  ], waits, by_path=true)
+  debug_assert(w.held.length() == 1 && lph_files(b, "home").length() == 0 && ended.length() == 0, "looked at first, off the render thread")
+  w.looked(t, [3L, 900000000L, 22L, 7L, 10000001L, 9L, LOOK_UNREADABLE, LOOK_FOLDER])
+  frames(t, 4)
+  let got = lph_files(b, "home")
+  debug_assert(got.length() == 7, "each as Electron routes it")
+  for x in [("notes.txt", ""), ("huge.iso", "/fixture/huge.iso"), ("small.zip", "/fixture/small.zip"), ("table.parquet", "/fixture/table.parquet"), ("long.pdf", "/fixture/long.pdf"), ("bad\nname.zip", ""), ("gone.zip", "failed")] {
+    debug_assert(got.contains(x), "missing " + x.0 + " " + x.1)
+  }
+  debug_assert(got[0].0 == "notes.txt" && got[1].0 == "huge.iso" && got[4].0 == "long.pdf" && got[5].0 == "bad\nname.zip", "in the order chosen")
+  debug_assert(ended == [(true, [Refusal::Incomplete("gone.zip")])], "told once, what could not be read said")
+  debug_assert(b.model.draft_for("home") == "/fixture/folder-link", "a link to a folder: its path in the words")
+  // (a path the message has already is not added twice)
+  take_dropped_paths(b, "home", [lph_drop("huge.iso", 1.0)], waits, by_path=true)
+  w.looked(t, [900000000L])
+  debug_assert(lph_files(b, "home").length() == 7, "once")
+  h.close()
+  t.dispose()
+}
+
+test "local paths: a picture is uploaded as ever, beside a file named by its path, in the order chosen" {
+  let b = signed_in()
+  let t = blank()
+  let w = held_worker()
+  let h = install_files(b, w.worker)
+  lph_connected(b)
+  take_dropped_paths(b, "home", [lph_drop("shot.png", 1000.0), lph_drop("a.zip", 5.0)], fn(_a : Bool, _r : Array[Refusal]) { () }, by_path=true)
+  w.looked(t, [5L])
+  frames(t, 2)
+  debug_assert(w.held.length() == 2 && w.held[1].0 is FilesCmd::FitPath(_, "shot.png", _, _, _), "the picture made to fit")
+  w.answer()
+  frames(t, 6)
+  debug_assert(lph_files(b, "home") == [("shot.png", ""), ("a.zip", "/fixture/a.zip")], "the picture first")
+  // (pictures alone are not looked at)
+  take_dropped_paths(b, "home", [lph_drop("two.png", 1000.0)], fn(_a : Bool, _r : Array[Refusal]) { () }, by_path=true)
+  debug_assert(w.held[w.held.length() - 1].0 is FilesCmd::FitPath(_, "two.png", _, _, _), "straight to the fit")
+  h.close()
+  t.dispose()
+}
+
+test "local paths: nothing goes by its path where Electron uploads: not connected, a new Task, a question's card, Quick Chat, AirDrop, no worker" {
+  let b = signed_in()
+  let t = blank()
+  let w = held_worker()
+  let zip = [lph_drop("a.zip", 5.0)]
+  let none = fn(_a : Bool, _r : Array[Refusal]) { () }
+  let h = install_files(b, w.worker)
+  take_dropped_paths(b, "home", zip, none, by_path=true)
+  debug_assert(lph_files(b, "home") == [("a.zip", "")] && w.held.length() == 0, "not connected: uploaded")
+  let refused : Array[Refusal] = []
+  take_dropped_paths(b, "home", [lph_drop("huge.zip", 900000000.0)], fn(_a : Bool, r : Array[Refusal]) { refused.extend(r) }, by_path=true)
+  debug_assert(refused == [Refusal::TooLarge("huge.zip", 900000000L)], "not connected: over the bound refused")
+  lph_connected(b)
+  let ws = signals::untracked(fn() { b.model.ui.workspace_id.get() })
+  for thread in [comma_app_state::new_task_thread, comma_app_state::card_thread("q1"), comma_app_state::quick_chat_thread_for(ws)] {
+    debug_assert(b.local_path_mode(thread) == comma_bridge::LocalPathMode::PathsNone, thread)
+  }
+  debug_assert(b.local_path_mode("home") == comma_bridge::LocalPathMode::PathsRouted, "Home, connected")
+  debug_assert(b.local_path_mode("station:elsewhere:7") == comma_bridge::LocalPathMode::PathsNone, "a Task another station runs")
+  // (AirDrop's files are the app's own copies: uploaded)
+  take_dropped_paths(b, "home", [lph_drop("air.zip", 5.0)], none)
+  debug_assert(lph_files(b, "home").contains(("air.zip", "")) && w.held.length() == 0, "AirDrop: uploaded")
+  h.close()
+  take_dropped_paths(b, "home", [lph_drop("b.zip", 5.0)], none, by_path=true)
+  debug_assert(lph_files(b, "home").contains(("b.zip", "")), "no worker to look with: uploaded")
+  t.dispose()
+}
+
+test "local paths: a file picked and one dropped both go by their path; elsewhere or signed out before the look ends, nothing goes" {
+  let b = signed_in()
+  let hosts : Array[DropHost] = []
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    hosts.push(install_drops(root, b))
+  })
+  let w = held_worker()
+  let h = install_files(b, w.worker)
+  lph_connected(b)
+  take_picked_attachments(b, "home", [hostapi::Picked::{ name: "p.zip", bytes: Bytes::new(0), held: 0, size: 5.0, src: "/fixture/p.zip" }])
+  w.looked(t, [5L])
+  hosts[0].take_paths_for("home", [lph_drop("d.zip", 5.0)])
+  w.looked(t, [5L])
+  debug_assert(lph_files(b, "home") == [("p.zip", "/fixture/p.zip"), ("d.zip", "/fixture/d.zip")], "both by their path")
+  // (another workspace open by the time it is looked at: not on that one's message)
+  let ws = signals::untracked(fn() { b.model.ui.workspace_id.get() })
+  hosts[0].take_paths_for("home", [lph_drop("late.zip", 5.0)])
+  b.model.ui.workspace_id.set("ws-next")
+  w.looked(t, [5L])
+  b.model.ui.workspace_id.set(ws)
+  debug_assert(lph_files(b, "home").length() == 2, "none on another workspace's message")
+  hosts[0].take_paths_for("home", [lph_drop("late.zip", 5.0)])
+  b.sign_out()
+  w.looked(t, [5L])
+  debug_assert(lph_files(b, "home").length() == 0, "none on another account's message")
+  h.close()
+  t.dispose()
+}
+
+test "local paths: the message waits while its files are looked at; what is left out, or another account's by then, is told so" {
+  let b = signed_in()
+  let t = blank()
+  let w = held_worker()
+  let h = install_files(b, w.worker)
+  lph_connected(b)
+  let none = fn(_a : Bool, _r : Array[Refusal]) { () }
+  let failed = fn() { b.model.intakes_failed("home") }
+  let looking = fn() { signals::untracked(fn() { b.model.looking_at_files("home") }) }
+  take_dropped_paths(b, "home", [lph_drop("a.zip", 5.0), lph_drop("a.zip", 5.0)], none, by_path=true)
+  debug_assert(looking() && b.model.intake_in_flight("home"), "waits while they are looked at")
+  w.looked(t, [5L, 5L])
+  debug_assert(!looking() && failed() == 0 && lph_files(b, "home").length() == 1, "there, all of them")
+  debug_assert(b.model.attachment_order.length() == 1, "a path chosen twice takes one place")
+  take_dropped_paths(b, "home", [lph_drop("gone.zip", 5.0)], none, by_path=true)
+  w.looked(t, [LOOK_UNREADABLE])
+  debug_assert(!looking() && failed() == 1, "one left out")
+  // (an upload refused for its size is one left out too)
+  take_dropped_paths(b, "home", [lph_drop("bad\nname.zip", 5.0)], none, by_path=true)
+  w.looked(t, [900000000L])
+  debug_assert(!looking() && failed() == 2, "an upload refused")
+  // (one named by its path left out, the other uploaded)
+  take_dropped_paths(b, "home", [lph_drop("gone.zip", 5.0), lph_drop("kept.txt", 5.0)], none, by_path=true)
+  w.looked(t, [LOOK_UNREADABLE, 5L])
+  debug_assert(!looking() && failed() == 3 && lph_files(b, "home").contains(("kept.txt", "")), "one of them left out")
+  // (another conversation's file left out is no reason to keep this one's message)
+  take_dropped_paths(b, "c-other", [lph_drop("gone.zip", 5.0)], none, by_path=true)
+  w.looked(t, [LOOK_UNREADABLE])
+  debug_assert(failed() == 3 && b.model.intakes_failed("c-other") == 1, "each conversation's own")
+  // (another account by then, the workspace the same)
+  let had = lph_files(b, "home").length()
+  let was = signals::untracked(fn() { b.model.account.get() })
+  take_dropped_paths(b, "home", [lph_drop("late.zip", 5.0)], none, by_path=true)
+  b.model.account.set(comma_app_state::Account::{ ..was, email: "other@example.com" })
+  w.looked(t, [5L])
+  b.model.account.set(was)
+  debug_assert(lph_files(b, "home").length() == had && !looking() && failed() == 4, "none on another account's message")
+  take_dropped_paths(b, "home", [lph_drop("last.zip", 5.0)], none, by_path=true)
+  h.close()
+  debug_assert(!looking() && failed() == 5, "the worker let go: nothing waits for it")
+  t.dispose()
+}
+
+test "local paths: a message takes fifty files from this computer beside its uploads; those on their way count; one past them is said" {
+  let b = signed_in()
+  let t = blank()
+  let w = held_worker()
+  let h = install_files(b, w.worker)
+  lph_connected(b)
+  let none = fn(_a : Bool, _r : Array[Refusal]) { () }
+  // (uploads, there and on their way, take no place of theirs)
+  b.picked_for("home", comma_app_state::PickFor::PickAttach, [("picked.txt", bytes_of(3))])
+  take_dropped_paths(b, "home", [lph_drop("shot.png", 1000.0), lph_drop("shot2.png", 1000.0)], none)
+  // (one uploaded, one the worker still looks at)
+  take_dropped_paths(b, "home", [lph_drop("notes.txt", 3.0)], none)
+  take_dropped_paths(b, "home", [lph_drop("empty.txt", 0.0)], none)
+  debug_assert(files_host_pending("home") == (2, 1, 0L), "two pictures and a file still on their way")
+  debug_assert(signals::untracked(fn() { b.model.uploads_count("home") }) == 1, "one upload there")
+  let many : Array[ui::DroppedPath] = []
+  let sizes : Array[Int64] = []
+  for i in 0..<50 {
+    many.push(lph_drop("f" + i.to_string() + ".zip", 5.0))
+    sizes.push(5L)
+  }
+  let left : Array[Refusal] = []
+  take_dropped_paths(b, "home", many, fn(_a : Bool, r : Array[Refusal]) { left.extend(r) }, by_path=true)
+  w.looked(t, sizes)
+  debug_assert(left == [Refusal::TooManyLocal("f48.zip"), Refusal::TooManyLocal("f49.zip")], "two past the room: " + left.length().to_string())
+  debug_assert(lph_files(b, "home").contains(("f48.zip", "failed")) && lph_files(b, "home").contains(("f47.zip", "/fixture/f47.zip")), "said on the message")
+  // (full of them, it takes uploads still; and one more of them not)
+  b.picked_for("home", comma_app_state::PickFor::PickAttach, [("more.txt", bytes_of(3))])
+  take_dropped_paths(b, "home", [lph_drop("two.gif", 9.0), lph_drop("late.txt", 9.0)], fn(_a : Bool, r : Array[Refusal]) { left.extend(r) })
+  debug_assert(signals::untracked(fn() { b.model.uploads_count("home") }) == 3 && left[left.length() - 1] == Refusal::TooManyLocal("late.txt"), "uploads on their own")
+  h.close()
+  t.dispose()
+}
+
+test "local paths: the files from this computer past 1 GiB together are all left out; pictures and files named by their path are not" {
+  let b = signed_in()
+  let t = blank()
+  let w = held_worker()
+  let h = install_files(b, w.worker)
+  let left : Array[Refusal] = []
+  let said = fn(_a : Bool, r : Array[Refusal]) { left.extend(r) }
+  let part = 400000000.0
+  // (not connected: every one uploaded)
+  take_dropped_paths(b, "home", [lph_drop("a.mov", part), lph_drop("b.mov", part), lph_drop("shot.gif", 9.0), lph_drop("c.mov", part)], said, by_path=true)
+  debug_assert(left == [Refusal::OverTotal("a.mov"), Refusal::OverTotal("b.mov"), Refusal::OverTotal("c.mov")], "none of the three")
+  debug_assert(refusal_words(left).contains("3 past the 1 GB"), refusal_words(left))
+  debug_assert(lph_files(b, "home").contains(("shot.gif", "")) && lph_files(b, "home").contains(("a.mov", "failed")), "the picture stays, each file said")
+  // (what the message holds already counts)
+  let c = signed_in()
+  left.clear()
+  take_dropped_paths(c, "home", [lph_drop("a.mov", part), lph_drop("b.mov", part)], said)
+  debug_assert(left.length() == 0 && lph_files(c, "home").length() == 2, "two of them fit")
+  take_dropped_paths(c, "home", [lph_drop("c.mov", part)], said)
+  debug_assert(left == [Refusal::OverTotal("c.mov")], "not a third")
+  // (1 GiB to the byte fits, one more does not)
+  let e = signed_in()
+  left.clear()
+  take_dropped_paths(e, "home", [lph_drop("a.mov", 536870912.0), lph_drop("b.mov", 536870912.0)], said)
+  debug_assert(left.length() == 0 && lph_files(e, "home") == [("a.mov", ""), ("b.mov", "")], "exactly 1 GiB")
+  take_dropped_paths(e, "home", [lph_drop("c.mov", 1.0)], said)
+  debug_assert(left == [Refusal::OverTotal("c.mov")], "one byte past it")
+  h.close()
+  // (named by their path nothing of them is kept)
+  let d = signed_in()
+  let w2 = held_worker()
+  let h2 = install_files(d, w2.worker)
+  lph_connected(d)
+  left.clear()
+  take_dropped_paths(d, "home", [lph_drop("a.iso", part), lph_drop("b.iso", part), lph_drop("c.iso", part)], said, by_path=true)
+  w2.looked(t, [400000000L, 400000000L, 400000000L])
+  debug_assert(left.length() == 0 && lph_files(d, "home").length() == 3, "all three by their path")
+  h2.close()
+  t.dispose()
+}
+
+test "local paths: a folder is no attachment: its path goes after the draft's words; a new Task's, a card's and AirDrop's do not" {
+  let b = signed_in()
+  let t = blank()
+  let w = held_worker()
+  let ended : Array[(Bool, Array[Refusal])] = []
+  let said = fn(any : Bool, r : Array[Refusal]) { ended.push((any, r)) }
+  let folder = fn(name : String) { ui::DroppedPath::{ path: "/fixture/" + name, dir: true, size: 0.0 } }
+  let draft = fn(thread : String) { signals::untracked(fn() { b.model.draft_for(thread) }) }
+  let write = fn(words : String) { b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::SetDraft("home", words)))) }
+  // (whether or not this computer is connected)
+  take_dropped_paths(b, "home", [folder("one"), folder("My two")], said, by_path=true)
+  debug_assert(draft("home") == "/fixture/one /fixture/My two" && ended == [(false, [])], "both, nothing refused: " + draft("home"))
+  take_dropped_paths(b, "home", [folder("three"), lph_drop("notes.txt", 3.0)], said, by_path=true)
+  debug_assert(draft("home") == "/fixture/one /fixture/My two /fixture/three" && lph_files(b, "home") == [("notes.txt", "")], "after a space, the file attached")
+  let h = install_files(b, w.worker)
+  lph_connected(b)
+  for x in [("Look at", "Look at /fixture/four /fixture/link"), ("Look at\n", "Look at\n/fixture/four /fixture/link"), ("看\u{3000}", "看\u{3000}/fixture/four /fixture/link")] {
+    write(x.0)
+    take_dropped_paths(b, "home", [folder("four"), lph_drop("a.zip", 5.0), lph_drop("link", 9.0)], said, by_path=true)
+    debug_assert(draft("home") == x.0, "once they are looked at")
+    w.looked(t, [5L, LOOK_FOLDER])
+    debug_assert(draft("home") == x.1, draft("home"))
+  }
+  debug_assert(b.model.intakes_failed("home") == 0, "none left out")
+  // (after any space no other is put, and after a word one is)
+  for after in ["\u{9}", "\u{a}", "\u{b}", "\u{c}", "\u{d}", "\u{20}", "\u{a0}", "\u{1680}", "\u{2000}", "\u{2001}", "\u{2002}", "\u{2003}", "\u{2004}", "\u{2005}", "\u{2006}", "\u{2007}", "\u{2008}", "\u{2009}", "\u{200a}", "\u{2028}", "\u{2029}", "\u{202f}", "\u{205f}", "\u{3000}", "\u{feff}", "\u{200b}", "\u{85}"] {
+    write("Look" + after)
+    take_dropped_paths(b, "home", [folder("four")], said, by_path=true)
+    let gap = if after == "\u{200b}" || after == "\u{85}" { " " } else { "" }
+    debug_assert(draft("home") == "Look" + after + gap + "/fixture/four", "after " + after)
+  }
+  let ws = signals::untracked(fn() { b.model.ui.workspace_id.get() })
+  for thread in [comma_app_state::new_task_thread, comma_app_state::card_thread("q1"), comma_app_state::quick_chat_thread_for(ws)] {
+    take_dropped_paths(b, thread, [folder("five")], said, by_path=true)
+    debug_assert(draft(thread) == "", thread)
+  }
+  write("")
+  take_dropped_paths(b, "home", [folder("six")], said)
+  debug_assert(draft("home") == "", "AirDrop's")
+  h.close()
+  t.dispose()
+}
+
+test "local paths: where the worker takes nothing more, the file is uploaded and nothing waits" {
+  let b = signed_in()
+  let t = blank()
+  let w = held_worker()
+  let h = install_files(b, w.worker)
+  lph_connected(b)
+  w.worker.close()
+  take_dropped_paths(b, "home", [lph_drop("a.zip", 5.0)], fn(_a : Bool, _r : Array[Refusal]) { () }, by_path=true)
+  debug_assert(w.held.length() == 0 && !signals::untracked(fn() { b.model.looking_at_files("home") }) && !b.model.intake_in_flight("home"), "nothing waits")
+  debug_assert(lph_files(b, "home") == [("a.zip", "")], "uploaded")
+  h.close()
+  t.dispose()
+}
+
+test "local paths: files let go beside a picture count while it is made to fit, and are taken after it beside many uploads" {
+  let b = signed_in()
+  let t = blank()
+  let w = held_worker()
+  let h = install_files(b, w.worker)
+  let left : Array[Refusal] = []
+  let said = fn(_a : Bool, r : Array[Refusal]) { left.extend(r) }
+  let part = 400000000.0
+  let uploads : Array[(String, Bytes)] = []
+  for i in 0..<7 { uploads.push(("up" + i.to_string() + ".txt", bytes_of(1))) }
+  b.picked_for("home", comma_app_state::PickFor::PickAttach, uploads)
+  let many : Array[ui::DroppedPath] = []
+  for i in 0..<20 { many.push(lph_drop("f" + i.to_string() + ".zip", 5.0)) }
+  take_dropped_paths(b, "home", many, said)
+  take_dropped_paths(b, "home", [lph_drop("shot.png", 1000.0), lph_drop("a.mov", part), lph_drop("b.mov", part)], said)
+  debug_assert(w.held.length() == 1 && lph_files(b, "home").length() == 20, "waiting behind the picture")
+  take_dropped_paths(b, "home", [lph_drop("c.mov", part)], said)
+  debug_assert(left == [Refusal::OverTotal("c.mov")], "their bytes count already")
+  w.answer()
+  frames(t, 6)
+  debug_assert(lph_files(b, "home").contains(("a.mov", "")) && lph_files(b, "home").contains(("b.mov", "")), "taken after it")
+  h.close()
+  t.dispose()
+}
+
+test "local paths: beside seven uploads, files from this computer leave the eighth's place to a picture or a file read" {
+  let full = fn() -> comma_bridge::Bridge {
+    let b = signed_in()
+    let uploads : Array[(String, Bytes)] = []
+    for i in 0..<7 { uploads.push(("up" + i.to_string() + ".txt", bytes_of(1))) }
+    b.picked_for("home", comma_app_state::PickFor::PickAttach, uploads)
+    b
+  }
+  let b = full()
+  b.attach_paths("home", [("k-zip", "a.zip", "/fixture/a.zip", 5L), ("k-png", "shot.png", "/fixture/shot.png", 5L)])
+  debug_assert(lph_files(b, "home") == [("a.zip", ""), ("shot.png", "")], "both taken")
+  // (picked together with a file only the host can read)
+  let c = full()
+  let t = blank()
+  t.picks_held([("held.txt", bytes_of(4), "")])
+  take_picked_attachments(c, "home", [
+    hostapi::Picked::{ name: "a.zip", bytes: Bytes::new(0), held: 0, size: 5.0, src: "/fixture/a.zip" },
+    hostapi::Picked::{ name: "b.zip", bytes: Bytes::new(0), held: 0, size: 5.0, src: "/fixture/b.zip" },
+    hostapi::Picked::{ name: "held.txt", bytes: Bytes::new(0), held: 1, size: 4.0, src: "" },
+  ])
+  t.dispose()
+  debug_assert(on_message(c, "home").contains("held.txt") && lph_files(c, "home") == [("a.zip", ""), ("b.zip", "")], "all three taken")
+}
+
+// (`thread`'s Task on station `lab`, hosted by device `dev`, open, with this computer connected as `dev-here`)
+fn lph_station(dev : String) -> (comma_core::FakeHost, comma_bridge::Bridge, String) {
+  let (host, b, settle) = r11_host_app("{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Mine\",\"kind\":\"standard\",\"status\":\"ready\"}]}")
+  let conv = "station:lab:7"
+  host.cmd(comma_core::CoreCmd::OpenChat("g_1", conv))
+  debug_assert(host.respond("GET", "/v1/comma/stations/me", 200, "{\"user\":{\"id\":\"u_1\"},\"workspaces\":[],\"relay_urls\":[]}"), "mesh identity")
+  host.mesh_opened(host.mesh_opens[0].0, Ok(("ep", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")))
+  debug_assert(host.respond("POST", "/v1/comma/workspaces/ws_1/station-credential", 200, "{\"credential\":\"test\",\"expires_at\":9999999999}"), "credential")
+  debug_assert(host.respond("GET", "/v1/comma/groups/g_1/station-tasks", 200, "{\"tasks\":[{\"station_id\":\"lab\",\"device_id\":\"" + dev + "\",\"thread\":\"7\",\"title\":\"T\",\"status\":\"running\"}]}"), "listed")
+  settle()
+  lph_connected(b)
+  (host, b, conv)
+}
+
+// (the names of the files sent up to a station, or to the workspace)
+fn lph_uploads(host : comma_core::FakeHost) -> Array[String] {
+  let out : Array[String] = []
+  for a in host.mesh_asks { if a.1.path.starts_with("/uploads") { out.push(a.1.path) } }
+  for s in host.sent { if s.req.path.contains("/uploads") { out.push(s.req.path) } }
+  out
+}
+
+test "station Task here: its files go by their path, nothing of them uploaded, and reach its message; elsewhere they are uploaded" {
+  for dev in ["dev-here", "dev-there"] {
+    let (host, b, conv) = lph_station(dev)
+    let field = ui::Field::new()
+    let t = ui::Tester::tree(fn(root : view::View) {
+      let _ = root.fill()
+      let _ = comma_app::compact_composer(root, field, fn(s : String) { b.act(comma_app_state::AppAction::SendTo(conv, s)) }, model=b.model, thread=conv)
+    }, w=720.0, h=360.0)
+    let w = held_worker()
+    let h = install_files(b, w.worker)
+    let none = fn(_a : Bool, _r : Array[Refusal]) { () }
+    take_dropped_paths(b, conv, [lph_drop("notes.txt", 3.0)], none, by_path=true)
+    if dev == "dev-here" {
+      w.looked(t, [3L])
+      debug_assert(lph_files(b, conv) == [("notes.txt", "/fixture/notes.txt")] && lph_uploads(host).length() == 0, "by its path: " + lph_uploads(host).join(","))
+      debug_assert(!b.model.intake_in_flight(conv) && b.attachments().of(conv).ready(), "ready at once")
+      field.focus()
+      frames(t, 2)
+      t.type_text("read it")
+      t.key(ui::key_enter)
+      frames(t, 3)
+      let sent = host.mesh_asks[host.mesh_asks.length() - 1].1
+      debug_assert(sent.path == "/threads/7/messages" && sent.body.unwrap_or("").contains("/fixture/notes.txt") && !sent.body.unwrap_or("").contains("attachments"), "in the message's words: " + sent.body.unwrap_or(""))
+    } else {
+      frames(t, 2)
+      debug_assert(w.held.length() == 0 && lph_files(b, conv) == [("notes.txt", "")] && lph_uploads(host) == ["/uploads?name=notes.txt"], "uploaded: " + lph_uploads(host).join(","))
+    }
+    h.close()
+    t.dispose()
+  }
+}
+
+test "station Task here: a picture is uploaded, a camera photo too where the app takes those (macOS), else it is named by its path" {
+  for mac in [true, false] {
+    let (host, b, conv) = lph_station("dev-here")
+    let t = blank()
+    let w = held_worker()
+    let h = install_files(b, w.worker, makes_jpegs=mac)
+    take_picked_attachments(b, conv, [
+      hostapi::Picked::{ name: "a.gif", bytes: Bytes::new(0), held: 0, size: 5.0, src: "/fixture/a.gif" },
+      hostapi::Picked::{ name: "IMG_1.HEIC", bytes: Bytes::new(0), held: 0, size: 5.0, src: "/fixture/IMG_1.HEIC" },
+      hostapi::Picked::{ name: "a.md", bytes: Bytes::new(0), held: 0, size: 5.0, src: "/fixture/a.md" },
+    ])
+    w.looked(t, if mac { [5L] } else { [5L, 5L] })
+    debug_assert(lph_files(b, conv) == [("a.gif", ""), ("IMG_1.HEIC", if mac { "" } else { "/fixture/IMG_1.HEIC" }), ("a.md", "/fixture/a.md")], "each its way")
+    debug_assert(lph_uploads(host) == ["/uploads?name=a.gif"], "one at a time: " + lph_uploads(host).join(","))
+    let first = host.mesh_asks[host.mesh_asks.length() - 1].0
+    host.mesh_done(first, comma_core::MeshResult::MeshAnswered(200, [], "{\"name\":\"a.gif\",\"path\":\"/uploads/1\",\"size\":5}".to_bytes()))
+    debug_assert(lph_uploads(host).contains("/uploads?name=IMG_1.HEIC") == mac, "the photo as it is")
+    h.close()
+    t.dispose()
+  }
+}
+
+test "station Task: a message takes eight files, uploaded or by their path together, in the order chosen; one past them is said" {
+  let said = comma_app::msg("chat_too_many_attachments")
+  let (_, b, conv) = lph_station("dev-here")
+  let t = blank()
+  let w = held_worker()
+  let h = install_files(b, w.worker)
+  let left : Array[Refusal] = []
+  let ended = fn(_a : Bool, r : Array[Refusal]) { left.extend(r) }
+  let some = fn(from : Int, to : Int) {
+    let out : Array[ui::DroppedPath] = []
+    for i in from..<to { out.push(lph_drop("f" + i.to_string() + ".txt", 5.0)) }
+    out
+  }
+  let sizes = fn(n : Int) { let out : Array[Int64] = []; for _i in 0..<n { out.push(5L) }; out }
+  take_dropped_paths(b, conv, some(0, 5), ended, by_path=true)
+  w.looked(t, sizes(5))
+  // (a file that cannot be read takes no place)
+  let more = [lph_drop("gone.txt", 5.0), lph_drop("a.gif", 5.0)]
+  more.extend(some(5, 9))
+  more.push(lph_drop("b.gif", 5.0))
+  take_dropped_paths(b, conv, more, ended, by_path=true)
+  w.looked(t, [LOOK_UNREADABLE, 5L, 5L, 5L, 5L])
+  debug_assert(left == [Refusal::Incomplete("gone.txt"), Refusal::StationFull("f7.txt"), Refusal::StationFull("f8.txt"), Refusal::StationFull("b.gif")], "past eight: " + left.length().to_string())
+  debug_assert(refusal_words(left).contains(said), refusal_words(left))
+  debug_assert(b.attachments().of(conv).attachment_count() == 8, "eight: " + b.attachments().of(conv).attachment_count().to_string())
+  // (nor a file given as bytes, or one uploaded from its path)
+  b.attach(conv, [("k-paste", "paste.png", png())], true)
+  b.attach_paths(conv, [("k-path", "late.gif", "/fixture/late.gif", 5L)])
+  let over = b.attach_local_paths(conv, [("k-local", "late.txt", "/fixture/late.txt", 5L)])
+  let files = lph_files(b, conv)
+  debug_assert(b.attachments().of(conv).attachment_count() == 8 && files.contains(("paste.png", "failed")) && files.contains(("late.gif", "failed")) && over == ["late.txt"], "none past eight")
+  // (what a conversation of the workspace takes is its own)
+  debug_assert(b.station_files_room("home") is None && b.station_files_room("station:lab:8") == Some(8), "each its own room")
+  h.close()
+  t.dispose()
+  // (a Task elsewhere: every one uploaded, eight of them)
+  let (_, far, there) = lph_station("dev-there")
+  take_dropped_paths(far, there, some(0, 9), fn(_a : Bool, _r : Array[Refusal]) { () }, by_path=true)
+  let sent = lph_files(far, there)
+  debug_assert(far.attachments().of(there).attachment_count() == 8 && sent.contains(("f8.txt", "failed")) && sent.contains(("f7.txt", "")), "eight uploads")
+}

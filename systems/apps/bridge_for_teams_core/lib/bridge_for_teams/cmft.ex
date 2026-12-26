@@ -4299,6 +4299,38 @@ defmodule BridgeForTeams.Cmft do
   end
 
   @doc """
+  Latest non-SwarmRequest runtime/model reported for one CMFT Worker Session.
+  Returns `{:ok, {runtime, model}}` or `{:ok, nil}` when none was recorded yet.
+  """
+  def latest_worker_session_model(project_id, agent_id, session_id)
+      when is_binary(project_id) and project_id != "" and is_binary(agent_id) and agent_id != "" and
+             is_binary(session_id) and session_id != "" do
+    with {:ok, uuid} <- Ecto.UUID.cast(project_id) do
+      result =
+        Repo.one(
+          from(u in CmftTurnUsage,
+            where:
+              u.project_id == ^uuid and u.agent_id == ^agent_id and
+                u.cft_session_id == ^session_id and u.role == "worker" and
+                (is_nil(u.thread_key) or not like(u.thread_key, "cft_req:srq_%")) and
+                (not is_nil(u.runtime) or not is_nil(u.model)),
+            order_by: [desc: u.occurred_at, desc: u.created_at, desc: u.id],
+            limit: 1,
+            select: {u.runtime, u.model}
+          )
+        )
+
+      {:ok, result}
+    else
+      :error -> {:ok, nil}
+    end
+  rescue
+    _ -> {:error, :cft_unavailable}
+  end
+
+  def latest_worker_session_model(_project_id, _agent_id, _session_id), do: {:ok, nil}
+
+  @doc """
   Raw usage totals of a Project since `since` (a `DateTime`), by agent, role,
   runtime and model: what CFT's own Token ROI rules read. One indexed range
   read of the Project's rows.

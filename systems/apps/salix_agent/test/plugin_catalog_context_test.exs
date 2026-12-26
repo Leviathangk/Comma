@@ -46,6 +46,25 @@ defmodule SalixAgent.PluginCatalogContextTest do
     assert :none = ContextProviders.prepare_activation_delta(session, router_config())
   end
 
+  test "an uninstalled plugin tells the Router which requests its card answers" do
+    lark = entry("lark", "Lark", "Messaging.")
+    catalog([], [lark])
+    session = adopt(%{}, first_delta())
+
+    # A Session that saw the entry without them gets the catalog again.
+    catalog([], [Map.put(lark, "install_when", "someone wants lark-cli")])
+    assert {:delta, delta} = ContextProviders.prepare_activation_delta(session, router_config())
+    assert [message] = catalog_messages(delta)
+    assert message.content =~ "someone wants lark-cli"
+
+    # Installed, it needs no card.
+    session = adopt(session, delta)
+    catalog(["lark"], [])
+    assert {:delta, delta} = ContextProviders.prepare_activation_delta(session, router_config())
+    assert [message] = catalog_messages(delta)
+    refute message.content =~ "someone wants lark-cli"
+  end
+
   test "reordering identical catalog entries keeps the digest stable and sends nothing" do
     catalog(["github", "slack"], [
       entry("notion", "Notion", "Pages."),

@@ -534,6 +534,7 @@ export function CodingRepoPicker({
             autoFocus
             className="w-full"
             fieldSize="sm"
+            flat
             leadingIcon={<SearchIcon className="size-4" />}
             onChange={(event) => setQuery(event.target.value)}
             onKeyDown={handleSearchKeyDown}

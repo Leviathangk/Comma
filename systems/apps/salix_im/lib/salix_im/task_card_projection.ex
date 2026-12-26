@@ -151,7 +151,8 @@ defmodule SalixIM.TaskCardProjection do
        |> put_model_label(
          AgentModelLabel.resolve(
            conversation["task_worker_agent_id"],
-           task_session_model(conversation)
+           task_session_model(conversation),
+           conversation: conversation
          )
        )
        |> Map.put("surface_kind", "task_card")}
@@ -168,22 +169,31 @@ defmodule SalixIM.TaskCardProjection do
       ) do
     boundary_seq = int_or(rec["message_seq"] || rec["conversation_message_tail_seq"], -1)
     primary_pid = payload["primary_worker_participant_id"] || primary_worker_participant_id(rec)
+    model_refresh_only? = get_in(rec, ["message_metadata", "task_card_model_refresh"]) == true
 
     with true <- boundary_seq >= 0,
          {:ok, recent_messages} <-
            recent_messages_through(group_id, conversation_id, boundary_seq, primary_pid) do
-      {:ok,
-       payload
-       |> Map.delete("details")
-       |> Map.put("render_repair_required", false)
-       |> Map.put("recent_messages", recent_messages)
-       |> Map.put("recent_messages_through_seq", boundary_seq)
-       |> then(
-         &if(is_binary(primary_pid) and primary_pid != "",
-           do: Map.put(&1, "primary_worker_participant_id", primary_pid),
-           else: &1
-         )
-       )}
+      refreshed =
+        payload
+        |> Map.delete("details")
+        |> Map.put("render_repair_required", false)
+        |> Map.put("recent_messages", recent_messages)
+        |> Map.put("recent_messages_through_seq", boundary_seq)
+        |> then(
+          &if(is_binary(primary_pid) and primary_pid != "",
+            do: Map.put(&1, "primary_worker_participant_id", primary_pid),
+            else: &1
+          )
+        )
+
+      refresh_reported_model_label(
+        refreshed,
+        group_id,
+        conversation_id,
+        primary_pid,
+        model_refresh_only?
+      )
     else
       false -> {:error, :invalid_task_card_projection_boundary}
       {:error, _reason} = error -> error
@@ -393,6 +403,132 @@ defmodule SalixIM.TaskCardProjection do
       label -> "Model: " <> label
     end
   end
+
+  @doc """
+  Triggers a Task-card refresh delivery for each active, non-rollup,
+  non-quarantined Task card Participant of a Task Conversation when its
+  primary CMFT Worker reports turn usage. The actual model label is read from
+  `cmft_turn_usages` during `refresh/2`.
+  """
+  def refresh_model_label(group_id, conversation_id, report_id \\ nil, opts \\ [])
+
+  def refresh_model_label(group_id, conversation_id, report_id, opts)
+      when is_binary(group_id) and group_id != "" and is_binary(conversation_id) and
+             conversation_id != "" and is_list(opts) do
+    session_id = Keyword.get(opts, :session_id)
+
+    with :ok <- verify_primary_worker_session(group_id, conversation_id, session_id),
+         {:ok, %{"participants" => participants}} <-
+           Conversations.list_group_conversation_participants(group_id, conversation_id,
+             limit: @rollup_participant_page
+           ) do
+      suffix =
+        case str(report_id) do
+          "" -> "refresh"
+          id -> id
+        end
+
+      participants
+      |> Enum.filter(&participant?/1)
+      |> Enum.each(fn participant ->
+        payload = participant["payload"] || %{}
+
+        if not rollup?(payload) and not rollup_member?(payload) and
+             str(payload["blocked_reason"]) == "" do
+          _ =
+            ConversationServer.send_provider_participant_message(
+              group_id,
+              conversation_id,
+              participant["participant_id"],
+              %{
+                "idempotency_key" =>
+                  "task-card-model:" <> participant["participant_id"] <> ":" <> suffix,
+                "content" => "Task card model refresh",
+                "metadata" => %{"task_card_model_refresh" => true}
+              }
+            )
+        end
+      end)
+
+      :ok
+    else
+      _ -> :ok
+    end
+  end
+
+  def refresh_model_label(_group_id, _conversation_id, _report_id, _opts), do: :ok
+
+  defp verify_primary_worker_session(group_id, conversation_id, session_id)
+       when is_binary(session_id) and session_id != "" do
+    with {:ok, participant} <-
+           ConversationServer.get_group_conversation_participant_by_session(
+             group_id,
+             conversation_id,
+             session_id
+           ),
+         true <- SalixIM.TaskSessionSlots.primary_worker?(participant) do
+      :ok
+    else
+      _ -> :skip
+    end
+  end
+
+  defp verify_primary_worker_session(_group_id, _conversation_id, _session_id), do: :ok
+
+  defp refresh_reported_model_label(
+         payload,
+         group_id,
+         conversation_id,
+         primary_pid,
+         model_refresh_only?
+       )
+       when is_binary(primary_pid) and primary_pid != "" do
+    if rollup?(payload) or rollup_member?(payload) do
+      {:ok, payload}
+    else
+      mod = SystemsRuntime.get_env(:salix_im, :cmft_model_label_mod)
+
+      if is_atom(mod) and not is_nil(mod) and Code.ensure_loaded?(mod) and
+           function_exported?(mod, :resolve_reported_worker_model_label, 3) do
+        try do
+          case mod.resolve_reported_worker_model_label(group_id, conversation_id, primary_pid) do
+            {:ok, label} when is_binary(label) ->
+              case label |> String.trim() |> String.slice(0, 80) do
+                "" -> {:ok, payload}
+                trimmed -> {:ok, Map.put(payload, "model_label", trimmed)}
+              end
+
+            {:error, reason} when model_refresh_only? ->
+              {:error, {:cmft_model_label_unavailable, reason}}
+
+            _ ->
+              {:ok, payload}
+          end
+        rescue
+          error ->
+            if model_refresh_only?,
+              do: {:error, {:cmft_model_label_unavailable, Exception.message(error)}},
+              else: {:ok, payload}
+        catch
+          :exit, reason ->
+            if model_refresh_only?,
+              do: {:error, {:cmft_model_label_unavailable, reason}},
+              else: {:ok, payload}
+        end
+      else
+        {:ok, payload}
+      end
+    end
+  end
+
+  defp refresh_reported_model_label(
+         payload,
+         _group_id,
+         _conversation_id,
+         _primary_pid,
+         _model_refresh_only?
+       ),
+       do: {:ok, payload}
 
   @loop_fields ~w(trigger status paused_by ended_reason next_run_at last_run_at run_count updated_at)
 
@@ -632,6 +768,27 @@ defmodule SalixIM.TaskCardProjection do
   end
 
   defp primary_worker_participant_id(_record), do: nil
+
+  @doc """
+  The primary Worker Participant's `session_id` for a Task Conversation, or nil.
+  """
+  def primary_worker_session_id(
+        %{"agent_group_id" => group_id, "conversation_id" => conversation_id} = conversation
+      )
+      when is_binary(group_id) and group_id != "" and is_binary(conversation_id) and
+             conversation_id != "" do
+    with pid when is_binary(pid) and pid != "" <- primary_worker_participant_id(conversation),
+         {:ok, participant} <-
+           Conversations.get_group_conversation_participant(group_id, conversation_id, pid),
+         session_id when is_binary(session_id) and session_id != "" <-
+           get_in(participant, ["payload", "session_id"]) do
+      session_id
+    else
+      _ -> nil
+    end
+  end
+
+  def primary_worker_session_id(_conversation), do: nil
 
   defp put_model_label(payload, ""), do: payload
   defp put_model_label(payload, label), do: Map.put(payload, "model_label", label)

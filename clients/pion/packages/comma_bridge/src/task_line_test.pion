@@ -1,0 +1,273 @@
+// A Task's status line end to end, from what the server says of it to the words on its page: its Worker starting, who
+// works in it, and every way the line comes to an end. Nothing of it may stay once its Task's work is over.
+
+import "comma_app_state"
+import "comma_core"
+import "comma_protocol"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+struct TlRig {
+  h : comma_core::FakeHost
+  sigs : comma_core::CoreSignals
+  b : Bridge
+  mut t : ui::Tester
+  mut version : Int
+}
+
+fn tl_events() -> String {
+  comma_protocol::task_events_path("g_1", "t_1")
+}
+
+fn tl_run(sandbox : String) -> String {
+  "\"run\":{\"place\":{\"kind\":\"sandbox\",\"state\":\"" + sandbox + "\"},\"model\":{\"kind\":\"catalog\",\"name\":\"m\",\"vendor\":\"anthropic\"}}"
+}
+
+fn tl_words(id : String, seq : Int, actor : String, more~ : String = "", block~ : String = "") -> String {
+  let content = if block != "" { block } else { "{\"type\":\"text\",\"text\":\"Words " + id + "\"}" }
+  "{\"message_id\":\"" + id + "\",\"kind\":\"message\",\"actor_type\":\"" + actor + "\",\"seq\":" + seq.to_string() + more + ",\"content\":[" + content + "]}"
+}
+
+// (what `tl_people` says of who works: a participant's name and role, `state` "error" with why)
+fn tl_person(id : String, name : String, role : String, state~ : String = "active", issue~ : String = "") -> String {
+  "{\"conversation_id\":\"t_1\",\"participant_id\":\"" + id + "\",\"name\":\"" + name + "\",\"actor_role\":\"" + role + "\",\"state\":\"" + state + "\",\"status\":\"working\"" + (if issue != "" { ",\"issue\":\"" + issue + "\"" } else { "" }) + ",\"updated_at\":1720000000}"
+}
+
+fn TlRig::frame(self : TlRig) -> Unit {
+  for _i in 0..<2 {
+    w31_sync(self.h, self.sigs, self.b)
+  }
+  self.t.run_for(400.0)
+}
+
+// (its stream's snapshot: who works, and where it runs)
+fn TlRig::people(self : TlRig, people : Array[String], sandbox~ : String = "ready") -> Unit {
+  let _ = self.h.stream_accept(tl_events(), 200, "")
+  let p = "{\"type\":\"task_participant_statuses\",\"group_id\":\"g_1\",\"conversation_id\":\"t_1\"," + tl_run(sandbox) + ",\"participants\":[" + people.join(",") + "]}"
+  // (Home's Worker feed keeps one of its own on the same address)
+  debug_assert(self.h.stream_push_all(tl_events(), "event: task_participant_statuses\ndata: " + p + "\n\n") > 0, "its snapshot taken")
+  self.frame()
+}
+
+fn tl_detail(status : String, msgs : Array[String], sandbox : String) -> String {
+  "{\"group_id\":\"g_1\",\"id\":\"t_1\",\"title\":\"Compare staging\",\"status\":\"" + status + "\",\"kind\":\"agent_task\"," + tl_run(sandbox) + ",\"message_count\":" + msgs.length().to_string() + ",\"messages\":[" + msgs.join(",") + "]}"
+}
+
+// (its detail read, waiting, answered)
+fn TlRig::answered(self : TlRig, status : Int, body : String) -> Bool {
+  let path = comma_protocol::conversation_path("g_1", "t_1")
+  w31_answer_exact(self.h, "GET", path, status, body) || w31_answer_prefix(self.h, "GET", path + "?", status, body)
+}
+
+// (the server's Task changed: its list says so, its detail read again)
+fn TlRig::changed(self : TlRig, status : String, msgs : Array[String], sandbox~ : String = "ready") -> Unit {
+  self.version += 1
+  let _ = self.h.stream_accept(tl_events(), 200, "")
+  debug_assert(self.h.stream_push(tl_events(), "data: {\"type\":\"conversation_list_invalidated\",\"group_id\":\"g_1\",\"kind\":\"agent_task\",\"version\":\"v\{self.version}\"}\n\n"), "said to have changed")
+  debug_assert(self.answered(200, tl_detail(status, msgs, sandbox)), "its detail read again")
+  self.frame()
+}
+
+// (what its status line says to a screen reader: "" nothing)
+fn TlRig::line(self : TlRig) -> String {
+  for w in ["Working", "Thinking", "Claude is thinking", "Comma and Claude are thinking"] {
+    if self.t.query(view::Role::Status, label=w) is Some(_) {
+      return w
+    }
+  }
+  ""
+}
+
+// (whether something drawn starts with `words`)
+fn TlRig::says(self : TlRig, words : String) -> Bool {
+  for d in self.t.drawn() {
+    if d.alpha > 0.5 && d.words.starts_with(words) {
+      return true
+    }
+  }
+  false
+}
+
+fn tl_window(b : Bridge) -> ui::Tester {
+  ui::Tester::tree(fn(root : view::View) { render_app(root, b) }, w=1280.0, h=820.0, theme=comma_ui::ui_theme, platform=0)
+}
+
+fn tl_open(msgs : Array[String], sandbox~ : String = "ready") -> TlRig {
+  let (h, sigs, b) = w31_boot([])
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t_1"))))
+  w31_sync(h, sigs, b)
+  debug_assert(w31_answer_exact(h, "GET", comma_protocol::conversation_path("g_1", "t_1"), 200, tl_detail("active", msgs, sandbox)), "its detail")
+  let r = TlRig::{ h, sigs, b, t: tl_window(b), version: 1 }
+  r.frame()
+  r
+}
+
+let TL_BRIEF : String = ",\"client_request_id\":\"delegate-task-t_1\""
+let TL_POST : String = ",\"role_label\":\"worker\",\"metadata\":{\"kind\":\"station_task\"}"
+
+fn tl_ask() -> String {
+  tl_words("m2", 2, "agent", more=",\"role_label\":\"worker\",\"metadata\":{\"kind\":\"station_task\"}", block="{\"type\":\"question\",\"prompt\":\"Which one\",\"multi_select\":false,\"allow_other\":true,\"choices\":[{\"id\":\"c1\",\"label\":\"Staging\"},{\"id\":\"c2\",\"label\":\"Prod\"}]}")
+}
+
+test "task line, end to end: its brief says Working before anyone reports, then who works, then nothing as they stop" {
+  let r = tl_open([tl_words("m1", 1, "user", more=TL_BRIEF)], sandbox="starting")
+  debug_assert(r.line() == "Working", "its Worker starting: \{r.line()}")
+  r.people([], sandbox="starting")
+  debug_assert(r.line() == "Working", "told of, nobody at work yet")
+  r.people([tl_person("p_w", "Claude", "worker")])
+  debug_assert(r.line() == "Claude is thinking", "its Worker: \{r.line()}")
+  r.people([tl_person("p_w", "Claude", "worker"), tl_person("p_r", "Router", "router")])
+  debug_assert(r.line() == "Comma and Claude are thinking", "both: \{r.line()}")
+  r.changed("active", [tl_words("m1", 1, "user", more=TL_BRIEF), tl_words("m2", 2, "agent", more=",\"role_label\":\"worker\"")])
+  r.people([tl_person("p_w", "Claude", "worker", state="stopped")])
+  debug_assert(r.line() == "", "stopped, its word said: \{r.line()}")
+}
+
+test "task line, end to end: Working ends as its Worker is done, blocked, asks, or its Task or sandbox is over" {
+  let brief = tl_words("m1", 1, "user", more=TL_BRIEF)
+  let post = tl_words("m2", 2, "agent", more=TL_POST)
+  let at_work = fn(why : String) -> TlRig {
+    let r = tl_open([brief, post])
+    r.people([])
+    debug_assert(r.line() == "Working", "before \{why}: its Worker goes on: \{r.line()}")
+    r
+  }
+  let done = at_work("done")
+  done.changed("active", [brief, post, tl_words("m3", 3, "agent", more=",\"role_label\":\"worker\",\"metadata\":{\"kind\":\"station_task\",\"declared\":\"all_done\"}")])
+  debug_assert(done.line() == "", "declared done")
+  let help = at_work("help")
+  help.changed("active", [brief, post, tl_words("m3", 3, "agent", more=",\"role_label\":\"worker\",\"metadata\":{\"kind\":\"station_task\",\"declared\":\"need_help\"}")])
+  debug_assert(help.line() == "", "declared in need of help")
+  let blocked = at_work("blocked")
+  blocked.changed("active", [brief, post, tl_words("m3", 3, "agent", more=",\"metadata\":{\"kind\":\"station_task\",\"message_type\":\"task_run_blocked\"}")])
+  debug_assert(blocked.line() == "", "its run blocked")
+  let asks = at_work("a question")
+  // (its question comes and the dock over the composer with it, there at once as ChatTaskPanel is: the thread is
+  // shorter by the dock in that one frame)
+  ui::sizes_steady_known([("", 1)])
+  asks.changed("active", [brief, tl_ask()])
+  debug_assert(asks.line() == "", "its question open")
+  for status in ["completed", "cancelled", "failed", "ready_for_review", "archived"] {
+    let over = at_work(status)
+    over.changed(status, [brief, post])
+    debug_assert(over.line() == "", "its Task \{status}")
+  }
+  for gone in ["stopped", "lost", "failed", "ended"] {
+    let down = at_work(gone)
+    down.people([], sandbox=gone)
+    debug_assert(down.line() == "", "its sandbox \{gone}")
+  }
+}
+
+test "task line, end to end: who works ends on a stop, and a stop says whose and why" {
+  let r = tl_open([tl_words("m1", 1, "user", more=TL_BRIEF), tl_words("m2", 2, "agent")])
+  r.people([tl_person("p_w", "Claude", "worker")])
+  debug_assert(r.line() == "Claude is thinking", "at work")
+  r.people([tl_person("p_w", "Claude", "worker", state="error", issue="runtime_failed")])
+  debug_assert(r.line() == "" && r.says("Claude · "), "its stop, whose it is")
+  r.people([])
+  debug_assert(r.line() == "" && !r.says("Claude · "), "cleared")
+}
+
+test "task line, end to end: a connection lost keeps the last word until the next one, which counts whole; a read refused says nothing" {
+  let msgs = [tl_words("m1", 1, "user", more=TL_BRIEF), tl_words("m2", 2, "agent")]
+  let r = tl_open(msgs)
+  r.people([tl_person("p_w", "Claude", "worker")])
+  debug_assert(r.h.stream_end(tl_events(), Some("reset")), "its stream lost")
+  r.frame()
+  debug_assert(r.line() == "Claude is thinking", "the last word kept while it is made again")
+  let no = "{\"error\":{\"code\":\"forbidden\"}}"
+  let again = fn() {
+    r.h.advance(60000L)
+    let _ = r.answered(200, tl_detail("active", msgs, "ready"))
+  }
+  again()
+  r.people([])
+  debug_assert(r.line() == "", "nobody at work by its next word")
+  r.people([tl_person("p_w", "Claude", "worker")])
+  debug_assert(r.line() == "Claude is thinking", "at work again")
+  debug_assert(r.h.stream_end(tl_events(), Some("reset")), "lost")
+  r.h.advance(60000L)
+  debug_assert(r.h.stream_accept(tl_events(), 403, no), "made again, refused")
+  r.frame()
+  r.h.advance(60000L)
+  debug_assert(r.answered(403, no), "read again once, refused")
+  // (the page itself is another by then, its composer gone: looked at anew)
+  r.t.dispose()
+  r.t = tl_window(r.b)
+  r.frame()
+  debug_assert(r.line() == "", "refused for good: \{r.line()}")
+}
+
+test "task line, end to end: another page and back shows what is so now, a Task's line on its own page alone" {
+  let brief = tl_words("m1", 1, "user", more=TL_BRIEF)
+  let r = tl_open([brief])
+  r.people([tl_person("p_w", "Claude", "worker")])
+  debug_assert(r.line() == "Claude is thinking", "at work")
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  r.frame()
+  debug_assert(r.line() == "", "away from it: \{r.line()}")
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t_1"))))
+  w31_sync(r.h, r.sigs, r.b)
+  r.people([], sandbox="ended")
+  debug_assert(r.line() == "", "done while away: \{r.line()}")
+}
+
+test "task line, end to end: a recording's brief reads as its Worker starting until its Worker posts" {
+  // (no person's word and none of the Router's: its being the brief is all that says so)
+  let brief = tl_words("m1", 1, "agent", more=",\"metadata\":{\"message_type\":\"meeting_recording\"}")
+  let r = tl_open([brief])
+  r.people([])
+  debug_assert(r.line() == "Working", "its brief newest: \{r.line()}")
+  r.changed("active", [brief, tl_words("m2", 2, "agent", more=",\"role_label\":\"worker\"")])
+  debug_assert(r.line() == "", "its Worker's word newest: \{r.line()}")
+}
+
+test "task line, end to end: a Worker starting is said no more once its Task's read is refused for good" {
+  let r = tl_open([tl_words("m1", 1, "user", more=TL_BRIEF)])
+  let starting = fn() -> Bool {
+    for l in signals::untracked(fn() { r.b.model.more.task_lines.get() }) {
+      if l.thread == "t_1" {
+        return comma_app_state::worker_starting(l.in_progress, l.newest, "", "", false)
+      }
+    }
+    false
+  }
+  r.people([])
+  debug_assert(r.line() == "Working" && starting(), "its Worker starting: \{r.line()}")
+  let no = "{\"error\":{\"code\":\"forbidden\"}}"
+  debug_assert(r.h.stream_end(tl_events(), Some("reset")), "its stream lost")
+  r.h.advance(60000L)
+  debug_assert(r.h.stream_accept(tl_events(), 403, no), "made again, refused")
+  r.frame()
+  r.h.advance(60000L)
+  debug_assert(r.answered(403, no), "read again once, refused")
+  // (the page itself is another by then: what any line of it stands on says so first, then it is looked at anew)
+  r.t.dispose()
+  for _i in 0..<2 {
+    w31_sync(r.h, r.sigs, r.b)
+  }
+  debug_assert(!starting(), "refused for good")
+  r.t = tl_window(r.b)
+  r.frame()
+  debug_assert(r.line() == "", "nothing on its page: \{r.line()}")
+}
+
+test "task line, end to end: a Task beside the chat has its line there as its page has" {
+  let (h, sigs, b) = w31_boot([])
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  w31_sync(h, sigs, b)
+  b.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenTask("t_1")))
+  w31_sync(h, sigs, b)
+  let msgs = [tl_words("m1", 1, "user", more=TL_BRIEF), tl_words("m2", 2, "agent")]
+  let r = TlRig::{ h, sigs, b, t: tl_window(b), version: 1 }
+  debug_assert(r.answered(200, tl_detail("active", msgs, "ready")), "its detail")
+  r.frame()
+  debug_assert(b.model.side_task() == "t_1" && b.open_conv != "t_1", "beside the chat, not its page")
+  r.people([tl_person("p_w", "Claude", "worker")])
+  debug_assert(r.line() == "Claude is thinking", "who works in it: \{r.line()}")
+  r.people([])
+  debug_assert(r.line() == "", "nobody any more: \{r.line()}")
+}

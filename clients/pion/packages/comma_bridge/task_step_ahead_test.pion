@@ -1,0 +1,161 @@
+// A step through the Tasks with M and K (TaskSequenceNavigator.tsx): the Tasks a step would open are read ahead in the
+// order the open one was listed in, and one kept on this device is there in the step's first frame, before the server
+// answers.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_core"
+import "comma_protocol"
+import "ui"
+import "view"
+
+let TSA_BASE : String = "/v1/comma/groups/g_p/conversations/"
+
+fn tsa_words(id : String) -> String { "The report of " + id }
+
+fn tsa_message(id : String, seq : Int, words : String) -> String {
+  "{\"message_id\":\"" + id + "\",\"kind\":\"message\",\"actor_type\":\"agent\",\"role_label\":\"delegator\",\"seq\":" + seq.to_string() + ",\"content\":[{\"type\":\"text\",\"text\":\"" + words + "\"}]}"
+}
+
+fn tsa_detail(id : String, status : String, at : Int, rows : Array[String]) -> String {
+  "{\"group_id\":\"g_p\",\"id\":\"" + id + "\",\"kind\":\"agent_task\",\"status\":\"" + status + "\",\"title\":\"Task " + id + "\",\"updated_at\":" + at.to_string() + ",\"messages\":[" + rows.join(",") + "]}"
+}
+
+// (the conversations asked of the server now and not answered yet)
+fn tsa_asked(host : comma_core::FakeHost) -> Array[String] {
+  let out : Array[String] = []
+  for r in host.waiting() {
+    if r.req.method == "GET" && r.req.path.starts_with(TSA_BASE) {
+      out.push(r.req.path.slice(TSA_BASE.length(), r.req.path.length()).to_string())
+    }
+  }
+  out
+}
+
+// (the Tasks read of the server now and not answered yet, ahead or shown: the detail reads alone)
+fn tsa_reads(host : comma_core::FakeHost) -> Array[String] {
+  let out : Array[String] = []
+  for x in tsa_asked(host) {
+    let id = x.split("?")[0].to_string()
+    if !id.contains("/") && id != "events" && !x.contains("message_limit") && !out.contains(id) { out.push(id) }
+  }
+  out
+}
+
+fn tsa_loading(t : ui::Tester) -> Bool {
+  t.query(view::Role::Status, label=comma_app::msg("tasks_loading")) is Some(_)
+}
+
+// (a key pressed and let go: one held is a repeat, which steps no further)
+fn tsa_key(t : ui::Tester, code : Int) -> Unit {
+  t.key(code)
+  t.key_release(code)
+}
+
+fn tsa_answer(host : comma_core::FakeHost, settle : () -> Unit, id : String) -> Bool {
+  let ok = host.respond("GET", TSA_BASE + id, 200, tsa_detail(id, if id.starts_with("a") { "active" } else { "ready_for_review" }, 1719999900, [tsa_message("m-" + id, 1, tsa_words(id))]))
+  settle()
+  ok
+}
+
+// (the list newest first; the board, and so the steps: a1 a2 a3, then r1 to r5)
+fn tsa_board() -> (comma_core::FakeHost, Bridge, () -> Unit, ui::Tester) {
+  let (host, b, settle) = signed_in_fake()
+  b.act(comma_app_state::AppAction::Navigate(TBB_BOARD))
+  settle()
+  let t = tbb_tree(b)
+  let rows : Array[String] = []
+  for i, id in ["a1", "r1", "r2", "r3", "a2", "r4", "r5", "a3"] {
+    rows.push(tbb_row(id, "Task " + id, if id.starts_with("a") { "active" } else { "ready_for_review" }, 1719999900 - i * 10))
+  }
+  debug_assert(host.respond("GET", TBB_LIST, 200, "{\"data\":[" + rows.join(",") + "]}"), "the list")
+  settle()
+  t.run_shown(300.0)
+  (host, b, settle, t)
+}
+
+test "P-700: the Tasks M and K would open are read ahead in the order they step through; the step's first frame shows what was read, and what the server says then takes its place" {
+  let (host, b, settle, t) = tsa_board()
+  t.click(view::Role::Button, label="Task a2")
+  settle()
+  debug_assert(b.model.task_sequence() == ["a1", "a2", "a3", "r1", "r2", "r3", "r4", "r5"], "the steps: " + b.model.task_sequence().join(","))
+  debug_assert(tsa_answer(host, settle, "a2"), "a2 read")
+  host.advance(200L)
+  settle()
+  debug_assert(tsa_reads(host) == ["a3", "a1"], "the next and the previous, ahead of the others: " + tsa_reads(host).join(","))
+  debug_assert(tsa_answer(host, settle, "a3") && tsa_answer(host, settle, "a1"), "both read")
+  debug_assert(tsa_reads(host) == ["r1", "r2"], "then those a step further: " + tsa_reads(host).join(","))
+  t.run_shown(300.0)
+  // (M: a3 at once, before the server says anything of it, and never as loading)
+  tsa_key(t, 1109)
+  debug_assert(tbb_shows(t, tsa_words("a3")) && tbb_shows(t, "Task a3") && !tsa_loading(t) && !tbb_shows(t, tsa_words("a2")), "a3 in the first frame")
+  debug_assert(tsa_reads(host).contains("a3"), "and read again")
+  // (the server fails: what is shown stays, never loading; it answers later: what it says is shown)
+  debug_assert(host.respond("GET", TSA_BASE + "a3", 500, "{\"error\":\"conversation_unavailable\"}"), "failed")
+  settle()
+  t.run_shown(300.0)
+  debug_assert(tbb_shows(t, tsa_words("a3")) && !tsa_loading(t), "a3 stays")
+  host.advance(5000L)
+  settle()
+  let more = "{\"group_id\":\"g_p\",\"id\":\"a3\",\"kind\":\"agent_task\",\"status\":\"active\",\"title\":\"Task a3\",\"updated_at\":1719999950,\"after_seq\":1,\"messages\":[" + tsa_message("m-a3-2", 2, "Now done") + "]}"
+  debug_assert(host.respond("GET", TSA_BASE + "a3?after_seq=1", 200, more), "asked again: " + tsa_asked(host).join(","))
+  settle()
+  t.run_shown(300.0)
+  debug_assert(tbb_shows(t, "Now done") && tbb_shows(t, tsa_words("a3")) && !tsa_loading(t), "the server's own")
+  // (K twice, fast: a2 as it was read, then a1)
+  tsa_key(t, 1107)
+  debug_assert(tbb_shows(t, tsa_words("a2")) && !tsa_loading(t), "a2 at once")
+  tsa_key(t, 1107)
+  debug_assert(tbb_shows(t, tsa_words("a1")) && !tsa_loading(t) && !tbb_shows(t, tsa_words("a2")), "a1 at once")
+  // (one shown from the device the account may not read any more: gone, and not loading)
+  for _i in 0..<3 {
+    let _ = host.respond("GET", TSA_BASE + "a1?after_seq=1", 404, "{\"error\":{\"code\":\"not_found\"}}")
+    settle()
+    host.advance(1300L)
+    settle()
+  }
+  t.run_shown(300.0)
+  debug_assert(!tbb_shows(t, tsa_words("a1")) && !tsa_loading(t), "a1 refused")
+  t.dispose()
+  b.assert_current()
+}
+
+test "P-700: with no Task open, the first ones listed are read ahead" {
+  let (host, b, settle, t) = tsa_board()
+  host.advance(200L)
+  settle()
+  debug_assert(tsa_reads(host) == ["a1", "r1"], "the first two: " + tsa_reads(host).join(","))
+  t.dispose()
+  b.assert_current()
+}
+
+test "P-700: a step to a Task not on this device is loading until it is read, or refused; a Task opened with no steps reads none ahead" {
+  let (host, b, settle, t) = tsa_board()
+  t.click(view::Role::Button, label="Task a2")
+  settle()
+  tsa_key(t, 1109)
+  debug_assert(tsa_loading(t), "a3 loading")
+  debug_assert(tsa_answer(host, settle, "a3"), "a3 read")
+  t.run_shown(300.0)
+  debug_assert(tbb_shows(t, tsa_words("a3")) && !tsa_loading(t), "then shown")
+  tsa_key(t, 1107)
+  debug_assert(tsa_loading(t), "a2 loading")
+  for _i in 0..<3 {
+    let _ = host.respond("GET", TSA_BASE + "a2", 404, "{\"error\":{\"code\":\"not_found\"}}")
+    settle()
+    host.advance(1300L)
+    settle()
+  }
+  t.run_shown(300.0)
+  debug_assert(!tsa_loading(t), "a2 refused: loading no more")
+  // (from a link, say: no list it came from)
+  host.advance(20000L)
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("r5"))))
+  settle()
+  debug_assert(tsa_answer(host, settle, "r5"), "r5 read")
+  host.advance(200L)
+  settle()
+  debug_assert(b.model.task_sequence().length() == 0 && tsa_reads(host).length() == 0, "none ahead: " + tsa_reads(host).join(","))
+  t.dispose()
+  b.assert_current()
+}

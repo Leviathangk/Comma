@@ -57,6 +57,8 @@ pub enum DocEditAct {
   // An earlier version restored (`onRestore`): its text (the second) becomes the edits of the newest version (the
   // first), none when it reads as the newest (the third).
   DocRestore(String, String, String)
+  // A picture put in a thread's document: the thread, the document's name, the name it is named by and its bytes.
+  DocPicturePut(String, String, String, Bytes)
 }
 
 ///|
@@ -88,6 +90,18 @@ pub fn doc_edit_of(key : String) -> Option[(String, String)] {
   }
 }
 
+// (whether a message is an Agent's, by its sender's role: a person's is the account's own or another person's in a Task
+// together; else by its name)
+fn sent_by_agent(msg : Message, senders : Array[ChatSender]) -> Bool {
+  let mut role = ""
+  for s in senders {
+    if s.message == msg.id {
+      role = s.role
+    }
+  }
+  if role != "" { role != "self" && role != "member" } else { msg.from != "" }
+}
+
 ///|
 /// The versions of document `name` that a conversation's messages hold, oldest first (`documentVersionsIn`): each of
 /// its files of that name an Agent sent or a person sent from the Group's uploads; none for a file that is no document.
@@ -97,14 +111,7 @@ pub fn document_versions_in(messages : Array[Message], files : Array[ChatFile], 
     return out
   }
   for msg in messages {
-    let mut role = ""
-    for s in senders {
-      if s.message == msg.id {
-        role = s.role
-      }
-    }
-    // (a person's: the account's own or another person's in a Task together; else an Agent's)
-    let agent = if role != "" { role != "self" && role != "member" } else { msg.from != "" }
+    let agent = sent_by_agent(msg, senders)
     for f in files {
       // (a file named by its path on the sender's computer is not in the Group's uploads: there is nothing to read)
       if f.message == msg.id && f.name == name && !f.local && (f.index >= 0 || f.path != "") {
@@ -232,9 +239,9 @@ pub fn AppModel::doc_versions(self : AppModel, thread : String, name : String) -
 
 ///|
 /// What the next message of `thread` carries of the documents the person edited (`documentVersionsToCarry`): the edits of
-/// each document's newest version there that no message carried, as (version key, file name, the document).
-pub fn AppModel::documents_to_carry(self : AppModel, thread : String) -> Array[(String, String, String)] {
-  let out : Array[(String, String, String)] = []
+/// each document's newest version there that no message carried, with the pictures the person put in it that it names.
+pub fn AppModel::documents_to_carry(self : AppModel, thread : String) -> Array[DocCarry] {
+  let out : Array[DocCarry] = []
   if thread == "" {
     return out
   }
@@ -247,7 +254,16 @@ pub fn AppModel::documents_to_carry(self : AppModel, thread : String) -> Array[(
         let versions = signals::untracked(fn() { self.doc_versions(thread, name) })
         // (only the newest version's: a message that carried an earlier one's would put them over the newer one)
         if versions.length() > 0 && doc_edit_key(thread, versions[versions.length() - 1].key, name) == x.key {
-          out.push((x.key, name, x.markdown))
+          let pictures : Array[(String, Bytes)] = []
+          for p in document_picture_names(x.markdown) {
+            match self.doc_picture_staged(thread, name, p) {
+              // (never more than one message takes beside the document: it would wait for good)
+              Some(b) if pictures.length() < ATTACHMENTS_MAX - 1 => pictures.push((p, b))
+              _ => ()
+            }
+          }
+          let reference = signals::untracked(fn() { self.passage_reference(thread, versions[versions.length() - 1].file) })
+          out.push(DocCarry::{ key: x.key, reference, name, markdown: x.markdown, pictures })
         }
       }
       _ => ()
@@ -306,6 +322,10 @@ fn AppModel::apply_doc_edit(self : AppModel, a : DocEditAct) -> Array[Effect] {
       } else {
         self.keep_doc_edits(doc_edits_put(xs, latest, restored))
       }
+    DocEditAct::DocPicturePut(thread, file, name, bytes) => {
+      self.stage_doc_picture(thread, file, name, bytes)
+      []
+    }
   }
 }
 
@@ -336,69 +356,4 @@ fn AppModel::doc_carry_undone(self : AppModel, thread : String) -> Array[Effect]
     }
   }
   if keys.length() == 0 { [] } else { self.apply_doc_edit(DocEditAct::DocMarkSent(thread, keys, false)) }
-}
-
-///|
-/// Two versions of a document line by line (DocumentDiffView): every line of either in reading order, with 0 where both
-/// have it, -1 where only the earlier one does (taken away), 1 where only the newer one does (added). Past
-/// 4,000,000 line pairs the earlier version reads as taken away whole and the newer as added.
-pub fn doc_line_diff(before : String, after : String) -> Array[(Int, String)] {
-  let a = doc_lines(before)
-  let b = doc_lines(after)
-  let n = a.length()
-  let k = b.length()
-  let out : Array[(Int, String)] = []
-  if n > 0 && k > 4000000 / n {
-    for l in a {
-      out.push((-1, l))
-    }
-    for l in b {
-      out.push((1, l))
-    }
-    return out
-  }
-  // (the longest run both share from each pair of places on: lcs[i * (k + 1) + j])
-  let lcs : Array[Int] = Array::make((n + 1) * (k + 1), 0)
-  let mut i = n - 1
-  while i >= 0 {
-    let mut j = k - 1
-    while j >= 0 {
-      lcs[i * (k + 1) + j] = if a[i] == b[j] {
-        lcs[(i + 1) * (k + 1) + j + 1] + 1
-      } else {
-        let down = lcs[(i + 1) * (k + 1) + j]
-        let right = lcs[i * (k + 1) + j + 1]
-        if down >= right { down } else { right }
-      }
-      j = j - 1
-    }
-    i = i - 1
-  }
-  let mut x = 0
-  let mut y = 0
-  while x < n || y < k {
-    if x < n && y < k && a[x] == b[y] {
-      out.push((0, a[x]))
-      x = x + 1
-      y = y + 1
-    } else if x < n && (y >= k || lcs[(x + 1) * (k + 1) + y] >= lcs[x * (k + 1) + y + 1]) {
-      out.push((-1, a[x]))
-      x = x + 1
-    } else {
-      out.push((1, b[y]))
-      y = y + 1
-    }
-  }
-  out
-}
-
-///|
-/// Whether two versions read differently (`documentDiffHasChanges`).
-pub fn doc_diff_changed(d : Array[(Int, String)]) -> Bool {
-  for x in d {
-    if x.0 != 0 {
-      return true
-    }
-  }
-  false
 }

@@ -1,0 +1,700 @@
+// Comma's receivers on the local network by mDNS in this process (the Electron app's `airdrop/lan-platform.ts`
+// `advertise` and `browse`, over bonjour-service): how Windows, which has no mDNS command, advertises and finds them, and
+// Linux without Avahi. macOS keeps its own Bonjour, Linux its Avahi (`nearby_way`).
+//
+// - What is said (`LanAdvert`, `lan_ask`, `lan_found`): records and packets, no socket and no clock of their own. A
+//   receiver is `<name>._comma-nearby._tcp.local`, its host one of Comma's own made from the receiver's id
+//   (`lan_nearby_host`): the system's name belongs to the system's responder.
+// - When it is said (`lan_advertise`, `lan_browse`): over the ports a caller gives (`LanPorts`), so the tests wind the
+//   clock. An advertisement ends with its link's stop, looked at every `LAN_SLICE_MS`: the goodbye said if it had been
+//   announced, the socket closed. A browse ends after `LAN_BROWSE_MS`, or with its stop. A socket that cannot be had, or
+//   breaks, is let go and asked for again with the next look at the networks (`LAN_LOOK_MS`) while advertising, and ends
+//   a browse.
+// - The real ports (`lan_ports`): one UDP socket on 5353 beside the system's own, in 224.0.0.251 on every IPv4 network.
+//
+// Beyond Electron: said on every network rather than the system's default one alone (Windows machines often have a
+// virtual switch as theirs), a browse asks three times (a lost datagram is not asked again otherwise), and a name taken
+// on the network is changed ("Lin (2)") where bonjour-service gives the advertisement up.
+
+import "comma_protocol"
+import "dns"
+import "hostapi"
+import "netwatch"
+import "signals"
+import "udp"
+
+///|
+/// `NearbyHost::helpers`' way where this process speaks mDNS itself.
+pub let NEARBY_IN_PROCESS : String = "in-process"
+
+/// How long a browse listens (lan-nearby.ts `BROWSE_MS`).
+let LAN_BROWSE_MS : Int64 = 5000L
+/// The longest wait before a stop is looked at.
+let LAN_SLICE_MS : Int64 = 100L
+/// How often the networks are looked at (multicast-dns `update`, 5 s), and a socket that failed asked for again.
+let LAN_LOOK_MS : Int64 = 5000L
+/// Between two probes (bonjour-service `registry.ts`: three, 250 ms apart, the first after up to 250 ms).
+let LAN_PROBE_MS : Int64 = 250L
+/// The second announcement's wait: three times longer each time after, until it would be an hour (`REANNOUNCE_MAX_MS`,
+/// `REANNOUNCE_FACTOR`).
+let LAN_AGAIN_MS : Int64 = 3000L
+let LAN_AGAIN_MAX_MS : Int64 = 3600000L
+/// Names tried before an advertisement is given up: "Lin", "Lin (2)", … "Lin (10)".
+let LAN_NAMES : Int = 10
+/// Receivers one browse takes in (nearby.ts shows 64).
+let LAN_FOUND_MAX : Int = 64
+/// Packets heard one after another before the clock and the stop are looked at.
+let LAN_BURST : Int = 32
+
+///|
+/// Which way this computer looks for and advertises Comma's receivers: the system's mDNS tool where it was found, else
+/// this process ("" on macOS, whose `dns-sd` is always there).
+pub fn nearby_way(os : DesktopOs, tool : String) -> String {
+  if tool != "" {
+    tool
+  } else if os == DesktopOs::MacOS {
+    ""
+  } else {
+    NEARBY_IN_PROCESS
+  }
+}
+
+///|
+/// The mDNS host name a receiver's address records go by (lan-platform.ts `lanNearbyHost`), without `.local`.
+pub fn lan_nearby_host(id : String) -> String {
+  let sb = StringBuilder::new()
+  let lower = comma_protocol::ascii_lower(id)
+  let mut dash = false
+  for i in 0..<lower.length() {
+    let c = lower.code_unit_at(i)
+    if (c >= 0x61 && c <= 0x7A) || (c >= 0x30 && c <= 0x39) {
+      sb.write_string(lower.slice(i, i + 1))
+      dash = false
+    } else if !dash {
+      sb.write_string("-")
+      dash = true
+    }
+  }
+  let all = sb.to_string()
+  let label = (if all.length() > 50 { all.slice(0, 50) } else { all }).trim("-").to_string()
+  if label == "" { "comma-nearby" } else { "comma-nearby-" + label }
+}
+
+// --- What is said ---------------------------------------------------------------------------------------------------
+
+// (a name under `.local`, from its first labels)
+fn lan_name(labels : Array[String]) -> dns::Name {
+  let all : Array[Bytes] = []
+  for l in labels {
+    all.push(l.to_bytes())
+  }
+  all.push("local".to_bytes())
+  match dns::Name::from_labels(all) {
+    Ok(n) => n
+    Err(_) => dns::Name::root()
+  }
+}
+
+fn lan_type() -> dns::Name {
+  lan_name(NEARBY_SERVICE.split("."))
+}
+
+// (an mDNS packet's bytes: no id (RFC 6762 §18.1); an answer is an authority's)
+fn lan_packet(questions : Array[dns::Question], answers : Array[dns::ResourceRecord], additionals : Array[dns::ResourceRecord]) -> Bytes {
+  let header = dns::Header::{ ..dns::Header::new(0), rd: false, qr: answers.length() > 0, aa: answers.length() > 0 }
+  match dns::encode_message(dns::Message::{ header, questions, answers, authorities: [], additionals }) {
+    Ok(b) => b
+    Err(_) => Bytes::new(0)
+  }
+}
+
+///|
+/// The question a browse asks: who offers the service.
+pub fn lan_ask() -> Bytes {
+  lan_packet([dns::Question::new(lan_type(), dns::type_ptr, dns::class_in)], [], [])
+}
+
+///|
+/// The receivers an mDNS answer names whole (bonjour-service `browser.ts` `buildServicesFor`: a service's pointer, SRV,
+/// TXT and addresses in one packet, none of them a goodbye): the one without an id or an address left out, and
+/// `self_id`'s. IPv4 addresses first.
+pub fn lan_found(packet : Bytes, self_id : String) -> Array[NearbyService] {
+  let out : Array[NearbyService] = []
+  let m = match dns::decode_message(packet) {
+    Ok(m) if m.header.qr => m
+    _ => return out
+  }
+  let all : Array[dns::ResourceRecord] = []
+  for r in m.answers {
+    if r.ttl > 0L { all.push(r) }
+  }
+  for r in m.additionals {
+    if r.ttl > 0L { all.push(r) }
+  }
+  let kind = lan_type()
+  for r in all {
+    let one = match r.rdata {
+      dns::RData::PTR(n) if r.name.eq_ignore_case(kind) => n
+      _ => continue
+    }
+    if out.length() >= LAN_FOUND_MAX {
+      break
+    }
+    match lan_service(one, all) {
+      Some(s) => if s.id != self_id { out.push(s) }
+      None => ()
+    }
+  }
+  out
+}
+
+fn lan_service(one : dns::Name, all : Array[dns::ResourceRecord]) -> Option[NearbyService] {
+  let labels = one.labels()
+  if labels.length() == 0 {
+    return None
+  }
+  let mut srv : Option[dns::SrvData] = None
+  let mut id = ""
+  let mut air = ""
+  for r in all {
+    if r.name.eq_ignore_case(one) {
+      match r.rdata {
+        dns::RData::SRV(s) => srv = Some(s)
+        dns::RData::TXT(parts) => {
+          for p in parts {
+            let t = p.to_string()
+            let lower = comma_protocol::ascii_lower(t)
+            // (TXT keys are case-insensitive: RFC 6763 §6.4)
+            if lower.starts_with("id=") {
+              id = t.slice(3, t.length())
+            } else if lower.starts_with("airdrop=") {
+              air = t.slice(8, t.length())
+            }
+          }
+        }
+        _ => ()
+      }
+    }
+  }
+  let at = match srv {
+    Some(s) if id != "" && s.port > 0 => s
+    _ => return None
+  }
+  let addresses : Array[String] = []
+  let v6 : Array[String] = []
+  for r in all {
+    if r.name.eq_ignore_case(at.target) {
+      match r.rdata {
+        dns::RData::A(a) => addresses.push(a.to_string())
+        dns::RData::AAAA(a) => v6.push(a.to_string())
+        _ => ()
+      }
+    }
+  }
+  addresses.extend(v6)
+  if addresses.length() == 0 { None } else { Some(NearbyService::{ name: labels[0].to_string(), id, air_drop: air, addresses, port: at.port }) }
+}
+
+///|
+/// This computer's addresses, as its records give them: IPv4 `a<<24 | b<<16 | c<<8 | d`, IPv6 its two halves.
+#derive(Eq)
+pub struct LanAddrs {
+  pub v4 : Array[Int64]
+  pub v6 : Array[(Int64, Int64)]
+}
+
+///|
+/// This computer's receiver as the network is told of it: probed, announced, its questions answered, and its goodbye.
+pub struct LanAdvert {
+  id : String
+  air : String
+  port : Int
+  base : String
+  host : dns::Name
+  mut addrs : LanAddrs
+  // (the name it goes by, and how many have been tried)
+  mut name : String
+  mut names : Int
+  // (probes said; -1 once announced)
+  mut probes : Int
+  // (when something is said next, None once nothing is; the wait after the next announcement)
+  mut due : Option[Int64]
+  mut again : Int64
+}
+
+///|
+/// The receiver `id` on `port`, named `name`, its AirDrop receiver's id `air` ("" none), from `first` (the first probe).
+pub fn LanAdvert::new(name~ : String, id~ : String, air~ : String, port~ : Int, addrs~ : LanAddrs, first~ : Int64) -> LanAdvert {
+  // (bonjour-service `service.ts`: a dot is no part of a name)
+  let base = name.split(".").join("-")
+  let base = if base == "" { "Comma" } else { base }
+  LanAdvert::{ id, air, port, base, host: lan_name([lan_nearby_host(id)]), addrs, name: lan_label(base, 1), names: 1, probes: 0, due: Some(first), again: LAN_AGAIN_MS }
+}
+
+// (a name's label: at most 63 bytes, cut between two characters, the number it took kept whole)
+fn lan_label(base : String, n : Int) -> String {
+  let tail = if n > 1 { " (" + n.to_string() + ")" } else { "" }
+  let mut end = base.length()
+  if end > 63 - tail.length() {
+    end = 63 - tail.length()
+    while end > 0 && (base.code_unit_at(end) & 0xC0) == 0x80 {
+      end -= 1
+    }
+  }
+  base.slice(0, end).to_string() + tail
+}
+
+fn LanAdvert::full(self : LanAdvert) -> dns::Name {
+  let labels = [self.name]
+  labels.extend(NEARBY_SERVICE.split("."))
+  lan_name(labels)
+}
+
+///|
+/// Whether the network has been told of it.
+pub fn LanAdvert::announced(self : LanAdvert) -> Bool {
+  self.probes < 0
+}
+
+// (its records (bonjour-service `service.ts` `records`); all of them with no time left in a goodbye)
+fn LanAdvert::records(self : LanAdvert, bye~ : Bool = false) -> Array[dns::ResourceRecord] {
+  let out : Array[dns::ResourceRecord] = []
+  let add = fn(name : dns::Name, rtype : Int, ttl : Int64, rdata : dns::RData) {
+    out.push(dns::ResourceRecord::{ name, rtype, rclass: dns::class_in, ttl: if bye { 0L } else { ttl }, rdata })
+  }
+  let full = self.full()
+  let txt = ["v=1".to_bytes(), ("id=" + self.id).to_bytes()]
+  if self.air != "" {
+    txt.push(("airdrop=" + self.air).to_bytes())
+  }
+  add(lan_type(), dns::type_ptr, 28800L, dns::RData::PTR(full))
+  add(full, dns::type_srv, 120L, dns::RData::SRV(dns::SrvData::{ priority: 0, weight: 0, port: self.port, target: self.host }))
+  add(full, dns::type_txt, 4500L, dns::RData::TXT(txt))
+  add(lan_name(["_services", "_dns-sd", "_udp"]), dns::type_ptr, 120L, dns::RData::PTR(lan_type()))
+  for a in self.addrs.v4 {
+    add(self.host, dns::type_a, 120L, dns::RData::A(dns::Ipv4Addr::new((a >> 24).to_int(), (a >> 16).to_int(), (a >> 8).to_int(), a.to_int())))
+  }
+  for a in self.addrs.v6 {
+    add(self.host, dns::type_aaaa, 120L, dns::RData::AAAA(dns::Ipv6Addr::{ hi: a.0.to_uint64(), lo: a.1.to_uint64() }))
+  }
+  out
+}
+
+///|
+/// What is said at `now`, where something is due: a probe for its name, then the receiver, then the receiver again
+/// ever more seldom, and nothing more past an hour's wait.
+pub fn LanAdvert::tick(self : LanAdvert, now : Int64) -> Option[Bytes] {
+  match self.due {
+    Some(t) if t <= now => ()
+    _ => return None
+  }
+  if self.probes >= 0 && self.probes < 3 {
+    self.probes += 1
+    self.due = Some(now + LAN_PROBE_MS)
+    return Some(lan_packet([dns::Question::new(self.full(), dns::type_any, dns::class_in)], [], []))
+  }
+  if self.probes >= 0 {
+    self.probes = -1
+    self.again = LAN_AGAIN_MS
+  }
+  self.due = if self.again < LAN_AGAIN_MAX_MS { Some(now + self.again) } else { None }
+  self.again = self.again * 3L
+  Some(lan_packet([], self.records(), []))
+}
+
+///|
+/// A packet heard at `now`: the answer to say to the group, for a question about the receiver once it is announced
+/// (bonjour-service `server.ts`: one answer for the packet, the addresses and the rest beside a pointer). Another
+/// computer's answer about the name while it is being probed takes the name: the next one is probed from the start, or
+/// after `LAN_NAMES` of them the advertisement is given up (`given_up`).
+pub fn LanAdvert::hear(self : LanAdvert, packet : Bytes, now : Int64) -> Option[Bytes] {
+  let m = match dns::decode_message(packet) {
+    Ok(m) => m
+    Err(_) => return None
+  }
+  if m.header.qr {
+    if self.probes >= 0 && self.due is Some(_) && self.taken(m) {
+      if self.names >= LAN_NAMES {
+        self.due = None
+      } else {
+        self.names += 1
+        self.name = lan_label(self.base, self.names)
+        self.probes = 0
+        self.due = Some(now + LAN_PROBE_MS)
+      }
+    }
+    return None
+  }
+  if self.probes >= 0 {
+    return None
+  }
+  let mine = self.records()
+  let said : Array[Int] = []
+  let beside : Array[Int] = []
+  for q in m.questions {
+    for i, r in mine {
+      if (q.qtype == r.rtype || q.qtype == dns::type_any) && r.name.eq_ignore_case(q.name) && !said.contains(i) {
+        said.push(i)
+      }
+    }
+  }
+  if said.length() == 0 {
+    return None
+  }
+  let full = self.full()
+  for i, r in mine {
+    let asked = said.contains(0) && r.name.eq_ignore_case(full)
+    let reached = (said.contains(0) || said.contains(1)) && r.name.eq_ignore_case(self.host)
+    if (asked || reached) && !said.contains(i) {
+      beside.push(i)
+    }
+  }
+  let pick = fn(at : Array[Int]) -> Array[dns::ResourceRecord] {
+    let out : Array[dns::ResourceRecord] = []
+    for i in at {
+      out.push(mine[i])
+    }
+    out
+  }
+  Some(lan_packet([], pick(said), pick(beside)))
+}
+
+// (whether an answer gives the name to another host than this receiver's own)
+fn LanAdvert::taken(self : LanAdvert, m : dns::Message) -> Bool {
+  let full = self.full()
+  let mut named = false
+  for rs in [m.answers, m.additionals] {
+    for r in rs {
+      if r.ttl > 0L && r.name.eq_ignore_case(full) {
+        match r.rdata {
+          dns::RData::SRV(s) if s.target.eq_ignore_case(self.host) => return false
+          _ => named = true
+        }
+      }
+    }
+  }
+  named
+}
+
+///|
+/// Whether every name it tried was taken: it is never announced.
+pub fn LanAdvert::given_up(self : LanAdvert) -> Bool {
+  self.probes >= 0 && self.due is None
+}
+
+///|
+/// This computer's addresses, or its way to the network, changed: the receiver told again from now, once it was before.
+pub fn LanAdvert::moved(self : LanAdvert, addrs : LanAddrs, now : Int64) -> Unit {
+  self.addrs = addrs
+  if self.announced() {
+    self.due = Some(now)
+    self.again = LAN_AGAIN_MS
+  }
+}
+
+///|
+/// Its goodbye, where the network was told of it.
+pub fn LanAdvert::bye(self : LanAdvert) -> Option[Bytes] {
+  if self.announced() { Some(lan_packet([], self.records(bye=true), [])) } else { None }
+}
+
+// --- When it is said ------------------------------------------------------------------------------------------------
+
+///|
+/// A way to the group: said to it on every network, the next packet heard within so many milliseconds (None, none; an
+/// error, the way is broken), this computer's addresses after a new look at its networks, and its end.
+pub struct LanWire {
+  pub say : (Bytes) -> Unit
+  pub hear : (Int) -> Result[Option[Bytes], String]
+  pub look : () -> LanAddrs
+  pub close : () -> Unit
+}
+
+///|
+/// What a browse and an advertisement need of the computer: a way to the group, the time and a wait in milliseconds, a
+/// number under the one given by chance, and the log.
+pub struct LanPorts {
+  pub open : () -> Result[LanWire, String]
+  pub now : () -> Int64
+  pub wait : (Int) -> Unit
+  pub chance : (Int) -> Int
+  pub log : (String) -> Unit
+}
+
+///|
+/// The receiver advertised until `stop` is set.
+pub fn lan_advertise(p : LanPorts, stop : AtomicInt, name~ : String, id~ : String, air~ : String, port~ : Int) -> Unit {
+  let ad = LanAdvert::new(name~, id~, air~, port~, addrs=LanAddrs::{ v4: [], v6: [] }, first=(p.now)() + (p.chance)(LAN_PROBE_MS.to_int()).to_int64())
+  let mut wire : Option[LanWire] = None
+  let mut look = (p.now)()
+  let mut failed = ""
+  while stop.load() == 0 && !ad.given_up() {
+    let now = (p.now)()
+    if look <= now {
+      look = now + LAN_LOOK_MS
+      match wire {
+        Some(x) => {
+          let addrs = (x.look)()
+          if addrs != ad.addrs { ad.moved(addrs, now) }
+        }
+        None =>
+          match (p.open)() {
+            Ok(x) => {
+              wire = Some(x)
+              ad.moved((x.look)(), now)
+            }
+            Err(e) => {
+              // (said once: the same one comes back while it lasts)
+              if e != failed { (p.log)("nearby: the local network's mDNS failed: " + e) }
+              failed = e
+            }
+          }
+      }
+    }
+    let x = match wire {
+      Some(x) => x
+      None => {
+        (p.wait)((if look - now < LAN_SLICE_MS { look - now } else { LAN_SLICE_MS }).to_int())
+        continue
+      }
+    }
+    match ad.tick(now) {
+      Some(b) => (x.say)(b)
+      None => ()
+    }
+    let mut until = if look < now + LAN_SLICE_MS { look } else { now + LAN_SLICE_MS }
+    match ad.due {
+      Some(t) if t < until => until = t
+      _ => ()
+    }
+    let mut wait = if until > now { (until - now).to_int() } else { 0 }
+    for _ in 0..<LAN_BURST {
+      match (x.hear)(wait) {
+        Ok(Some(b)) =>
+          match ad.hear(b, (p.now)()) {
+            Some(a) => (x.say)(a)
+            None => ()
+          }
+        Ok(None) => break
+        Err(e) => {
+          (x.close)()
+          wire = None
+          if e != failed { (p.log)("nearby: the local network's mDNS failed: " + e) }
+          failed = e
+          break
+        }
+      }
+      wait = 0
+    }
+  }
+  if ad.given_up() {
+    (p.log)("nearby: this computer's name is taken on the local network.")
+  }
+  match wire {
+    Some(x) => {
+      match ad.bye() {
+        Some(b) => (x.say)(b)
+        None => ()
+      }
+      (x.close)()
+    }
+    None => ()
+  }
+}
+
+///|
+/// The receivers heard in `LAN_BROWSE_MS`, each once; `found` is told all so far whenever one more comes. Why not, where
+/// there is no way to the group. `stop` ends it early.
+pub fn lan_browse(p : LanPorts, stop : AtomicInt, self_id : String, found : (Array[NearbyService]) -> Unit) -> Result[Array[NearbyService], String] {
+  let x = match (p.open)() {
+    Ok(x) => x
+    Err(e) => return Err(e)
+  }
+  let _ = (x.look)()
+  let out : Array[NearbyService] = []
+  let began = (p.now)()
+  let asks = [0L, 1000L, 3000L]
+  let mut asked = 0
+  let mut broken = false
+  while stop.load() == 0 && !broken {
+    let at = (p.now)() - began
+    if at >= LAN_BROWSE_MS {
+      break
+    }
+    if asked < asks.length() && at >= asks[asked] {
+      asked += 1
+      (x.say)(lan_ask())
+    }
+    let next = if asked < asks.length() { asks[asked] } else { LAN_BROWSE_MS }
+    let mut wait = (if next - at < LAN_SLICE_MS { next - at } else { LAN_SLICE_MS }).to_int()
+    if wait < 0 { wait = 0 }
+    for _ in 0..<LAN_BURST {
+      match (x.hear)(wait) {
+        Ok(Some(b)) => {
+          let had = out.length()
+          for s in lan_found(b, self_id) {
+            let mut known = out.length() >= LAN_FOUND_MAX
+            for o in out {
+              if o.id == s.id { known = true }
+            }
+            if !known { out.push(s) }
+          }
+          if out.length() > had { found(out) }
+        }
+        Ok(None) => break
+        Err(_) => {
+          broken = true
+          break
+        }
+      }
+      wait = 0
+    }
+  }
+  (x.close)()
+  Ok(out)
+}
+
+// --- The real network -----------------------------------------------------------------------------------------------
+
+let LAN_GROUP : udp::IpAddr = udp::IpAddr::V4(0xE00000FBL)
+/// Where mDNS is spoken.
+let LAN_PORT : Int = 5353
+
+///|
+/// This computer's own IPv4 networks (address, prefix), for `lan_address_order`.
+pub fn lan_own_nets() -> Array[(Int64, Int)] {
+  let out : Array[(Int64, Int)] = []
+  let interfaces = match netwatch::snapshot() {
+    Ok(s) => s.interfaces
+    Err(_) => return out
+  }
+  for i in interfaces {
+    for n in i.addrs {
+      match n.addr {
+        netwatch::IpAddr::V4(a) => out.push((a, n.prefix_len))
+        _ => ()
+      }
+    }
+  }
+  out
+}
+
+// (what a look at the networks says: the address of each to join the group by, and those the records give: of an
+// interface that is up, has a hardware address and is not the computer's own loop (bonjour-service `service.ts`))
+fn lan_networks(interfaces : Array[netwatch::Interface]) -> (Array[Int64], LanAddrs) {
+  let joins : Array[Int64] = []
+  let v4 : Array[Int64] = []
+  let v6 : Array[(Int64, Int64)] = []
+  for i in interfaces {
+    if !i.is_up() || i.is_loopback() {
+      continue
+    }
+    let hard = match i.mac {
+      Some(m) => m != 0L
+      None => false
+    }
+    let mut joined = false
+    for n in i.addrs {
+      match n.addr {
+        netwatch::IpAddr::V4(a) => {
+          if !joined && i.is_multicast() {
+            joined = true
+            joins.push(a)
+          }
+          if hard && !v4.contains(a) { v4.push(a) }
+        }
+        netwatch::IpAddr::V6(hi, lo) => if hard && !n.flags.tentative && !n.flags.duplicated && !v6.contains((hi, lo)) { v6.push((hi, lo)) }
+      }
+    }
+  }
+  (joins, LanAddrs::{ v4, v6 })
+}
+
+// (a socket on `port` in the group on every network, its networks looked at by `networks`)
+fn lan_wire(port : Int, networks : () -> Option[(Array[Int64], LanAddrs)]) -> Result[LanWire, String] {
+  let sock = match udp::UdpSocket::bind_multicast_v4(port) {
+    Ok(s) => s
+    Err(e) => return Err(e.message())
+  }
+  let _ = sock.set_multicast_ttl_v4(255)
+  let _ = sock.set_multicast_loop_v4(true)
+  let bufs = udp::RecvBuffers::new(1, 65537)
+  let to = udp::SocketAddr::new(LAN_GROUP, port)
+  let joined : Array[Int64] = []
+  // (packets Linux joined into one, given one by one)
+  let held : Array[Bytes] = []
+  let known = signals::ref_new(LanAddrs::{ v4: [], v6: [] })
+  Ok(LanWire::{
+    say: fn(b : Bytes) {
+      if b.length() == 0 { return }
+      let on = if joined.length() > 0 { joined } else { [0L] }
+      for via in on {
+        if sock.set_multicast_if_v4(udp::IpAddr::V4(via)) is Ok(_) {
+          // (a network that does not take it now: whoever asked asks again)
+          let _ = sock.try_send(udp::Transmit::new(to, b))
+        }
+      }
+    },
+    hear: fn(ms : Int) -> Result[Option[Bytes], String] {
+      if held.length() > 0 { return Ok(Some(held.remove(0))) }
+      match sock.poll_readable(ms) {
+        Ok(true) => ()
+        Ok(false) => return Ok(None)
+        Err(e) => return Err(e.message())
+      }
+      match sock.recv(bufs) {
+        Ok(n) if n > 0 => {
+          let m = bufs.meta(0)
+          let step = if m.stride > 0 { m.stride } else { m.len }
+          let mut at = 0
+          while at < m.len && !m.truncated {
+            let end = if at + step < m.len { at + step } else { m.len }
+            held.push(bufs.data().slice(at, end))
+            at = end
+          }
+          Ok(if held.length() > 0 { Some(held.remove(0)) } else { None })
+        }
+        Ok(_) => Ok(None)
+        Err(e) => if e.is_would_block() { Ok(None) } else { Err(e.message()) }
+      }
+    },
+    look: fn() -> LanAddrs {
+      match networks() {
+        Some((on, addrs)) => {
+          for via in joined.copy() {
+            if !on.contains(via) { let _ = sock.leave_multicast_v4(LAN_GROUP, udp::IpAddr::V4(via)) }
+          }
+          let now : Array[Int64] = []
+          for via in on {
+            if joined.contains(via) || sock.join_multicast_v4(LAN_GROUP, udp::IpAddr::V4(via)) is Ok(_) { now.push(via) }
+          }
+          joined.clear()
+          joined.extend(now)
+          known.v = addrs
+          addrs
+        }
+        None => known.v
+      }
+    },
+    close: fn() { let _ = sock.close() },
+  })
+}
+
+///|
+/// The real ports of a worker's thread.
+pub fn lan_ports(w : World) -> LanPorts {
+  LanPorts::{
+    open: fn() {
+      lan_wire(LAN_PORT, fn() {
+        match netwatch::snapshot() {
+          Ok(s) => Some(lan_networks(s.interfaces))
+          Err(_) => None
+        }
+      })
+    },
+    now: fn() { clock_monotonic_us() / 1000L },
+    wait: fn(ms : Int) { sleep_ms(w, ms) },
+    chance: fn(under : Int) { (clock_monotonic_us() % under.to_int64()).to_int() },
+    log: fn(line : String) { hostapi::log(line) },
+  }
+}

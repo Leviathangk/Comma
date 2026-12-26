@@ -26,6 +26,8 @@ defmodule BridgeForTeams.Application do
       problems Salix reports through `SalixAgent.Ports.OwnerAlerts`.
     * `BridgeForTeams.DreamingDistillation.Worker` — starts the due offline
       Dreaming windows of the `"cxo"` Swarms.
+    * `BridgeForTeams.ProactiveReflection.Worker` — runs bounded ticks for
+      2-hour and daily proactive reflection on active `"standard"` Swarms.
 
     * `BridgeForTeams.CftAnalytics.Queue` — when a product analytics project is
       configured, the bounded queue that exports Comma for Teams signup funnel
@@ -40,6 +42,13 @@ defmodule BridgeForTeams.Application do
     configure_salix_im_diagnostic_sink()
     SystemsRuntime.put_env(:salix_im, :organizations, BridgeForTeams.Orgs)
     SystemsRuntime.put_env(:salix_im, :group_triage_scope, BridgeForTeams.Triage)
+
+    SystemsRuntime.put_env(
+      :salix_im,
+      :proactive_reflection_wake_gate,
+      BridgeForTeams.PresetReflectionLoops
+    )
+
     SystemsRuntime.put_env(:salix_agent, :owner_alerts, BridgeForTeams.OwnerNotifications)
     SystemsRuntime.put_env(:salix_agent, :workspace_knowledge_scope, BridgeForTeams.Triage)
 
@@ -109,6 +118,15 @@ defmodule BridgeForTeams.Application do
         )
         |> Keyword.get(:enabled, true),
         BridgeForTeams.DreamingDistillation.Worker
+      )
+      |> maybe_add(
+        SystemsRuntime.get_env(
+          :bridge_for_teams_core,
+          BridgeForTeams.ProactiveReflection.Worker,
+          []
+        )
+        |> Keyword.get(:enabled, false),
+        BridgeForTeams.ProactiveReflection.Worker
       )
       |> maybe_add(
         SystemsRuntime.get_env(

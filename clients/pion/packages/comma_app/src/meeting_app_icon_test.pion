@@ -1,0 +1,96 @@
+// The mark of the app a meeting is detected in, on the recorder's card (MeetingRecorderWindowApp.tsx): the app's own
+// icon as the system has it, else the logo or the camera; a meeting in a browser names no app and has no mark.
+import "comma_app_state"
+import "comma_i18n"
+import "comma_icons"
+import "comma_ui"
+import "ui"
+import "view"
+
+fn mai_offer(m : comma_app_state::AppModel, key : String, name : String) -> Unit {
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::MeetingOffered(key, name))))
+}
+
+fn mai_icon(m : comma_app_state::AppModel, app : String) -> Unit {
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ScreenAppIcon(app, comma_icons::comma_app_icon_png()))))
+}
+
+// (whether `app`'s own icon was taken up as a picture, and the marks drawn just before the words at `x`: how wide and high)
+fn mai_marks(t : ui::Tester, x : Double) -> Array[(Double, Double)] {
+  let out : Array[(Double, Double)] = []
+  for d in t.drawn_images() {
+    if d[0] < x && d[0] > x - 24.0 && d[8] > 0.5 {
+      out.push((d[2], d[3]))
+    }
+  }
+  out
+}
+
+fn mai_said(marks : Array[(Double, Double)]) -> String {
+  let mut out = ""
+  for k in marks {
+    out = out + "\{k.0}x\{k.1} "
+  }
+  out
+}
+
+fn mai_taken(app : String) -> Bool {
+  ui::has_image(mac_icon_key("meeting/" + app))
+}
+
+fn mai_words(t : ui::Tester, words : String) -> Option[Double] {
+  for d in t.drawn() {
+    if d.words == words && d.alpha > 0.5 {
+      return Some(d.x)
+    }
+  }
+  None
+}
+
+fn mai_opened() -> (comma_app_state::AppModel, ui::Tester) {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let m = comma_app_state::AppModel::new(tasks=[])
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["meeting", comma_app_state::app_menu]))))
+  m.act(comma_app_state::AppAction::Clock(10000L))
+  let side = RecorderWindowSide::{ drag: fn(_k : view::DragIs, _x : Double, _y : Double) { () }, card: fn(_w : Double, _h : Double, _menu : Bool, _laid : Option[(Double, Double)]) { () }, hit_card: fn(_w : Double, _h : Double) { () }, lies: fn() { view::Lies::Middle } }
+  let t = ui::Tester::tree(fn(root : view::View) { meeting_recorder_window(root, m, side) }, w=560.0, h=240.0, theme=comma_ui::ui_theme, platform=0)
+  (m, t)
+}
+
+test "meeting app icon: an app with no logo of ours shows its own icon once the system gives it, its words where they were" {
+  let (m, t) = mai_opened()
+  for app in [("com.hnc.Discord", "Discord"), ("Cisco-Systems.Spark", "Webex"), ("com.tencent.meeting", "Tencent Meeting"), ("us.zoom.xos", "Zoom")] {
+    mai_offer(m, app.0 + ":1000", app.1)
+    t.run_for(400.0)
+    let words = msg("ui_meeting_recorder_detected_app", args=[("app", app.1)])
+    let before = mai_words(t, words)
+    debug_assert(before is Some(_) && !mai_taken(app.0), app.1 + ": offered, its icon not read yet")
+    mai_icon(m, "com.apple.Notes")
+    t.run_for(100.0)
+    debug_assert(!mai_taken("com.apple.Notes") && !mai_taken(app.0), app.1 + ": another app's icon is not its")
+    mai_icon(m, app.0)
+    t.run_for(100.0)
+    let marks = mai_marks(t, before.unwrap_or(0.0))
+    // (the Tester takes every picture for one of 400 by 300: whole within 16 square, never stretched, it is 16 by 12)
+    debug_assert(mai_taken(app.0) && marks == [(16.0, 12.0)], app.1 + ": its icon alone, whole within 16 square: \{mai_said(marks)}")
+    debug_assert(mai_words(t, words) == before, app.1 + ": the words stay")
+  }
+  t.dispose()
+}
+
+test "meeting app icon: a meeting in a browser names no app and has no mark" {
+  let (m, t) = mai_opened()
+  let generic = msg("ui_meeting_recorder_detected_generic")
+  mai_offer(m, "us.zoom.xos:1000", "Zoom")
+  t.run_for(400.0)
+  debug_assert(mai_marks(t, mai_words(t, msg("ui_meeting_recorder_detected_app", args=[("app", "Zoom")])).unwrap_or(0.0)).length() >= 1, "Zoom's logo before its name")
+  for key in ["com.google.Chrome:2000", "browser:tab:7:abc-defg-hij:3000"] {
+    mai_icon(m, "com.google.Chrome")
+    mai_offer(m, key, if key.starts_with("browser") { "Google Meet" } else { "Google Chrome" })
+    t.run_for(400.0)
+    debug_assert(mai_words(t, generic) is Some(_), key + ": said without a name")
+    debug_assert(mai_marks(t, mai_words(t, generic).unwrap_or(0.0)).length() == 0, key + ": no mark")
+  }
+  t.dispose()
+}

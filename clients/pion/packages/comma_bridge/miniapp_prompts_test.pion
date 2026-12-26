@@ -1,0 +1,227 @@
+// What running apps ask for, end to end (comma_app app_prompts.pion over Bridge's asks): every way out of a dialog
+// settles the call it is for, a page that goes takes its asks with it, and the next app's ask takes its turn. The web
+// views are made up here: each tells the bridge as it goes, as the hosts' do.
+
+import "comma_app"
+import "comma_app_state"
+import "json"
+import "signals"
+import "ui"
+import "view"
+
+let MP_CAPS : String = "[\"identity.basic\",\"ai.chat\",\"links.open\",\"tasks.create\"]"
+
+let MP_CHAT : String = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"
+
+// (apps One and Two, both running as tabs, One shown)
+fn mp_two() -> (PcbRun, ui::Tester, String, String) {
+  let (r, t) = ag_run()
+  comma_app::set_web_views(Some(fn(s : view::View, what : comma_app::WebSlot) {
+    match what {
+      comma_app::WebSlot::MiniAppSlot(id) => { let _ = s.owns(fn() { r.b.mini_app_page_gone(id) }) }
+      _ => ()
+    }
+    true
+  }))
+  let one = cg_app("a_1", "One", caps=MP_CAPS)
+  let two = cg_app("a_2", "Two", caps=MP_CAPS)
+  r.answer("GET", AG_LIST, 200, ag_list([one, two]))
+  t.run_shown(300.0)
+  t.click(view::Role::Button, label="Two")
+  (r.settle)()
+  cg_open(r, t, "a_2", two)
+  t.click(view::Role::Button, label="One")
+  (r.settle)()
+  cg_open(r, t, "a_1", one)
+  let k1 = r.b.mini_app_key("a_1").unwrap_or("")
+  let k2 = r.b.mini_app_key("a_2").unwrap_or("")
+  debug_assert(k1 != "" && k2 != "", "both run")
+  (r, t, k1, k2)
+}
+
+fn mp_end(r : PcbRun, t : ui::Tester) -> Unit {
+  comma_app::set_web_views(None)
+  t.dispose()
+  r.b.assert_current()
+}
+
+// (`key`'s page opens a link: a confirm each time)
+fn mp_link(r : PcbRun, key : String, call : String) -> Unit {
+  r.b.mini_app_invoke(key, call, "links.open", "{\"url\":\"https://example.com/" + call + "\"}")
+  let _ = r.b.mini_app_take(key)
+}
+
+fn mp_opened(got : Array[(String, json::Json)]) -> Array[String] {
+  let out : Array[String] = []
+  for a in got {
+    let v = a.1.get("value").unwrap_or(json::Json::Null)
+    out.push(a.0 + ":" + a.1.get_str("status").unwrap_or("") + (match v.get("opened") { Some(json::Json::Bool(b)) => if b { ":opened" } else { ":not" }; _ => "" }))
+  }
+  out
+}
+
+fn mp_dialog(t : ui::Tester, app : String) -> Bool {
+  t.query(view::Role::Dialog, label=comma_app::msg("mini_app_confirm_link_title", args=[("name", app)])) is Some(_)
+}
+
+test "P-620: Allow, Cancel, Escape and the scrim each settle the call their dialog is for, and leave nothing asked" {
+  let (r, t, k1, _) = mp_two()
+  let round = fn(call : String, out : () -> Unit, want : String) {
+    mp_link(r, k1, call)
+    t.run_shown(400.0)
+    debug_assert(mp_dialog(t, "One") && ag_shows(t, "https://example.com/" + call), call + ": asked, the whole link in sight")
+    out()
+    t.run_shown(400.0)
+    let got = mp_opened(r.b.mini_app_take(k1))
+    debug_assert(got == [call + ":" + want], call + ": " + got.join(","))
+    debug_assert(r.b.mini_app_prompt() is None && r.b.mini.queue.length() == 0 && r.b.mini.calls.length() == 0 && t.all(view::Role::Dialog).length() == 0, call + ": nothing left")
+  }
+  round("c1", fn() { t.click(view::Role::Button, label=comma_app::msg("mini_app_confirm_link_action")) }, "host")
+  round("c2", fn() { t.click(view::Role::Button, label=comma_app::msg("mini_app_cancel")) }, "done:not")
+  round("c3", fn() { t.key(ui::key_escape) }, "done:not")
+  round("c4", fn() { t.tap(12.0, 500.0) }, "done:not")
+  mp_end(r, t)
+}
+
+test "P-620: an app whose tab closes, stops or is reloaded takes its asks with it, and the other app's ask shows at once" {
+  let (r, t, k1, k2) = mp_two()
+  mp_link(r, k1, "c1")
+  mp_link(r, k1, "c2")
+  mp_link(r, k2, "d1")
+  t.run_shown(400.0)
+  debug_assert(mp_dialog(t, "One") && !mp_dialog(t, "Two"), "One's first")
+  r.b.mini.pinned.set("a_1", 3L)
+  r.b.mini_close_tab("a_1")
+  debug_assert(r.b.mini.pinned.get("a_1") is None, "the version it was opened at forgotten, Two's tab still there")
+  (r.settle)()
+  t.run_shown(500.0)
+  debug_assert(mp_dialog(t, "Two") && !mp_dialog(t, "One") && r.b.mini.queue.length() == 0, "One closed: Two's turn")
+  r.b.mini_app_reload("a_2")
+  (r.settle)()
+  t.run_shown(500.0)
+  debug_assert(r.b.mini_app_prompt() is None && t.all(view::Role::Dialog).length() == 0 && r.b.mini.calls.length() == 0, "reloaded: nothing asked")
+  mp_end(r, t)
+}
+
+test "P-620: a page gone while its session runs on: its asks and calls taken back, its late answers dropped, the new page's own answered under its own ids" {
+  let (r, t, k1, k2) = mp_two()
+  mp_link(r, k1, "1")
+  mp_link(r, k1, "2")
+  mp_link(r, k2, "1")
+  t.run_shown(400.0)
+  // (answered, not yet taken by the page)
+  r.b.mini_app_answer_prompt(false)
+  r.b.mini_app_page_gone("a_1")
+  t.run_shown(500.0)
+  debug_assert(r.b.mini_app_key("a_1") == Some(k1), "its session runs on")
+  debug_assert(mp_dialog(t, "Two") && r.b.mini.queue.length() == 0, "Two's turn")
+  debug_assert(r.b.mini.held.length() == 0 && r.b.mini_app_take(k1).length() == 0, "the gone page's answer goes to nobody")
+  r.b.mini_app_answer_prompt(false)
+  debug_assert(mp_opened(r.b.mini_app_take(k2)) == ["1:done:not"], "Two's own")
+  // (its next page counts its calls from 1 again)
+  mp_link(r, k1, "1")
+  t.run_shown(500.0)
+  debug_assert(mp_dialog(t, "One"), "the new page asks")
+  t.click(view::Role::Button, label=comma_app::msg("mini_app_cancel"))
+  debug_assert(mp_opened(r.b.mini_app_take(k1)) == ["1:done:not"], "answered under its own id")
+  mp_end(r, t)
+}
+
+test "P-620: what the server answers for a gone page's call asks nothing and tells the new page nothing" {
+  let (r, t, k1, _) = mp_two()
+  r.b.mini_app_invoke(k1, "1", "ai.chat", MP_CHAT)
+  let _ = r.b.mini_app_take(k1)
+  debug_assert(r.b.mini_app_prompt() is Some(_), "a grant asked")
+  r.b.mini_app_page_gone("a_1")
+  r.b.mini_app_invoke(k1, "1", "viewer", "{}")
+  let got = r.b.mini_app_take(k1)
+  debug_assert(got.length() == 1 && got[0].0 == "1" && got[0].1.get("value").unwrap_or(json::Json::Null).get_str("name") == Some("Lin"), "the new page's call 1 alone")
+  debug_assert(r.b.mini_app_prompt() is None && r.b.mini.calls.length() == 0, "nothing asked")
+  // (answered, never taken by the page that asked; the page after it asks as its own first call)
+  r.b.mini_app_invoke(k1, "1", "ai.chat", MP_CHAT)
+  r.b.mini_app_page_gone("a_1")
+  r.b.mini_app_invoke(k1, "1", "viewer", "{}")
+  let next = r.b.mini_app_take(k1)
+  debug_assert(next.length() == 1 && next[0].0 == "1" && next[0].1.get("value").unwrap_or(json::Json::Null).get_str("name") == Some("Lin"), "the third page's call 1 alone: \{next.length()}")
+  debug_assert(r.b.mini_app_prompt() is None && r.b.mini.calls.length() == 0, "still nothing asked")
+  mp_end(r, t)
+}
+
+test "P-620: an answer counts for the ask it was given to only" {
+  let (r, t, k1, _) = mp_two()
+  mp_link(r, k1, "c1")
+  mp_link(r, k1, "c2")
+  let first = match r.b.mini_app_prompt() { Some(p) => p.n; None => -1 }
+  r.b.mini_app_answer(first, false)
+  r.b.mini_app_answer(first, true)
+  match r.b.mini_app_prompt() {
+    Some(p) => debug_assert(p.call == "c2" && p.n != first, "the second still asked")
+    None => debug_assert(false, "the second answered by the first's press")
+  }
+  mp_end(r, t)
+}
+
+test "P-620: Escape in an app's page answers its own ask only, never another app's" {
+  let (r, t, k1, _) = mp_two()
+  debug_assert(!r.b.mini_app_escape("a_1"), "nothing asked")
+  mp_link(r, k1, "c1")
+  debug_assert(!r.b.mini_app_escape("a_2") && r.b.mini_app_prompt() is Some(_), "Two's Escape: One still asks")
+  debug_assert(r.b.mini_app_escape("a_1") && r.b.mini_app_prompt() is None, "One's own")
+  debug_assert(mp_opened(r.b.mini_app_take(k1)) == ["c1:done:not"], "not allowed")
+  mp_end(r, t)
+}
+
+test "P-619: a version gone is said once for its card, not again at each change after it" {
+  let (r, t) = ag_run()
+  r.b.act(comma_app_state::AppAction::Rich(comma_app_state::RichCardAct::OpenMiniAppCard("a_x", 3L, "t-1", "", "")))
+  (r.settle)()
+  r.answer("POST", "/v1/comma/apps/a_x/open", 404, "{\"error\":{\"code\":\"not_found\"}}")
+  let gone = fn() { signals::untracked(fn() { r.b.model.rich.mini_app_gone.get().length() }) }
+  debug_assert(gone() == 1, "said: \{gone()}")
+  // (its card read again meanwhile, and there)
+  r.b.model.rich.mini_app_gone.set([])
+  r.b.mini.ver = r.b.mini.ver - 1
+  r.b.mini_from_core()
+  debug_assert(gone() == 0, "not said again")
+  mp_end(r, t)
+}
+
+test "P-620: an app in its own window or full screen asks there, not over the main window; back, over it again" {
+  let (r, t, k1, _) = mp_two()
+  let place = fn() { match comma_app::app_prompt_shown() { Some(p) => Some((p.app, p.place)); None => None } }
+  mp_link(r, k1, "c1")
+  t.run_shown(400.0)
+  debug_assert(place() == Some(("a_1", comma_app::AppPromptPlace::InMainWindow)) && mp_dialog(t, "One"), "in the main window")
+  r.b.set_app_covering("a_1", true)
+  t.run_shown(400.0)
+  debug_assert(place() == Some(("a_1", comma_app::AppPromptPlace::OverApp)) && !mp_dialog(t, "One"), "full screen: over itself")
+  r.b.set_app_covering("a_1", false)
+  t.run_shown(400.0)
+  debug_assert(mp_dialog(t, "One"), "again in the window, never answered")
+  // (its page moves to a window of its own: what the page here asked for goes)
+  r.b.set_app_windowed("a_1", true)
+  t.run_shown(400.0)
+  debug_assert(r.b.mini_app_prompt() is None && t.query(view::Role::Group, label="mini-app-chrome:a_1") is None, "the notice alone here")
+  mp_link(r, k1, "c2")
+  t.run_shown(400.0)
+  debug_assert(place() == Some(("a_1", comma_app::AppPromptPlace::InAppWindow)) && !mp_dialog(t, "One"), "asked in its window")
+  mp_end(r, t)
+}
+
+test "P-619: an app's icon is known from its session where Apps was never listed, and its version kept as it is reloaded" {
+  let (r, t) = ag_run()
+  r.b.act(comma_app_state::AppAction::Rich(comma_app_state::RichCardAct::OpenMiniAppCard("a_x", 3L, "t-1", "", "")))
+  (r.settle)()
+  let icon = "/v1/comma/apps/a_x/icon?v=2"
+  debug_assert(r.b.mini_image("a_x", false) == Some(None), "none known yet")
+  r.answer("POST", "/v1/comma/apps/a_x/open", 200, cg_opened(ag_app("a_x", "X", icon=true), digest="a_x"))
+  debug_assert(r.b.mini_image("a_x", false) is None, "known, being read")
+  r.b.mini_want_image("a_x", false)
+  (r.settle)()
+  debug_assert(ag_image(r, icon) && (r.b.mini_image("a_x", false) is Some(Some(_))), "read")
+  debug_assert(r.b.mini.pinned.get("a_x") == Some(3L), "at version 3")
+  r.b.mini_app_reload("a_x")
+  (r.settle)()
+  debug_assert(r.b.mini.pinned.get("a_x") == Some(3L), "still at version 3")
+  mp_end(r, t)
+}

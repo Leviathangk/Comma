@@ -998,6 +998,15 @@ pub fn NotchService::reset(self : NotchService) -> Array[NotchOut] {
   out
 }
 
+// Where Quick Chat's send with the row `id` stands, before it became a Task.
+fn NotchService::main_send_status(self : NotchService, id : String) -> Option[comma_core::NotchTaskStatus] {
+  if !self.shows_main_task(id) { return None }
+  for m in self.main_tasks {
+    if m.item.id == id && m.stands_for is None { return Some(m.item.status) }
+  }
+  None
+}
+
 fn NotchService::dismiss_task(self : NotchService, id : String) -> Array[NotchOut] {
   let mut found : Option[comma_core::NotchTaskItem] = None
   match self.renderer_tasks {
@@ -1054,8 +1063,16 @@ pub fn NotchService::on_worker_line(self : NotchService, gen : Int, line : Strin
                 let current = self.current_tasks()
                 for t in current {
                   if t.id == id {
-                    out.extend(self.close())
-                    out.push(NotchOut::OpenTask(t))
+                    // (Quick Chat's own rows, `quick-chat.ts` #notchEvent: one still being sent opens nothing, a
+                    // failed one is tried again where it stands, the Notch left open; any other opens and closes it)
+                    match self.main_send_status(id) {
+                      Some(comma_core::NotchTaskStatus::InProgress) => ()
+                      Some(comma_core::NotchTaskStatus::Failed) => out.push(NotchOut::OpenTask(t))
+                      _ => {
+                        out.extend(self.close())
+                        out.push(NotchOut::OpenTask(t))
+                      }
+                    }
                     break
                   }
                 }
@@ -1273,6 +1290,8 @@ pub struct NotchHost {
   mut active_link : Option[(Int, NotchChildLink)]
   mut active_prog : String
   mut ready_gen : Int
+  // The last host ended before it was ready: nothing shows around the notch till one is.
+  mut broken : Bool
   mut last_airdrop : Option[NotchAirDropTransfer]
   mut on_open_task : Option[(comma_core::NotchTaskItem) -> Unit]
   mut on_airdrop_action : Option[(String, String) -> Unit]
@@ -1294,6 +1313,7 @@ pub fn NotchHost::new(
     active_link: None,
     active_prog: "",
     ready_gen: 0,
+    broken: false,
     last_airdrop: None,
     on_open_task: None,
     on_airdrop_action: None,
@@ -1335,6 +1355,12 @@ pub fn NotchHost::on_host_ready(self : NotchHost, f : (String, Bool) -> Unit) ->
 }
 
 ///|
+/// Whether a row can be seen around the notch: Show in Notch on, on a Mac with a NotchHost that can run.
+pub fn NotchHost::shows(self : NotchHost) -> Bool {
+  self.service.supported && self.service.presentation.visible && self.service.binary_path != "" && !self.broken
+}
+
+///|
 pub fn NotchHost::on_event(self : NotchHost, f : (NotchHostEvent) -> Unit) -> Unit {
   self.on_event = Some(f)
 }
@@ -1348,6 +1374,7 @@ fn NotchHost::heard(self : NotchHost, ev : NotchWorkerEv) -> Unit {
           match o {
             NotchOut::Event(e) if e.kind == "ready" || e.kind == "ack" => {
               self.ready_gen = gen
+              self.broken = false
               match self.on_host_ready {
                 Some(f) => f(self.active_prog, true)
                 None => ()
@@ -1368,19 +1395,13 @@ fn NotchHost::heard(self : NotchHost, ev : NotchWorkerEv) -> Unit {
         _ => ()
       }
       if was_current && !was_ready {
-        // Fail-closed: host exited before becoming ready; notify DeskHost to revert toggle and do not auto-respawn.
-        let _ = self.service.set_presentation(NotchPresentation::{
-          visible: false,
-          side_width: self.service.presentation.side_width,
-        })
+        self.broken = true
         match self.on_host_ready {
           Some(f) => f("", false)
           None => ()
         }
-        []
-      } else {
-        self.service.on_worker_exit(gen, code, err, (self.now_ms)())
       }
+      self.service.on_worker_exit(gen, code, err, (self.now_ms)())
     }
   }
   self.apply(outs)
@@ -1542,20 +1563,22 @@ pub fn NotchHost::dispose(self : NotchHost) -> Unit {
 }
 
 ///|
-/// Tracks Quick Chat provisional Notch rows (`stands_for`) and removes each bound row as soon as its
-/// real Task finishes and leaves `in_progress`, preventing zombie rows from lingering in the Notch.
+/// Quick Chat's rows in the Notch (`quick-chat.ts` MainTask): one for each send from its Return, saying where it stands
+/// (`follow_sends`), then its Task's once the Router made one (`stands_for`), gone as soon as that Task leaves
+/// `in_progress`.
 pub struct QuickChatNotchTracker {
   pub rows : Array[MainNotchTaskItem]
-  // (each row's own: its request, the message it became once known, the Tasks there before it was sent)
+  // (each row's own: its request, how late it was shown, the message it became once known)
   facts : Array[QuickChatRowFacts]
   bound_live : Map[String, Bool]
-  mut last_req : String
+  // (the sends whose row left with its Task, while the app still lists them)
+  gone : Map[String, Bool]
 }
 
 struct QuickChatRowFacts {
   req_id : String
+  shown : Int
   mut message_id : Option[String]
-  seen_before : Map[String, Bool]
 }
 
 ///|
@@ -1564,52 +1587,95 @@ pub fn QuickChatNotchTracker::new() -> QuickChatNotchTracker {
     rows: [],
     facts: [],
     bound_live: Map::new(),
-    last_req: "",
+    gone: Map::new(),
   }
 }
 
 ///|
-pub fn QuickChatNotchTracker::on_send(
+/// What a Quick Chat row's id begins with, before its request.
+let quick_chat_row_prefix : String = "qc:"
+
+///|
+/// The message under a send's words, by where it stands (`quick-chat.ts` #subtitle).
+pub fn quick_chat_row_key(stage : comma_app_state::QuickChatSendStage) -> String {
+  match stage {
+    comma_app_state::QuickChatSendStage::QcUnderWay => "quick_chat_sending"
+    comma_app_state::QuickChatSendStage::QcSent => "quick_chat_sent"
+    comma_app_state::QuickChatSendStage::QcFailed(code) =>
+      if comma_app_state::quick_chat_retryable(code) { "quick_chat_task_failed" } else { comma_app_state::quick_chat_failure_key(code) }
+  }
+}
+
+///|
+/// Brings the rows up to `sends`, every send the app lists: a new one's row, each row's words and state, and none for
+/// a send it lists no more. A row that is its Task's already follows that (`reconcile_tasks`). `says` is the line under
+/// the words, for a send and where it stands. `now_ms` dates a row as it is shown, fails or is tried again. Returns
+/// whether a row changed, and whether one is new (the Notch then says so).
+pub fn QuickChatNotchTracker::follow_sends(
   self : QuickChatNotchTracker,
-  req_id : String,
-  text : String,
-  ws_id : String,
-  group_id : String,
+  sends : Array[comma_app_state::QuickChatSend],
   now_ms : Double,
-  current_task_ids : Array[String],
-) -> Bool {
-  let trimmed = text.trim()
-  if req_id == "" || req_id == self.last_req || trimmed == "" {
-    return false
+  group_of : (String) -> String,
+  says : (comma_app_state::QuickChatSend) -> String,
+) -> (Bool, Bool) {
+  let mut changed = false
+  let mut fresh = false
+  let listed : Map[String, Bool] = Map::new()
+  for s in sends { listed.set(s.request_id, true) }
+  for id in self.gone.keys() {
+    if !listed.contains(id) { self.gone.remove(id) }
   }
-  self.last_req = req_id
-  let seen_before : Map[String, Bool] = Map::new()
-  for id in current_task_ids {
-    seen_before.set(id, true)
+  let mut i = 0
+  while i < self.rows.length() {
+    if listed.contains(self.facts[i].req_id) {
+      i = i + 1
+    } else {
+      match self.rows[i].stands_for { Some(t) => self.bound_live.remove(t); None => () }
+      let _ = self.rows.remove(i)
+      let _ = self.facts.remove(i)
+      changed = true
+    }
   }
-  let safe_ws = if ws_id != "" { ws_id } else { "default" }
-  let safe_grp = if group_id != "" { group_id } else { "quick-chat" }
-  self.rows.push(MainNotchTaskItem::{
-    item: comma_core::NotchTaskItem::{
-      id: "qc:" + req_id,
-      conversation_id: "qc:" + req_id,
-      group_id: safe_grp,
-      workspace_id: safe_ws,
-      title: comma_core::notch_truncate_scalars(trimmed, 200),
-      subtitle: "",
-      progress_text: None,
-      status: comma_core::NotchTaskStatus::InProgress,
-      updated_at: now_ms,
-      run_started_at: None,
-    },
-    stands_for: None,
-  })
-  self.facts.push(QuickChatRowFacts::{ req_id, message_id: None, seen_before })
-  while self.rows.length() > NOTCH_TASK_LIST_LENGTH {
-    let _ = self.rows.remove(0)
-    let _ = self.facts.remove(0)
+  for s in sends {
+    if self.gone.contains(s.request_id) { continue }
+    let mut at = -1
+    for k, f in self.facts {
+      if f.req_id == s.request_id { at = k; break }
+    }
+    if at >= 0 && self.rows[at].stands_for is Some(_) { continue }
+    let id = quick_chat_row_prefix + s.request_id
+    let group = group_of(s.workspace_id)
+    let row = MainNotchTaskItem::{
+      item: comma_core::NotchTaskItem::{
+        id,
+        conversation_id: id,
+        group_id: if group != "" { group } else { id },
+        workspace_id: if s.workspace_id != "" { s.workspace_id } else { id },
+        title: comma_core::notch_truncate_scalars(comma_core::notch_one_line(s.title), 2048),
+        subtitle: says(s),
+        progress_text: None,
+        status: match s.stage {
+          comma_app_state::QuickChatSendStage::QcUnderWay => comma_core::NotchTaskStatus::InProgress
+          comma_app_state::QuickChatSendStage::QcSent => comma_core::NotchTaskStatus::Sent
+          comma_app_state::QuickChatSendStage::QcFailed(_) => comma_core::NotchTaskStatus::Failed
+        },
+        updated_at: if at >= 0 && self.facts[at].shown == s.shown { self.rows[at].item.updated_at } else { now_ms },
+        run_started_at: None,
+      },
+      stands_for: None,
+    }
+    if at < 0 {
+      self.rows.push(row)
+      self.facts.push(QuickChatRowFacts::{ req_id: s.request_id, shown: s.shown, message_id: None })
+      changed = true
+      fresh = true
+    } else if self.rows[at] != row {
+      self.rows[at] = row
+      self.facts[at] = QuickChatRowFacts::{ ..self.facts[at], shown: s.shown }
+      changed = true
+    }
   }
-  true
+  (changed, fresh)
 }
 
 ///|
@@ -1636,7 +1702,7 @@ pub struct NotchAgentTask {
 /// task has since finished. A row whose send became message `m` (`message_ids`, by request) takes the oldest Task
 /// asked by `m` (`agent_tasks`, else `tasks` by `parent_by_task`), and no other; one already finished takes the row
 /// away with it (`quick-chat.ts` #followTasks). Only with `allow_heuristic` (the default, never the app's) does a row
-/// with no message known take a Task with no asking message, of its own workspace, not there as it was sent.
+/// with no message known take a Task with no asking message, of its own workspace.
 /// Returns `true` if `rows` changed.
 pub fn QuickChatNotchTracker::reconcile_tasks(
   self : QuickChatNotchTracker,
@@ -1688,7 +1754,7 @@ pub fn QuickChatNotchTracker::reconcile_tasks(
       None if allow_heuristic => {
         for t in tasks {
           if taken.contains(t.id) || has_parent.contains(t.id) || parent_by_task.contains(t.id) { continue }
-          if f.seen_before.contains(t.id) || t.workspace_id != self.rows[idx].item.workspace_id { continue }
+          if t.workspace_id != self.rows[idx].item.workspace_id { continue }
           match pick { Some(b) if b.1 <= t.updated_at => (); _ => pick = Some((t.id, t.updated_at)) }
         }
       }
@@ -1712,6 +1778,7 @@ pub fn QuickChatNotchTracker::reconcile_tasks(
         if ended.contains(sf) {
           // Its Task finished, before or after the row took it: the row goes with it, no zombie.
           self.bound_live.remove(sf)
+          self.gone.set(self.facts[i].req_id, true)
           changed = true
         } else if live_ids.contains(sf) {
           self.bound_live.set(sf, true)
@@ -1725,6 +1792,7 @@ pub fn QuickChatNotchTracker::reconcile_tasks(
         } else if self.bound_live.contains(sf) && agent_tasks.length() == 0 {
           // Real task was live and has now finished: remove provisional row so no zombie remains.
           self.bound_live.remove(sf)
+          self.gone.set(self.facts[i].req_id, true)
           changed = true
         } else {
           kept.push(r); kept_facts.push(self.facts[i])
@@ -1759,7 +1827,7 @@ pub fn QuickChatNotchTracker::clear(self : QuickChatNotchTracker) -> Unit {
   self.rows.clear()
   self.facts.clear()
   self.bound_live.clear()
-  self.last_req = ""
+  self.gone.clear()
 }
 
 ///|
@@ -1846,6 +1914,24 @@ pub fn notch_airdrop_transfer_of(tr : comma_app_state::AirDropTransfer) -> Optio
   })
 }
 
+// A row of the Notch opened (NotchTaskSync.tsx `handleNotchTaskOpen`; quick-chat.ts `#notchEvent`): its Task in the
+// Inbox, in its own workspace, which the app works in first; a message the Router made no Task of yet, that workspace's
+// Home.
+fn notch_open_task(bridge : comma_bridge::Bridge, task : comma_core::NotchTaskItem) -> Unit {
+  if task.conversation_id.starts_with(quick_chat_row_prefix) {
+    for w in bridge.ports.core.workspaces() {
+      if w.id == task.workspace_id {
+        bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::SelectWorkspace(w.id)))
+      }
+    }
+    bridge.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+    return
+  }
+  // (what this workspace's deck still waits to send goes first, to this workspace)
+  bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::FlushDeck))
+  bridge.act(comma_app_state::AppAction::OpenLink(comma_app_state::AppLink::LinkInbox(task.workspace_id, task.group_id, task.conversation_id)))
+}
+
 ///|
 /// Wires `NotchHost` reactively to the desktop shell's `Bridge`, `DeskHost`, and `root` view:
 /// single-owner `DeskHost::notch_to` delegation, presentation prefs (`showInNotch` / `notchSideWidth`),
@@ -1859,12 +1945,14 @@ pub fn notch_follow(
 ) -> Unit {
   let m = bridge.model
   nh.on_open_task(fn(task : comma_core::NotchTaskItem) {
-    window_to_front()
-    if task.workspace_id != "" && signals::untracked(fn() { m.ui.workspace_id.get() }) != task.workspace_id {
-      bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::SelectWorkspace(task.workspace_id)))
+    // (a send that failed goes again, or is let go: nothing opens)
+    if task.id.starts_with(quick_chat_row_prefix) && task.status is comma_core::NotchTaskStatus::Failed {
+      let req = task.id.slice(quick_chat_row_prefix.length(), task.id.length()).to_string()
+      bridge.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::FailedClicked(req)))
+      return
     }
-    bridge.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None)))
-    bridge.act(comma_app_state::AppAction::SelectTask(Some(task.conversation_id)))
+    window_to_front()
+    notch_open_task(bridge, task)
   })
   nh.on_airdrop_action(fn(verb : String, req_id : String) {
     bridge.act(comma_app_state::AppAction::Nearby(comma_app_state::NearbyAct::AirDrop(verb, req_id)))
@@ -1877,10 +1965,14 @@ pub fn notch_follow(
     // (no `window_minimize` or `window_toggle_maximize` primitive yet), so those remain no-ops.
   })
   // Single NotchHost process owner: delegate `DeskHost::notch_to` here so `DeskHost` never spawns a second process,
-  // while keeping fail-closed `notch_said` toggle revert intact.
+  // and `notch_said` tells it whether that one runs.
   match desk {
     Some(d) => {
-      nh.on_host_ready(fn(prog : String, ok : Bool) { d.notch_said(prog, ok) })
+      nh.on_host_ready(fn(prog : String, ok : Bool) {
+        d.notch_said(prog, ok)
+        // (nothing waits in a Notch that is not there)
+        if !ok { bridge.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::NotchOff)) }
+      })
       d.notch_to(fn(cmd : DeskCmd) {
         match cmd {
           DeskCmd::NotchStart(prog) => {
@@ -1902,7 +1994,7 @@ pub fn notch_follow(
   // Presentation preferences (`NotchPresentation`: visible + sideWidth) + `notchSideWidth` persistence.
   root.reacts(fn() {
     (
-      m.pref_on("showInNotch", false),
+      m.pref_on("showInNotch", comma_app_state::show_in_notch_default),
       parse_notch_side_width(m.pref("notchSideWidth", NOTCH_SIDE_WIDTH_DEFAULT.to_string())),
     )
   }, fn(x : (Bool, Int)) {
@@ -1911,41 +2003,51 @@ pub fn notch_follow(
       None => ()
     }
     nh.set_presentation(NotchPresentation::{ visible: x.0, side_width: x.1 })
+    if !x.0 { bridge.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::NotchOff)) }
   })
   // AirDrop reception -> NotchHost (`reception.ts:401`: at most one active transfer, cleared with `airDrop: {}`).
   root.reacts(fn() { (m.nearby.airdrop.get(), comma_app::locale()) }, fn(x : (comma_app_state::AirDropSnapshot, comma_i18n::Locale)) {
     let transfer = if x.0.transfers.length() > 0 { notch_airdrop_transfer_of(x.0.transfers[0]) } else { None }
     nh.update_airdrop(transfer)
   })
-  // Quick Chat provisional rows (`stands_for` seamless handoff + cleanup on completion).
+  // Quick Chat's sends, a row each from Return: being sent, sent, or failed and why, till its Task's row takes over.
+  // (a row taken out by its × while its message was going stays out as that fails: its words are Quick Chat's then)
+  m.quick_chat.set_notch(fn(id : String) { nh.shows() && nh.service.dismissed_get(quick_chat_row_prefix + id) is None })
   let qc_tracker = QuickChatNotchTracker::new()
-  root.reacts(fn() { m.quick_chat.state.get() }, fn(qc : comma_app_state::QuickChatState) {
-    let ws_id = if qc.workspace_id != "" { qc.workspace_id } else { signals::untracked(fn() { m.ui.workspace_id.get() }) }
-    let mut grp_id = "quick-chat"
-    for w in bridge.ports.core.workspaces() {
-      if w.id == ws_id {
-        grp_id = w.group_id
-        break
+  root.reacts(fn() {
+    let _ = bridge.ports.signals.workspaces.get()
+    (m.quick_chat.sends.get(), comma_app::locale(), bridge.ports.core.version_account())
+  }, fn(x : (Array[comma_app_state::QuickChatSend], comma_i18n::Locale, Int)) {
+    let core = bridge.ports.core
+    let (changed, fresh) = qc_tracker.follow_sends(x.0, core.now_ms().to_double(), fn(ws : String) {
+      for w in core.workspaces() {
+        if w.id == ws { return w.group_id }
       }
-    }
-    let cur_ids : Array[String] = []
-    for t in bridge.ports.core.tasks_in(Some(comma_protocol::TaskBucket::InProgress)) {
-      cur_ids.push(t.id)
-    }
-    if qc_tracker.on_send(qc.active_request_id, qc.text, ws_id, grp_id, bridge.ports.core.now_ms().to_double(), cur_ids) {
-      nh.set_main_tasks(qc_tracker.rows, notify=true)
-    }
-  }, at_start=false)
+      ""
+    }, fn(s : comma_app_state::QuickChatSend) {
+      let text = comma_app::msg(quick_chat_row_key(s.stage))
+      let name = core.own_row_workspace(s.workspace_id, comma_app::msg("workspace_personal_label"))
+      if name == "" { text } else { comma_app::msg("workspace_labeled", args=[("workspace", name), ("text", text)]) }
+    })
+    if changed { nh.set_main_tasks(qc_tracker.rows, notify=fresh) }
+  })
+  // (Quick Chat turned off takes its rows out of the Notch: quick-chat.ts setEnabled)
+  root.reacts(fn() { m.pref_on("quickChatEnabled", true) }, fn(on : Bool) {
+    if !on { bridge.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::ForgetSends)) }
+  })
   // Renderer task projection + live Worker steps (`m.more.task_steps`, kept live unwatched on desktop via `Core::follows_workers_unwatched`).
   root.reacts(fn() {
-    let _ = bridge.ports.signals.tasks.get()
-    let _ = bridge.ports.signals.workspaces.get()
-    let _ = m.tasks.get()
-    // (a Quick Chat send taken by the server: the message its row waits for)
-    let _ = bridge.ports.signals.quick_chat_version.get()
+    let s = bridge.ports.signals
+    let core = bridge.ports.core
+    let _ = s.tasks.get()
+    let _ = s.workspaces.get()
     let live_steps = m.more.task_steps.get()
-    (m.route.get() == comma_app_state::Route::Login, comma_app::locale(), bridge.ports.signals.chats_version.get(), live_steps)
-  }, fn(x : (Bool, comma_i18n::Locale, Int, Array[(String, String)])) {
+    // (what moves the rows, each by its version, as this runs again only for a value that differs: this workspace's
+    // Tasks, the workspaces' names, the others' Tasks, and a Quick Chat send taken by the server, the message its row
+    // waits for)
+    let moved = (core.version_tasks(), core.version_account(), s.background_tasks_version.get(), s.quick_chat_version.get(), s.chats_version.get())
+    (m.route.get() == comma_app_state::Route::Login, comma_app::locale(), moved, live_steps)
+  }, fn(x : (Bool, comma_i18n::Locale, (Int, Int, Int, Int, Int), Array[(String, String)])) {
     if x.0 {
       qc_tracker.clear()
       nh.set_main_tasks([])
@@ -1964,7 +2066,11 @@ pub fn notch_follow(
     // (every agent Task asked by a message, running or not, and the messages the rows' sends became: a row takes its
     // own message's Task only, as `quick-chat.ts` #followTasks does)
     let agent_tasks : Array[NotchAgentTask] = []
-    for t in bridge.ports.core.tasks_in(None) {
+    let known = bridge.ports.core.tasks_in(None)
+    for other in bridge.ports.core.background_tasks() {
+      known.push(other.1)
+    }
+    for t in known {
       match t.parent_message_id {
         Some(pm) if pm != "" && t.kind == "agent_task" => {
           let running = comma_protocol::bucket_eq(comma_protocol::task_status_bucket(t.status, t.loop_state), comma_protocol::TaskBucket::InProgress)

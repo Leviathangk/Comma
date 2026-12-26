@@ -1,0 +1,45 @@
+// What the desktop's files worker says of the files a message may name by their path (picker.ts `localPathFile`).
+
+import "comma_host"
+import "fs"
+
+fn lpl_look(w : World, paths : Array[String]) -> Array[Int64] {
+  let out : Array[Int64] = []
+  comma_host::files_step_io(w, comma_host::FilesCmd::Look(1, paths.to_imm()), fn(ev : comma_host::FilesEv) {
+    match ev {
+      comma_host::FilesEv::Looked(1, sizes) => out.extend(sizes.to_array())
+      _ => ()
+    }
+  })
+  out
+}
+
+test "local path look: a file's own size, an empty one too; a folder and what is not there said" (w : World) {
+  let dir = lfc_dir()
+  let _ = native_write_private(dir + "/a.zip", "12345".to_bytes())
+  let _ = native_write_private(dir + "/none.zip", Bytes::new(0))
+  let got = lpl_look(w, [dir + "/a.zip", dir + "/none.zip", dir, dir + "/gone.zip"])
+  debug_assert(got == [5L, 0L, comma_host::LOOK_FOLDER, comma_host::LOOK_UNREADABLE], got.length().to_string())
+}
+
+test "local path look: a link is the file it leads to; one this person cannot open is not named" (w : World) {
+  if desktop_os() != DesktopOs::Windows {
+    let dir = lfc_dir()
+    let _ = native_write_private(dir + "/real.zip", "1234567".to_bytes())
+    let _ = fs::symlink(w, dir + "/real.zip", dir + "/link.zip")
+    let _ = fs::symlink(w, dir, dir + "/up")
+    let _ = fs::symlink(w, dir + "/gone.zip", dir + "/broken.zip")
+    let got = lpl_look(w, [dir + "/link.zip", dir + "/up", dir + "/broken.zip"])
+    debug_assert(got == [7L, comma_host::LOOK_FOLDER, comma_host::LOOK_UNREADABLE], "through the link")
+    match fs::create_new(w, dir + "/shut.zip") {
+      Ok(f) => {
+        let _ = fs::file_set_permissions(w, f, 0)
+        let _ = fs::close(w, f)
+      }
+      Err(_) => debug_assert(false, "written")
+    }
+    // (one who may open anything, as root is, can)
+    let shut = fs::open_read(w, dir + "/shut.zip") is Err(_)
+    debug_assert(lpl_look(w, [dir + "/shut.zip"]) == [if shut { comma_host::LOOK_UNREADABLE } else { 0L }], "no permission to read it")
+  }
+}

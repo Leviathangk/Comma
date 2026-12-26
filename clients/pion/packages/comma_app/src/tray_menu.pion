@@ -467,55 +467,6 @@ fn tray_upper_ascii(s : String) -> String {
   out.to_string()
 }
 
-fn tray_lower_ascii(s : String) -> String {
-  let n = s.length()
-  let mut first_upper = -1
-  for i in 0..<n {
-    let c = s.code_unit_at(i)
-    if c >= 0x41 && c <= 0x5A {
-      first_upper = i
-      break
-    }
-  }
-  if first_upper < 0 {
-    return s
-  }
-  let out = StringBuilder::new()
-  if first_upper > 0 {
-    out.write_string(s.view(0, first_upper).to_string())
-  }
-  let mut run_start = first_upper
-  for i in first_upper..<n {
-    let c = s.code_unit_at(i)
-    if c >= 0x41 && c <= 0x5A {
-      if i > run_start {
-        out.write_string(s.view(run_start, i).to_string())
-      }
-      out.write_byte((c + 32).to_byte())
-      run_start = i + 1
-    }
-  }
-  if run_start < n {
-    out.write_string(s.view(run_start, n).to_string())
-  }
-  out.to_string()
-}
-
-fn tray_title_word(word : String) -> String {
-  if word == "" {
-    return ""
-  }
-  let c = word.code_unit_at(0)
-  if c >= 0x61 && c <= 0x7A {
-    let out = StringBuilder::new()
-    out.write_byte((c - 32).to_byte())
-    out.write_string(word.slice(1, word.length()))
-    out.to_string()
-  } else {
-    word
-  }
-}
-
 fn tray_collapse_spaces(s : String) -> String {
   let n = s.length()
   if n == 0 {
@@ -632,96 +583,18 @@ pub fn tray_updated_capsule(now_ms : Int64, refreshing : Bool, failed : Bool, ol
   (msg("electron_tray_usage_updated", args=[("time", rel)]), false)
 }
 
-fn tray_plan_title(plan : String) -> String {
-  let t = tray_collapse_spaces(plan)
-  if t == "" {
-    return ""
-  }
-  let parts : Array[String] = []
-  for raw in t.split("_") {
-    for seg in raw.to_string().split("-") {
-      let w = seg.to_string().trim().to_string()
-      if w != "" {
-        parts.push(tray_title_word(w))
-      }
-    }
-  }
-  parts.join(" ")
-}
-
-fn tray_provider_title(p : comma_app_state::ProfileRow) -> String {
-  let s = tray_lower_ascii(p.source)
-  if s == "claude" || s == "anthropic" {
-    "Claude"
-  } else if s == "codex" || s == "openai" {
-    "Codex"
-  } else if p.provider != "" {
-    p.provider
-  } else {
-    tray_title_word(p.source)
-  }
-}
-
-fn tray_model_title(model : String) -> String {
-  let lower = tray_lower_ascii(model)
-  if lower.contains("opus") {
-    "Opus"
-  } else if lower.contains("sonnet") {
-    "Sonnet"
-  } else if lower.contains("haiku") {
-    "Haiku"
-  } else {
-    tray_title_word(model)
-  }
-}
-
 fn tray_profile_usable(p : comma_app_state::ProfileRow) -> Bool {
   p.subscription && !p.disabled && profile_ok(p)
 }
 
+// (the windows Settings' row meters, `account.meters` for both, each with its label here)
 fn tray_ordered_windows(p : comma_app_state::ProfileRow) -> Array[(String, comma_app_state::QuotaRow)] {
   let out : Array[(String, comma_app_state::QuotaRow)] = []
-  let is_claude = tray_lower_ascii(p.source) == "claude" || tray_lower_ascii(p.source) == "anthropic"
-  // 1. 5h limit (model == "")
-  for w in p.windows {
-    if w.period == "5h" && w.model == "" && w.percent >= 0 {
-      out.push((msg("electron_tray_usage_5h"), w))
-      break
-    }
-  }
-  // 2. Weekly all models (model == "")
-  for w in p.windows {
-    if w.period == "week" && w.model == "" && w.percent >= 0 {
-      out.push((msg("electron_tray_usage_week"), w))
-      break
-    }
-  }
-  // 3. Claude per-model weekly windows
-  if is_claude {
-    for w in p.windows {
-      if w.period == "week" && w.model != "" && w.percent >= 0 {
-        let title = tray_model_title(w.model) + " · " + msg("electron_tray_usage_week")
-        out.push((title, w))
-      }
-    }
+  for w in profile_meters(p) {
+    let label = if w.period == "5h" { msg("electron_tray_usage_5h") } else if w.model != "" { ascii_upper_first(w.model) + " · " + msg("electron_tray_usage_week") } else { msg("electron_tray_usage_week") }
+    out.push((label, w))
   }
   out
-}
-
-fn tray_has_ordered_window(p : comma_app_state::ProfileRow) -> Bool {
-  let src = tray_lower_ascii(p.source)
-  let is_claude = src == "claude" || src == "anthropic"
-  for w in p.windows {
-    if w.percent >= 0 {
-      if (w.period == "5h" || w.period == "week") && w.model == "" {
-        return true
-      }
-      if is_claude && w.period == "week" && w.model != "" {
-        return true
-      }
-    }
-  }
-  false
 }
 
 ///|
@@ -732,7 +605,7 @@ pub fn tray_usage_profiles(profiles : Array[comma_app_state::ProfileRow]) -> Arr
     if out.length() >= TRAY_USAGE_ACCOUNT_LIMIT {
       break
     }
-    if tray_profile_usable(p) && tray_has_ordered_window(p) {
+    if tray_profile_usable(p) && profile_meters(p).length() > 0 {
       out.push(p)
     }
   }
@@ -949,8 +822,8 @@ pub fn tray_menu_snapshot(m : comma_app_state::AppModel, extras : TrayMenuExtras
     // Disambiguate duplicate provider+plan labels (status-tray-usage.ts:242)
     let base_titles : Array[String] = []
     for p in sub_profiles {
-      let prov = tray_provider_title(p)
-      let plan = tray_plan_title(p.plan)
+      let prov = source_title(p)
+      let plan = plan_title(p)
       let title = if plan != "" { msg("electron_tray_usage_account", args=[("provider", prov), ("plan", plan)]) } else { prov }
       base_titles.push(title)
     }
@@ -961,8 +834,8 @@ pub fn tray_menu_snapshot(m : comma_app_state::AppModel, extras : TrayMenuExtras
           dup = true
         }
       }
-      let title = if dup && p.name != "" {
-        msg("electron_tray_usage_account", args=[("provider", tray_provider_title(p)), ("plan", p.name)])
+      let title = if dup && p.account != "" {
+        msg("electron_tray_usage_account", args=[("provider", source_title(p)), ("plan", p.account)])
       } else {
         base_titles[i]
       }
@@ -1101,6 +974,7 @@ fn tray_status_capsule_live(parent : view::View, text : () -> String, error : ()
           max_lines: 1,
           tabular: Some(true),
           diagonal_fractions: false,
+          pretty: false,
         },
       ).ink(view::Live::By(fn() {
         let s = skin()
@@ -1141,6 +1015,7 @@ fn tray_rec_capsule(parent : view::View) -> Unit {
           max_lines: 1,
           tabular: None,
           diagonal_fractions: false,
+          pretty: false,
         },
       ).ink(view::Live::By(fn() { comma_ui::colors().text_error_primary }))
     })

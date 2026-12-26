@@ -1,0 +1,485 @@
+// Google Meet in the Chat Sidebar's browser (browser_meeting.pion): one look at its tabs on its own, then the whole way
+// from a tab's page to the recorder through MoreHost and the web view's bridge.
+
+import "comma_app_state"
+import "comma_bridge"
+import "comma_core"
+import "hostapi"
+import "signals"
+import "ui"
+import "view"
+
+let bm_a : String = "https://meet.google.com/abc-defg-hij"
+
+let bm_b : String = "https://meet.google.com/xyz-uvwx-yzq"
+
+fn bm_page(tab : Int, url : String, visible~ : Bool = false, doc~ : String = "d", ended~ : Bool = false, answer~ : Option[(Int, String, Bool)] = None) -> BrowserMeetingPage {
+  BrowserMeetingPage::{ id: "tab:" + tab.to_string(), tab_id: tab, visible, url, doc, ended, answer }
+}
+
+// (the pages asked, a look at a time, and each question's number)
+struct BmAsked {
+  tabs : Array[Int]
+  reqs : Array[Int]
+}
+
+fn bm_begin(p : BrowserMeetingProbe, pages : Array[BrowserMeetingPage], now : Int64) -> (Bool, BmAsked) {
+  let a = BmAsked::{ tabs: [], reqs: [] }
+  let on = p.begin(pages, now, fn(tab, req) {
+    a.tabs.push(tab)
+    a.reqs.push(req)
+  })
+  (on, a)
+}
+
+// (a whole look: each page asked answers at once as `joined` says; the calls found)
+fn bm_look(p : BrowserMeetingProbe, pages : Array[BrowserMeetingPage], now : Int64, joined : (Int) -> Bool) -> (BmAsked, Option[Array[(String, String)]]) {
+  let (_, a) = bm_begin(p, pages, now)
+  let after : Array[BrowserMeetingPage] = []
+  for page in pages {
+    let mut answer = page.answer
+    for i, tab in a.tabs {
+      if tab == page.tab_id {
+        answer = Some((a.reqs[i], google_meet_room(page.url).unwrap_or(""), joined(tab)))
+      }
+    }
+    after.push(bm_page(page.tab_id, page.url, visible=page.visible, doc=page.doc, answer~))
+  }
+  (a, p.step(after, now + 10L))
+}
+
+test "browser meeting: M-08 only a page that says it is in a call is in one: the lobby is not, a tab in the background is" {
+  let p = BrowserMeetingProbe::new()
+  let pages = [bm_page(1, bm_a, visible=true), bm_page(2, bm_b), bm_page(3, "https://meet.google.com/new"), bm_page(4, "https://news.example/abc-defg-hij")]
+  let (asked, calls) = bm_look(p, pages, 0L, fn(tab) { tab == 2 })
+  debug_assert(asked.tabs == [1, 2], "only the pages in a room asked, the one shown first")
+  debug_assert(calls == Some([("tab:2:/xyz-uvwx-yzq", "Google Meet")]), "the call in the background, not the lobby shown")
+  // (the call left, its page still at its address)
+  debug_assert(bm_look(p, pages, 2000L, fn(_) { false }).1 == Some([]), "over once its page says so")
+}
+
+test "browser meeting: M-08 no tab in a room: nothing asked and nothing waited for" {
+  let p = BrowserMeetingProbe::new()
+  let (on, asked) = bm_begin(p, [bm_page(1, "https://meet.google.com/", visible=true), bm_page(2, bm_a, ended=true)], 0L)
+  debug_assert(!on && asked.tabs.is_empty() && p.step([], 0L) is None, "no look")
+}
+
+test "browser meeting: M-08 at most four pages a look, the one shown always, the others in turn, each keeping what it was found to be" {
+  let p = BrowserMeetingProbe::new()
+  let pages : Array[BrowserMeetingPage] = []
+  for i in 0..<9 {
+    pages.push(bm_page(10 + i, "https://meet.google.com/abc-defg-hi" + "abcdefghi".slice(i, i + 1), visible=i == 4))
+  }
+  let times : Map[Int, Int] = Map::new()
+  let mut found = 0
+  for n in 0..<8 {
+    let (asked, calls) = bm_look(p, pages, n.to_int64() * 2000L, fn(_) { true })
+    debug_assert(asked.tabs.length() <= BROWSER_MEETING_BATCH_MAX && asked.tabs[0] == 14, "look \{n}: \{asked.tabs.length()} asked")
+    for tab in asked.tabs {
+      times.set(tab, times.get(tab).unwrap_or(0) + 1)
+    }
+    let now = calls.unwrap_or([]).length()
+    debug_assert(now >= found, "one not asked in this look keeps its call")
+    found = now
+  }
+  debug_assert(found == 9, "every call found: \{found}")
+  for i in 0..<9 {
+    let n = times.get(10 + i).unwrap_or(0)
+    debug_assert(if i == 4 { n == 8 } else { n >= 2 && n <= 4 }, "tab \{10 + i} asked \{n} times in 8 looks")
+  }
+}
+
+test "browser meeting: M-08 a silent page ends its look at 750 ms, is asked nothing more while its question is out, and its late word counts for no other look" {
+  let p = BrowserMeetingProbe::new()
+  let silent = bm_page(1, bm_a, visible=true)
+  let (_, first) = bm_begin(p, [silent], 0L)
+  debug_assert(first.tabs == [1], "asked")
+  debug_assert(p.step([silent], 749L) is None && !p.late(), "waited for")
+  debug_assert(p.step([silent], 750L) is None && p.late(), "its time up: what was said by then is heard on this frame")
+  debug_assert(p.step([silent], 751L) == Some([]), "then over, no call")
+  for n in 1..<20 {
+    let at = n.to_int64() * 2000L
+    let (_, again) = bm_begin(p, [silent], at)
+    debug_assert(again.tabs.is_empty(), "one question out to a page at a time")
+    let _ = p.step([silent], at + 750L)
+    debug_assert(p.step([silent], at + 760L) == Some([]), "look \{n} ended too")
+  }
+  // (its answer comes between two looks: not this look's, but the page is asked again)
+  let late = bm_page(1, bm_a, visible=true, answer=Some((first.reqs[0], "/abc-defg-hij", true)))
+  let (_, next) = bm_begin(p, [late], 60000L)
+  debug_assert(next.tabs == [1] && next.reqs[0] != first.reqs[0], "asked anew")
+  debug_assert(p.step([late], 60010L) is None, "the old answer is not the new question's")
+  let said = bm_page(1, bm_a, visible=true, answer=Some((next.reqs[0], "/abc-defg-hij", true)))
+  debug_assert(p.step([said], 60020L) == Some([("tab:1:/abc-defg-hij", "Google Meet")]), "the new one is")
+}
+
+test "browser meeting: M-08 the word that came in the last frame of the wait is heard" {
+  let p = BrowserMeetingProbe::new()
+  let page = bm_page(1, bm_a)
+  let (_, asked) = bm_begin(p, [page], 0L)
+  debug_assert(p.step([page], 800L) is None, "the frame its time woke")
+  debug_assert(p.step([bm_page(1, bm_a, answer=Some((asked.reqs[0], "/abc-defg-hij", true)))], 801L) == Some([("tab:1:/abc-defg-hij", "Google Meet")]), "heard")
+}
+
+test "browser meeting: M-08 a silent page holds no other's answer back past the wait" {
+  let p = BrowserMeetingProbe::new()
+  let pages = [bm_page(1, bm_a, visible=true), bm_page(2, bm_b)]
+  let (_, asked) = bm_begin(p, pages, 0L)
+  let one = [pages[0], bm_page(2, bm_b, answer=Some((asked.reqs[1], "/xyz-uvwx-yzq", true)))]
+  debug_assert(p.step(one, 20L) is None && p.step(one, 750L) is None, "waits for the other")
+  debug_assert(p.step(one, 751L) == Some([("tab:2:/xyz-uvwx-yzq", "Google Meet")]), "the one that answered")
+}
+
+test "browser meeting: M-08 a call ends at once with its tab, its process, its room or its document, asked in that look or not" {
+  let call = ("tab:1:/abc-defg-hij", "Google Meet")
+  let four : Array[BrowserMeetingPage] = []
+  for i in 0..<4 {
+    four.push(bm_page(20 + i, "https://meet.google.com/zzz-zzzz-zz" + "abcd".slice(i, i + 1), visible=i == 0))
+  }
+  for why in ["closed", "process", "left", "other room"] {
+    let p = BrowserMeetingProbe::new()
+    debug_assert(bm_look(p, [bm_page(1, bm_a)], 0L, fn(_) { true }).1 == Some([call]), "in a call")
+    let after : Array[BrowserMeetingPage] = []
+    for page in four {
+      after.push(page)
+    }
+    match why {
+      "closed" => ()
+      "process" => after.push(bm_page(1, bm_a, ended=true))
+      "left" => after.push(bm_page(1, "https://meet.google.com/"))
+      _ => after.push(bm_page(1, bm_b))
+    }
+    let (asked, calls) = bm_look(p, after, 2000L, fn(_) { false })
+    debug_assert(asked.tabs.length() == 4 && calls == Some([]), why + ": gone")
+  }
+  // (while it is asked: the room it says it is in is no longer its tab's, or its document was replaced)
+  let p = BrowserMeetingProbe::new()
+  let (_, asked) = bm_begin(p, [bm_page(1, bm_a)], 0L)
+  let yes = Some((asked.reqs[0], "/abc-defg-hij", true))
+  debug_assert(p.step([bm_page(1, bm_b, answer=yes)], 10L) == Some([]), "it went to another room as it answered")
+  let (_, again) = bm_begin(p, [bm_page(1, bm_a)], 2000L)
+  debug_assert(again.tabs == [1], "asked")
+  debug_assert(p.step([bm_page(1, bm_a, doc="e", answer=yes)], 2010L) == Some([]), "another document: nothing more to wait for")
+  let (_, other) = bm_begin(p, [bm_page(1, bm_a, doc="e")], 4000L)
+  debug_assert(other.tabs == [1], "the new document is asked")
+  debug_assert(p.step([bm_page(1, bm_a, doc="e", answer=Some((other.reqs[0], "/xyz-uvwx-yzq", true)))], 4010L) == Some([]), "in a call in another room than its tab's")
+}
+
+test "browser meeting: M-08 a page that stops answering is no longer in its call, and a call left is not remembered on the way back" {
+  let call = ("tab:1:/abc-defg-hij", "Google Meet")
+  let p = BrowserMeetingProbe::new()
+  let page = bm_page(1, bm_a)
+  debug_assert(bm_look(p, [page], 0L, fn(_) { true }).1 == Some([call]), "in a call")
+  debug_assert(bm_begin(p, [page], 2000L).0 && p.step([page], 2750L) is None && p.step([page], 2751L) == Some([]), "silent: none")
+  // (five more tabs asked before it, so that it is not asked in the looks after)
+  let q = BrowserMeetingProbe::new()
+  debug_assert(bm_look(q, [page], 0L, fn(_) { true }).1 == Some([call]), "in a call")
+  let more : Array[BrowserMeetingPage] = []
+  for i in 0..<5 {
+    more.push(bm_page(20 + i, "https://meet.google.com/zzz-zzzz-zz" + "abcde".slice(i, i + 1), visible=i == 0))
+  }
+  let back : Array[BrowserMeetingPage] = []
+  for m in more {
+    back.push(m)
+  }
+  back.push(page)
+  debug_assert(bm_look(q, back, 2000L, fn(_) { false }).1 == Some([call]), "not asked: as it was")
+  let (on, _) = bm_begin(q, back, 4000L)
+  debug_assert(on, "a look")
+  let mut calls = q.step(more, 4750L)
+  calls = q.step(more, 4751L)
+  debug_assert(calls == Some([]), "closed while others were asked")
+  let w = BrowserMeetingProbe::new()
+  debug_assert(bm_look(w, [page], 0L, fn(_) { true }).1 == Some([call]), "in a call")
+  debug_assert(!bm_begin(w, [bm_page(1, "https://meet.google.com/")], 2000L).0, "left")
+  debug_assert(bm_look(w, back, 4000L, fn(_) { false }).1 == Some([]), "back in the lobby, not asked yet: no call")
+}
+
+test "browser meeting: M-08 a tab with no document of Meet's yet is asked nothing and holds nothing up" {
+  let p = BrowserMeetingProbe::new()
+  let (on, asked) = bm_begin(p, [bm_page(1, bm_a, doc="")], 0L)
+  debug_assert(on && asked.tabs.is_empty() && p.step([bm_page(1, bm_a, doc="")], 0L) == Some([]), "over at once, no call")
+}
+
+test "browser meeting: M-08 another session's look and calls are let go of, no number used twice" {
+  let p = BrowserMeetingProbe::new()
+  let (_, asked) = bm_begin(p, [bm_page(1, bm_a)], 0L)
+  p.clear()
+  let old = bm_page(1, bm_a, answer=Some((asked.reqs[0], "/abc-defg-hij", true)))
+  debug_assert(p.step([old], 10L) is None, "no look")
+  let (_, again) = bm_begin(p, [old], 20L)
+  debug_assert(again.tabs == [1] && p.step([old], 30L) is None, "asked anew, the old answer not its")
+  p.clear()
+  debug_assert(bm_begin(p, [bm_page(1, bm_a)], 40L).1.tabs == [1], "a question of the session before is not waited on")
+}
+
+// --- A tab's page to the recorder ---------------------------------------------------------------------------------------
+
+struct BmRig {
+  b : comma_bridge::Bridge
+  audio : AudioHost
+  mh : MoreHost
+  v : BrowserView
+  t : ui::Tester
+  under : ui::Tester
+  at : Array[Int64]
+}
+
+// (tab 7's web view at `url`, the meeting prompt as `mode` says, the clock the test's)
+fn bm_rig(url : String, mode : String) -> BmRig {
+  let at : Array[Int64] = [100000L]
+  let (_, b, audio, mh, _, under) = lane_rig(Map::new(), [], mono_ms=fn() { at[0] })
+  for hook in browser_tidy_hook {
+    ui::remove_before_frame(hook)
+  }
+  browser_tidy_hook.clear()
+  for w in browser_views {
+    browser_close(w)
+  }
+  browser_views.clear()
+  let files = BrowserDownloads::new(b, fn() { "/downloads" }, fn(_) { false }, fn(_, _) { () }, None)
+  let made : signals::Ref[Option[BrowserView]] = signals::ref_new(None)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    made.v = browser_view_at(b, 7, url, files)
+    match made.v {
+      Some(v) => { let _ = ui::native(root, v.view).fill() }
+      None => ()
+    }
+  }, w=320.0, h=240.0)
+  t.frame()
+  let v = match made.v {
+    Some(v) => v
+    None => panic("no web view")
+  }
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("meetingStartRecording", mode))))
+  b.act(comma_app_state::AppAction::Clock(100000L))
+  BmRig::{ b, audio, mh, v, t, under, at }
+}
+
+fn BmRig::done(self : BmRig) -> Unit {
+  bal_done(self.t)
+  self.under.dispose()
+}
+
+fn BmRig::says(self : BmRig, words : String, main_frame~ : Bool = true) -> Unit {
+  self.t.browser_page_says(self.v.view.id(), words, main_frame~)
+  self.t.frame()
+}
+
+fn bm_word(rest : String, nonce~ : String = browser_meeting_tab(7).nonce, doc~ : String = "d1") -> String {
+  "{\"commaMeeting\":1,\"nonce\":\"" + nonce + "\",\"doc\":\"" + doc + "\"," + rest + "}"
+}
+
+fn bm_answer(req : Int, joined : Bool, nonce~ : String = browser_meeting_tab(7).nonce, doc~ : String = "d1", at~ : String = bm_a) -> String {
+  bm_word("\"req\":" + req.to_string() + ",\"at\":\"" + at + "\",\"joined\":" + joined.to_string(), nonce~, doc~)
+}
+
+// (the questions put to the page so far)
+fn BmRig::asked(self : BmRig) -> Int {
+  let mut n = 0
+  for s in self.t.view_scripts(self.v.view.id()) {
+    if s.contains("__commaMeeting") {
+      n = n + 1
+    }
+  }
+  n
+}
+
+// (the next 2 s poll: the processes with a microphone told as `lines`)
+fn BmRig::poll(self : BmRig, lines~ : Array[String] = []) -> Unit {
+  self.at[0] = self.at[0] + 2000L
+  self.mh.poll_presence()
+  self.audio.heard(AudioEv::MeetingProcesses(self.mh.host_epoch, Ok(lines.to_imm())))
+  self.t.frame()
+}
+
+fn BmRig::frame_after(self : BmRig, ms : Int64) -> Unit {
+  self.at[0] = self.at[0] + ms
+  self.mh.poll_presence()
+}
+
+let bm_detected : comma_app_state::MeetingRecorder = comma_app_state::MeetingRecorder::Detected("Google Meet")
+
+test "browser meeting: M-08 the lobby offers nothing; the call joined is offered, and gone with its page" {
+  let r = bm_rig(bm_a, "reminder")
+  r.says(bm_word("\"here\":true"))
+  r.poll()
+  debug_assert(r.asked() == 1, "asked: \{r.asked()}")
+  r.says(bm_answer(1, false))
+  r.frame_after(20L)
+  debug_assert(recorder(r.b) == comma_app_state::MeetingRecorder::NotRecording && !r.mh.presence_probing, "the lobby")
+  r.poll()
+  r.says(bm_answer(2, true))
+  debug_assert(recorder(r.b) == comma_app_state::MeetingRecorder::NotRecording, "told on the frame after")
+  r.frame_after(20L)
+  debug_assert(recorder(r.b) == bm_detected && !r.mh.meeting, "offered, not recorded")
+  r.v.view.load("https://news.example/")
+  r.t.frame()
+  r.poll()
+  debug_assert(r.asked() == 2, "another page is asked nothing")
+  debug_assert(recorder(r.b) == comma_app_state::MeetingRecorder::NotRecording, "the page left: the offer withdrawn")
+  r.done()
+}
+
+test "browser meeting: M-08 set to start by itself, the call joined is recorded and its end stops it" {
+  let r = bm_rig(bm_a, "auto")
+  r.says(bm_word("\"here\":true"))
+  r.poll()
+  r.says(bm_answer(1, true))
+  r.frame_after(20L)
+  debug_assert(r.mh.meeting && r.mh.meeting_key.starts_with("browser:tab:7:/abc-defg-hij:"), "recorded: " + r.mh.meeting_key)
+  r.audio.heard(AudioEv::Started(16000, 1))
+  for i in 2..<5 {
+    r.poll()
+    r.says(bm_answer(i, true))
+    r.frame_after(20L)
+    debug_assert(r.mh.meeting && !r.mh.stopping, "goes on")
+  }
+  r.poll()
+  r.says(bm_answer(5, false))
+  r.frame_after(20L)
+  debug_assert(r.mh.stopping, "hung up: stopped")
+  r.done()
+}
+
+test "browser meeting: M-08 a page that never answers is no call, whatever holds the microphone, and the polls go on" {
+  for mode in ["auto", "reminder"] {
+    let r = bm_rig(bm_a, mode)
+    let clock = WakeClock::new()
+    r.mh.wake = Some(clock)
+    r.says(bm_word("\"here\":true"))
+    for n in 0..<3 {
+      let webview = ["9999\tcom.apple.WebKit.GPU\tWebKit\t1"]
+      r.poll(lines=webview)
+      debug_assert(r.mh.presence_probing, "no other list asked for while the pages are waited on")
+      let mut woken = -1L
+      while clock.hub.ch.recv_timeout(0L) is Ok(Some(WakeHubIn::WakeArm(_, at))) {
+        woken = at
+      }
+      debug_assert(woken == r.at[0] + BROWSER_MEETING_WAIT_MS, "look \{n} ends by itself, no window drawing")
+      r.frame_after(BROWSER_MEETING_WAIT_MS)
+      woken = -1L
+      while clock.hub.ch.recv_timeout(0L) is Ok(Some(WakeHubIn::WakeArm(_, at))) {
+        woken = at
+      }
+      debug_assert(woken == r.at[0], "its last frame woken at once")
+      r.frame_after(1L)
+      debug_assert(!r.mh.presence_probing && r.mh.presence_listed is None, "over")
+      woken = -1L
+      while clock.hub.ch.recv_timeout(0L) is Ok(Some(WakeHubIn::WakeArm(_, at))) {
+        woken = at
+      }
+      debug_assert(woken == r.mh.presence_last_ms + MEETING_PRESENCE_POLL_MS, "the next poll woken for again")
+      debug_assert(!r.mh.meeting && recorder(r.b) == comma_app_state::MeetingRecorder::NotRecording, mode + ": no call")
+    }
+    debug_assert(r.asked() == 1, "one question out to it: \{r.asked()}")
+    r.done()
+  }
+}
+
+test "browser meeting: M-08 a system meeting is told with the look, one in the sidebar beside it" {
+  let r = bm_rig(bm_a, "reminder")
+  r.says(bm_word("\"here\":true"))
+  r.poll(lines=["8001\tus.zoom.xos\tZoom\t1"])
+  debug_assert(r.mh.detected_meetings.is_empty(), "waits for the sidebar's page")
+  r.says(bm_answer(1, true))
+  r.frame_after(20L)
+  debug_assert(r.mh.detected_meetings.length() == 2 && !r.mh.presence_probe_partial, "both: \{r.mh.detected_meetings.length()}")
+  // (a list the system could not finish is told as such, the page's answer with it)
+  r.poll(lines=["0\t" + PROBE_INCOMPLETE_MARKER + "\t\t0"])
+  r.says(bm_answer(2, true))
+  r.frame_after(20L)
+  debug_assert(r.mh.presence_probe_partial, "partial")
+  r.done()
+}
+
+test "browser meeting: M-08 only this tab's document is heard, under this tab's own nonce, from its main frame" {
+  let r = bm_rig(bm_a, "reminder")
+  let (preload, part) = (r.t.browser_preload(r.v.view.id()).unwrap_or(""), browser_meeting_preload(7))
+  debug_assert(preload.index_of(part) >= 0 && preload.index_of(part) < preload.index_of(browser_inspector_source), "in the tab's preload, before what may take the bridge from the page")
+  r.says(bm_word("\"here\":true"))
+  r.poll()
+  let nonce = browser_meeting_tab(7).nonce
+  debug_assert(nonce != browser_agent_nonce(7) && nonce != browser_meeting_tab(8).nonce, "a nonce of its own")
+  r.says(bm_answer(1, true, nonce=browser_agent_nonce(7)))
+  r.says(bm_answer(1, true, nonce=browser_meeting_tab(8).nonce))
+  r.says(bm_answer(1, true, doc="d0"))
+  r.says(bm_answer(1, true), main_frame=false)
+  let mut long = " "
+  while long.length() <= 4096 {
+    long = long + long
+  }
+  r.says(bm_answer(1, true) + long)
+  r.says("{\"commaMeeting\":1,")
+  r.says(bm_word("\"req\":1,\"at\":\"" + bm_a + "\""))
+  r.says("{\"commaAgent\":1,\"nonce\":\"" + nonce + "\",\"doc\":\"d1\",\"req\":1,\"joined\":true}")
+  r.frame_after(20L)
+  debug_assert(browser_meeting_tab(7).answer is None && r.mh.presence_probing, "none of them heard")
+  r.says(bm_answer(1, true))
+  r.frame_after(20L)
+  debug_assert(recorder(r.b) == bm_detected, "its own is")
+  browser_meeting_forget(8)
+  r.done()
+}
+
+test "browser meeting: M-08 its words are not the agent's, nor the agent's its" {
+  let r = ba_rig()
+  let open = r.call("open-tab", "{\"url\":\"" + bm_a + "\"}")
+  let _ = open
+  let v = browser_views[browser_views.length() - 1]
+  let tab = v.tab
+  let id = v.view.id()
+  let mine = browser_meeting_tab(tab).nonce
+  r.t.browser_page_says(id, "{\"commaAgent\":1,\"nonce\":\"" + browser_agent_nonce(tab) + "\",\"doc\":\"a1\",\"state\":\"start\"}")
+  r.t.browser_page_says(id, bm_word("\"here\":true", nonce=mine, doc="m1"))
+  r.t.frame()
+  debug_assert(browser_meeting_tab(tab).doc == "m1", "the meeting's document")
+  match ba_host() {
+    Some(h) => debug_assert(h.tab(tab, false).doc == "a1", "the agent's document left as it was")
+    None => panic("no agent")
+  }
+  r.t.browser_page_says(id, "{\"commaAgent\":1,\"nonce\":\"" + browser_agent_nonce(tab) + "\",\"doc\":\"a2\",\"state\":\"start\"}")
+  r.t.frame()
+  debug_assert(browser_meeting_tab(tab).doc == "m1", "and the other way round")
+  bal_done(r.t)
+}
+
+test "browser meeting: M-08 the tabs as the look needs them: shown or not, its process gone, closed" {
+  let r = bm_rig(bm_a, "reminder")
+  r.says(bm_word("\"here\":true"))
+  r.says(bm_answer(3, true))
+  let front = browser_front[0]
+  browser_front[0] = 7
+  debug_assert(browser_meeting_pages() == [bm_page(7, bm_a, visible=true, doc="d1", answer=Some((3, "/abc-defg-hij", true)))], "shown")
+  browser_front[0] = 9
+  debug_assert(!browser_meeting_pages()[0].visible, "in the background")
+  browser_front[0] = front
+  r.t.browser_fails(r.v.view.id(), "did not load")
+  r.t.frame()
+  debug_assert(!browser_meeting_pages()[0].ended, "a load that failed is not the end of its process")
+  for kind in [hostapi::BrowserErrorKind::RendererExited, hostapi::BrowserErrorKind::BrowserExited] {
+    r.t.browser_fails(r.v.view.id(), "gone", kind~)
+    r.t.frame()
+    debug_assert(browser_meeting_pages()[0].ended, "its process gone")
+  }
+  r.says(bm_word("\"here\":true", doc="d2"))
+  debug_assert(browser_meeting_pages()[0].answer is None, "another document has said nothing yet")
+  let old = browser_meeting_tab(7).nonce
+  browser_close(r.v)
+  debug_assert(browser_meeting_heard(7, bm_word("\"here\":true", nonce=old), true) && !browser_meeting_tabs.contains(7), "nothing of a closed tab's heard")
+  r.done()
+}
+
+test "browser meeting: M-08 a sign-out lets a look go: its answer starts nothing" {
+  let r = bm_rig(bm_a, "auto")
+  r.says(bm_word("\"here\":true"))
+  r.poll()
+  debug_assert(r.mh.presence_listed is Some(_), "a look under way")
+  r.b.act(comma_app_state::AppAction::SignOut)
+  r.mh.check_session_isolation()
+  debug_assert(r.mh.presence_listed is None && !r.mh.presence_probing, "let go of")
+  r.says(bm_answer(1, true))
+  r.frame_after(20L)
+  debug_assert(!r.mh.meeting && r.mh.detected_meetings.is_empty(), "nothing told")
+  r.done()
+}

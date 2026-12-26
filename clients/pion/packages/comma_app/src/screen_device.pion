@@ -34,7 +34,45 @@ fn screen_handset(id : String) -> Bool {
   id.starts_with("android:") || id.starts_with("simulator:")
 }
 
-fn screen_picker(g : view::View, f : Frame, s : comma_app_state::ScreenTab, port : ScreenPort) -> Unit {
+// A computer the screen menu lists: whether its own screen may be shown (not this computer's: it would show itself), and
+// whether it is the one this app runs on.
+struct ScreenComputer {
+  device : String
+  name : String
+  display : Bool
+  local : Bool
+}
+
+// The computers the menu of `s` lists (`ScreenComputerMenu`): the person's own that run a station and are connected, as
+// Settings › Devices lists them; of a device's tab, its own computer alone. The one `s` shows stands first by what the
+// view itself says of it (`facts`) while the list does not have it: not read yet, not to be had, or past its page.
+fn screen_computers(m : comma_app_state::AppModel, s : comma_app_state::ScreenTab, facts : ScreenFacts) -> Array[ScreenComputer] {
+  let feed = m.devices.get()
+  let ws = m.ui.workspace_id.get()
+  let handset = screen_handset(s.screen)
+  let is_local = fn(device : String) { feed.local != "" && device == feed.local }
+  let out : Array[ScreenComputer] = []
+  let mut known = false
+  // (another workspace's list is none of this one's)
+  if screens_enabled(m) && (ws == "" || feed.workspace == ws) {
+    for r in feed.rows {
+      if r.station_id == "" { continue }
+      if r.id == s.device { known = true }
+      if !r.connected || (handset && r.id != s.device) { continue }
+      out.push(ScreenComputer::{ device: r.id, name: r.name, display: r.screen_view && !is_local(r.id) && !feed.local_resolving, local: is_local(r.id) })
+    }
+  }
+  if !known {
+    let display = !is_local(s.device) && screen_choice_for(facts, "display") is Some(_)
+    out.insert(0, ScreenComputer::{ device: s.device, name: screen_computer_name(m, s.device), display: display && !feed.local_resolving, local: is_local(s.device) })
+  }
+  out
+}
+
+// (ScreenMenus.tsx `ScreenComputerMenu`: the name of what shows, `name`, as a menu of what else could show here and, last,
+// the device shut down; in a window of its own (`windowed`) the last alone, and `closed` as it is. Where neither is
+// there, the name alone)
+fn screen_switcher(g : view::View, f : Frame, s : comma_app_state::ScreenTab, port : ScreenPort, title : () -> String, name : (view::View, Bool) -> Unit, windowed : Bool, closed : () -> Unit) -> Unit {
   let m = f.model
   let facts = fn() { (port.facts)(s.device) }
   let current = fn() { screen_choice_for(facts(), s.screen) }
@@ -63,50 +101,126 @@ fn screen_picker(g : view::View, f : Frame, s : comma_app_state::ScreenTab, port
     valid() && (match current() { Some(row) => row.closable && row.instance == target.get().0; None => false })
   }
   g.reacts(fn() { confirm.get() && !matches() }, fn(stale : Bool) { if stale { confirm.set(false) } })
-  // (the station's list read as the menu opens, its devices to start and its phones: ScreenMenus.tsx ComputerSection)
-  let listing : signals::Signal[Option[comma_app_state::ScreenListing]] = signals::signal(None)
-  let reading : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
+  // (what each computer the menu lists says of its devices, while the menu is open: ScreenMenus.tsx ComputerSection)
+  let listings : signals::Signal[Array[(String, comma_app_state::ScreenListing)]] = signals::signal([])
+  let listing_of = fn(device : String) -> Option[comma_app_state::ScreenListing] {
+    for l in listings.get() { if l.0 == device { return Some(l.1) } }
+    None
+  }
+  let followed : Array[(String, () -> Unit)] = []
+  let follow = fn(devices : Array[String]) {
+    let was = followed.copy()
+    let on : Array[String] = []
+    followed.clear()
+    for x in was {
+      if devices.contains(x.0) {
+        followed.push(x)
+        on.push(x.0)
+      } else {
+        (x.1)()
+      }
+    }
+    for device in devices {
+      if on.contains(device) { continue }
+      followed.push((device, screens_followed(g, m, device, fn(l : comma_app_state::ScreenListing) {
+        let next = [(device, l)]
+        for x in listings.untracked() { if x.0 != device { next.push(x) } }
+        listings.set(next)
+      })))
+    }
+  }
   let starting : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
   let phones_open = signals::signal(false)
-  let _ = g.owns(fn() { (reading.v)(); (starting.v)() })
+  let phones_of = signals::signal(("", ""))
+  // (the person's computers read while the menu is open: `useOwnComputers(workspace, open)`)
+  let watching = signals::ref_new(false)
+  let watch = fn(on : Bool) {
+    if on != watching.v {
+      watching.v = on
+      m.act(comma_app_state::AppAction::WatchComputers(on))
+    }
+  }
+  let _ = g.owns(fn() { follow([]); (starting.v)(); watch(false) })
+  let computers = fn() { screen_computers(m, s, facts()) }
+  g.reacts(fn() { !windowed && open.get() && valid() }, fn(on : Bool) { watch(on) }, at_start=false)
   match port.asks {
     Some(asks) => {
-      g.reacts(fn() { open.get() && valid() }, fn(on : Bool) {
-        (reading.v)()
-        // (another Workspace's list is none of this one's)
-        if !on && gen != m.ui.workspace_gen.untracked() { listing.set(None) }
-        if on { reading.v = (asks.list)(s.device, fn(r : Result[comma_app_state::ScreenListing, (String, String)]) { match r { Ok(l) => listing.set(Some(l)); Err(_) => listing.set(None) } }) }
-      }, at_start=false)
+      // (one read of a computer each 5 s while the menu is open: `follow_screens`, over the few computers a person has)
+      g.reacts(fn() {
+        let on : Array[String] = []
+        if !windowed && open.get() && valid() && screens_enabled(m) { for c in computers() { on.push(c.device) } }
+        on
+      }, fn(devices : Array[String]) { follow(devices) }, at_start=false)
       g.reacts(fn() { valid() }, fn(ok : Bool) { if !ok { (starting.v)() } }, at_start=false)
-      screen_phones_dialog(f, g, asks, s.device, fn() { screen_computer_name(m, s.device) }, phones_open, valid)
+      screen_phones_dialog(f, g, asks, fn() { phones_of.get().0 }, fn() { phones_of.get().1 }, phones_open, valid)
     }
     None => ()
   }
-  let show_in_tab = fn(id : String) {
+  // (`useChooseInTab`: what is chosen, in this tab's place)
+  let show_in_tab = fn(device : String, id : String) {
     if valid() {
       m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::CloseTab(comma_app_state::SideTab::Screen(s).id())))
-      m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenScreen(s.device, id)))
+      m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenScreen(device, id)))
     }
   }
   // (useChooseModel: kept as the model chosen last; its running device shown here, or one started and shown once up)
-  let choose = fn(model : comma_app_state::ScreenModel, of : comma_app_state::ScreenPlatform, current : String) {
+  let choose = fn(device : String, model : comma_app_state::ScreenModel, of : comma_app_state::ScreenPlatform, current : String) {
     if !valid() { return }
-    m.remember_screen_model(s.device, of, model.name)
+    m.remember_screen_model(device, of, model.name)
     match (model.running, model.start, port.asks) {
-      (Some(r), _, _) => if r.instance != current { show_in_tab(r.id) }
+      (Some(r), _, _) => if r.instance != current { show_in_tab(device, r.id) }
       (None, Some(start), Some(asks)) => {
         (starting.v)()
-        starting.v = screen_start_device(m, g, asks, s.device, start, valid, fn(d : comma_app_state::ListedDevice) { show_in_tab(d.id) })
+        starting.v = screen_start_device(m, g, asks, device, start, valid, fn(d : comma_app_state::ListedDevice) { show_in_tab(device, d.id) })
       }
       _ => ()
     }
   }
-  g.show(fn() { valid() && (port.asks is Some(_) || choices().length() > 0 || (facts().agent == Some(true) && screen_handset(s.screen))) }, fn(slot : view::View) {
-    let anchor = screen_action(slot, f.layer, "ChevronDownSmallIcon", fn() { msg("remote_screen_devices") }, fn() { comma_ui::cause(fn() { open.set(!open.untracked()) }) }, pressed=fn() { open.get() })
+  let closable = fn() { match current() { Some(row) => row.closable; None => false } }
+  g.switch_by(fn() { valid() && (if windowed { closable() } else { port.asks is Some(_) || choices().length() > 0 || (facts().agent == Some(true) && screen_handset(s.screen)) }) }, fn(slot : view::View, menu : Bool) {
+    // (as wide as its words, and no wider than its room)
+    let _ = slot.row(view::Live::Is(true)).min_width(view::Live::Is(Some(0.0)))
+    if !menu {
+      name(slot, false)
+      return
+    }
+    let anchor = plain_button(slot, fn() { title() + ", " + msg("remote_screen_devices") }, fn() {
+      comma_ui::cause(fn() {
+        // (each time it opens it says what is read then, never what was read before)
+        if !open.untracked() { listings.set([]) }
+        open.set(!open.untracked())
+      })
+    }, fn(b : view::View) {
+      let _ = b.row(view::Live::Is(true)).margin(view::Live::Is((-comma_tokens::space_xs, 0.0, 0.0, 0.0))).padding(view::Live::Is((comma_tokens::space_xs, 0.0, comma_tokens::space_xs, 0.0))).radius(view::Live::Is(comma_tokens::radius_sm))
+      .ground(view::Live::By(fn() {
+        let c = comma_ui::colors().sidebar_bg_item
+        // (over its words too, which have a tip of their own)
+        if open.get() || b.pressed() || (ui::pointing() == ui::Pointing::Mouse && b.pointed_in()) { c } else { comma_ui::alpha(c, 0.0) }
+      }))
+      name(b, true)
+    }, hover_ground=false)
+    comma_ui::tooltip_node(f.layer, anchor, fn() { msg("remote_screen_devices") }, side=view::Side::Bottom)
     comma_ui::menu_node(f.layer, anchor, open, fn() {
       let rows : Array[comma_ui::MenuRow] = []
+      let shut = fn(divided : Bool) {
+        match current() {
+          Some(row) if row.closable => {
+            let name = screen_choice_name(row)
+            rows.push(comma_ui::menu_item(msg("remote_screen_shut_down_device", args=[("device", name)]), fn() {
+              target.set((row.instance, name))
+              if matches() && !busy.untracked() { confirm.set(true) }
+            }, divided~, disabled=busy.get(), key=row.instance))
+          }
+          _ => ()
+        }
+      }
+      if windowed {
+        shut(false)
+        return rows
+      }
+      let mut headings = 0
       let listed = facts()
-      let read = listing.get()
+      let read = listing_of(s.device)
       let cur = match current() { Some(row) => row.instance; None => "" }
       // (what runs: the station's list once read, else the view's own)
       let lst = match read {
@@ -114,7 +228,7 @@ fn screen_picker(g : view::View, f : Frame, s : comma_app_state::ScreenTab, port
         None => {
           let devices : Array[comma_app_state::ListedDevice] = []
           for row in choices() {
-            if row.id != "display" { devices.push(comma_app_state::ListedDevice::{ id: row.id, instance: row.instance, name: screen_choice_name(row), model: "", title: row.title, phone: row.phone, agent: row.agent }) }
+            if row.id != "display" { devices.push(comma_app_state::ListedDevice::{ id: row.id, instance: row.instance, name: screen_choice_name(row), model: "", title: row.title, phone: row.phone, agent: row.agent, peek: false, width: 0.0, height: 0.0 }) }
           }
           comma_app_state::ScreenListing::{ screens: devices, avds: [], simulators: [], phones: None, unavailable: "" }
         }
@@ -133,60 +247,58 @@ fn screen_picker(g : view::View, f : Frame, s : comma_app_state::ScreenTab, port
           }
           for model in all {
             let on = model.running is Some(_)
-            rows.push(screen_model_row(model, cur, fn() { choose(model, of, cur) }, under=true, section=if on { booted } else { available }, dot=on, divided=!on && rows.length() > 0 && rows[rows.length() - 1].section == booted, agent=listed.agent))
+            rows.push(screen_model_row(model, cur, fn() { choose(s.device, model, of, cur) }, under=true, section=if on { booted } else { available }, dot=on, divided=!on && rows.length() > 0 && rows[rows.length() - 1].section == booted, agent=listed.agent))
           }
         }
         None => {
-          let local = m.devices.get().local
-          let heading = screen_computer_name(m, s.device) + (if local == s.device && local != "" { " · " + msg("remote_screen_this_computer") } else { "" })
-          for row in choices() {
-            if row.id == "display" { rows.push(comma_ui::menu_item(screen_choice_name(row), fn() { if row.id != s.screen { show_in_tab(row.id) } }, mark=comma_ui::MenuMark::MarkCheck, checked=row.id == s.screen, section=heading, key=row.id)) }
-          }
-          for d in lst.screens {
-            let shown = d.id == s.screen && d.instance == cur
-            let agent = if shown { listed.agent.unwrap_or(d.agent) } else { d.agent }
-            let runs = if comma_app_state::screen_platform_of(d.id, d.phone) is Some(_) { msg("remote_screen_device_running") } else { "" }
-            let runtime = comma_app_state::screen_title_part(d.title, 1)
-            let note = if agent { msg("remote_screen_agent_using") } else if runtime != "" && runs != "" { runtime + " · " + runs } else { runtime + runs }
-            rows.push(comma_ui::menu_item(comma_app_state::screen_title_part(d.title, 0), fn() { if !shown { show_in_tab(d.id) } }, mark=comma_ui::MenuMark::MarkCheck, checked=shown, note~, section=heading, key=d.id + d.instance))
-          }
-          match read {
-            Some(l) => {
-              let idle = comma_app_state::ScreenListing::{ ..l, screens: [] }
-              for of in [comma_app_state::ScreenPlatform::ScreenIos, comma_app_state::ScreenPlatform::ScreenAndroid] {
-                let (shown, more) = comma_app_state::screen_models(idle, of, "", m.screen_recent(s.device, of))
-                if shown.length() + more.length() == 0 { continue }
-                let made = fn(models : Array[comma_app_state::ScreenModel]) -> Array[comma_ui::MenuRow] {
-                  let out : Array[comma_ui::MenuRow] = []
-                  for model in models { out.push(screen_model_row(model, "", fn() { choose(model, of, "") })) }
-                  out
-                }
-                rows.push(screen_models_menu(if of == comma_app_state::ScreenPlatform::ScreenIos { msg("remote_screen_simulators") } else { msg("remote_screen_emulators") }, made(shown), made(more), section=heading))
-              }
-              if l.phones is Some(_) {
-                rows.push(comma_ui::menu_item(msg("remote_screen_phones"), fn() { comma_ui::cause(fn() { phones_open.set(true) }) }, mark=comma_ui::MenuMark::MarkCheck, section=heading, key="phones"))
-              }
+          for c in computers() {
+            let device = c.device
+            let here = device == s.device
+            let heading = c.name + (if c.local { " · " + msg("remote_screen_this_computer") } else { "" })
+            // (its heading there whatever it lists yet, and its own though the one before it has the same name)
+            rows.push(comma_ui::menu_heading(heading))
+            headings += 1
+            if c.display {
+              // (the app in front and the whole display are one choice here: Desktop switches between them)
+              let shown = here && !screen_handset(s.screen)
+              rows.push(comma_ui::menu_item(msg("remote_screen_display"), fn() { if !shown { show_in_tab(device, "display") } }, mark=comma_ui::MenuMark::MarkCheck, checked=shown, section=heading, key=device + "\ndisplay"))
             }
-            // (while its list is read: its heading alone, as a section with nothing in it yet)
-            None => if rows.length() == 0 && port.asks is Some(_) { rows.push(comma_ui::menu_heading(heading)) }
+            let list = if here { Some(lst) } else { listing_of(device) }
+            let l = match list { Some(l) => l; None => continue }
+            for d in l.screens {
+              let shown = here && d.id == s.screen && d.instance == cur
+              let agent = if shown { listed.agent.unwrap_or(d.agent) } else { d.agent }
+              let runs = if comma_app_state::screen_platform_of(d.id, d.phone) is Some(_) { msg("remote_screen_device_running") } else { "" }
+              let runtime = comma_app_state::screen_title_part(d.title, 1)
+              let note = if agent { msg("remote_screen_agent_using") } else if runtime != "" && runs != "" { runtime + " · " + runs } else { runtime + runs }
+              rows.push(comma_ui::menu_item(comma_app_state::screen_title_part(d.title, 0), fn() { if !shown { show_in_tab(device, d.id) } }, mark=comma_ui::MenuMark::MarkCheck, checked=shown, note~, section=heading, key=device + "\n" + d.id + d.instance))
+            }
+            let idle = comma_app_state::ScreenListing::{ ..l, screens: [] }
+            for of in [comma_app_state::ScreenPlatform::ScreenIos, comma_app_state::ScreenPlatform::ScreenAndroid] {
+              let (shown, more) = comma_app_state::screen_models(idle, of, "", m.screen_recent(device, of))
+              if shown.length() + more.length() == 0 { continue }
+              let made = fn(models : Array[comma_app_state::ScreenModel]) -> Array[comma_ui::MenuRow] {
+                let out : Array[comma_ui::MenuRow] = []
+                for model in models { out.push(screen_model_row(model, "", fn() { choose(device, model, of, "") }, of=device + "\n")) }
+                out
+              }
+              rows.push(screen_models_menu(if of == comma_app_state::ScreenPlatform::ScreenIos { msg("remote_screen_simulators") } else { msg("remote_screen_emulators") }, made(shown), made(more), section=heading, key=device))
+            }
+            if l.phones is Some(_) {
+              rows.push(comma_ui::menu_item(msg("remote_screen_phones"), fn() {
+                phones_of.set((device, c.name))
+                comma_ui::cause(fn() { phones_open.set(true) })
+              }, mark=comma_ui::MenuMark::MarkCheck, section=heading, key=device + "\nphones"))
+            }
           }
         }
       }
-      if rows.length() == 0 && listed.agent == Some(true) {
+      if rows.length() == headings && screen_handset(s.screen) && listed.agent == Some(true) {
         rows.push(comma_ui::menu_item(screen_title(s), fn() { () }, mark=comma_ui::MenuMark::MarkCheck, checked=true, note=msg("remote_screen_agent_using")))
       }
-      match current() {
-        Some(row) if row.closable => {
-          let name = screen_choice_name(row)
-          rows.push(comma_ui::menu_item(msg("remote_screen_shut_down_device", args=[("device", name)]), fn() {
-            target.set((row.instance, name))
-            if matches() && !busy.untracked() { confirm.set(true) }
-          }, divided=true, disabled=busy.get(), key=row.instance))
-        }
-        _ => ()
-      }
+      shut(true)
       rows
-    }, label=msg("remote_screen_devices"), live=true, along=view::Along::End)
+    }, label=msg("remote_screen_devices"), live=true)
   })
   comma_ui::dialog_node(f.layer, confirm, fn() { msg("remote_screen_close_device_title", args=[("device", target.get().1)]) }, owner=g, description=fn() { msg("remote_screen_close_device_body") }, actions=fn(a : view::View) {
     let _ = comma_ui::dialog_action_node(a, fn() { msg("remote_screen_close_device_cancel") }, fn() { confirm.set(false) })
@@ -198,7 +310,7 @@ fn screen_picker(g : view::View, f : Frame, s : comma_app_state::ScreenTab, port
         if !valid() { return }
         busy.set(false)
         if ok {
-          m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::CloseTab(comma_app_state::SideTab::Screen(s).id())))
+          closed()
         } else {
           m.say("", said="remote_screen_close_device_failed", tone=comma_app_state::NoticeTone::NoticeFailed)
         }
@@ -311,32 +423,89 @@ fn screens_enabled(m : comma_app_state::AppModel) -> Bool {
   (if at != "" { at } else { m.pref("computerMesh", "on") }) == "on"
 }
 
-// useScreenListing: one request at a time per visible device surface, independent of
-// the number of screens. At most 12 refreshes per minute, none while hidden.
+// So long after a computer's list is answered it is read again while something shows its devices (`LIST_EVERY_MS`).
+let screen_list_every_ms : Double = 5000.0
+
+// A computer's list while something shows its devices (useScreenListing.ts `Followed`): who follows it, first the one
+// whose timer the next read is on.
+struct ScreenFollow {
+  mut last : Option[comma_app_state::ScreenListing]
+  who : Array[(view::View, (comma_app_state::ScreenListing) -> Unit)]
+  mut reading : Bool
+  mut due : Double
+  mut stop : () -> Unit
+  mut cancel : () -> Unit
+}
+
+let screen_follows : Map[String, ScreenFollow] = Map::new()
+
+fn ScreenFollow::read(self : ScreenFollow, asks : ScreenAsks, device : String) -> Unit {
+  self.reading = true
+  self.stop = (asks.list)(device, fn(r : Result[comma_app_state::ScreenListing, (String, String)]) {
+    self.reading = false
+    self.due = ui::clock_now() + screen_list_every_ms
+    // (a station out of reach now keeps what it last listed)
+    match r {
+      Ok(l) => {
+        self.last = Some(l)
+        for w in self.who.copy() { if w.0.alive() { (w.1)(l) } }
+      }
+      Err(_) => ()
+    }
+    self.wait(asks, device)
+  })
+}
+
+fn ScreenFollow::wait(self : ScreenFollow, asks : ScreenAsks, device : String) -> Unit {
+  (self.cancel)()
+  if self.who.length() > 0 && !self.reading {
+    self.cancel = ui::after(self.who[0].0, self.due - ui::clock_now(), fn() { self.read(asks, device) })
+  }
+}
+
+// `told` what computer `device` lists, now and as it changes, while `v` lives: one read of a computer at a time, 5 s
+// after the last was answered (at most 12 a minute), however many follow it; a person has few computers. None while the
+// host asks no station.
+fn follow_screens(v : view::View, m : comma_app_state::AppModel, device : String, told : (comma_app_state::ScreenListing) -> Unit) -> Unit {
+  let _ = v.owns(screens_followed(v, m, device, told))
+}
+
+// `follow_screens` until what it gives is called, before `v` goes.
+fn screens_followed(v : view::View, m : comma_app_state::AppModel, device : String, told : (comma_app_state::ScreenListing) -> Unit) -> () -> Unit {
+  let none = fn() { () }
+  let asks = match screen_port.v { Some(port) => match port.asks { Some(a) => a; None => return none }; None => return none }
+  let key = m.id.to_string() + "\n" + m.ui.workspace_gen.untracked().to_string() + "\n" + device
+  let (f, first) = match screen_follows.get(key) {
+    Some(f) => (f, false)
+    None => {
+      let f = ScreenFollow::{ last: None, who: [], reading: false, due: 0.0, stop: fn() { () }, cancel: fn() { () } }
+      screen_follows.set(key, f)
+      (f, true)
+    }
+  }
+  f.who.push((v, told))
+  match f.last { Some(l) => told(l); None => () }
+  if first { f.read(asks, device) }
+  fn() {
+    let led = f.who.length() > 0 && physical_equal(f.who[0].0, v)
+    for i, w in f.who { if physical_equal(w.0, v) { let _ = f.who.remove(i); break } }
+    if f.who.length() == 0 {
+      (f.cancel)()
+      (f.stop)()
+      match screen_follows.get(key) { Some(x) if physical_equal(x, f) => screen_follows.remove(key); _ => () }
+    } else if led {
+      // (its timer went with it: the next one's, for what is left of the wait)
+      f.wait(asks, device)
+    }
+  }
+}
+
+// `render` what computer `device` lists in `owner` while `active`, made again as it changes.
 fn listed_screens(owner : view::View, m : comma_app_state::AppModel, device : String, active : () -> Bool, render : (view::View, comma_app_state::ScreenListing) -> Unit) -> Unit {
-  let asks = match screen_port.v { Some(port) => match port.asks { Some(a) => a; None => return }; None => return }
   let gen = m.ui.workspace_gen.untracked()
   owner.show(fn() { gen == m.ui.workspace_gen.get() && screens_enabled(m) && active() }, fn(slot : view::View) {
-    let alive = signals::ref_new(true)
     let rows : signals::Signal[Option[comma_app_state::ScreenListing]] = signals::signal(None)
-    let read : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
-    let stop : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
-    let cancel : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
-    read.v = fn() {
-      stop.v = (asks.list)(device, fn(r : Result[comma_app_state::ScreenListing, (String, String)]) {
-        if !alive.v || gen != m.ui.workspace_gen.untracked() { return }
-        // A failed refresh keeps the last listing.
-        match r { Ok(l) => rows.set(Some(l)); Err(_) => () }
-        cancel.v = ui::after(slot, 5000.0, fn() { (read.v)() })
-      })
-    }
-    let _ = slot.owns(fn() {
-      alive.v = false
-      read.v = fn() { () }
-      (cancel.v)()
-      (stop.v)()
-    })
-    (read.v)()
+    follow_screens(slot, m, device, fn(l : comma_app_state::ScreenListing) { rows.set(Some(l)) })
     slot.switch_by(fn() { rows.get() }, fn(v : view::View, read : Option[comma_app_state::ScreenListing]) -> Unit {
       match read { Some(l) => render(v, l); None => () }
     })

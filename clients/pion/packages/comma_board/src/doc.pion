@@ -1,0 +1,1499 @@
+// Pure Pion `.cboard.json` v1 document model, JSON codec, validation, ETag CAS 3-way merge,
+// non-overlapping placement, and `<whiteboard_selection_context>` XML serializer.
+// Zero UI framework dependencies, zero IO, 100% deterministic.
+
+import "json"
+
+///|
+pub let board_schema_version : Int = 1
+
+///|
+pub let board_max_nodes : Int = 2000
+
+///|
+pub let board_min_crop_span : Double = 0.02
+
+///|
+pub let board_min_zoom : Double = 0.02
+
+///|
+pub let board_max_zoom : Double = 64.0
+
+///|
+#derive(Eq)
+pub struct BoardCamera {
+  pub x : Double
+  pub y : Double
+  pub zoom : Double
+}
+
+///|
+pub fn BoardCamera::default() -> BoardCamera {
+  BoardCamera::{ x: 0.0, y: 0.0, zoom: 1.0 }
+}
+
+///|
+#derive(Eq)
+pub struct BoardAsset {
+  pub file_path : String
+  pub mime_type : String
+  pub source_conversation_id : String
+  pub source_message_id : String
+  pub source_attachment_index : Int
+}
+
+///|
+pub fn BoardAsset::empty() -> BoardAsset {
+  BoardAsset::{
+    file_path: "",
+    mime_type: "image/png",
+    source_conversation_id: "",
+    source_message_id: "",
+    source_attachment_index: 0,
+  }
+}
+
+///|
+#derive(Eq)
+pub struct BoardCrop {
+  pub u0 : Double
+  pub v0 : Double
+  pub u1 : Double
+  pub v1 : Double
+}
+
+///|
+pub fn BoardCrop::full() -> BoardCrop {
+  BoardCrop::{ u0: 0.0, v0: 0.0, u1: 1.0, v1: 1.0 }
+}
+
+///|
+pub fn BoardCrop::is_full(self : BoardCrop) -> Bool {
+  self.u0 <= 0.0001 && self.v0 <= 0.0001 && self.u1 >= 0.9999 && self.v1 >= 0.9999
+}
+
+///|
+pub fn BoardCrop::valid(self : BoardCrop) -> Bool {
+  is_finite(self.u0) &&
+  is_finite(self.v0) &&
+  is_finite(self.u1) &&
+  is_finite(self.v1) &&
+  self.u0 >= 0.0 &&
+  self.v0 >= 0.0 &&
+  self.u1 <= 1.0 &&
+  self.v1 <= 1.0 &&
+  self.u1 - self.u0 >= board_min_crop_span - 1.0e-9 &&
+  self.v1 - self.v0 >= board_min_crop_span - 1.0e-9
+}
+
+///|
+pub fn BoardCrop::clamped(self : BoardCrop) -> BoardCrop {
+  let u0 = clamp_d(if is_finite(self.u0) { self.u0 } else { 0.0 }, 0.0, 1.0 - board_min_crop_span)
+  let v0 = clamp_d(if is_finite(self.v0) { self.v0 } else { 0.0 }, 0.0, 1.0 - board_min_crop_span)
+  let u1 = clamp_d(if is_finite(self.u1) { self.u1 } else { 1.0 }, u0 + board_min_crop_span, 1.0)
+  let v1 = clamp_d(if is_finite(self.v1) { self.v1 } else { 1.0 }, v0 + board_min_crop_span, 1.0)
+  BoardCrop::{ u0, v0, u1, v1 }
+}
+
+///|
+#derive(Eq)
+pub struct BoardLineage {
+  pub parent_node_id : Option[String]
+  pub source_task_id : Option[String]
+  pub action : Option[String]
+  pub prompt : Option[String]
+}
+
+///|
+pub fn BoardLineage::empty() -> BoardLineage {
+  BoardLineage::{ parent_node_id: None, source_task_id: None, action: None, prompt: None }
+}
+
+///|
+#derive(Eq)
+pub struct PendingTask {
+  pub task_id : String
+  pub action : String
+  pub status : String
+  pub prompt : Option[String]
+  pub error : Option[String]
+}
+
+///|
+pub let board_min_video_trim_ms : Int = 200
+
+///|
+/// Snaps a playback rate to the supported studio steps (`0.5 | 1.0 | 1.5 | 2.0`), defaulting to `1.0`.
+pub fn normalize_video_rate(rate : Double) -> Double {
+  if !is_finite(rate) || rate <= 0.0 {
+    return 1.0
+  }
+  if rate <= 0.75 {
+    0.5
+  } else if rate <= 1.25 {
+    1.0
+  } else if rate <= 1.75 {
+    1.5
+  } else {
+    2.0
+  }
+}
+
+///|
+/// Video playback and non-destructive trim metadata stored on `BoardNode` when `kind == "video"`.
+/// Serializes `loop_play` as JSON `"loop"` (default `true`) for 0-byte parity with Electron `#9088`.
+#derive(Eq)
+pub struct BoardVideoMeta {
+  pub duration_ms : Int
+  pub trim_start_ms : Option[Int]
+  pub trim_end_ms : Option[Int]
+  pub poster_path : Option[String]
+  pub muted : Bool
+  pub playback_rate : Double
+  pub loop_play : Bool
+}
+
+///|
+pub fn BoardVideoMeta::new(duration_ms : Int, poster_path~ : Option[String] = None) -> BoardVideoMeta {
+  BoardVideoMeta::{
+    duration_ms: if duration_ms > 0 { duration_ms } else { 0 },
+    trim_start_ms: None,
+    trim_end_ms: None,
+    poster_path,
+    muted: false,
+    playback_rate: 1.0,
+    loop_play: true,
+  }
+}
+
+///|
+/// Effective clamped `[start_ms, end_ms]` range for playback and export.
+pub fn BoardVideoMeta::effective_trim(self : BoardVideoMeta) -> (Int, Int) {
+  let dur = if self.duration_ms > 0 { self.duration_ms } else { 0 }
+  if dur <= 0 {
+    return (0, 0)
+  }
+  let raw_s = match self.trim_start_ms { Some(v) => v; None => 0 }
+  let raw_e = match self.trim_end_ms { Some(v) => v; None => dur }
+  let min_span = if dur >= board_min_video_trim_ms { board_min_video_trim_ms } else { dur }
+  let s = if raw_s < 0 { 0 } else if raw_s > dur - min_span { dur - min_span } else { raw_s }
+  let e = if raw_e > dur { dur } else if raw_e < s + min_span { s + min_span } else { raw_e }
+  (s, e)
+}
+
+///|
+pub fn BoardVideoMeta::is_trimmed(self : BoardVideoMeta) -> Bool {
+  if self.duration_ms <= 0 {
+    return false
+  }
+  let (s, e) = self.effective_trim()
+  s > 0 || e < self.duration_ms
+}
+
+///|
+/// True when non-destructive edits require backend `POST .../video-export` before download or Send-to-Chat.
+pub fn BoardVideoMeta::is_edited(self : BoardVideoMeta) -> Bool {
+  self.is_trimmed() || self.muted || abs_d(self.playback_rate - 1.0) > 0.01
+}
+
+///|
+#derive(Eq)
+pub struct BoardNode {
+  pub id : String
+  pub kind : String
+  pub title : String
+  pub x : Double
+  pub y : Double
+  pub w : Double
+  pub h : Double
+  pub natural_w : Int
+  pub natural_h : Int
+  pub z_index : Int
+  pub locked : Bool
+  pub asset : BoardAsset
+  pub crop : BoardCrop
+  pub video : Option[BoardVideoMeta]
+  pub lineage : BoardLineage
+  pub pending_task : Option[PendingTask]
+  pub updated_at_ms : Int64
+}
+
+///|
+pub fn BoardNode::is_video(self : BoardNode) -> Bool {
+  self.kind == "video"
+}
+
+///|
+pub fn BoardNode::new_image(
+  id : String,
+  title : String,
+  x : Double,
+  y : Double,
+  w : Double,
+  h : Double,
+  natural_w : Int,
+  natural_h : Int,
+  z_index : Int,
+  asset : BoardAsset,
+  updated_at_ms : Int64,
+) -> BoardNode {
+  BoardNode::{
+    id,
+    kind: "image",
+    title,
+    x,
+    y,
+    w: max_d(w, 8.0),
+    h: max_d(h, 8.0),
+    natural_w: if natural_w > 0 { natural_w } else { 1 },
+    natural_h: if natural_h > 0 { natural_h } else { 1 },
+    z_index,
+    locked: false,
+    asset,
+    crop: BoardCrop::full(),
+    video: None,
+    lineage: BoardLineage::empty(),
+    pending_task: None,
+    updated_at_ms,
+  }
+}
+
+///|
+pub fn BoardNode::new_video(
+  id : String,
+  title : String,
+  x : Double,
+  y : Double,
+  w : Double,
+  h : Double,
+  natural_w : Int,
+  natural_h : Int,
+  z_index : Int,
+  asset : BoardAsset,
+  video : BoardVideoMeta,
+  updated_at_ms : Int64,
+) -> BoardNode {
+  BoardNode::{
+    id,
+    kind: "video",
+    title,
+    x,
+    y,
+    w: max_d(w, 8.0),
+    h: max_d(h, 8.0),
+    natural_w: if natural_w > 0 { natural_w } else { 1 },
+    natural_h: if natural_h > 0 { natural_h } else { 1 },
+    z_index,
+    locked: false,
+    asset,
+    crop: BoardCrop::full(),
+    video: Some(video),
+    lineage: BoardLineage::empty(),
+    pending_task: None,
+    updated_at_ms,
+  }
+}
+
+///|
+/// Canvas presentation shared with the Electron/Web whiteboard through `.cboard.json` `canvas`.
+/// `background` is one of `canvas_bg_presets` or a `#RRGGBB` hex string.
+#derive(Eq)
+pub struct BoardCanvas {
+  pub background : String
+  pub show_grid : Bool
+}
+
+///|
+pub fn BoardCanvas::default() -> BoardCanvas {
+  BoardCanvas::{ background: "default", show_grid: true }
+}
+
+///|
+/// Preset keys in picker order. `default` follows the theme (a light grey or a dark grey).
+pub let canvas_bg_presets : Array[String] = ["default", "white", "warm", "cool", "slate", "charcoal"]
+
+///|
+fn hex_digit(c : Int) -> Int {
+  if c >= 0x30 && c <= 0x39 {
+    c - 0x30
+  } else if c >= 0x41 && c <= 0x46 {
+    c - 0x41 + 10
+  } else if c >= 0x61 && c <= 0x66 {
+    c - 0x61 + 10
+  } else {
+    -1
+  }
+}
+
+///|
+/// True for exactly `#RRGGBB` (6 hex digits, either case).
+pub fn is_canvas_hex(s : String) -> Bool {
+  if s.length() != 7 || s.code_unit_at(0) != 0x23 {
+    return false
+  }
+  for i in 1..<7 {
+    if hex_digit(s.code_unit_at(i)) < 0 {
+      return false
+    }
+  }
+  true
+}
+
+///|
+/// Keeps a preset key, stores a valid `#RRGGBB` in upper case (as the Electron/Web whiteboard does); anything else
+/// falls back to `default`.
+pub fn normalize_canvas_bg(s : String) -> String {
+  if canvas_bg_presets.contains(s) {
+    s
+  } else if is_canvas_hex(s) {
+    let digits = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "A", "B", "C", "D", "E", "F"]
+    let mut out = "#"
+    for i in 1..<7 {
+      out = out + digits[hex_digit(s.code_unit_at(i))]
+    }
+    out
+  } else {
+    "default"
+  }
+}
+
+///|
+/// Resolves a canvas background to an opaque colour in this codebase's `0xRRGGBBAA` layout.
+/// `default` is a slightly grey studio ground: `#EFEFF2` light, `#1A1B1E` dark.
+pub fn resolve_canvas_bg(bg : String, is_dark : Bool) -> Int64 {
+  match bg {
+    "white" => 0xFBFBFBFFL
+    "warm" => 0xF3EFE8FFL
+    "cool" => 0xE7EBF0FFL
+    "slate" => 0x2A2C30FFL
+    "charcoal" => 0x141517FFL
+    _ =>
+      if is_canvas_hex(bg) {
+        let mut v = 0L
+        for i in 1..<7 {
+          v = v * 16L + hex_digit(bg.code_unit_at(i)).to_int64()
+        }
+        v * 256L + 0xFFL
+      } else if is_dark {
+        0x1A1B1EFFL
+      } else {
+        0xEFEFF2FFL
+      }
+  }
+}
+
+///|
+/// Perceived luma `(0.299 R + 0.587 G + 0.114 B) / 255 >= 0.5` for a `0xRRGGBBAA` colour.
+pub fn is_light_color(rgba : Int64) -> Bool {
+  let r = ((rgba >> 24) & 0xFFL).to_double()
+  let g = ((rgba >> 16) & 0xFFL).to_double()
+  let b = ((rgba >> 8) & 0xFFL).to_double()
+  (0.299 * r + 0.587 * g + 0.114 * b) / 255.0 >= 0.5
+}
+
+///|
+/// Dot colour for the canvas grid: rgba(17, 24, 39, 0.16) on light grounds, rgba(255, 255, 255, 0.14) on dark ones.
+pub fn canvas_grid_color(bg_rgba : Int64) -> Int64 {
+  if is_light_color(bg_rgba) {
+    0x11182729L
+  } else {
+    0xFFFFFF24L
+  }
+}
+
+///|
+/// Hue (0..360), saturation and value (0..1) of a `0xRRGGBBAA` colour, for the background picker's colour plane.
+/// A grey keeps hue 0.
+pub fn color_to_hsv(rgba : Int64) -> (Double, Double, Double) {
+  let r = ((rgba >> 24) & 0xFFL).to_double() / 255.0
+  let g = ((rgba >> 16) & 0xFFL).to_double() / 255.0
+  let b = ((rgba >> 8) & 0xFFL).to_double() / 255.0
+  let hi = r.max(g).max(b)
+  let lo = r.min(g).min(b)
+  let d = hi - lo
+  let s = if hi <= 0.0 { 0.0 } else { d / hi }
+  let mut h = 0.0
+  if d > 0.0 {
+    if hi == r {
+      h = 60.0 * ((g - b) / d)
+    } else if hi == g {
+      h = 60.0 * ((b - r) / d + 2.0)
+    } else {
+      h = 60.0 * ((r - g) / d + 4.0)
+    }
+    if h < 0.0 {
+      h = h + 360.0
+    }
+  }
+  (h, s, hi)
+}
+
+///|
+/// The opaque `0xRRGGBBFF` colour of hue `h` (degrees, wrapped), saturation `s` and value `v` (clamped to 0..1).
+pub fn hsv_to_color(h : Double, s : Double, v : Double) -> Int64 {
+  let hh = if is_finite(h) { h - (h / 360.0).floor() * 360.0 } else { 0.0 }
+  let ss = if is_finite(s) { s.max(0.0).min(1.0) } else { 0.0 }
+  let vv = if is_finite(v) { v.max(0.0).min(1.0) } else { 0.0 }
+  let c = vv * ss
+  let hp = hh / 60.0
+  let x = c * (1.0 - ((hp - (hp / 2.0).floor() * 2.0) - 1.0).abs())
+  let (r1, g1, b1) = if hp < 1.0 {
+    (c, x, 0.0)
+  } else if hp < 2.0 {
+    (x, c, 0.0)
+  } else if hp < 3.0 {
+    (0.0, c, x)
+  } else if hp < 4.0 {
+    (0.0, x, c)
+  } else if hp < 5.0 {
+    (x, 0.0, c)
+  } else {
+    (c, 0.0, x)
+  }
+  let m = vv - c
+  let to8 = fn(f : Double) -> Int64 { ((f + m) * 255.0 + 0.5).floor().to_int64().max(0L).min(255L) }
+  (to8(r1) << 24) | (to8(g1) << 16) | (to8(b1) << 8) | 0xFFL
+}
+
+///|
+/// `#RRGGBB` in upper case for a `0xRRGGBBAA` colour (its alpha dropped), as `.cboard.json` keeps a custom ground.
+pub fn canvas_hex_of(rgba : Int64) -> String {
+  let digits = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "A", "B", "C", "D", "E", "F"]
+  let mut out = "#"
+  let mut shift = 28
+  while shift >= 8 {
+    out = out + digits[((rgba >> shift) & 0xFL).to_int()]
+    shift = shift - 4
+  }
+  out
+}
+
+///|
+pub let canvas_grid_base_step : Double = 24.0
+
+///|
+pub let canvas_grid_min_px : Double = 14.0
+
+///|
+pub let canvas_grid_max_px : Double = 36.0
+
+///|
+/// World-space grid step: the 24-unit base doubled or halved so the on-screen spacing stays in 14..36 px.
+pub fn canvas_grid_step(zoom : Double) -> Double {
+  let z = if is_finite(zoom) && zoom > 0.0 { zoom } else { 1.0 }
+  let mut step = canvas_grid_base_step
+  let mut iters = 0
+  while step * z < canvas_grid_min_px && iters < 64 {
+    step = step * 2.0
+    iters = iters + 1
+  }
+  while step * z > canvas_grid_max_px && iters < 128 {
+    step = step * 0.5
+    iters = iters + 1
+  }
+  step
+}
+
+///|
+/// Hard cap on grid dots per frame so one `View::rects` batch stays tiny on any viewport.
+pub let canvas_grid_max_dots : Int = 2500
+
+///|
+/// Number of grid dots a `vw × vh` viewport shows at world step `step` and zoom `zoom`.
+pub fn canvas_grid_dot_count(step : Double, zoom : Double, vw : Double, vh : Double) -> Int {
+  let px = step * zoom
+  if !(px > 0.0) || !(vw > 0.0) || !(vh > 0.0) {
+    return 0
+  }
+  ((vw / px).to_int() + 2) * ((vh / px).to_int() + 2)
+}
+
+///|
+/// Viewport-aware grid step: `canvas_grid_step(zoom)`, doubled further only when a very large viewport
+/// would otherwise exceed `canvas_grid_max_dots`.
+pub fn canvas_grid_step_for(zoom : Double, vw : Double, vh : Double) -> Double {
+  let z = if is_finite(zoom) && zoom > 0.0 { zoom } else { 1.0 }
+  let mut step = canvas_grid_step(z)
+  let mut iters = 0
+  while canvas_grid_dot_count(step, z, vw, vh) >= canvas_grid_max_dots && iters < 16 {
+    step = step * 2.0
+    iters = iters + 1
+  }
+  step
+}
+
+///|
+#derive(Eq)
+pub struct BoardDoc {
+  pub schema_version : Int
+  pub id : String
+  pub title : String
+  pub conversation_id : String
+  pub created_at_ms : Int64
+  pub updated_at_ms : Int64
+  pub camera : BoardCamera
+  pub canvas : BoardCanvas
+  pub nodes : Array[BoardNode]
+}
+
+///|
+pub fn BoardDoc::new(id : String, title : String, conversation_id : String, now_ms : Int64) -> BoardDoc {
+  BoardDoc::{
+    schema_version: board_schema_version,
+    id,
+    title,
+    conversation_id,
+    created_at_ms: now_ms,
+    updated_at_ms: now_ms,
+    camera: BoardCamera::default(),
+    canvas: BoardCanvas::default(),
+    nodes: [],
+  }
+}
+
+///|
+#derive(Eq)
+pub struct BoardSummary {
+  pub id : String
+  pub title : String
+  pub conversation_id : String
+  pub node_count : Int
+  pub updated_at_ms : Int64
+  pub revision : String
+}
+
+// --- Math helpers ----------------------------------------------------------------------------------------------------
+
+///|
+pub fn is_finite(x : Double) -> Bool {
+  x == x && x != 1.0 / 0.0 && x != -1.0 / 0.0
+}
+
+///|
+pub fn clamp_d(v : Double, lo : Double, hi : Double) -> Double {
+  if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+///|
+pub fn min_d(a : Double, b : Double) -> Double {
+  if a < b { a } else { b }
+}
+
+///|
+pub fn max_d(a : Double, b : Double) -> Double {
+  if a > b { a } else { b }
+}
+
+///|
+pub fn abs_d(x : Double) -> Double {
+  if x < 0.0 { -x } else { x }
+}
+
+///|
+pub fn round_i(x : Double) -> Int {
+  if x >= 0.0 { (x + 0.5).to_int() } else { (x - 0.5).to_int() }
+}
+
+///|
+pub fn valid_board_id(id : String) -> Bool {
+  let n = id.length()
+  if n < 4 || n > 64 {
+    return false
+  }
+  for i in 0..<n {
+    let c = id.code_unit_at(i)
+    let ok = (c >= 0x30 && c <= 0x39) ||
+    (c >= 0x41 && c <= 0x5A) ||
+    (c >= 0x61 && c <= 0x7A) ||
+    c == 0x5F ||
+    c == 0x2D
+    if !ok {
+      return false
+    }
+  }
+  true
+}
+
+///|
+/// Validates `^/uploads/[A-Za-z0-9_-]{22}-[A-Za-z0-9._-]+$` (matching backend `Comma.GroupFiles`).
+pub fn is_valid_upload_path(s : String) -> Bool {
+  let prefix = "/uploads/"
+  if !s.starts_with(prefix) {
+    return false
+  }
+  let rest = s.slice(prefix.length(), s.length())
+  // Must have 22 token chars + '-' + at least 1 filename char => length >= 24.
+  if rest.length() < 24 {
+    return false
+  }
+  for i in 0..<22 {
+    let c = rest.code_unit_at(i)
+    let ok = (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || c == 0x5F || c == 0x2D
+    if !ok {
+      return false
+    }
+  }
+  if rest.code_unit_at(22) != 0x2D {
+    return false
+  }
+  let name = rest.slice(23, rest.length())
+  if name == "." || name == ".." || name.contains("..") {
+    return false
+  }
+  for i in 0..<name.length() {
+    let c = name.code_unit_at(i)
+    let ok = (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || c == 0x2E || c == 0x5F || c == 0x2D
+    if !ok {
+      return false
+    }
+  }
+  true
+}
+
+///|
+pub fn validate_board(doc : BoardDoc) -> Result[Unit, String] {
+  if doc.schema_version != board_schema_version {
+    return Err("unsupported schema_version")
+  }
+  if !valid_board_id(doc.id) {
+    return Err("invalid board id")
+  }
+  if doc.nodes.length() > board_max_nodes {
+    return Err("too many nodes")
+  }
+  if !is_finite(doc.camera.x) || !is_finite(doc.camera.y) || !is_finite(doc.camera.zoom) || doc.camera.zoom <= 0.0 {
+    return Err("invalid camera")
+  }
+  let seen_ids : Map[String, Bool] = Map::new()
+  for n in doc.nodes {
+    if n.id == "" {
+      return Err("empty node id")
+    }
+    if seen_ids.contains(n.id) {
+      return Err("duplicate node id")
+    }
+    seen_ids.set(n.id, true)
+    if !is_finite(n.x) || !is_finite(n.y) || !is_finite(n.w) || !is_finite(n.h) || n.w <= 0.0 || n.h <= 0.0 {
+      return Err("invalid node geometry")
+    }
+    if !n.crop.valid() {
+      return Err("invalid node crop")
+    }
+    match n.video {
+      Some(v) => {
+        if v.duration_ms < 0 {
+          return Err("invalid video duration")
+        }
+        match (v.trim_start_ms, v.trim_end_ms) {
+          (Some(s), Some(e)) =>
+            if s < 0 || e < s || (v.duration_ms > 0 && e > v.duration_ms) {
+              return Err("invalid video trim")
+            }
+          (Some(s), None) =>
+            if s < 0 || (v.duration_ms > 0 && s >= v.duration_ms) {
+              return Err("invalid video trim")
+            }
+          (None, Some(e)) =>
+            if e <= 0 || (v.duration_ms > 0 && e > v.duration_ms) {
+              return Err("invalid video trim")
+            }
+          (None, None) => ()
+        }
+      }
+      None => ()
+    }
+  }
+  Ok(())
+}
+
+// --- JSON encode / decode --------------------------------------------------------------------------------------------
+
+fn opt_str_json(v : Option[String]) -> json::Json {
+  match v {
+    Some(s) => json::Json::Str(s)
+    None => json::Json::Null
+  }
+}
+
+fn opt_int_json(v : Option[Int]) -> json::Json {
+  match v {
+    Some(n) => json::Json::Int(n.to_int64())
+    None => json::Json::Null
+  }
+}
+
+///|
+pub fn encode_node_json(n : BoardNode) -> json::Json {
+  let asset = json::Json::obj([
+    ("file_path", json::Json::Str(n.asset.file_path)),
+    ("mime_type", json::Json::Str(n.asset.mime_type)),
+    ("source_conversation_id", json::Json::Str(n.asset.source_conversation_id)),
+    ("source_message_id", json::Json::Str(n.asset.source_message_id)),
+    ("source_attachment_index", json::Json::Int(n.asset.source_attachment_index.to_int64())),
+  ])
+  let crop = json::Json::obj([
+    ("u0", json::Json::Float(n.crop.u0)),
+    ("v0", json::Json::Float(n.crop.v0)),
+    ("u1", json::Json::Float(n.crop.u1)),
+    ("v1", json::Json::Float(n.crop.v1)),
+  ])
+  let lineage = json::Json::obj([
+    ("parent_node_id", opt_str_json(n.lineage.parent_node_id)),
+    ("source_task_id", opt_str_json(n.lineage.source_task_id)),
+    ("action", opt_str_json(n.lineage.action)),
+    ("prompt", opt_str_json(n.lineage.prompt)),
+  ])
+  let pending = match n.pending_task {
+    Some(pt) =>
+    json::Json::obj([
+      ("task_id", json::Json::Str(pt.task_id)),
+      ("action", json::Json::Str(pt.action)),
+      ("status", json::Json::Str(pt.status)),
+      ("prompt", opt_str_json(pt.prompt)),
+      ("error", opt_str_json(pt.error)),
+    ])
+    None => json::Json::Null
+  }
+  let fields : Array[(String, json::Json)] = [
+    ("id", json::Json::Str(n.id)),
+    ("kind", json::Json::Str(n.kind)),
+    ("title", json::Json::Str(n.title)),
+    ("x", json::Json::Float(n.x)),
+    ("y", json::Json::Float(n.y)),
+    ("w", json::Json::Float(n.w)),
+    ("h", json::Json::Float(n.h)),
+    ("natural_w", json::Json::Int(n.natural_w.to_int64())),
+    ("natural_h", json::Json::Int(n.natural_h.to_int64())),
+    ("z_index", json::Json::Int(n.z_index.to_int64())),
+    ("locked", json::Json::Bool(n.locked)),
+    ("asset", asset),
+    ("crop", crop),
+    ("lineage", lineage),
+    ("pending_task", pending),
+    ("updated_at_ms", json::Json::Int(n.updated_at_ms)),
+  ]
+  match n.video {
+    Some(v) =>
+      fields.push((
+        "video",
+        json::Json::obj([
+          ("duration_ms", json::Json::Int(v.duration_ms.to_int64())),
+          ("trim_start_ms", opt_int_json(v.trim_start_ms)),
+          ("trim_end_ms", opt_int_json(v.trim_end_ms)),
+          ("poster_path", opt_str_json(v.poster_path)),
+          ("muted", json::Json::Bool(v.muted)),
+          ("playback_rate", json::Json::Float(normalize_video_rate(v.playback_rate))),
+          ("loop", json::Json::Bool(v.loop_play)),
+        ]),
+      ))
+    None => ()
+  }
+  json::Json::obj(fields)
+}
+
+///|
+pub fn encode_board_json(doc : BoardDoc) -> json::Json {
+  let nodes : Array[json::Json] = []
+  for n in doc.nodes {
+    nodes.push(encode_node_json(n))
+  }
+  json::Json::obj([
+    ("schema_version", json::Json::Int(doc.schema_version.to_int64())),
+    ("id", json::Json::Str(doc.id)),
+    ("title", json::Json::Str(doc.title)),
+    ("conversation_id", json::Json::Str(doc.conversation_id)),
+    ("created_at_ms", json::Json::Int(doc.created_at_ms)),
+    ("updated_at_ms", json::Json::Int(doc.updated_at_ms)),
+    ("camera", json::Json::obj([
+      ("x", json::Json::Float(doc.camera.x)),
+      ("y", json::Json::Float(doc.camera.y)),
+      ("zoom", json::Json::Float(doc.camera.zoom)),
+    ])),
+    ("canvas", json::Json::obj([
+      ("background", json::Json::Str(doc.canvas.background)),
+      ("show_grid", json::Json::Bool(doc.canvas.show_grid)),
+    ])),
+    ("nodes", json::Json::Array(nodes)),
+  ])
+}
+
+///|
+pub fn encode_board(doc : BoardDoc) -> String {
+  match json::stringify(encode_board_json(doc)) {
+    Ok(s) => s
+    Err(_) => "{}"
+  }
+}
+
+fn j_str(v : json::Json, k : String, dflt : String) -> String {
+  match v.get(k) {
+    Some(json::Json::Str(s)) => s
+    _ => dflt
+  }
+}
+
+fn j_opt_str(v : json::Json, k : String) -> Option[String] {
+  match v.get(k) {
+    Some(json::Json::Str(s)) => Some(s)
+    _ => None
+  }
+}
+
+fn j_num(v : json::Json, k : String, dflt : Double) -> Double {
+  match v.get(k) {
+    Some(json::Json::Float(f)) => if is_finite(f) { f } else { dflt }
+    Some(json::Json::Int(n)) => n.to_double()
+    _ => dflt
+  }
+}
+
+fn j_i64(v : json::Json, k : String, dflt : Int64) -> Int64 {
+  match v.get(k) {
+    Some(json::Json::Int(n)) => n
+    Some(json::Json::Float(f)) => if is_finite(f) { f.to_int64() } else { dflt }
+    _ => dflt
+  }
+}
+
+fn j_int(v : json::Json, k : String, dflt : Int) -> Int {
+  j_i64(v, k, dflt.to_int64()).to_int()
+}
+
+fn j_opt_int(v : json::Json, k : String) -> Option[Int] {
+  match v.get(k) {
+    Some(json::Json::Int(n)) => Some(n.to_int())
+    Some(json::Json::Float(f)) => if is_finite(f) { Some(f.to_int()) } else { None }
+    _ => None
+  }
+}
+
+fn j_bool(v : json::Json, k : String, dflt : Bool) -> Bool {
+  match v.get(k) {
+    Some(json::Json::Bool(b)) => b
+    _ => dflt
+  }
+}
+
+///|
+pub fn decode_node_json(v : json::Json) -> Result[BoardNode, String] {
+  match v {
+    json::Json::Object(_) => ()
+    _ => return Err("node must be an object")
+  }
+  let id = j_str(v, "id", "")
+  if id == "" {
+    return Err("node missing id")
+  }
+  let asset = match v.get("asset") {
+    Some(a) =>
+    BoardAsset::{
+      file_path: j_str(a, "file_path", ""),
+      mime_type: j_str(a, "mime_type", "image/png"),
+      source_conversation_id: j_str(a, "source_conversation_id", ""),
+      source_message_id: j_str(a, "source_message_id", ""),
+      source_attachment_index: j_int(a, "source_attachment_index", 0),
+    }
+    None => BoardAsset::empty()
+  }
+  let crop = match v.get("crop") {
+    Some(c) =>
+    BoardCrop::{
+      u0: j_num(c, "u0", 0.0),
+      v0: j_num(c, "v0", 0.0),
+      u1: j_num(c, "u1", 1.0),
+      v1: j_num(c, "v1", 1.0),
+    }.clamped()
+    None => BoardCrop::full()
+  }
+  let lineage = match v.get("lineage") {
+    Some(l) =>
+    BoardLineage::{
+      parent_node_id: j_opt_str(l, "parent_node_id"),
+      source_task_id: j_opt_str(l, "source_task_id"),
+      action: j_opt_str(l, "action"),
+      prompt: j_opt_str(l, "prompt"),
+    }
+    None => BoardLineage::empty()
+  }
+  let pending_task = match v.get("pending_task") {
+    Some(pt) =>
+    match pt {
+      json::Json::Object(_) => {
+        let tid = j_str(pt, "task_id", "")
+        if tid == "" {
+          None
+        } else {
+          Some(PendingTask::{
+            task_id: tid,
+            action: j_str(pt, "action", "quick_edit"),
+            status: j_str(pt, "status", "running"),
+            prompt: j_opt_str(pt, "prompt"),
+            error: j_opt_str(pt, "error"),
+          })
+        }
+      }
+      _ => None
+    }
+    None => None
+  }
+  let video = match v.get("video") {
+    Some(vo) =>
+      match vo {
+        json::Json::Object(_) => {
+          let dur = max_i(j_int(vo, "duration_ms", 0), 0)
+          let raw_s = j_opt_int(vo, "trim_start_ms")
+          let raw_e = j_opt_int(vo, "trim_end_ms")
+          let (ts, te) = match (raw_s, raw_e) {
+            (None, None) => (None, None)
+            _ => {
+              let tmp = BoardVideoMeta::{
+                duration_ms: dur,
+                trim_start_ms: raw_s,
+                trim_end_ms: raw_e,
+                poster_path: None,
+                muted: false,
+                playback_rate: 1.0,
+                loop_play: true,
+              }
+              let (cs, ce) = tmp.effective_trim()
+              if dur > 0 && (cs > 0 || ce < dur) {
+                (Some(cs), Some(ce))
+              } else {
+                (None, None)
+              }
+            }
+          }
+          Some(BoardVideoMeta::{
+            duration_ms: dur,
+            trim_start_ms: ts,
+            trim_end_ms: te,
+            poster_path: j_opt_str(vo, "poster_path"),
+            muted: j_bool(vo, "muted", false),
+            playback_rate: normalize_video_rate(j_num(vo, "playback_rate", 1.0)),
+            loop_play: j_bool(vo, "loop", true),
+          })
+        }
+        _ => None
+      }
+    None => None
+  }
+  Ok(BoardNode::{
+    id,
+    kind: j_str(v, "kind", "image"),
+    title: j_str(v, "title", ""),
+    x: j_num(v, "x", 0.0),
+    y: j_num(v, "y", 0.0),
+    w: max_d(j_num(v, "w", 320.0), 8.0),
+    h: max_d(j_num(v, "h", 320.0), 8.0),
+    natural_w: max_i(j_int(v, "natural_w", 1), 1),
+    natural_h: max_i(j_int(v, "natural_h", 1), 1),
+    z_index: j_int(v, "z_index", 1),
+    locked: j_bool(v, "locked", false),
+    asset,
+    crop,
+    video,
+    lineage,
+    pending_task,
+    updated_at_ms: j_i64(v, "updated_at_ms", 0L),
+  })
+}
+
+fn max_i(a : Int, b : Int) -> Int {
+  if a > b { a } else { b }
+}
+
+///|
+pub fn decode_board_json(v : json::Json) -> Result[BoardDoc, String] {
+  match v {
+    json::Json::Object(_) => ()
+    _ => return Err("board must be an object")
+  }
+  let schema_version = j_int(v, "schema_version", 0)
+  if schema_version != board_schema_version {
+    return Err("unsupported schema_version")
+  }
+  let id = j_str(v, "id", "")
+  if !valid_board_id(id) {
+    return Err("invalid board id")
+  }
+  let camera = match v.get("camera") {
+    Some(c) =>
+    BoardCamera::{
+      x: j_num(c, "x", 0.0),
+      y: j_num(c, "y", 0.0),
+      zoom: clamp_d(j_num(c, "zoom", 1.0), board_min_zoom, board_max_zoom),
+    }
+    None => BoardCamera::default()
+  }
+  let canvas = match v.get("canvas") {
+    Some(c) =>
+    match c {
+      json::Json::Object(_) =>
+      BoardCanvas::{
+        background: normalize_canvas_bg(j_str(c, "background", "default")),
+        show_grid: j_bool(c, "show_grid", true),
+      }
+      _ => BoardCanvas::default()
+    }
+    None => BoardCanvas::default()
+  }
+  let nodes : Array[BoardNode] = []
+  match v.get("nodes") {
+    Some(json::Json::Array(xs)) => {
+      if xs.length() > board_max_nodes {
+        return Err("too many nodes")
+      }
+      for item in xs {
+        match decode_node_json(item) {
+          Ok(n) => nodes.push(n)
+          Err(e) => return Err(e)
+        }
+      }
+    }
+    None | Some(json::Json::Null) => ()
+    _ => return Err("nodes must be an array")
+  }
+  Ok(BoardDoc::{
+    schema_version,
+    id,
+    title: j_str(v, "title", ""),
+    conversation_id: j_str(v, "conversation_id", ""),
+    created_at_ms: j_i64(v, "created_at_ms", 0L),
+    updated_at_ms: j_i64(v, "updated_at_ms", 0L),
+    camera,
+    canvas,
+    nodes,
+  })
+}
+
+///|
+pub fn decode_board(raw : String) -> Result[BoardDoc, String] {
+  match json::parse(raw) {
+    Ok(v) => decode_board_json(v)
+    Err(_) => Err("invalid json")
+  }
+}
+
+///|
+pub fn decode_board_summary(v : json::Json) -> Option[BoardSummary] {
+  match v {
+    json::Json::Object(_) => {
+      let id = j_str(v, "id", "")
+      if id == "" {
+        return None
+      }
+      Some(BoardSummary::{
+        id,
+        title: j_str(v, "title", ""),
+        conversation_id: j_str(v, "conversation_id", ""),
+        node_count: j_int(v, "node_count", 0),
+        updated_at_ms: j_i64(v, "updated_at_ms", 0L),
+        revision: j_str(v, "revision", ""),
+      })
+    }
+    _ => None
+  }
+}
+
+// --- ETag CAS Node-Level 3-Way Merge ---------------------------------------------------------------------------------
+
+///|
+/// Per-node 3-way merge for 412 revision conflict resolution:
+/// - Nodes present in both `local` and `remote`: keep the one with newer `updated_at_ms` (tie prefers `local`).
+/// - Nodes added locally (absent in `base` and `remote`): preserved.
+/// - Nodes added remotely (absent in `base` and `local`): preserved.
+/// - Nodes deleted locally (present in `base`, absent in `local`, unchanged in `remote`): deleted.
+/// - Nodes deleted remotely (present in `base`, absent in `remote`, unchanged in `local`): deleted.
+/// - Delete vs edit conflict: edit wins if its `updated_at_ms` > base's `updated_at_ms`.
+pub fn merge_boards(base : BoardDoc, local : BoardDoc, remote : BoardDoc) -> BoardDoc {
+  let base_map : Map[String, BoardNode] = Map::new()
+  for n in base.nodes {
+    base_map.set(n.id, n)
+  }
+  let local_map : Map[String, BoardNode] = Map::new()
+  for n in local.nodes {
+    local_map.set(n.id, n)
+  }
+  let remote_map : Map[String, BoardNode] = Map::new()
+  for n in remote.nodes {
+    remote_map.set(n.id, n)
+  }
+  let order : Array[String] = []
+  let seen : Map[String, Bool] = Map::new()
+  for n in remote.nodes {
+    if !seen.contains(n.id) {
+      seen.set(n.id, true)
+      order.push(n.id)
+    }
+  }
+  for n in local.nodes {
+    if !seen.contains(n.id) {
+      seen.set(n.id, true)
+      order.push(n.id)
+    }
+  }
+  let merged : Array[BoardNode] = []
+  for id in order {
+    if merged.length() >= board_max_nodes {
+      break
+    }
+    let b = base_map.get(id)
+    let l = local_map.get(id)
+    let r = remote_map.get(id)
+    match (b, l, r) {
+      (_, Some(ln), Some(rn)) => {
+        if ln.updated_at_ms >= rn.updated_at_ms {
+          merged.push(ln)
+        } else {
+          merged.push(rn)
+        }
+      }
+      (None, Some(ln), None) => merged.push(ln)
+      (None, None, Some(rn)) => merged.push(rn)
+      (Some(bn), Some(ln), None) => {
+        // Remote deleted; keep local only if locally edited after base.
+        if ln.updated_at_ms > bn.updated_at_ms {
+          merged.push(ln)
+        }
+      }
+      (Some(bn), None, Some(rn)) => {
+        // Local deleted; keep remote only if remotely edited after base.
+        if rn.updated_at_ms > bn.updated_at_ms {
+          merged.push(rn)
+        }
+      }
+      _ => ()
+    }
+  }
+  let title = if local.title != base.title { local.title } else { remote.title }
+  // Canvas settings merge field by field against `base`: a field changed on one side only takes that side; changed on
+  // both to different values, the side with the newer `updated_at_ms` wins (a tie keeps local).
+  let local_newer = local.updated_at_ms >= remote.updated_at_ms
+  let background = if local.canvas.background == base.canvas.background {
+    remote.canvas.background
+  } else if remote.canvas.background == base.canvas.background || local_newer {
+    local.canvas.background
+  } else {
+    remote.canvas.background
+  }
+  let show_grid = if local.canvas.show_grid == base.canvas.show_grid {
+    remote.canvas.show_grid
+  } else if remote.canvas.show_grid == base.canvas.show_grid || local_newer {
+    local.canvas.show_grid
+  } else {
+    remote.canvas.show_grid
+  }
+  let canvas = BoardCanvas::{ background, show_grid }
+  let updated_at_ms = if local.updated_at_ms > remote.updated_at_ms { local.updated_at_ms } else { remote.updated_at_ms }
+  BoardDoc::{
+    schema_version: board_schema_version,
+    id: local.id,
+    title,
+    conversation_id: if local.conversation_id != "" { local.conversation_id } else { remote.conversation_id },
+    created_at_ms: if remote.created_at_ms > 0L && (local.created_at_ms == 0L || remote.created_at_ms < local.created_at_ms) { remote.created_at_ms } else { local.created_at_ms },
+    updated_at_ms,
+    camera: local.camera,
+    canvas,
+    nodes: merged,
+  }
+}
+
+// --- Non-overlapping Smart Placement (100% isomorphic with Electron #9001) -------------------------------------------
+
+///|
+pub let node_gap : Double = 32.0
+
+///|
+pub let collision_margin : Double = 16.0
+
+///|
+pub let max_column_stack : Int = 3
+
+fn rects_overlap(ax : Double, ay : Double, aw : Double, ah : Double, bx : Double, by : Double, bw : Double, bh : Double, pad : Double) -> Bool {
+  ax < bx + bw + pad && ax + aw + pad > bx && ay < by + bh + pad && ay + ah + pad > by
+}
+
+fn aabb_hits_expanded(ax : Double, ay : Double, aw : Double, ah : Double, bx : Double, by : Double, bw : Double, bh : Double, margin : Double) -> Bool {
+  ax < bx + bw + margin && ax + aw > bx - margin && ay < by + bh + margin && ay + ah > by - margin
+}
+
+///|
+/// Deterministic collision-free placement for derived AI edit nodes (`remove_bg` / `upscale` / `quick_edit`):
+/// stacks variants of `source` vertically in the right column (`source.x + source.w + 32.0`, up to `3` rows per column),
+/// shifting right on column overflow or AABB collision (existing nodes expanded by `16.0` world px).
+pub fn place_derived_node(source : BoardNode, width : Double, height : Double, nodes : Array[BoardNode]) -> (Double, Double) {
+  let w = max_d(width, 1.0)
+  let h = max_d(height, 1.0)
+  let mut col_x = source.x + source.w + node_gap
+  let mut child_count = 0
+  let mut lowest_bottom = source.y
+  let mut col_max_right = col_x + w
+  for n in nodes {
+    if n.lineage.parent_node_id == Some(source.id) && (n.x - col_x).abs() <= 48.0 {
+      child_count += 1
+      let b = n.y + n.h
+      if child_count == 1 || b > lowest_bottom {
+        lowest_bottom = b
+      }
+      col_max_right = max_d(col_max_right, n.x + n.w)
+    }
+  }
+  let mut y = source.y
+  let mut rows_in_col = 0
+  if child_count >= max_column_stack {
+    col_x = max_d(col_x + w, col_max_right) + node_gap
+    y = source.y
+    rows_in_col = 0
+    col_max_right = col_x + w
+  } else if child_count > 0 {
+    y = lowest_bottom + node_gap
+    rows_in_col = child_count
+  }
+
+  for _ in 0..<256 {
+    let mut blocked = false
+    let mut max_blocker_bottom = y
+    for n in nodes {
+      if aabb_hits_expanded(col_x, y, w, h, n.x, n.y, n.w, n.h, collision_margin) {
+        if !blocked || n.y + n.h > max_blocker_bottom {
+          max_blocker_bottom = n.y + n.h
+        }
+        col_max_right = max_d(col_max_right, n.x + n.w)
+        blocked = true
+      }
+    }
+    if !blocked {
+      return (col_x, y)
+    }
+    y = max_blocker_bottom + node_gap
+    rows_in_col += 1
+    if rows_in_col >= max_column_stack {
+      col_x = max_d(col_x + w, col_max_right) + node_gap
+      y = source.y
+      rows_in_col = 0
+      col_max_right = col_x + w
+    }
+  }
+  (col_x, y)
+}
+
+///|
+/// Deterministic collision-free placement for `split_layers`: layer 0 uses `place_derived_node`,
+/// and subsequent layers expand rightward along `y = layer0.y` with `32.0` spacing, avoiding all existing and prior layers.
+pub fn place_split_layers_nodes(source : BoardNode, sizes : Array[(Double, Double)], nodes : Array[BoardNode]) -> Array[(Double, Double)] {
+  let out : Array[(Double, Double)] = []
+  if sizes.length() == 0 {
+    return out
+  }
+  let occupied : Array[(Double, Double, Double, Double)] = []
+  for n in nodes {
+    occupied.push((n.x, n.y, n.w, n.h))
+  }
+  let (w0, h0) = (max_d(sizes[0].0, 1.0), max_d(sizes[0].1, 1.0))
+  let (x0, y0) = place_derived_node(source, w0, h0, nodes)
+  out.push((x0, y0))
+  occupied.push((x0, y0, w0, h0))
+  let mut prev_x = x0
+  let mut prev_w = w0
+  for i in 1..<sizes.length() {
+    let (wi, hi) = (max_d(sizes[i].0, 1.0), max_d(sizes[i].1, 1.0))
+    let mut cx = prev_x + prev_w + node_gap
+    let cy = y0
+    for _ in 0..<256 {
+      let mut blocked = false
+      let mut max_right = cx
+      for r in occupied {
+        let (ox, oy, ow, oh) = r
+        if aabb_hits_expanded(cx, cy, wi, hi, ox, oy, ow, oh, collision_margin) {
+          if !blocked || ox + ow > max_right {
+            max_right = ox + ow
+          }
+          blocked = true
+        }
+      }
+      if !blocked {
+        break
+      }
+      cx = max_right + node_gap
+    }
+    out.push((cx, cy))
+    occupied.push((cx, cy, wi, hi))
+    prev_x = cx
+    prev_w = wi
+  }
+  out
+}
+
+///|
+/// Deterministic collision-free placement for standalone nodes ("Open in Whiteboard"):
+/// `(0.0, 0.0)` on an empty board; otherwise appended right of the bottom row, wrapping to `(board_min_x, board_max_bottom + 32.0)`
+/// when the row width would exceed `max(avg_w, 240.0) * 3.5`.
+pub fn place_standalone_node(width : Double, height : Double, nodes : Array[BoardNode]) -> (Double, Double) {
+  let w = max_d(width, 1.0)
+  let h = max_d(height, 1.0)
+  if nodes.length() == 0 {
+    return (0.0, 0.0)
+  }
+  let mut board_min_x = nodes[0].x
+  let mut board_max_bottom = nodes[0].y + nodes[0].h
+  let mut sum_w = 0.0
+  let mut bottom_node = nodes[0]
+  for n in nodes {
+    board_min_x = min_d(board_min_x, n.x)
+    let nb = n.y + n.h
+    if nb > board_max_bottom {
+      board_max_bottom = nb
+      bottom_node = n
+    }
+    sum_w += n.w
+  }
+  let avg_w = sum_w / nodes.length().to_double()
+  let max_row_w = max_d(avg_w, 240.0) * 3.5
+
+  // Collect nodes in the bottom row (vertically overlapping the bottom-most node)
+  let mut row_min_x = bottom_node.x
+  let mut row_max_right = bottom_node.x + bottom_node.w
+  let mut row_y = bottom_node.y
+  for n in nodes {
+    let overlaps_y = n.y < bottom_node.y + bottom_node.h && n.y + n.h > bottom_node.y
+    if overlaps_y {
+      row_min_x = min_d(row_min_x, n.x)
+      row_max_right = max_d(row_max_right, n.x + n.w)
+      row_y = min_d(row_y, n.y)
+    }
+  }
+
+  let next_right_x = row_max_right + node_gap
+  let fits_row = next_right_x + w - row_min_x <= max_row_w
+  let mut cx = if fits_row { next_right_x } else { board_min_x }
+  let mut cy = if fits_row { row_y } else { board_max_bottom + node_gap }
+
+  for _ in 0..<256 {
+    let mut blocked = false
+    let mut max_right = cx
+    let mut max_bottom = cy
+    for n in nodes {
+      if aabb_hits_expanded(cx, cy, w, h, n.x, n.y, n.w, n.h, collision_margin) {
+        if !blocked || n.x + n.w > max_right {
+          max_right = n.x + n.w
+        }
+        if !blocked || n.y + n.h > max_bottom {
+          max_bottom = n.y + n.h
+        }
+        blocked = true
+      }
+    }
+    if !blocked {
+      return (cx, cy)
+    }
+    cx = max_right + node_gap
+    if cx + w - board_min_x > max_row_w {
+      cx = board_min_x
+      cy = max_bottom + node_gap
+    }
+  }
+  (cx, cy)
+}
+
+///|
+/// Finds a non-overlapping world position `(x, y)` for a new node `(w, h)` starting near `(anchor_x, anchor_y)`,
+/// stepping horizontally then wrapping into rows with `gap` spacing.
+pub fn place_without_overlap(doc : BoardDoc, w : Double, h : Double, anchor_x : Double, anchor_y : Double, gap~ : Double = 32.0) -> (Double, Double) {
+  let step_x = max_d(w + gap, 64.0)
+  let step_y = max_d(h + gap, 64.0)
+  let mut col = 0
+  let mut row = 0
+  for _ in 0..<256 {
+    let cx = anchor_x + col.to_double() * step_x
+    let cy = anchor_y + row.to_double() * step_y
+    let mut hits = false
+    for n in doc.nodes {
+      if rects_overlap(cx, cy, w, h, n.x, n.y, n.w, n.h, 8.0) {
+        hits = true
+        break
+      }
+    }
+    if !hits {
+      return (cx, cy)
+    }
+    col += 1
+    if col >= 4 {
+      col = 0
+      row += 1
+    }
+  }
+  (anchor_x + 32.0, anchor_y + 32.0)
+}
+
+// --- Selection Context XML (SSOT v1 Section 3) -----------------------------------------------------------------------
+
+fn xml_escape_attr(s : String) -> String {
+  let sb = StringBuilder::new()
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c == 0x26 {
+      sb.write_string("&amp;")
+    } else if c == 0x22 {
+      sb.write_string("&quot;")
+    } else if c == 0x3C {
+      sb.write_string("&lt;")
+    } else if c == 0x3E {
+      sb.write_string("&gt;")
+    } else if c == 0x0A || c == 0x0D {
+      sb.write_string(" ")
+    } else {
+      sb.write_string(s.slice(i, i + 1).to_string())
+    }
+  }
+  sb.to_string()
+}
+
+///|
+pub fn fmt_fixed2(v : Double) -> String {
+  let scaled = round_i(clamp_d(v, 0.0, 1.0) * 100.0)
+  let whole = scaled / 100
+  let frac = scaled % 100
+  let frac_s = if frac < 10 { "0" + frac.to_string() } else { frac.to_string() }
+  whole.to_string() + "." + frac_s
+}
+
+///|
+/// Formats `<whiteboard_selection_context>` wrapped in `<user-reminder>` per SSOT v1 section 3.
+pub fn format_selection_context(doc : BoardDoc, selected_ids : Array[String]) -> String {
+  let picked : Array[BoardNode] = []
+  for id in selected_ids {
+    for n in doc.nodes {
+      if n.id == id {
+        picked.push(n)
+        break
+      }
+    }
+  }
+  if picked.length() == 0 {
+    return ""
+  }
+  let lines : Array[String] = [
+    "<user-reminder>",
+    "<whiteboard_selection_context board_id=\"" + xml_escape_attr(doc.id) + "\" board_title=\"" + xml_escape_attr(doc.title) + "\">",
+  ]
+  for n in picked {
+    let crop_s = fmt_fixed2(n.crop.u0) + "," + fmt_fixed2(n.crop.v0) + "," + fmt_fixed2(n.crop.u1) + "," + fmt_fixed2(n.crop.v1)
+    let size_s = n.natural_w.to_string() + "x" + n.natural_h.to_string()
+    lines.push(
+      "  <node id=\"" +
+      xml_escape_attr(n.id) +
+      "\" title=\"" +
+      xml_escape_attr(n.title) +
+      "\" file_path=\"" +
+      xml_escape_attr(n.asset.file_path) +
+      "\" size=\"" +
+      size_s +
+      "\" crop=\"" +
+      crop_s +
+      "\"/>",
+    )
+  }
+  lines.push("</whiteboard_selection_context>")
+  lines.push("</user-reminder>")
+  lines.join("\n")
+}

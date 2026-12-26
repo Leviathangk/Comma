@@ -1,0 +1,140 @@
+// The whiteboard's GPU skeleton and reveal (whiteboard_skeleton.pion): its shader portable on every backend, its
+// pre-generated normal map whole and seamless under mirror folding, its targets' sizes, and its one beat.
+
+import "comma_board"
+import "pixels"
+import "shader_source"
+import "signals"
+import "ui"
+import "view"
+
+test "whiteboard skeleton: the shader lints portable with zero diagnostics and translates to WGSL" {
+  let diags = shader_source::ShaderSource::lint_portable(wb_skeleton_shader())
+  debug_assert(diags.length() == 0, "lint_portable diagnostics: " + diags.join("; "))
+  let src = ui::GpuPass::portable(wb_skeleton_shader()).source()
+  debug_assert(src.wgsl() != "", "the WebGPU host gets a WGSL body, not the WebGL2 fallback")
+  debug_assert(src.glsl().contains("invar_frag") && src.msl() != "" && src.hlsl() != "", "Metal, D3D11 and GLES3 bodies made")
+}
+
+test "whiteboard skeleton: the normal map decodes 256x256, opaque, mirror-continuous at its edges and corners" {
+  let png_rgba = match wb_normal_map_rgba() {
+    Some(b) => b
+    None => {
+      debug_assert(false, "normal map decodes")
+      return
+    }
+  }
+  let w = wb_normal_map_width
+  let h = wb_normal_map_height
+  debug_assert(w == 256 && h == 256 && png_rgba.length() == w * h * 4, "256x256 RGBA8")
+  let px = fn(x : Int, y : Int, c : Int) -> Int { png_rgba[(y * w + x) * 4 + c].to_int() }
+  let mut opaque = true
+  let mut step = 0
+  for y in 0..<h {
+    for x in 0..<w {
+      if px(x, y, 3) != 255 {
+        opaque = false
+      }
+      if x + 1 < w {
+        for c in 0..<3 {
+          step = step.max((px(x, y, c) - px(x + 1, y, c)).abs())
+        }
+      }
+      if y + 1 < h {
+        for c in 0..<3 {
+          step = step.max((px(x, y, c) - px(x, y + 1, c)).abs())
+        }
+      }
+    }
+  }
+  debug_assert(opaque, "A == 255 everywhere (premultiplied upload keeps R, G, B)")
+  debug_assert(step <= 8, "smooth gradient between neighbours, largest step \{step}")
+  // (mirror folding is seamless where the slope across each edge is flat: nx ~ 0 on the left and right edges, ny ~ 0
+  // on the top and bottom, and the last two texels alike)
+  let mut edge = 0
+  let mut fold = 0
+  for i in 0..<w {
+    edge = edge.max((2 * px(0, i, 0) - 255).abs()).max((2 * px(w - 1, i, 0) - 255).abs())
+    edge = edge.max((2 * px(i, 0, 1) - 255).abs()).max((2 * px(i, h - 1, 1) - 255).abs())
+    for c in 0..<3 {
+      fold = fold.max((px(0, i, c) - px(1, i, c)).abs()).max((px(w - 2, i, c) - px(w - 1, i, c)).abs())
+      fold = fold.max((px(i, 0, c) - px(i, 1, c)).abs()).max((px(i, h - 2, c) - px(i, h - 1, c)).abs())
+    }
+  }
+  debug_assert(edge <= 6, "edge normals flat across the fold, off by \{edge}/2 levels")
+  debug_assert(fold <= 4, "edge texels continue across the fold, step \{fold}")
+  for corner in [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)] {
+    let (cx, cy) = corner
+    debug_assert((2 * px(cx, cy, 0) - 255).abs() <= 6 && (2 * px(cx, cy, 1) - 255).abs() <= 6, "corner (\{cx}, \{cy}) flat")
+  }
+  // (decoded once: the same bytes again)
+  debug_assert(wb_normal_map_rgba() is Some(again) && again.length() == png_rgba.length(), "cached decode")
+  debug_assert(pixels::decode_png(Bytes::new(4)) is None, "pixels sanity")
+}
+
+test "whiteboard skeleton: the loading target is fixed by aspect at 192px, the reveal capped at 384pt, uniforms packed in place" {
+  debug_assert(wb_skel_load_px(288.0, 162.0) == (192.0, 108.0), "16:9 card loads into 192x108")
+  debug_assert(wb_skel_load_px(162.0, 288.0) == (108.0, 192.0), "9:16 card loads into 108x192")
+  debug_assert(wb_skel_load_px(2880.0, 1620.0) == wb_skel_load_px(288.0, 162.0), "size of the shape only: zoom never resizes it")
+  debug_assert(wb_skel_load_px(0.0, 10.0) == (1.0, 1.0), "empty card: one pixel")
+  debug_assert(wb_skel_reveal_scale(288.0, 162.0, 1.0) == 1.0, "small card at 1x: on-screen size")
+  debug_assert(wb_skel_reveal_scale(1200.0, 800.0, 1.0) * 1200.0 == wb_skel_reveal_edge, "large card: 384pt (768px) edge")
+  debug_assert(wb_skel_reveal_scale(288.0, 162.0, 8.0) * 288.0 <= wb_skel_reveal_edge, "zoomed in: still capped")
+  let s1 = wb_skel_seed("node-a")
+  debug_assert(s1 >= 0.0 && s1 < 1.0 && s1 == wb_skel_seed("node-a") && s1 != wb_skel_seed("node-b"), "seed deterministic per node")
+  let u : Array[Double] = Array::make(16, 9.0)
+  wb_skel_fill(u, 601500.0, 1.0, 1.5, 9.0, 0xFFFFFFFFL, false, 0.25, false)
+  debug_assert(u.length() == 16, "16 slots, written in place")
+  debug_assert((u[0] - 1.5).abs() < 0.000001 && u[1] == 1.0 && u[2] == 1.0 && u[3] == 4.0, "time mod 600s, mode, progress and aspect clamped")
+  debug_assert(u[4] == 1.0 && u[5] == 1.0 && u[6] == 1.0 && u[7] == 0.0 && u[8] == 0.25 && u[9] == 0.0, "ground, light, seed")
+  debug_assert(u[10] == 0.0 && u[11] == 0.0 && u[12] == 1.0 && u[13] == 1.0 && u[14] == 0.0 && u[15] == 0.0, "crop full, no checker")
+  wb_skel_fill(u, 0.0, 0.0, 0.0, 0.1, 0x101114FFL, true, 0.0, true)
+  debug_assert(u[3] == 0.25 && u[7] == 1.0 && u[9] == 1.0 && (u[4] - 16.0 / 255.0).abs() < 0.000001, "dark ground, reduced motion")
+}
+
+test "whiteboard skeleton: one shared beat runs while cards use it, stops the moment the last leaves, leaves no GPU handle" {
+  let kit_ref : signals::Ref[Option[WbSkelKit]] = signals::ref_new(None)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.box(fn(b : view::View) -> Unit {
+      let _ = b.width(view::Live::Is(Some(200.0))).height(view::Live::Is(Some(120.0)))
+      kit_ref.v = Some(WbSkelKit::new(b))
+    })
+  }, w=320.0, h=240.0)
+  t.run_for(50.0)
+  let kit = match kit_ref.v {
+    Some(k) => k
+    None => {
+      debug_assert(false, "kit made")
+      return
+    }
+  }
+  debug_assert(!kit.beating() && kit.beat.untracked() == 0, "no card: no beat")
+  // (where the host draws no layers, nothing is uploaded or compiled)
+  debug_assert(kit.normal_texture() == 0 && ui::shader_target_live_count() == 0, "headless: no normal-map target")
+  let leave_a = kit.join()
+  let leave_b = kit.join()
+  t.run_for(160.0)
+  let beats = kit.beat.untracked()
+  debug_assert(kit.beating() && beats >= 8 && beats <= 11, "two cards share one 16ms beat: \{beats} beats in 160ms")
+  leave_a()
+  leave_a()
+  t.run_for(48.0)
+  debug_assert(kit.beating() && kit.beat.untracked() > beats, "one card left: still beating")
+  leave_b()
+  debug_assert(!kit.beating(), "last card left: beat stopped at once")
+  let stopped_at = kit.beat.untracked()
+  t.tree_frames_from_now()
+  t.run_for(2000.0)
+  debug_assert(kit.beat.untracked() == stopped_at && t.idle_said() is None, "idle_2s == 0 once no card uses the beat")
+  t.assert_ui_craft()
+  t.dispose()
+  debug_assert(ui::shader_target_live_count() == 0 && ui::shader_live_count() == 0, "no GPU target or shader left behind")
+}
+
+test "whiteboard skeleton: reduced motion makes the reveal a 180ms fade" {
+  let eng = comma_board::BoardEngine::new(comma_board::BoardDoc::new("b1", "Board", "c1", 0L))
+  eng.reduced_motion = true
+  debug_assert(eng.reveal_duration_ms() == comma_board::reveal_anim_reduced_ms, "reduced: 180ms")
+  eng.reduced_motion = false
+  debug_assert(eng.reveal_duration_ms() == comma_board::reveal_anim_duration_ms && comma_board::reveal_anim_duration_ms == 1150.0, "prism wave: 1150ms")
+}

@@ -65,6 +65,11 @@ defmodule CommaWeb.Auth do
       CommaWeb.DictationSocket.public_path?(conn.request_path) ->
         conn
 
+      # Collaborative whiteboard realtime WebSocket: its one-minute single-use
+      # ticket (CommaWeb.WhiteboardRealtimeSocket) authorizes the upgrade.
+      CommaWeb.WhiteboardRealtimeSocket.public_path?(conn.request_path) ->
+        conn
+
       conn.method == "GET" and conn.request_path == "/v1/comma/billing/plans" ->
         conn
 

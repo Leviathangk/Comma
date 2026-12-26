@@ -1,0 +1,66 @@
+// The icon of the app a meeting is detected in, read by the point worker (meeting-presence/app-icon.ts): once an app,
+// off the render thread, by whichever of the app's builds is here.
+import "comma_app"
+import "comma_app_state"
+import "comma_bridge"
+import "comma_protocol"
+import "ui"
+
+test "meeting app icon: a detected app's icon is asked for once, by its bundle; a browser's never" {
+  let app = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 7L), fn(_u) { () })
+  let b = comma_bridge::Bridge::new(app.ports(fn(_u) { () }, comma_app_state::Platform::MacOS, false))
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["meeting", comma_app_state::app_menu]))))
+  let asked : Array[(Int, String)] = []
+  let worker : ui::Worker[PointCmd, PointEv] = ui::Worker::inline(fn(cmd, emit) {
+    asked.push((cmd.mode, cmd.bundle_id))
+    emit(PointEv::{ gen: 0, picking: false, region: false, fill_back: false, fill_msg_id: "", icon_bundle_id: cmd.bundle_id, raw: if cmd.bundle_id == "com.hnc.Discord" { "" } else { "AQID" } })
+  })
+  let hosts : Array[PointAskHost] = []
+  let t = ui::Tester::tree(fn(root) {
+    let _ = root.fill()
+    hosts.push(install_point_ask(b, app.host.core, fn(cmd) { app.host.cmd(cmd) }, worker, AtomicInt::new(0), comma_app_state::point_to_ask_default))
+  })
+  t.frame(ms=16.0)
+  let h = hosts[0]
+  let offered = fn(key : String, name : String) {
+    b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::MeetingOffered(key, name))))
+    h.sync_from_core()
+    h.sync_from_core()
+  }
+  h.sync_from_core()
+  debug_assert(asked.length() == 0, "none detected")
+  offered("com.tencent.meeting:1000", "Tencent Meeting")
+  debug_assert(asked == [(4, "com.tencent.meeting")], "once, though seen over many frames")
+  let icons = b.model.more.screen_app_icons.untracked()
+  debug_assert(icons.length() == 1 && icons[0].0 == "com.tencent.meeting" && icons[0].1.length() == 3, "kept for the card")
+  offered("com.google.Chrome:2000", "Google Chrome")
+  offered("browser:tab:7:abc-defg-hij:3000", "Google Meet")
+  debug_assert(asked.length() == 1, "a browser's icon is not asked for")
+  // (no icon of it here: not asked again)
+  offered("com.hnc.Discord:4000", "Discord")
+  offered("com.hnc.Discord:5000", "Discord")
+  offered("com.tencent.meeting:6000", "Tencent Meeting")
+  debug_assert(asked == [(4, "com.tencent.meeting"), (4, "com.hnc.Discord")], "each app once")
+  debug_assert(b.model.more.screen_app_icons.untracked().length() == 1, "none made up")
+  t.dispose()
+}
+
+test "meeting app icon: the build that is here gives it, the app's own first" {
+  let read = fn(here : Array[String]) {
+    let tried : Array[String] = []
+    let got = app_icon_b64("com.electron.lark", fn(b : String) { tried.push(b); if here.contains(b) { "icon of " + b } else { "" } })
+    (got, tried.length())
+  }
+  debug_assert(read(["com.electron.lark", "com.bytedance.macos.feishu"]) == ("icon of com.electron.lark", 1), "its own")
+  debug_assert(read(["com.bytedance.macos.feishu"]) == ("icon of com.bytedance.macos.feishu", 2), "the App Store's")
+  debug_assert(read([]) == ("", 2), "none here")
+  debug_assert(app_bundles("com.apple.Notes") == ["com.apple.Notes"] && app_bundles("com.hnc.Discord") == ["com.hnc.Discord"], "one build alone")
+}
+
+test "meeting app icon: each app of the catalog is native or a browser alike on both sides" {
+  for app in meeting_apps_catalog() {
+    let native = comma_app_state::meeting_native_app(app.id + ":1000")
+    debug_assert(native == (if app.kind == MeetingAppKind::Native { app.id } else { "" }), app.name + ": " + native)
+  }
+  debug_assert(comma_app_state::meeting_native_app("") == "", "none")
+}

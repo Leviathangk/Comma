@@ -58,6 +58,8 @@ import {
   useChatSidebar,
   useRegisterChatSidebarHost,
 } from "../../../chat-sidebar/ChatSidebarContext";
+import { defaultCommaClientSettings } from "@comma/native-bridge";
+import { CommaWebClientSettingsProvider } from "../../../commaClientSettings";
 import { installNativeBridgeMock } from "@comma/test-utils/native-bridge";
 import { fixedDraftSource } from "../../composer/conversationDraft";
 import { savedDocumentEdits } from "../../../chat-sidebar/savedDocumentEdits";
@@ -271,6 +273,71 @@ describe("ConversationView", () => {
     const image = await screen.findByRole("img", { name: attachment.fileName! });
     fireEvent.contextMenu(image, { clientX: 100, clientY: 100 });
     expect(await screen.findByRole("menu", { name: "Image actions" })).toBeVisible();
+  });
+
+  it("gates Open in Whiteboard on generated images behind whiteboardEnabled", async () => {
+    const attachment = { ...localImageAttachment(0), attachmentIndex: 0 };
+    const taskState = state({
+      conversation: {
+        id: "cnv_wb_task",
+        group_id: "grp_1",
+        kind: "agent_task",
+        status: "in_progress",
+        title: "Design Task",
+      } as ConversationChannelState["conversation"],
+      messages: [
+        message("msg_agent_img", "assistant", "", {
+          attachments: [attachment],
+        }),
+      ],
+    });
+    const renderForFlag = (whiteboardEnabled: boolean) => {
+      const actions = createActions();
+      actions.previewLocalFile = vi.fn(async () => ({
+        url: "blob:agent-image",
+        release: vi.fn(),
+      }));
+      return renderConversation(
+        <ConversationViewWithDraft
+          actions={actions}
+          conversationId="cnv_wb_task"
+          groupId="grp_1"
+          live
+          state={taskState}
+          workspaceId="wsp_1"
+        />,
+        (ui) => (
+          <CommaWebClientSettingsProvider
+            initialSettings={{
+              ...defaultCommaClientSettings,
+              whiteboardEnabled,
+            }}
+          >
+            <ChatSidebarProvider>{ui}</ChatSidebarProvider>
+          </CommaWebClientSettingsProvider>
+        )
+      );
+    };
+
+    const offView = renderForFlag(false);
+    const offImage = await screen.findByRole("img", {
+      name: attachment.fileName!,
+    });
+    fireEvent.contextMenu(offImage, { clientX: 100, clientY: 100 });
+    expect(await screen.findByRole("menu", { name: "Image actions" })).toBeVisible();
+    expect(
+      screen.queryByRole("menuitem", { name: "Open in Whiteboard" })
+    ).not.toBeInTheDocument();
+    offView.unmount();
+
+    renderForFlag(true);
+    const onImage = await screen.findByRole("img", {
+      name: attachment.fileName!,
+    });
+    fireEvent.contextMenu(onImage, { clientX: 100, clientY: 100 });
+    expect(
+      await screen.findByRole("menuitem", { name: "Open in Whiteboard" })
+    ).toBeVisible();
   });
 
   it.each([

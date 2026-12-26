@@ -1,0 +1,335 @@
+// Deterministic unit tests and a 5-slot multi-threaded smoke test for `WakeHub` / `WakeClock`.
+
+test "wake hub: multiple slots wake in earliest-first order" {
+  let time = signals::ref_new(1_000L)
+  let waits : Array[Int64] = []
+  let wakes : Array[Int64] = []
+  let script : Array[WakeHubIn] = [
+    WakeHubIn::WakeArm(0, 1_500L),
+    WakeHubIn::WakeArm(1, 1_200L),
+    WakeHubIn::WakeArm(2, 2_000L),
+    WakeHubIn::WakeTimeUp,
+    WakeHubIn::WakeTimeUp,
+    WakeHubIn::WakeTimeUp,
+    WakeHubIn::WakeStop,
+  ]
+  let idx = signals::ref_new(0)
+  wake_hub_run(3, fn(wait : Int64) {
+    waits.push(wait)
+    let ev = script[idx.v]
+    idx.v = idx.v + 1
+    if ev is WakeHubIn::WakeTimeUp {
+      time.v = time.v + wait
+    }
+    ev
+  }, fn() { time.v }, fn() { wakes.push(time.v) })
+  debug_assert(wakes == [1_200L, 1_500L, 2_000L], "earliest-first wakes: \{wakes.length()}")
+  debug_assert(waits == [-1L, 500L, 200L, 200L, 300L, 500L, -1L], "waits track minimum deadline")
+}
+
+test "wake hub: simultaneous and overdue deadlines coalesce into a single wake" {
+  // Same deadline on two slots.
+  let t1 = signals::ref_new(1_000L)
+  let waits1 : Array[Int64] = []
+  let wakes1 : Array[Int64] = []
+  let s1 : Array[WakeHubIn] = [
+    WakeHubIn::WakeArm(0, 1_500L),
+    WakeHubIn::WakeArm(1, 1_500L),
+    WakeHubIn::WakeTimeUp,
+    WakeHubIn::WakeStop,
+  ]
+  let i1 = signals::ref_new(0)
+  wake_hub_run(2, fn(wait : Int64) {
+    waits1.push(wait)
+    let ev = s1[i1.v]
+    i1.v = i1.v + 1
+    if ev is WakeHubIn::WakeTimeUp {
+      t1.v = t1.v + wait
+    }
+    ev
+  }, fn() { t1.v }, fn() { wakes1.push(t1.v) })
+  debug_assert(wakes1 == [1_500L], "same deadline fires once")
+  debug_assert(waits1 == [-1L, 500L, 500L, -1L], "both slots cleared together")
+
+  // Two overdue slots fire once together while a later slot stays armed.
+  let t2 = signals::ref_new(1_000L)
+  let waits2 : Array[Int64] = []
+  let wakes2 : Array[Int64] = []
+  let s2 : Array[WakeHubIn] = [
+    WakeHubIn::WakeArm(0, 1_200L),
+    WakeHubIn::WakeArm(1, 1_350L),
+    WakeHubIn::WakeArm(2, 1_800L),
+    WakeHubIn::WakeTimeUp,
+    WakeHubIn::WakeTimeUp,
+    WakeHubIn::WakeStop,
+  ]
+  let i2 = signals::ref_new(0)
+  wake_hub_run(3, fn(wait : Int64) {
+    waits2.push(wait)
+    let ev = s2[i2.v]
+    i2.v = i2.v + 1
+    if i2.v == 4 {
+      // Simulate waking late past both slot 0 (1200) and slot 1 (1350).
+      t2.v = 1_400L
+    } else if ev is WakeHubIn::WakeTimeUp {
+      t2.v = t2.v + wait
+    }
+    ev
+  }, fn() { t2.v }, fn() { wakes2.push(t2.v) })
+  debug_assert(wakes2 == [1_400L, 1_800L], "overdue batch coalesces, later slot remains")
+  debug_assert(waits2 == [-1L, 200L, 200L, 200L, 400L, -1L], "remaining slot waits 400 ms")
+}
+
+test "wake hub: cancelling one slot leaves sibling slots armed" {
+  let time = signals::ref_new(1_000L)
+  let waits : Array[Int64] = []
+  let wakes : Array[Int64] = []
+  let script : Array[WakeHubIn] = [
+    WakeHubIn::WakeArm(0, 1_200L),
+    WakeHubIn::WakeArm(1, 1_500L),
+    WakeHubIn::WakeCancel(0),
+    WakeHubIn::WakeCancel(9),
+    WakeHubIn::WakeTimeUp,
+    WakeHubIn::WakeArm(0, 2_000L),
+    WakeHubIn::WakeCancel(0),
+    WakeHubIn::WakeStop,
+  ]
+  let idx = signals::ref_new(0)
+  wake_hub_run(2, fn(wait : Int64) {
+    waits.push(wait)
+    let ev = script[idx.v]
+    idx.v = idx.v + 1
+    if ev is WakeHubIn::WakeTimeUp {
+      time.v = time.v + wait
+    }
+    ev
+  }, fn() { time.v }, fn() { wakes.push(time.v) })
+  debug_assert(wakes == [1_500L], "only uncancelled slot wakes")
+  debug_assert(waits == [-1L, 200L, 200L, 500L, 500L, -1L, 500L, -1L], "cancel recomputes wait cleanly")
+}
+
+test "wake hub: re-arming a slot earlier or later overwrites its previous deadline" {
+  let time = signals::ref_new(1_000L)
+  let waits : Array[Int64] = []
+  let wakes : Array[Int64] = []
+  let script : Array[WakeHubIn] = [
+    WakeHubIn::WakeArm(0, 1_500L),
+    WakeHubIn::WakeArm(1, 2_000L),
+    // Pull slot 0 earlier (new min_due = 1100).
+    WakeHubIn::WakeArm(0, 1_100L),
+    // Push slot 0 later past slot 1 (new min_due = 2000).
+    WakeHubIn::WakeArm(0, 2_500L),
+    WakeHubIn::WakeTimeUp,
+    WakeHubIn::WakeTimeUp,
+    WakeHubIn::WakeStop,
+  ]
+  let idx = signals::ref_new(0)
+  wake_hub_run(2, fn(wait : Int64) {
+    waits.push(wait)
+    let ev = script[idx.v]
+    idx.v = idx.v + 1
+    if ev is WakeHubIn::WakeTimeUp {
+      time.v = time.v + wait
+    }
+    ev
+  }, fn() { time.v }, fn() { wakes.push(time.v) })
+  debug_assert(wakes == [2_000L, 2_500L], "slot 1 fires first, then pushed slot 0")
+  debug_assert(waits == [-1L, 500L, 500L, 100L, 1_000L, 500L, -1L], "min_due recomputed on earlier and later arm")
+}
+
+// Keep the clock fixed. Record how many inputs the hub consumed before each wake.
+fn wake_hub_due_trace(script : Array[WakeHubIn]) -> (Array[Int64], Array[Int]) {
+  let waits : Array[Int64] = []
+  let wakes : Array[Int] = []
+  wake_hub_run(2, fn(wait : Int64) {
+    let event = script[waits.length()]
+    waits.push(wait)
+    event
+  }, fn() { 1_000L }, fn() { wakes.push(waits.length()) })
+  (waits, wakes)
+}
+
+test "wake hub: sibling updates cannot starve a due slot" {
+  let (waits, wakes) = wake_hub_due_trace([
+    WakeHubIn::WakeArm(0, 1_000L),
+    WakeHubIn::WakeArm(1, 2_000L),
+    WakeHubIn::WakeArm(1, 2_000L),
+    WakeHubIn::WakeArm(1, 2_000L),
+    WakeHubIn::WakeStop,
+  ])
+  debug_assert(wakes == [2], "slot 0 wakes after the first sibling update, before the next one")
+  debug_assert(waits == [-1L, 0L, 1_000L, 1_000L, 1_000L], "only the future sibling stays armed")
+
+  let (more_waits, more_wakes) = wake_hub_due_trace([
+    WakeHubIn::WakeArm(0, 1_000L),
+    WakeHubIn::WakeCancel(1),
+    WakeHubIn::WakeArm(0, 1_000L),
+    WakeHubIn::WakeArm(1, 1_000L),
+    WakeHubIn::WakeStop,
+  ])
+  debug_assert(more_wakes == [2, 4], "a sibling cancel permits a wake and two due slots share one wake")
+  debug_assert(more_waits == [-1L, 0L, -1L, 0L, -1L], "all due slots cleared in each batch")
+}
+
+test "wake hub: cancel, re-arm and stop take precedence at the deadline" {
+  let (waits, wakes) = wake_hub_due_trace([
+    WakeHubIn::WakeArm(0, 1_000L),
+    WakeHubIn::WakeCancel(0),
+    WakeHubIn::WakeArm(0, 1_000L),
+    WakeHubIn::WakeArm(0, 2_000L),
+    WakeHubIn::WakeArm(0, 1_000L),
+    WakeHubIn::WakeStop,
+  ])
+  debug_assert(wakes == [], "no wake for a cancelled, replaced or stopped deadline")
+  debug_assert(waits == [-1L, 0L, -1L, 0L, 1_000L, 0L], "cancel clears the deadline and re-arm moves it")
+}
+
+test "wake hub: early wakeup waits the remaining time without firing early" {
+  let time = signals::ref_new(1_000L)
+  let waits : Array[Int64] = []
+  let wakes : Array[Int64] = []
+  let script : Array[WakeHubIn] = [
+    WakeHubIn::WakeArm(0, 1_500L),
+    WakeHubIn::WakeTimeUp,
+    WakeHubIn::WakeTimeUp,
+    WakeHubIn::WakeStop,
+  ]
+  let idx = signals::ref_new(0)
+  wake_hub_run(1, fn(wait : Int64) {
+    waits.push(wait)
+    let ev = script[idx.v]
+    idx.v = idx.v + 1
+    if idx.v == 2 {
+      // Return 40 ms early (spurious wakeup).
+      time.v = time.v + wait - 40L
+    } else if ev is WakeHubIn::WakeTimeUp {
+      time.v = time.v + wait
+    }
+    ev
+  }, fn() { time.v }, fn() { wakes.push(time.v) })
+  debug_assert(wakes == [1_500L], "fires once at actual deadline")
+  debug_assert(waits == [-1L, 500L, 40L, -1L], "waits remaining 40 ms after early return")
+}
+
+test "wake hub: stop exits immediately, past deadlines wait 0 ms, and slots grow dynamically" {
+  let wakes = signals::ref_new(0)
+  let waits : Array[Int64] = []
+  let script : Array[WakeHubIn] = [
+    WakeHubIn::WakeArm(0, 1_500L),
+    WakeHubIn::WakeArm(4, 900L),
+    WakeHubIn::WakeStop,
+  ]
+  let idx = signals::ref_new(0)
+  wake_hub_run(0, fn(wait : Int64) {
+    waits.push(wait)
+    let ev = script[idx.v]
+    idx.v = idx.v + 1
+    ev
+  }, fn() { 1_000L }, fn() { wakes.v = wakes.v + 1 })
+  debug_assert(wakes.v == 0, "stop exits without firing")
+  debug_assert(waits == [-1L, 500L, 0L], "past deadline clamps wait to 0 ms and slot 4 grows dynamically")
+}
+
+test "wake hub: slot stop cancels only that slot; standalone WakeClock stop stops its own hub; QcLeaveClock forwards when attached" {
+  let hub = WakeHub::new()
+  let s0 = hub.slot()
+  let s1 = hub.slot()
+  s0.wake_at(-5L)
+  s0.stop()
+  debug_assert(hub.stopped.load() == 0, "shared slot stop does not stop hub")
+  match hub.ch.try_recv() {
+    Ok(Some(WakeHubIn::WakeArm(0, 0L))) => ()
+    _ => panic("negative due_ms clamped to 0L on slot 0")
+  }
+  match hub.ch.try_recv() {
+    Ok(Some(WakeHubIn::WakeCancel(0))) => ()
+    _ => panic("shared slot stop sends cancel for slot 0")
+  }
+  let qc = QcLeaveClock::new()
+  qc.wake = Some(s1)
+  qc.arm(2_345L)
+  qc.cancel()
+  match hub.ch.try_recv() {
+    Ok(Some(WakeHubIn::WakeArm(1, 2_345L))) => ()
+    _ => panic("QcLeaveClock arm forwards to attached slot 1")
+  }
+  match hub.ch.try_recv() {
+    Ok(Some(WakeHubIn::WakeCancel(1))) => ()
+    _ => panic("QcLeaveClock cancel forwards to attached slot 1")
+  }
+  debug_assert(qc.ch.try_recv() is Err(_), "attached QcLeaveClock leaves legacy channel unused")
+  hub.stop()
+  debug_assert(hub.stopped.load() == 1, "hub stop marks stopped")
+
+  let solo = WakeClock::new()
+  solo.stop()
+  debug_assert(solo.hub.stopped.load() == 1, "standalone WakeClock stop stops its own hub")
+}
+
+// Report the wait at the receive boundary. Only the final arm in the five-slot test asks for 60 s.
+fn wake_hub_test_run(hub : WakeHub, now : AtomicInt, waiting : Channel[Int64], woken : Channel[Int]) -> Unit {
+  let next = wake_hub_next(hub.ch, hub.stopped)
+  wake_hub_run(hub.slots.load(), fn(wait : Int64) {
+    if wait == -1L || wait == 60_000L {
+      let _ = waiting.send(wait)
+    }
+    next(wait)
+  }, fn() { now.load().to_int64() }, fn() { let _ = woken.send(now.load()) })
+  waiting.close()
+  woken.close()
+}
+
+test "wake hub: 5 slots wake independently and stop during a timed wait" (w : World) {
+  let hub = WakeHub::new()
+  let s0 = hub.slot()
+  let s1 = hub.slot()
+  let s2 = hub.slot()
+  let s3 = hub.slot()
+  let s4 = hub.slot()
+  let now = AtomicInt::new(1_000)
+  let waiting : Channel[Int64] = Channel::new(0)
+  let woken : Channel[Int] = Channel::new(0)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit { wake_hub_test_run(hub, now, waiting, woken) })
+    debug_assert(waiting.recv() == Some(-1L), "hub starts idle")
+    let far = 120_000L
+    s0.wake_at(far)
+    s1.wake_at(far)
+    s2.wake_at(far)
+    s3.wake_at(far)
+    s4.wake_at(far)
+    s4.wake_at(1_000L)
+    debug_assert(woken.recv() == Some(1_000), "slot 4 woke the hub")
+    now.store(2_000)
+    s0.wake_at(2_000L)
+    debug_assert(woken.recv() == Some(2_000), "slot 0 woke the hub")
+    s1.stop()
+    debug_assert(hub.stopped.load() == 0, "slot 1 stop keeps hub alive")
+    now.store(3_000)
+    s2.wake_at(3_000L)
+    debug_assert(woken.recv() == Some(3_000), "slot 2 woke the hub after slot 1 stopped")
+    s3.wake_at(63_000L)
+    debug_assert(waiting.recv() == Some(60_000L), "hub reached the timed wait for slot 3")
+    hub.stop()
+    hub.stop()
+    debug_assert(hub.ch.try_recv() is Ok(None), "stop closed the timed receiver's channel")
+  })
+  debug_assert(woken.recv() == None, "hub exited without waking slot 3")
+  debug_assert(hub.stopped.load() == 1, "hub stopped")
+}
+
+test "wake hub: repeated stop ends an idle wait without a wake" (w : World) {
+  let hub = WakeHub::new()
+  let now = AtomicInt::new(1_000)
+  let waiting : Channel[Int64] = Channel::new(0)
+  let woken : Channel[Int] = Channel::new(0)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit { wake_hub_test_run(hub, now, waiting, woken) })
+    debug_assert(waiting.recv() == Some(-1L), "hub reached the idle wait")
+    hub.stop()
+    hub.stop()
+    debug_assert(hub.ch.try_recv() is Ok(None), "stop closed the idle receiver's channel")
+  })
+  debug_assert(woken.recv() == None, "idle hub exited without a wake")
+  debug_assert(hub.stopped.load() == 1, "hub stopped")
+}

@@ -1,0 +1,190 @@
+// A Task's preview where a chat mentions it (core/src/task-previews.ts): read when its hover card shows, kept in memory
+// for this account (20 seconds while the Task runs, 5 minutes once it ended). A Task the server no longer shows this
+// account (403 or 404) is revoked; another failure is kept for nothing, so the next card asks again. Never the previews
+// Home and the command palette read of a Task's messages (`task_previews`).
+//
+// Bounds: one read in flight per Task; at most 128 kept (the least recently shown go first, never one shown now).
+import "comma_protocol"
+
+let REF_PREVIEW_ACTIVE_KEEP_MS : Int64 = 20000L
+let REF_PREVIEW_ENDED_KEEP_MS : Int64 = 300000L
+let MAX_REF_PREVIEWS : Int = 128
+
+///|
+/// What the server answered of a mentioned Task shown now (`TaskPreviewValue`).
+pub enum RefPreview {
+  Loading
+  Ready(comma_protocol::TaskConversation)
+  Failed
+  Revoked
+}
+
+struct RefPreviewKept {
+  value : RefPreview
+  expires_at : Int64
+  // (when it was last shown or read, counted up: the least is the next to go)
+  mut turn : Int
+}
+
+struct RefPreviewShown {
+  group : String
+  id : String
+  mut cards : Int
+}
+
+struct RefPreviews {
+  shown : Map[String, RefPreviewShown]
+  kept : Map[String, RefPreviewKept]
+  // (the read in flight of each: its request)
+  reading : Map[String, Int]
+  mut turn : Int
+  mut version : Int
+}
+
+fn new_ref_previews() -> RefPreviews {
+  RefPreviews::{ shown: Map::new(), kept: Map::new(), reading: Map::new(), turn: 0, version: 0 }
+}
+
+///|
+/// Moved each time `task_ref_previews` says something else.
+pub fn Core::task_ref_preview_version(self : Core) -> Int { self.ref_previews.version }
+
+///|
+/// The mentioned Tasks whose cards show now (their Group, their id) and what is known of each.
+pub fn Core::task_ref_previews(self : Core) -> Array[(String, String, RefPreview)] {
+  let p = self.ref_previews
+  let out : Array[(String, String, RefPreview)] = []
+  for key in p.shown.keys() {
+    if p.shown.get(key) is Some(s) {
+      out.push((s.group, s.id, match p.kept.get(key) { Some(k) => k.value; None => RefPreview::Loading }))
+    }
+  }
+  out
+}
+
+// A card of Task `id` opened: it is read unless what is kept still holds or a read of it is on its way.
+fn Core::show_task_ref(self : Core, group : String, id : String) -> Unit {
+  // (a Task its station hosts has no conversation at the server to ask for)
+  if group == "" || id == "" || id.length() > 256 || comma_protocol::is_station_hosted_task_id(id) {
+    return
+  }
+  let p = self.ref_previews
+  let key = summary_key(group, id)
+  match p.shown.get(key) {
+    Some(s) => s.cards += 1
+    None => p.shown.set(key, RefPreviewShown::{ group, id, cards: 1 })
+  }
+  p.version += 1
+  match p.kept.get(key) {
+    Some(k) if k.expires_at > self.now_ms() => {
+      p.turn += 1
+      k.turn = p.turn
+    }
+    _ => {
+      p.kept.remove(key)
+      self.read_task_ref(key, group, id)
+    }
+  }
+}
+
+fn Core::read_task_ref(self : Core, key : String, group : String, id : String) -> Unit {
+  let p = self.ref_previews
+  if p.reading.contains(key) {
+    return
+  }
+  let sent = match self.lease() {
+    Some(lease) => self.api_request("GET", comma_protocol::conversation_preview_path(group, id), None, Pending::TaskRefPreview(self.request_mark(lease), key))
+    None => None
+  }
+  match sent {
+    Some(request) => p.reading.set(key, request)
+    // (it cannot be asked now: over at once, asked again by the next card)
+    None => self.keep_task_ref(key, RefPreview::Failed, 0L)
+  }
+}
+
+// A card of Task `id` closed. The last one's read still in flight is given up.
+fn Core::leave_task_ref(self : Core, group : String, id : String) -> Unit {
+  let p = self.ref_previews
+  let key = summary_key(group, id)
+  match p.shown.get(key) {
+    Some(s) => {
+      s.cards -= 1
+      if s.cards > 0 { return }
+    }
+    None => return
+  }
+  p.shown.remove(key)
+  p.version += 1
+  if p.reading.get(key) is Some(request) {
+    p.reading.remove(key)
+    self.cancel_request(request)
+  }
+  self.evict_task_refs()
+}
+
+fn Core::keep_task_ref(self : Core, key : String, value : RefPreview, for_ms : Int64) -> Unit {
+  let p = self.ref_previews
+  p.turn += 1
+  p.kept.set(key, RefPreviewKept::{ value, expires_at: self.now_ms() + for_ms, turn: p.turn })
+  p.version += 1
+  self.evict_task_refs()
+}
+
+fn Core::evict_task_refs(self : Core) -> Unit {
+  let p = self.ref_previews
+  while p.kept.length() > MAX_REF_PREVIEWS {
+    let mut oldest = ""
+    let mut turn = 0
+    for key in p.kept.keys() {
+      if p.shown.contains(key) { continue }
+      if p.kept.get(key) is Some(k) {
+        if oldest == "" || k.turn < turn {
+          oldest = key
+          turn = k.turn
+        }
+      }
+    }
+    if oldest == "" { return }
+    p.kept.remove(oldest)
+  }
+}
+
+fn Core::task_ref_answered(self : Core, request : Int, mark : RequestMark, key : String, r : HttpResult, timed_out : Bool) -> Unit {
+  let p = self.ref_previews
+  if p.reading.get(key) != Some(request) { return }
+  p.reading.remove(key)
+  self.on_product_alive(mark, r, timed_out, fn(v) {
+    match comma_protocol::decode_conversation_preview(v, "$") {
+      Ok(t) => {
+        let ended = ["completed", "failed", "cancelled", "canceled"].contains(t.status)
+        self.keep_task_ref(key, RefPreview::Ready(t), if ended { REF_PREVIEW_ENDED_KEEP_MS } else { REF_PREVIEW_ACTIVE_KEEP_MS })
+      }
+      Err(_) => self.keep_task_ref(key, RefPreview::Failed, 0L)
+    }
+  }, fn(e) {
+    match e.status {
+      Some(403) | Some(404) => self.keep_task_ref(key, RefPreview::Revoked, REF_PREVIEW_ENDED_KEEP_MS)
+      _ => self.keep_task_ref(key, RefPreview::Failed, 0L)
+    }
+  })
+}
+
+// Another account (or none): nothing of the one before is kept, and what still shows is read again once the next one's
+// session is open (`reread_task_refs`).
+fn Core::forget_task_refs(self : Core) -> Unit {
+  let p = self.ref_previews
+  for key in p.reading.keys() {
+    if p.reading.get(key) is Some(request) { self.cancel_request(request) }
+  }
+  p.reading.clear()
+  p.kept.clear()
+  p.version += 1
+}
+
+fn Core::reread_task_refs(self : Core) -> Unit {
+  let p = self.ref_previews
+  for key in p.shown.keys() {
+    if p.shown.get(key) is Some(s) && !p.kept.contains(key) { self.read_task_ref(key, s.group, s.id) }
+  }
+}

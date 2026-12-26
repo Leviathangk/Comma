@@ -1,0 +1,208 @@
+// Where a Task delegated from Home came from (task_origin.pion; conversationChannel.test.ts, useConversationThread.ts),
+// through `FakeHost`: the server says it only when the whole Task is read (comma/conversations.ex).
+
+import "comma_protocol"
+
+fn to_said(id : String, text : String, actor~ : String = "user") -> String {
+  nt_msg(id, 7, actor, text)
+}
+
+// (Task `id`'s detail with `rows`; `more` its other fields)
+fn to_detail(rows : Array[String], more~ : String = "", id~ : String = "t_run", kind~ : String = "agent_task") -> String {
+  "{\"group_id\":\"g_1\",\"id\":\"" + id + "\",\"kind\":\"" + kind + "\",\"status\":\"active\",\"updated_at\":42,\"title\":\"Project\",\"messages\":[" + rows.join(",") + "]" + more + "}"
+}
+
+fn to_parents(rows : Array[String], from~ : String = "cnv_home") -> String {
+  ",\"parent_conversation_id\":\"" + from + "\",\"parent_message\":" + rows[rows.length() - 1] + ",\"parent_messages\":[" + rows.join(",") + "]"
+}
+
+fn to_open(h : FakeHost, body : String) -> Unit {
+  h.cmd(.OpenTaskIn("g_1", "t_run"))
+  debug_assert(h.respond_with("GET", ahead_base + "t_run", 200, [("ETag", "v1")], body), "read")
+}
+
+// (what is shown over the Task's first message: the conversation it was said in, then each message; "" nothing)
+fn to_shown(h : FakeHost, task~ : String = "t_run") -> String {
+  match h.core.task_origin(task) {
+    Some(o) => {
+      let mut out = o.group_id + "/" + o.conversation_id
+      for m in o.messages { out = out + " " + m.message_id }
+      out
+    }
+    None => ""
+  }
+}
+
+test "task origin: the person's words in Home alone, all of them in order; the one anchor where the server gives no list" {
+  let h = lv_host()
+  to_open(h, to_detail([nt_router("m1", 1, "Look into it")], more=to_parents([to_said("o1", "Check the logs"), to_said("oa", "On it", actor="agent"), to_said("o2", "The last day")])))
+  debug_assert(to_shown(h) == "g_1/cnv_home o1 o2", to_shown(h))
+  debug_assert(rl_ids(h, "t_run") == ["m1"], "never among the Task's own messages")
+  let one = lv_host()
+  to_open(one, to_detail([nt_router("m1", 1, "Look into it")], more=",\"parent_conversation_id\":\"cnv_home\",\"parent_messages\":[],\"parent_message\":" + to_said("o2", "The last day")))
+  debug_assert(to_shown(one) == "g_1/cnv_home o2", to_shown(one))
+  let none = lv_host()
+  to_open(none, to_detail([nt_router("m1", 1, "Look into it")], more=to_parents([to_said("oa", "On it", actor="agent")])))
+  debug_assert(to_shown(none) == "", "an agent's words alone are no person's")
+}
+
+test "task origin: shown only over the start of the Task, and only where its first message is not the person's" {
+  let origin = to_parents([to_said("o1", "Check the logs")])
+  let cases : Array[(Array[String], String, String)] = [
+    ([nt_router("m1", 1, "Look into it")], "g_1/cnv_home o1", "from the Router"),
+    ([], "g_1/cnv_home o1", "nothing said in it yet"),
+    ([nt_msg("m1", 1, "user", "Mine")], "", "the person's own"),
+    ([nt_router("m5", 5, "Later")], "", "messages before it to read"),
+  ]
+  for c in cases {
+    let h = lv_host()
+    to_open(h, to_detail(c.0, more=origin + ",\"message_count\":" + c.0.length().to_string()))
+    debug_assert(to_shown(h) == c.1, "\{c.2}: \{to_shown(h)}")
+  }
+}
+
+test "task origin: a message that is the Task's first already is not said twice" {
+  let h = lv_host()
+  let platform = nt_msg("m1", 1, "agent", "Look into it")
+  to_open(h, to_detail([platform], more=to_parents([nt_msg("m1", 1, "user", "Look into it"), to_said("o2", "The last day")])))
+  debug_assert(to_shown(h) == "g_1/cnv_home o2", to_shown(h))
+}
+
+test "task origin: a later answer that says nothing of it keeps it; one that says another replaces it" {
+  let h = lv_host()
+  to_open(h, to_detail([nt_router("m1", 1, "Look into it")], more=to_parents([to_said("o1", "Check the logs")])))
+  h.cmd(.RefreshChat("t_run"))
+  debug_assert(h.respond("GET", ahead_base + "t_run?after_seq=1", 200, to_detail([nt_router("m2", 2, "Found it")], more=",\"after_seq\":1")), "read on")
+  debug_assert(to_shown(h) == "g_1/cnv_home o1" && rl_ids(h, "t_run") == ["m1", "m2"], to_shown(h))
+  h.cmd(.RefreshChat("t_run"))
+  debug_assert(h.respond("GET", ahead_base + "t_run", 200, to_detail([nt_router("m1", 1, "Look into it")], more=to_parents([to_said("o9", "Edited")], from="cnv_other"))), "read whole")
+  debug_assert(to_shown(h) == "g_1/cnv_other o9", to_shown(h))
+}
+
+test "task origin: with no conversation named, the Task's own is where they are read" {
+  let h = lv_host()
+  to_open(h, to_detail([nt_router("m1", 1, "Look into it")], more=",\"parent_messages\":[" + to_said("o1", "Check the logs") + "]"))
+  debug_assert(to_shown(h) == "g_1/t_run o1", to_shown(h))
+}
+
+test "task origin: under a message of the person's still going, or read around one the thread did not hold, none" {
+  let origin = to_parents([to_said("o1", "Check the logs")])
+  let h = lv_host()
+  to_open(h, to_detail([], more=origin))
+  let c = h.core.chat("g_1", "t_run")
+  debug_assert(to_shown(h) != "", "nothing said yet")
+  c.sends.push(PendingSend::{ client_request_id: "crid", text: "Go on", status: SendStatus::Sending, created_at: 0L, message_type: None })
+  debug_assert(to_shown(h) == "", "the person's own is the first")
+  let r = lv_host()
+  to_open(r, to_detail([nt_router("m9", 9, "Found it")], more=origin + ",\"message_count\":1"))
+  let d = r.core.chat("g_1", "t_run")
+  d.has_older = false
+  debug_assert(to_shown(r) != "", "over the Router's")
+  d.context = match comma_protocol::parse_body(to_said("m1", "Mine").to_bytes()) {
+    Some(v) => match comma_protocol::decode_message(v, "$") { Ok(m) => [m]; Err(_) => panic() }
+    None => panic()
+  }
+  debug_assert(to_shown(r) == "", "what is first in the thread is the person's")
+}
+
+test "task origin: a Task said to come from nowhere is kept so, and read on; one only read on is not" {
+  let h = lv_host()
+  to_open(h, to_detail([nt_router("m1", 1, "Look into it")]))
+  let r = ahead_restart(h)
+  r.cmd(.OpenTaskIn("g_1", "t_run"))
+  debug_assert(r.has_request("GET", ahead_base + "t_run?after_seq=1"), "read on")
+  let on = lv_host()
+  let c = on.core.chat("g_1", "t_run")
+  match comma_protocol::parse_body(to_detail([nt_router("m2", 2, "Found it")], more=",\"after_seq\":1").to_bytes()) {
+    Some(v) => on.core.took_detail(c, v, "")
+    None => panic()
+  }
+  let kept = comma_protocol::encode(task_snapshot(c, [], []))
+  debug_assert(!kept.contains("origin"), "nothing said of it: \{kept}")
+}
+
+test "task origin: a send's answer keeps it, or says it" {
+  let h = lv_host()
+  to_open(h, to_detail([nt_router("m1", 1, "Look into it")], more=to_parents([to_said("o1", "Check the logs")])))
+  h.core.chat("g_1", "t_run").sends.push(PendingSend::{ client_request_id: "crid", text: "Go on", status: SendStatus::Sending, created_at: 0L, message_type: None })
+  let answer = match comma_protocol::parse_body(to_detail([nt_router("m1", 1, "Look into it")], more=",\"accepted_message_id\":\"m2\"").to_bytes()) { Some(v) => v; None => panic() }
+  h.core.on_sent("t_run", "crid", answer)
+  debug_assert(to_shown(h) == "g_1/cnv_home o1", to_shown(h))
+  let says = match comma_protocol::parse_body(to_detail([nt_router("m1", 1, "Look into it")], more=to_parents([to_said("o9", "Edited")])).to_bytes()) { Some(v) => v; None => panic() }
+  h.core.on_sent("t_run", "crid", says)
+  debug_assert(to_shown(h) == "g_1/cnv_home o9", to_shown(h))
+}
+
+test "task origin: kept with its Task over a restart, where the Task is only read on" {
+  let h = lv_host()
+  to_open(h, to_detail([nt_router("m1", 1, "Look into it")], more=to_parents([to_said("o1", "Check the logs"), to_said("o2", "The last day")])))
+  let r = ahead_restart(h)
+  r.cmd(.OpenTaskIn("g_1", "t_run"))
+  debug_assert(to_shown(r) == "g_1/cnv_home o1 o2", "before the network: " + to_shown(r))
+  debug_assert(mx_header(r, "GET", ahead_base + "t_run?after_seq=1", "if-none-match") == "v1", "read on, with its validator")
+  debug_assert(r.respond("GET", ahead_base + "t_run", 304, "") && to_shown(r) == "g_1/cnv_home o1 o2", "unchanged")
+  let again = ahead_restart(r)
+  again.cmd(.OpenTaskIn("g_1", "t_run"))
+  debug_assert(to_shown(again) == "g_1/cnv_home o1 o2", "and over the next")
+}
+
+// (`h`'s Task as the core before this one kept it, started again)
+fn to_restart_old(h : FakeHost) -> FakeHost {
+  let key = h.core.task_key("g_1", "t_run")
+  let old = match h.core.snapshot(key) { Some(v) => comma_protocol::encode(v).replace(",\"origin\":null", ""); None => "" }
+  debug_assert(old != "" && !old.contains("origin"), "kept: \{old}")
+  h.core.out = []
+  h.core.save_snapshot(key, comma_protocol::parse_body(old.to_bytes()))
+  let asked = h.core.out
+  h.core.out = []
+  for e in asked { h.run(e) }
+  h.pump()
+  ahead_restart(h)
+}
+
+test "task origin: a Task kept by a core that knew nothing of it is read whole once, then read on" {
+  let later = lv_host()
+  to_open(later, to_detail([nt_router("m5", 5, "Later")]))
+  let l = to_restart_old(later)
+  l.cmd(.OpenTaskIn("g_1", "t_run"))
+  debug_assert(l.core.chat("g_1", "t_run").has_older, "messages before those kept still offered")
+  let h = lv_host()
+  to_open(h, to_detail([nt_router("m1", 1, "Look into it")]))
+  let r = to_restart_old(h)
+  r.cmd(.OpenTaskIn("g_1", "t_run"))
+  debug_assert(rl_ids(r, "t_run") == ["m1"], "what was kept shown at once")
+  debug_assert(!r.has_request("GET", ahead_base + "t_run?after_seq=") && mx_header(r, "GET", ahead_base + "t_run", "if-none-match") == "", "read whole")
+  debug_assert(r.respond("GET", ahead_base + "t_run", 200, to_detail([nt_router("m1", 1, "Look into it")], more=to_parents([to_said("o1", "Check the logs")]))), "answered")
+  debug_assert(to_shown(r) == "g_1/cnv_home o1" && rl_ids(r, "t_run") == ["m1"], to_shown(r))
+  let again = ahead_restart(r)
+  again.cmd(.OpenTaskIn("g_1", "t_run"))
+  debug_assert(again.has_request("GET", ahead_base + "t_run?after_seq=1"), "read on from then")
+}
+
+test "task origin: a conversation that is no Task holds none; access lost and signed out, it goes" {
+  let h = lv_host()
+  let origin = to_parents([to_said("o1", "Check the logs")])
+  let c = h.core.chat("g_1", "t_run")
+  let take = fn(kind : String) {
+    match comma_protocol::parse_body(to_detail([nt_router("m1", 1, "Look into it")], more=origin, kind~).to_bytes()) {
+      Some(v) => h.core.took_detail(c, v, "")
+      None => panic()
+    }
+  }
+  take("agent_task")
+  debug_assert(to_shown(h) != "", "a Task's")
+  take("user_chat")
+  debug_assert(to_shown(h) == "" && c.origin_messages.length() == 0, "no Task's")
+  let r = lv_host()
+  to_open(r, to_detail([nt_router("m1", 1, "Look into it")], more=origin))
+  r.cmd(.RefreshChat("t_run"))
+  debug_assert(r.respond("GET", ahead_base + "t_run", 403, "{\"error\":{\"code\":\"forbidden\"}}"), "refused")
+  r.advance(1250L)
+  debug_assert(r.respond("GET", ahead_base + "t_run", 404, "{\"error\":{\"code\":\"not_found\"}}"), "confirmed")
+  debug_assert(to_shown(r) == "", "gone with the Task's messages")
+  let s = lv_host()
+  to_open(s, to_detail([nt_router("m1", 1, "Look into it")], more=origin))
+  s.cmd(.SignOut)
+  debug_assert(to_shown(s) == "", "signed out")
+  for kept in kf_kept_by(s) { debug_assert(!kept.1.contains("Check the logs"), "left on the device: " + kept.0) }
+}

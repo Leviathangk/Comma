@@ -1,0 +1,441 @@
+// A picture that moves as an avatar: a GIF's and a WebP's frames cropped, kept moving and made to fit what the server
+// takes; and the crop dialog's keys, and what it does while such an avatar is made.
+
+import "comma_app_state"
+import "gif"
+import "pixels"
+import "ui"
+import "view"
+import "webp"
+
+fn amt_some[T](o : Option[T]) -> T {
+  match o {
+    Some(x) => x
+    None => abort("nothing there")
+  }
+}
+
+fn amt_ok[T, E](r : Result[T, E]) -> T {
+  match r {
+    Ok(x) => x
+    Err(_) => abort("refused")
+  }
+}
+
+// (a GIF of `w` × `h`: each frame all of one of `red`, `green`, `blue` and clear (0 to 3), and how long it shows)
+fn amt_gif(w : Int, h : Int, frames : Array[(Int, Int)]) -> Bytes {
+  let table = Bytes::new(12)
+  table[0] = b'\xFF'
+  table[4] = b'\xFF'
+  table[8] = b'\xFF'
+  let made : Array[gif::IndexedFrame] = []
+  for f in frames {
+    let px = Bytes::new(w * h)
+    for i in 0..<px.length() { px[i] = f.0.to_byte() }
+    made.push(gif::IndexedFrame::{ left: 0, top: 0, width: w, height: h, delay_cs: f.1, disposal: gif::DisposalMethod::RestoreToBackground, transparent_index: Some(3), local_color_table: Bytes::new(0).take_imm(), indices: px.take_imm() })
+  }
+  amt_ok(gif::encode(gif::EncodeOptions::{ width: w, height: h, global_color_table: table.take_imm(), background_color_index: 0, loop_count: gif::LoopCount::Infinite }, made))
+}
+
+// (a GIF of `count` frames all one picture of noise, `side` px square)
+fn amt_noise(side : Int, count : Int) -> Bytes {
+  let mut seed = 9
+  let next = fn() -> Byte {
+    seed = (seed * 1103515 + 12345) & 0x3FFFFFFF
+    ((seed >> 8) & 0xFF).to_byte()
+  }
+  let table = Bytes::new(768)
+  for i in 0..<768 { table[i] = next() }
+  let px = Bytes::new(side * side)
+  for i in 0..<px.length() { px[i] = next() }
+  let one = amt_ok(gif::encode(gif::EncodeOptions::{ width: side, height: side, global_color_table: table.take_imm(), background_color_index: 0, loop_count: gif::LoopCount::None }, [gif::IndexedFrame::{ left: 0, top: 0, width: side, height: side, delay_cs: 4, disposal: gif::DisposalMethod::Unspecified, transparent_index: None, local_color_table: Bytes::new(0).take_imm(), indices: px.take_imm() }]))
+  // (its one frame, from the end of the colours to the trailer, written again and again)
+  let from = 13 + 768
+  let n = one.length() - 1 - from
+  let out = Bytes::new(from + n * count + 1)
+  one.blit_to(out, 0, 0, from)
+  for k in 0..<count { one.blit_to(out, from, from + n * k, n) }
+  out[out.length() - 1] = 0x3B.to_byte()
+  out
+}
+
+// (two frames, the second one's picture spoilt)
+fn amt_spoilt() -> Bytes {
+  let bad = amt_noise(40, 2)
+  let second = 13 + 768 + (bad.length() - 13 - 768 - 1) / 2
+  for i in (second + 100)..<(second + 160) { bad[i] = b'\xFF' }
+  bad
+}
+
+fn amt_made(src : Bytes, x : Double, y : Double, size : Double) -> Option[Bytes] {
+  match avatar_motion(src, x, y, size) {
+    Some(m) => {
+      while true {
+        match m.step() {
+          MotionStep::MotionGoesOn => ()
+          MotionStep::MotionMade(b) => return Some(b)
+          MotionStep::MotionUnreadable => return None
+        }
+      }
+      None
+    }
+    None => { debug_assert(false, "it does not move"); None }
+  }
+}
+
+fn amt_px(px : FixedArray[Byte], w : Int, x : Int, y : Int) -> (Int, Int, Int, Int) {
+  let i = (y * w + x) * 4
+  (px[i].to_int(), px[i + 1].to_int(), px[i + 2].to_int(), px[i + 3].to_int())
+}
+
+test "a GIF that moves goes up as a WebP that does: its frames in order, as long as browsers show them, clear where it is" {
+  let out = amt_some(amt_made(amt_gif(60, 40, [(0, 5), (1, 1), (3, 100), (2, 2)]), 10.0, 0.0, 40.0))
+  debug_assert(comma_app_state::image_kind(out) == "image/webp" && pixels::image_size(out) == Some((96, 96)), "a WebP, at the smallest side for a small picture")
+  // (VP8X: alpha and animation; ANIM: a clear ground, for ever)
+  debug_assert(out[20].to_int() == 0x12 && out.slice(30, 34) == "ANIM".to_bytes() && out[42].to_int() == 0 && out[43].to_int() == 0, "it says it moves, for ever")
+  debug_assert(amt_ok(webp::probe_header(out)).has_animation, "another reader reads that it moves")
+  debug_assert(le24(out, 4) + 8 == out.length(), "the length it says")
+  let f = amt_some(webp_frames(out))
+  let ms : Array[Int] = []
+  for x in f.frames { ms.push(x.ms) }
+  debug_assert(ms == [50, 100, 1000, 20], "how long each shows: under 20 ms as 100")
+  let want = [(255, 0, 0, 255), (0, 255, 0, 255), (0, 0, 0, 0), (0, 0, 255, 255)]
+  for k, c in want {
+    let got = amt_px(amt_some(f.drawn(k)), 96, 50, 50)
+    debug_assert(got == c, "frame \{k}: \{got.0} \{got.1} \{got.2} \{got.3}")
+  }
+}
+
+test "an avatar that moves is drawn at the largest side its crop fills" {
+  for c in [(300, 256), (256, 256), (255, 192), (130, 128), (100, 96), (20, 96)] {
+    let out = amt_some(amt_made(amt_gif(c.0, c.0, [(0, 5), (1, 5)]), 0.0, 0.0, c.0.to_double()))
+    debug_assert(pixels::image_size(out) == Some((c.1, c.1)), "a crop of \{c.0}")
+  }
+}
+
+test "only the crop of each frame goes up" {
+  // (the left half red, the right blue: a frame of the right over a red one)
+  let src = WebpOut::new()
+  src.extended(100, 50, 0x12)
+  src.chunk("ANIM", 6)
+  for _ in 0..<6 { src.byte(0) }
+  amt_frame(src, 0, 0, 100, 50, 40, 2, (255, 0, 0, 255))
+  amt_frame(src, 50, 0, 50, 50, 40, 0, (0, 0, 255, 255))
+  let f = amt_some(webp_frames(amt_some(amt_made(src.file(), 50.0, 0.0, 50.0))))
+  debug_assert(amt_px(amt_some(f.drawn(0)), 96, 2, 50) == (255, 0, 0, 255) && amt_px(amt_some(f.drawn(1)), 96, 2, 50) == (0, 0, 255, 255), "the right half of both")
+}
+
+// (a frame all of one colour written into an animated WebP)
+fn amt_frame(out : WebpOut, x : Int, y : Int, w : Int, h : Int, ms : Int, flags : Int, c : (Int, Int, Int, Int)) -> Unit {
+  let px = Bytes::new(w * h * 4)
+  for i in 0..<(w * h) {
+    px[i * 4] = c.0.to_byte()
+    px[i * 4 + 1] = c.1.to_byte()
+    px[i * 4 + 2] = c.2.to_byte()
+    px[i * 4 + 3] = c.3.to_byte()
+  }
+  let one = amt_ok(webp::encode_vp8l_rgba(px, w, h, webp::EncodeOptions::default()))
+  out.chunk("ANMF", 24 + one.length() + (one.length() & 1))
+  out.u24(x / 2)
+  out.u24(y / 2)
+  out.u24(w - 1)
+  out.u24(h - 1)
+  out.u24(ms)
+  out.byte(flags)
+  out.chunk("VP8L", one.length())
+  out.raw(one, 0, one.length())
+}
+
+test "an animated WebP's frames: put where they go, blended over what is there or in its place, cleared after" {
+  let src = WebpOut::new()
+  src.extended(8, 8, 0x12)
+  src.chunk("ANIM", 6)
+  for _ in 0..<6 { src.byte(0) }
+  amt_frame(src, 0, 0, 8, 8, 40, 2, (200, 0, 0, 255))
+  // (half clear over red; then in its place, let go of after; then what is left)
+  amt_frame(src, 4, 4, 4, 4, 40, 0, (0, 0, 200, 128))
+  amt_frame(src, 4, 4, 4, 4, 40, 3, (0, 200, 0, 128))
+  amt_frame(src, 0, 0, 2, 2, 40, 0, (0, 0, 0, 0))
+  let f = amt_some(webp_frames(src.file()))
+  debug_assert(amt_px(amt_some(f.drawn(0)), 8, 6, 6) == (200, 0, 0, 255), "the first")
+  let (r, g, b, a) = amt_px(amt_some(f.drawn(1)), 8, 6, 6)
+  debug_assert((r - 100).abs() <= 1 && g == 0 && (b - 100).abs() <= 1 && a == 255, "blended: \{r} \{g} \{b} \{a}")
+  debug_assert(amt_px(amt_some(f.drawn(1)), 8, 3, 6) == (200, 0, 0, 255), "beside it as it was")
+  debug_assert(amt_px(amt_some(f.drawn(2)), 8, 6, 6) == (0, 200, 0, 128), "in its place")
+  debug_assert(amt_px(amt_some(f.drawn(3)), 8, 6, 6) == (0, 0, 0, 0) && amt_px(amt_some(f.drawn(3)), 8, 1, 1) == (200, 0, 0, 255), "cleared after; a clear one over it changes nothing")
+  debug_assert(amt_px(amt_some(f.drawn(0)), 8, 6, 6) == (200, 0, 0, 255), "back to the first")
+  let _ = f.drawn(3)
+  debug_assert(amt_px(amt_some(f.drawn(1)), 8, 6, 6).3 == 255, "back to the second, over the first again")
+}
+
+test "a WebP that moves goes up as it is only whole, square and no more than the server takes" {
+  let square = amt_some(amt_made(amt_gif(96, 96, [(0, 5), (1, 5)]), 0.0, 0.0, 96.0))
+  debug_assert(motion_as_it_is(square, 96.0) && !motion_as_it_is(square, 60.0), "whole, not cropped")
+  let more = Bytes::new(2097153)
+  square.blit_to(more, 0, 0, square.length())
+  debug_assert(!motion_as_it_is(more, 96.0), "over 2 MB")
+  let still = pixels::png(8, 8, FixedArray::make(256, b'\xFF'))
+  debug_assert(!motion_as_it_is(still, 8.0) && !motion_as_it_is(amt_gif(8, 8, [(0, 5), (1, 5)]), 8.0), "a PNG, a GIF")
+  // (one wider than it is tall, all of its height taken)
+  let wide = WebpOut::new()
+  wide.extended(12, 8, 0x12)
+  wide.chunk("ANIM", 6)
+  for _ in 0..<6 { wide.byte(0) }
+  amt_frame(wide, 0, 0, 12, 8, 40, 2, (200, 0, 0, 255))
+  amt_frame(wide, 0, 0, 12, 8, 40, 2, (0, 200, 0, 255))
+  let wide = wide.file()
+  debug_assert(amt_some(webp_frames(wide)).frames.length() == 2 && !motion_as_it_is(wide, 12.0), "one that is not square")
+  // (one picture cropped: made again)
+  debug_assert(amt_some(webp_frames(amt_some(amt_made(square, 10.0, 10.0, 60.0)))).frames.length() == 2, "cropped, still moving")
+}
+
+test "a long animation keeps its first 300 frames, at a smaller side and with fewer of them until it is 2 MB or less" {
+  let mut some : Array[(Int, Int)] = []
+  for i in 0..<310 { some.push((i % 3, 4)) }
+  let f = amt_some(webp_frames(amt_some(amt_made(amt_gif(8, 8, some), 0.0, 0.0, 8.0))))
+  debug_assert(f.frames.length() == 300, "\{f.frames.length()} frames")
+  // (noise, 60 frames: too large at 128 even at every third; at 96 every frame fits or every second)
+  let one = amt_some(amt_made(amt_noise(130, 100), 0.0, 0.0, 130.0))
+  let f1 = amt_some(webp_frames(one))
+  debug_assert(one.length() <= 2097152 && f1.w >= 96 && f1.frames.length() >= 34 && f1.frames.length() < 100, "\{one.length()} bytes at \{f1.w}, \{f1.frames.length()} frames")
+  let mut long = 0
+  for x in f1.frames { long += x.ms }
+  debug_assert(long == 4000, "as long in all: \{long} ms")
+  // (300 of them: fewer than every third, never refused)
+  let most = amt_some(amt_made(amt_noise(130, 300), 0.0, 0.0, 130.0))
+  let f2 = amt_some(webp_frames(most))
+  debug_assert(most.length() <= 2097152 && f2.w == 96 && f2.frames.length() >= 50 && f2.frames.length() < 100, "\{most.length()} bytes at \{f2.w}, \{f2.frames.length()} frames")
+  // (a side that cannot fit is left as soon as that is known, not after all 300)
+  let m = amt_some(avatar_motion(amt_noise(130, 300), 0.0, 0.0, 130.0))
+  let mut steps = 1
+  while m.step() is MotionStep::MotionGoesOn { steps += 1 }
+  debug_assert(steps < 550, "\{steps} steps")
+}
+
+test "a GIF of one frame goes up as a still picture, never as a GIF; a damaged one is not read" {
+  let one = amt_gif(64, 64, [(1, 0)])
+  debug_assert(avatar_motion(one, 0.0, 0.0, 64.0) is None, "it does not move")
+  match avatar_upload(one, 0.0, 0.0, 64.0) {
+    Some((out, kind)) => {
+      let (w, _, px) = amt_some(pixels::decode_jpeg(out))
+      let (r, g, b, _) = amt_px(px, w, 32, 32)
+      debug_assert(kind == "image/jpeg" && w == 64 && r < 30 && g > 225 && b < 30, "its picture: \{r} \{g} \{b}")
+    }
+    None => debug_assert(false, "not read")
+  }
+  let two = amt_gif(64, 64, [(0, 5), (1, 5)])
+  // (cut within its second frame: the first is left; within its first: nothing)
+  debug_assert(avatar_motion(two.slice(0, two.length() - 6), 0.0, 0.0, 64.0) is None && avatar_upload(two.slice(0, two.length() - 6), 0.0, 0.0, 64.0) is Some(_), "its whole frames are read")
+  debug_assert(avatar_upload(two.slice(0, 50), 0.0, 0.0, 64.0) is None, "no whole frame")
+  // (its last frame's data spoilt)
+  let bad = amt_spoilt()
+  debug_assert(amt_made(bad, 0.0, 0.0, 40.0) is None, "a frame that cannot be read")
+}
+
+test "a picked GIF is taken up to 10 MB" {
+  let b = Bytes::new(10485760)
+  let head = amt_gif(8, 8, [(0, 5)])
+  head.blit_to(b, 0, 0, head.length())
+  debug_assert(comma_app_state::avatar_accepted("me.gif", b), "10 MB")
+  let more = Bytes::new(10485761)
+  head.blit_to(more, 0, 0, head.length())
+  debug_assert(!comma_app_state::avatar_accepted("me.gif", more), "a byte over")
+}
+
+// ---- the dialog
+
+fn amt_open(name : String, bytes : Bytes) -> (comma_app_state::AppModel, ui::Tester, Array[comma_app_state::Effect]) {
+  let (m, t, fx) = opened(comma_app_state::SettingsTab::Profile)
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::AvatarPicked(name, bytes)))
+  t.run_for(500.0)
+  (m, t, fx)
+}
+
+fn amt_sent(fx : Array[comma_app_state::Effect]) -> Array[(Bytes, String, String)] {
+  let out : Array[(Bytes, String, String)] = []
+  for e in fx {
+    match e {
+      comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::UploadAvatar(b, kind, name)) => out.push((b, kind, name))
+      _ => ()
+    }
+  }
+  out
+}
+
+// (600 × 400, as red as it is far right, as green as it is far down)
+fn amt_slope() -> Bytes {
+  let px : FixedArray[Byte] = FixedArray::make(600 * 400 * 4, b'\xFF')
+  for y in 0..<400 {
+    for x in 0..<600 {
+      let i = (y * 600 + x) * 4
+      px[i] = (x * 255 / 600).to_byte()
+      px[i + 1] = (y * 255 / 400).to_byte()
+      px[i + 2] = b'\x00'
+    }
+  }
+  pixels::png(600, 400, px)
+}
+
+// (Save pressed after `keys`: the crop's corner as the picture sent says it, and its side, in the picture's pixels)
+fn amt_corner(keys : Array[(Int, Int)], focus~ : Bool = true) -> (Int, Int, Int) {
+  let (m, t, fx) = amt_open("me.png", amt_slope())
+  if focus {
+    t.key(ui::key_tab)
+    debug_assert(t.get(view::Role::Group, label=msg("settings_profile_crop_avatar_area")).focused, "Tab comes to the frame first")
+  }
+  for k in keys { t.key(k.0, mods=k.1) }
+  t.run_for(50.0)
+  t.click(view::Role::Button, label=msg("settings_profile_save"))
+  t.run_for(50.0)
+  let sent = amt_sent(fx)
+  debug_assert(sent.length() == 1, "sent once: \{sent.length()}")
+  let (w, h, px) = amt_some(pixels::decode_jpeg(sent[0].0))
+  let a = amt_px(px, w, 4, 4)
+  let z = amt_px(px, w, w - 5, h - 5)
+  let _ = m
+  (a.0 * 600 / 255, a.1 * 400 / 255, (z.0 - a.0) * 600 / 255)
+}
+
+fn amt_near(got : (Int, Int, Int), want : (Int, Int, Int), said : String) -> Unit {
+  debug_assert((got.0 - want.0).abs() <= 9 && (got.1 - want.1).abs() <= 9 && (got.2 - want.2).abs() <= 12, "\{said}: \{got.0} \{got.1} \{got.2}")
+}
+
+test "the crop's arrows move it 10 points of the frame, no further than the picture; + and = come nearer, - goes back" {
+  let left = (ui::key_code_left, 0)
+  let right = (ui::key_code_right, 0)
+  let up = (ui::key_code_up, 0)
+  let down = (ui::key_code_down, 0)
+  let plus = (1000 + 0x2B, ui::mod_shift_key)
+  let equals = (1000 + 0x3D, 0)
+  let minus = (1000 + 0x2D, 0)
+  // (the middle: from 100, 400 across; 10 points are 400 / 28)
+  amt_near(amt_corner([]), (100, 4, 392), "as it opens")
+  amt_near(amt_corner([right, right, right]), (143, 4, 392), "right")
+  amt_near(amt_corner([left, left, left]), (57, 4, 392), "left")
+  amt_near(amt_corner([right, right, right, right, right, right, right, right, right, right]), (200, 4, 392), "no further right")
+  amt_near(amt_corner([left, left, left, left, left, left, left, left, left, left]), (0, 4, 392), "no further left")
+  // (1.1 six times is 1.77: 226 across, its middle kept; 10 points are then 8)
+  let near = [plus, equals, plus, equals, plus, equals]
+  amt_near(amt_corner(near), (187, 87, 222), "nearer")
+  let mut keys = near.copy()
+  keys.extend([down, down, down, down, down])
+  amt_near(amt_corner(keys), (187, 127, 222), "down")
+  keys = near.copy()
+  keys.extend([up, up, up, up, up])
+  amt_near(amt_corner(keys), (187, 47, 222), "up")
+  keys = near.copy()
+  keys.extend([minus, minus, minus])
+  amt_near(amt_corner(keys), (150, 50, 296), "back a little")
+  amt_near(amt_corner([minus, minus]), (100, 4, 392), "no further back than all of it")
+  keys = []
+  for _ in 0..<30 { keys.push(plus) }
+  amt_near(amt_corner(keys), (250, 150, 98), "no nearer than 4 times")
+}
+
+test "the crop's keys are its own only with the focus on it, and never a chord's" {
+  let right = (ui::key_code_right, 0)
+  let plus = (1000 + 0x3D, 0)
+  amt_near(amt_corner([right, right, plus, plus], focus=false), (100, 4, 392), "the focus elsewhere")
+  for mods in [ui::mod_cmd, ui::mod_ctrl, ui::mod_alt] {
+    amt_near(amt_corner([(ui::key_code_right, mods), (1000 + 0x3D, mods)]), (100, 4, 392), "with \{mods} held")
+  }
+}
+
+test "a press on the crop's frame gives it the keys; closed, it takes none" {
+  let (m, t, _) = amt_open("me.png", amt_slope())
+  let (x, y, w, h) = t.get(view::Role::Group, label=msg("settings_profile_crop_avatar_area")).rect
+  t.tap(x + w / 2.0, y + h / 2.0)
+  t.key(1000 + 0x3D)
+  t.run_for(50.0)
+  debug_assert(shows(t, "110%"), "nearer: \{joined(drawn_words(t))}")
+  t.key(ui::key_escape)
+  t.run_for(500.0)
+  debug_assert(m.settings_dialog.get() == comma_app_state::SettingsDialog::NoDialog && t.query(view::Role::Group, label=msg("settings_profile_crop_avatar_area")) is None, "gone with its keys")
+}
+
+test "the crop dialog sends a GIF that moves as a WebP that does, once, and is open until then" {
+  let (m, t, fx) = amt_open("dance.gif", amt_gif(64, 48, [(0, 5), (1, 5), (2, 5), (0, 5), (1, 5), (2, 5)]))
+  let save = msg("settings_profile_save")
+  t.click(view::Role::Button, label=save)
+  debug_assert(amt_sent(fx).length() == 0 && m.settings_dialog.get() != comma_app_state::SettingsDialog::NoDialog, "being made")
+  debug_assert(t.get(view::Role::Button, label=msg("settings_profile_cancel")).disabled && !t.get(view::Role::Button, label=save).disabled, "Cancel off; Save, which has the focus, not")
+  t.click(view::Role::Button, label=save)
+  t.run_for(600.0)
+  let sent = amt_sent(fx)
+  debug_assert(sent.length() == 1 && sent[0].1 == "image/webp" && sent[0].2 == "dance.webp", "sent once, as a WebP: \{sent.length()}")
+  debug_assert(amt_some(webp_frames(sent[0].0)).frames.length() == 6, "moving")
+}
+
+test "Escape while an avatar that moves is made closes the dialog, and nothing is sent" {
+  let (m, t, fx) = amt_open("dance.gif", amt_gif(64, 48, [(0, 5), (1, 5), (2, 5), (0, 5), (1, 5), (2, 5)]))
+  // (pressed twice: one making, which Escape stops)
+  t.click(view::Role::Button, label=msg("settings_profile_save"))
+  t.click(view::Role::Button, label=msg("settings_profile_save"))
+  t.key(ui::key_escape)
+  t.run_for(800.0)
+  debug_assert(amt_sent(fx).length() == 0 && m.settings_dialog.get() == comma_app_state::SettingsDialog::NoDialog, "closed, nothing sent")
+  // (another picture then is not held by it)
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::AvatarPicked("me.png", amt_slope())))
+  t.run_for(500.0)
+  t.click(view::Role::Button, label=msg("settings_profile_save"))
+  t.run_for(50.0)
+  debug_assert(amt_sent(fx).length() == 1 && amt_sent(fx)[0].1 == "image/jpeg", "the next one sent")
+}
+
+test "a GIF that cannot be read is said so as the dialog opens, or as a frame of it fails" {
+  let head = amt_gif(64, 48, [(0, 5), (1, 5)]).slice(0, 40)
+  let (_, t, fx) = amt_open("bad.gif", head)
+  debug_assert(shows(t, msg("settings_profile_avatar_unreadable")) && t.get(view::Role::Button, label=msg("settings_profile_save")).disabled, "said, and Save off")
+  let bad = amt_spoilt()
+  let (_, t2, fx2) = amt_open("bad.gif", bad)
+  debug_assert(!shows(t2, msg("settings_profile_avatar_unreadable")), "its first frame is read")
+  t2.click(view::Role::Button, label=msg("settings_profile_save"))
+  t2.run_for(400.0)
+  debug_assert(shows(t2, msg("settings_profile_avatar_unreadable")) && !t2.get(view::Role::Button, label=msg("settings_profile_cancel")).disabled && !t2.get(view::Role::Button, label=msg("settings_profile_save")).disabled, "said then; the dialog can be closed, or Save pressed again")
+  debug_assert(amt_sent(fx).length() == 0 && amt_sent(fx2).length() == 0, "nothing sent")
+}
+
+test "a press on the scrim closes the crop, but not while an avatar that moves is made; the wheel zooms, but not then" {
+  let area = msg("settings_profile_crop_avatar_area")
+  let (m, t, _) = amt_open("me.png", amt_slope())
+  let (x, y, w, h) = t.get(view::Role::Group, label=area).rect
+  t.wheel(x + w / 2.0, y + h / 2.0, -200.0)
+  t.run_for(50.0)
+  debug_assert(!shows(t, "100%"), "nearer by the wheel")
+  t.tap(6.0, 6.0)
+  t.run_for(400.0)
+  debug_assert(m.settings_dialog.get() == comma_app_state::SettingsDialog::NoDialog, "closed by the scrim")
+  let frames : Array[(Int, Int)] = []
+  for i in 0..<60 { frames.push((i % 3, 5)) }
+  let (m2, t2, fx) = amt_open("dance.gif", amt_gif(256, 256, frames))
+  t2.click(view::Role::Button, label=msg("settings_profile_save"))
+  t2.wheel(x + w / 2.0, y + h / 2.0, -200.0)
+  t2.tap(6.0, 6.0)
+  debug_assert(amt_sent(fx).length() == 0 && m2.settings_dialog.get() != comma_app_state::SettingsDialog::NoDialog && shows(t2, "100%"), "still being made, as it was")
+}
+
+test "a GIF or an animated WebP damaged anywhere, or cut short, is read as far as it can be, or not" {
+  let whole = amt_gif(24, 16, [(0, 5), (1, 5), (3, 5)])
+  let mut seed = 5
+  let next = fn(n : Int) -> Int {
+    seed = (seed * 1103515 + 12345) & 0x3FFFFFFF
+    (seed >> 8) % n
+  }
+  for src in [whole, amt_some(amt_made(whole, 4.0, 0.0, 16.0))] {
+    for k in 0..<300 {
+      let b = src.slice(0, if k % 3 == 0 { next(src.length()) } else { src.length() })
+      if b.length() > 0 {
+        for _ in 0..<(1 + k % 4) { b[next(b.length())] = next(256).to_byte() }
+      }
+      let _ = motion_first(b)
+      let _ = motion_as_it_is(b, 16.0)
+      let _ = avatar_upload(b, 0.0, 0.0, 16.0)
+      match avatar_motion(b, 0.0, 0.0, 16.0) {
+        Some(m) => {
+          while m.step() is MotionStep::MotionGoesOn { () }
+        }
+        None => ()
+      }
+    }
+  }
+}

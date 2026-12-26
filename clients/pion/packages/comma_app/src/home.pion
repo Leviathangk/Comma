@@ -1716,11 +1716,12 @@ fn home_chat_column(col : view::View, f : Frame, chat : Array[comma_app_state::M
   // message as they are let go (comma_host drops.pion))
   let held = fn() {
     match m.files_held.get() {
-      Some((x, y)) => {
+      // (not lit while it takes none)
+      Some((x, y)) if m.takes_files("home") => {
         let (cx, cy, cw, ch) = col.rect()
         x >= cx && y >= cy && x < cx + cw && y < cy + ch
       }
-      None => false
+      _ => false
     }
   }
   let field = draft_field(m)
@@ -1762,81 +1763,18 @@ fn home_chat_column(col : view::View, f : Frame, chat : Array[comma_app_state::M
       }
     })
   })
-  // (what the chat waits on the person for (useChatAttentionCards.ts): its open questions, its Agent's requests still
-  // asked and the label proposals its replies filed, worked out again only as its messages, its cards or the
-  // catalog change, and as the soonest request's time is up (one wake-up for it, no polling))
-  let expiry_tick : signals::Signal[Int] = signals::signal(0)
-  let home_proposals = fn() -> Array[comma_app_state::LabelProposalRow] {
-    let conv = m.more.home_conversation.get()
-    let out : Array[comma_app_state::LabelProposalRow] = []
-    if conv != "" {
-      for p in m.settings_feed.get().chat_label_proposals {
-        if p.conversation == conv {
-          out.push(p)
-        }
-      }
-    }
-    out
-  }
-  let questions = col.memo_by(fn() {
-    let _ = expiry_tick.get()
-    // (with the requests a folded Router thread raised, which the chat does not hold: `allRequests`)
-    // (only these are `in_folded_thread`: the chat's own questions, requests and label proposals stay the chat's)
-    chat_attention_cards(messages(), fn(c) { m.card_state(c) }, signals::untracked(fn() { m.ask_now() }), home_proposals(), m.settings_feed.get().labels.unwrap_or([]), folded=m.rt.folded_cards.get())
-  }, fn(x, y) { x == y })
-  col.reacts(fn() { attention_next_expiry(questions(), signals::untracked(fn() { m.ask_now() })) }, fn(next : Option[Int64]) -> Unit {
-    match next {
-      Some(at) => {
-        let delay = (at - signals::untracked(fn() { m.ask_now() })).to_double() + 50.0
-        let _ = ui::after(col, if delay < 0.0 { 0.0 } else { delay }, fn() { expiry_tick.set(signals::untracked(fn() { expiry_tick.get() }) + 1) })
-      }
-      None => ()
-    }
-  })
-  // (the chat Task panel's dismissals read as it shows, and again as the reader comes back to the window (at most once
-  // per 30 s: chatTaskPanelDismissals.ts `useRefreshPanelDismissalsWhenAttended`))
-  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::ReadPanelDismissals)))
-  col.reacts(fn() { ui::this_window_focused() }, fn(front : Bool) -> Unit {
-    if front {
-      m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::RefreshPanelDismissals)))
-    }
-  }, at_start=false)
   // (the Group's label catalog read as Home's chat shows, and again as a new reply comes, which may have filed
   // proposals (useTaskLabelsCatalog.ts, ChatLabelProposals.tsx `replyKey`))
   col.reacts(fn() { latest_reply_id(messages()) }, fn(_k : String) -> Unit {
     m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::OpenArea("labels"))))
   })
-  // (the task dock over the composer whether the chat is empty or not: ConversationView.tsx `showTaskDock` holds for
-  // Home's variant: the Tasks this chat made, and every Task waiting for review in the workspace
-  // (`includeWorkspaceReviewTasks`); `running_bar` reads them reactively so `.comma-chat-dock-popover` stays open across
-  // live updates)
   let _ = composer_zone(col, fn(s : String) {
     follow_send(ts)
     m.act(comma_app_state::AppAction::SendTo("home", s))
   }, above=fn(a : view::View) {
-    let _ = running_bar(a, fn() { home_dock_tasks(m.tasks.get(), messages()) }, open_task=fn(id : String) { open_task_in(Some(m), id) }, archive_task=fn(id : String) {
-      m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::ArchiveTask(id))))
-    }, can_archive=fn(id : String) { m.archive_ban(id) is None }, layer=f.layer, cards=questions, now=fn() { m.ask_now() }, dismissed=fn(id : String) { m.panel_task_dismissed(id) }, dismiss_task=fn(id : String) {
-      m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::DismissPanelTask(id, signals::untracked(fn() { m.task_run_version(id) })))))
-    }, dismiss_all_tasks=fn(ids : Array[String]) {
-      let entries : Array[(String, Int64)] = []
-      for id in ids {
-        entries.push((id, signals::untracked(fn() { m.task_run_version(id) })))
-      }
-      if entries.length() > 0 {
-        m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::DismissPanelTasks(entries))))
-      }
-    }, reveal_card=fn(c : AttentionCard) {
-      // (beside Router threads (ChatTaskDock.tsx `opensThread`): only a card inside a folded thread opens that thread
-      // beside the chat (`openMessageReplyThread`); a card the chat shows itself (a question, label proposals, a request
-      // outside a folded thread) is shown where it is, brought `3xl` under the thread's top and lit in
-      // place (`revealMessageHandle`), even on a root whose thread holds a card of its own. Without threads, Answer
-      // shows and lights the question's message the same way (`revealTurnHandle`))
-      let threaded = signals::untracked(fn() { m.rt_enabled() }) && c.in_folded_thread && m.rt_reveal_card(c.message)
-      if !threaded && c.message != "" {
-        m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::RevealStep("home", c.message)))
-      }
-    })
+    // (the task dock over the composer whether the chat is empty or not: ConversationView.tsx `showTaskDock` holds for
+    // Home's variant)
+    chat_dock_node(a, m, "home", messages, f.layer)
     composer_drop_room(a, held)
   }, model=m, field=field)
   router_attended_node(col, m)
@@ -1872,10 +1810,21 @@ fn router_attended_node(col : view::View, m : comma_app_state::AppModel) -> Unit
       m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RouterInteract))
     }
   }
+  attended_node(col, fn() { m.ui.router_read_due.v }, m, hand)
+  let _ = col.box(fn(over : view::View) -> Unit {
+    let _ = over.over(view::Live::Is(true)).points(view::Live::Is(false)).wheel_passes().on_wheel_moves(fn(_w : view::Wheel) -> Bool { hand(); false })
+  })
+}
+
+///|
+/// `hand` as a press goes down on `col` or on what it holds (not on what floats over it), or a key while the keyboard is
+/// in it, a letter typed and Shift alone too, while `due` says so. None of them is taken.
+fn attended_node(col : view::View, due : () -> Bool, m : comma_app_state::AppModel, hand : () -> Unit) -> Unit {
+  let due = fn() { signals::untracked(due) }
   col.reacts(fn() { col.window_downs() }, fn(_n : Int) -> Unit {
     let (px, py) = col.window_down_point()
     let (x, y, w, h) = col.placed_window_now()
-    if !m.ui.router_read_due.v || px < x || py < y || px >= x + w || py >= y + h {
+    if !due() || px < x || py < y || px >= x + w || py >= y + h {
       return
     }
     let own = fn(id : view::NodeId) { col.tree.holds(col.id(), id) || col.tree.holds(id, col.id()) }
@@ -1888,7 +1837,7 @@ fn router_attended_node(col : view::View, m : comma_app_state::AppModel) -> Unit
       hand()
     }
   }, at_start=false)
-  let key = fn() { if signals::untracked(fn() { col.focus_within() }) { hand() } }
+  let key = fn() { if due() && signals::untracked(fn() { col.focus_within() }) { hand() } }
   let _ = col.owns(m.on_key_down(key))
   // (Shift, ⌘ and the rest alone: another of them down)
   let mods = signals::ref_new(signals::untracked(ui::key_modifiers))
@@ -1897,34 +1846,6 @@ fn router_attended_node(col : view::View, m : comma_app_state::AppModel) -> Unit
     mods.v = now
     if more { key() }
   }, at_start=false)
-  let _ = col.box(fn(over : view::View) -> Unit {
-    let _ = over.over(view::Live::Is(true)).points(view::Live::Is(false)).wheel_passes().on_wheel_moves(fn(_w : view::Wheel) -> Bool { hand(); false })
-  })
-}
-
-///|
-/// The Tasks Home's dock shows (useChatCreatedTasks.ts with `workspaceReview`): those Router Chat announced (an
-/// agent's message's Task cards and chips, and the Task cards of a person's Quick Chat: `createdTasksOf`; a person's
-/// mention of a Task is none), and every Task in the workspace waiting for review.
-pub fn home_dock_tasks(tasks : Array[comma_app_state::TaskItem], chat : Array[comma_app_state::Message]) -> Array[comma_app_state::TaskItem] {
-  let made : Array[String] = []
-  for said in chat {
-    let agent = said.from != ""
-    for p in said.parts {
-      match p {
-        comma_app_state::Part::TaskCard(id) => if id != "" && !made.contains(id) { made.push(id) }
-        comma_app_state::Part::TaskMention(_, id, _) => if agent && id != "" && !made.contains(id) { made.push(id) }
-        _ => ()
-      }
-    }
-  }
-  let out : Array[comma_app_state::TaskItem] = []
-  for t in tasks {
-    if t.state == comma_app_state::TaskState::NeedsReview || made.contains(t.id) {
-      out.push(t)
-    }
-  }
-  out
 }
 
 // (the composer's room in its frame `a` while files are held over Router Chat (AiInputShell.tsx `data-drop-active`):
@@ -2178,6 +2099,9 @@ pub fn home_page(parent : view::View, f : Frame, chat : Array[comma_app_state::M
           )
         })
       })
+      // (the handle under the pointer that pressed it glides off as the track beside it folds: what the pointer is over is
+      // left as it is until the fold rests or the pointer moves, never lit and let go of on the way)
+      left_slot.opens_steady(fn() { greet_fold.goes(left_slot) })
       left_slot.switch_by(greet_open, fn(hs : view::View, is_open : Bool) -> Unit {
         let _ = hs.row(view::Live::Is(true)).shrink(view::Live::Is(0.0))
         if is_open {

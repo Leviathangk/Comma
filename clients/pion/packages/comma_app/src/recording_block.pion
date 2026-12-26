@@ -1,0 +1,728 @@
+// The meeting recorder in the app's window (packages/app MeetingRecorderHost.tsx, packages/ui MeetingRecordingBlock.tsx,
+// DraggableRecorder.tsx, meeting-recorder.css): one block 240 wide at the route's bottom left for the recording, its
+// saving and upload, and what failed, with the cloud meeting bot's card under it, dragged about the route together. It
+// comes and goes at once. The setting that hides the recorder (`meetingHideRecorder`) is the recorder's own window's
+// (meeting-recorder-window.ts) and hides nothing here.
+
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "comma_workspace"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+///|
+/// What the recording block shows (MeetingRecorderHost.tsx `showLocalBlock`, `localBlockPhase`).
+#derive(Eq)
+pub enum BlockShows {
+  BlockNone
+  // recording or paused
+  BlockLive
+  // the recording being kept, or a recording's upload
+  BlockSaving
+  // the recording failed (`phase === "error"`), why
+  BlockFailed(String)
+  // a recording's Task sync failed (`syncError`)
+  BlockSync(comma_app_state::MeetingPendingSync)
+}
+
+///|
+/// What the block shows of the recorder's state `rec` (its file `local_path`) and the recordings waiting for their Task,
+/// `items`; `covered`: an upcoming meeting's reminder shows the recording (`localCoveredByReminder`); `dismissed`: the
+/// failed sync put away. A stopped recording is `saving` only until the lane has its file: from then on the item's own
+/// status says it, so one that waits (offline) or is done shows nothing.
+pub fn recording_block_shows(rec : comma_app_state::MeetingRecorder, items : Array[comma_app_state::MeetingPendingSync], local_path : String, covered : Bool, dismissed : String) -> BlockShows {
+  match rec {
+    comma_app_state::MeetingRecorder::Recording(_, _) => return if covered { BlockShows::BlockNone } else { BlockShows::BlockLive }
+    _ => ()
+  }
+  let mut queued = false
+  for it in items {
+    if it.status == "uploading" {
+      return BlockShows::BlockSaving
+    }
+    if local_path != "" && it.local_path == local_path {
+      queued = true
+    }
+  }
+  if !queued {
+    match rec {
+      comma_app_state::MeetingRecorder::Uploading(_) => return BlockShows::BlockSaving
+      comma_app_state::MeetingRecorder::UploadFailed(why, _) => return BlockShows::BlockFailed(why)
+      _ => ()
+    }
+  }
+  match failed_sync_shown(items, dismissed) {
+    Some(it) => BlockShows::BlockSync(it)
+    None => BlockShows::BlockNone
+  }
+}
+
+// (MeetingRecorderHost.tsx `failedSyncKey`: a failed sync put away stays away until it fails again otherwise)
+fn failed_sync_key(it : comma_app_state::MeetingPendingSync) -> String {
+  it.id + ":" + it.error
+}
+
+///|
+/// The recording whose Task sync failed that the recorder shows (MeetingRecorderHost.tsx `failedSync`): the first
+/// failed upload or submission (not an archive's outcome), unless one is uploading (`localSaving`) or it was put away
+/// (`dismissed`, its `failedSyncKey`).
+pub fn failed_sync_shown(items : Array[comma_app_state::MeetingPendingSync], dismissed : String) -> Option[comma_app_state::MeetingPendingSync] {
+  for it in items {
+    if it.status == "uploading" {
+      return None
+    }
+  }
+  for it in items {
+    if it.status == "error" && it.archive == "" {
+      if failed_sync_key(it) == dismissed {
+        return None
+      }
+      return Some(it)
+    }
+  }
+  None
+}
+
+///|
+/// What a failed sync's block says under its title (MeetingRecorderHost.tsx `failedSyncIssue`): its error, named
+/// `[workspace]` where it belongs to a workspace other than the one open (`workspace_personal_label` for the personal
+/// one), and whether it does (`failedWorkspaceMismatch`: Retry in this workspace offered).
+pub fn failed_sync_issue(it : comma_app_state::MeetingPendingSync, active_ws : String) -> (String, Bool) {
+  let mismatch = active_ws != "" && it.workspace_id != "" && it.workspace_id != active_ws
+  let label = if !mismatch { "" } else if it.workspace_kind == "personal" || comma_workspace::workspace_kind(it.workspace_kind) == comma_workspace::WorkspaceKind::Standard { msg("workspace_personal_label") } else { it.workspace_name }
+  let issue = if it.error != "" && label != "" { "[" + label + "] " + it.error } else { it.error }
+  (issue, mismatch)
+}
+
+// (why a recording failed, in words: the capture's and the lane's codes by their messages, words as they are, a code
+// with no message unsaid under the title)
+fn recording_failure_words(why : String) -> String {
+  match why {
+    "too_large" => msg("recording_over_limit_saved")
+    "denied" => msg("voice_microphone_denied")
+    "no_audio" | "no audio" => msg("recording_no_audio_input_short")
+    "microphone" | "unavailable" => msg("ui_meeting_recorder_block_mic_unavailable")
+    _ => {
+      let said = if why.starts_with("failed: ") { why.slice(8, why.length()) } else { why }
+      if said.contains(" ") { said } else { "" }
+    }
+  }
+}
+
+///|
+/// The upload a saving block's progress is of (`uploadingSync.uploadProgress`): its parts done and all, None where no
+/// upload runs yet or it has not said how many.
+pub fn upload_progress(items : Array[comma_app_state::MeetingPendingSync]) -> Option[(Int, Int)] {
+  for it in items {
+    if it.status == "uploading" {
+      return if it.total_parts > 0 { Some((it.uploaded_parts, it.total_parts)) } else { None }
+    }
+  }
+  None
+}
+
+// (`percent ?? 30`: `min(100, round(done / total * 100))`)
+fn upload_percent(progress : Option[(Int, Int)]) -> Double {
+  match progress {
+    Some((done, total)) => {
+      let p = (done.to_double() / total.to_double() * 100.0).round()
+      if p > 100.0 { 100.0 } else { p }
+    }
+    None => 30.0
+  }
+}
+
+///|
+/// How far a recorder's card keeps from the route's edges (DraggableRecorder.tsx `clamp`).
+let recorder_edge : Double = 8.0
+
+///|
+/// Where it starts from the window's left and bottom edges (`[data-placement="bottom-left"]`: `left: 24px; bottom: 24px`).
+let recorder_corner : Double = 24.0
+
+///|
+/// The middle (`x`, `y`) of a card `w` by `h`, kept `recorder_edge` inside `area` (left, top, right, bottom): the left
+/// and top edges win where it does not fit (DraggableRecorder.tsx `clamp`).
+pub fn recorder_clamp(x : Double, y : Double, w : Double, h : Double, area : (Double, Double, Double, Double)) -> (Double, Double) {
+  let (al, at, ar, ab) = area
+  let within = fn(v : Double, lo : Double, hi : Double) {
+    let most = if v > hi { hi } else { v }
+    if most < lo { lo } else { most }
+  }
+  (within(x, al + w / 2.0 + recorder_edge, ar - w / 2.0 - recorder_edge), within(y, at + h / 2.0 + recorder_edge, ab - h / 2.0 - recorder_edge))
+}
+
+// (the route outlet's rectangle in the window: `containment`)
+fn recorder_area(m : comma_app_state::AppModel) -> (Double, Double, Double, Double) {
+  let (w, h) = m.window.get()
+  let right = w - router_corner_right(m)
+  let left = right - m.route_width()
+  (if left < 0.0 { 0.0 } else { left }, comma_app_state::window_bar_height, right, h - comma_tokens::space_xs)
+}
+
+// (whether the app's window offers to record a meeting detected: only where the desktop has no recorder window for it)
+fn recorder_offers_here(m : comma_app_state::AppModel) -> Bool {
+  match m.more.meeting.get() {
+    comma_app_state::MeetingRecorder::Detected(_) => !meeting_window_port.get()
+    _ => false
+  }
+}
+
+// (which card stands there: a detected meeting's offer alone, else the recording block and the cloud bot's; another is
+// placed anew, as a DraggableRecorder made is)
+#derive(Eq)
+enum RecorderStands {
+  StandsNone
+  StandsOffer
+  StandsBlocks
+}
+
+///|
+/// The recorder's blocks in `parent`, the window's root, over the route and under what is modal: mounted for as long as
+/// any shows, in a card dragged by all of it that is no button, kept in the route (DraggableRecorder.tsx).
+pub fn recorder_host(parent : view::View, f : Frame) -> Unit {
+  let m = f.model
+  let _ = parent.box(fn(host : view::View) -> Unit {
+    let _ = host.over(view::Live::Is(true)).points(view::Live::Is(false))
+    let ear = recorder_ear(host, m, fn() { false })
+    let dismissed : signals::Signal[String] = signals::signal("")
+    let shows = host.memo_by(fn() {
+      recording_block_shows(m.more.meeting.get(), m.more.meeting_pending_syncs.get(), m.more.meeting_local_path.get(), reminder_owns_local_recording(m), dismissed.get())
+    }, fn(a, b) { a == b })
+    let offers = host.memo_by(fn() { recorder_offers_here(m) }, fn(a, b) { a == b })
+    let cloud = host.memo_by(fn() { cloud_meeting_shown(m) }, fn(a, b) { a == b })
+    // (when the recorder first saw the cloud bot's meeting: its waited time counts from there where the server said no
+    // start, not from its card made again)
+    let bot_seen_at : signals::Ref[(String, Double)] = signals::ref_new(("", 0.0))
+    let start_of = fn(id : String, at : Double) -> Double {
+      if bot_seen_at.v.0 != id {
+        bot_seen_at.v = (id, at)
+      }
+      bot_seen_at.v.1
+    }
+    host.switch_by(fn() {
+      if shows() != BlockShows::BlockNone || cloud() is Some(_) {
+        RecorderStands::StandsBlocks
+      } else if offers() {
+        RecorderStands::StandsOffer
+      } else {
+        RecorderStands::StandsNone
+      }
+    }, fn(at : view::View, stands : RecorderStands) -> Unit {
+      let _ = at.over(view::Live::Is(true)).points(view::Live::Is(false))
+      if stands == RecorderStands::StandsNone {
+        return
+      }
+      draggable_recorder(at, f, fn(col : view::View, drag : (view::Drag) -> Unit) -> Unit {
+        // (each in no box of its own: one with nothing to show keeps no gap)
+        col.show(offers, contents=true, fn(o : view::View) -> Unit { meeting_bar(o, f, RecorderAt::InApp(ear, drag)) })
+        if stands == RecorderStands::StandsBlocks {
+          col.switch_by(shows, contents=true, fn(b : view::View, now : BlockShows) -> Unit {
+            match now {
+              BlockShows::BlockNone => ()
+              BlockShows::BlockLive => live_block(b, f, ear.silent)
+              BlockShows::BlockSaving => saving_block(b, m)
+              BlockShows::BlockFailed(why) => failed_block(b, m, why)
+              BlockShows::BlockSync(it) =>
+                sync_block(b, m, it, fn() { comma_ui::cause(fn() { dismissed.set(failed_sync_key(it)) }) })
+            }
+          })
+          col.switch_by(cloud, contents=true, fn(c : view::View, bot : Option[comma_app_state::PersonalMeetingBot]) -> Unit {
+            match bot {
+              Some(b) => cloud_meeting_card(c, f, b, start_of, drag)
+              None => ()
+            }
+          })
+        }
+      })
+    })
+  })
+}
+
+// (the card's middle kept, in the window's coordinates, so another size grows it to both sides; kept inside the route
+// whenever its size or the route's changes, and while it is dragged)
+fn draggable_recorder(parent : view::View, f : Frame, body : (view::View, (view::Drag) -> Unit) -> Unit) -> Unit {
+  let m = f.model
+  let middle : signals::Signal[Option[(Double, Double)]] = signals::signal(None)
+  let dragging = signals::signal(false)
+  let _ = parent.box(fn(card : view::View) -> Unit {
+    let area = card.memo_by(fn() { recorder_area(m) }, fn(a, b) { a == b })
+    let kept = fn(size : (Double, Double), at : Option[(Double, Double)]) -> (Double, Double) {
+      let (w, h) = size
+      let (x, y) = match at {
+        Some(p) => p
+        None => (recorder_corner + w / 2.0, m.window.get().1 - recorder_corner - h / 2.0)
+      }
+      recorder_clamp(x, y, w, h, area())
+    }
+    card.reacts(fn() { (card.laid_size_told(), area()) }, fn(k : (Option[(Double, Double)], (Double, Double, Double, Double))) {
+      match k.0 {
+        Some(size) =>
+          if !signals::untracked(fn() { dragging.get() }) {
+            middle.set(Some(signals::untracked(fn() { kept(size, middle.get()) })))
+          }
+        None => ()
+      }
+    })
+    let from : signals::Ref[(Double, Double)] = signals::ref_new((0.0, 0.0))
+    let drag = fn(d : view::Drag) -> Unit {
+      guard signals::untracked(fn() { card.laid_size_told() }) is Some(size) else { return }
+      let here = signals::untracked(fn() { kept(size, middle.get()) })
+      match d.kind {
+        view::DragIs::Down => {
+          from.v = (here.0 - d.wx, here.1 - d.wy)
+          middle.set(Some(here))
+          dragging.set(true)
+        }
+        view::DragIs::Up | view::DragIs::Off => {
+          middle.set(Some(here))
+          dragging.set(false)
+        }
+        _ =>
+          if signals::untracked(fn() { dragging.get() }) {
+            middle.set(Some(signals::untracked(fn() { kept(size, Some((from.v.0 + d.wx, from.v.1 + d.wy))) })))
+          }
+      }
+    }
+    let _ = card
+    .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+    .gap(view::Live::Is(comma_tokens::space_sm)) // (`flex flex-col gap-sm`)
+    .cursor(view::Live::By(fn() { Some(if dragging.get() { view::Cursor::Grabbing } else { view::Cursor::Grab }) }))
+    .on_drag(drag, captures=true)
+    .offset_snapped(view::Live::By(fn() {
+      match card.laid_size_told() {
+        Some((w, h)) => {
+          let (x, y) = kept((w, h), middle.get())
+          (x - w / 2.0, y - h / 2.0)
+        }
+        None => (0.0, 0.0)
+      }
+    }))
+    // (recording controls stay in view: a floating video moves off them)
+    f.layer.watch_recorder(card, frozen=fn() { dragging.get() })
+    body(card, drag)
+  })
+}
+
+// (`.comma-recording-block`: `w-[240px] p-md gap-md`, `border: 1px solid` border-primary inside its box, radius-xl,
+// bg-popup-secondary, shadow-lg)
+fn recording_card(parent : view::View, label : () -> String, body : (view::View) -> Unit) -> Unit {
+  let _ = parent.box(fn(card : view::View) -> Unit {
+    let pad = comma_tokens::space_md + comma_tokens::border_width_default
+    let _ = card
+    .width(view::Live::Is(Some(240.0)))
+    .gap(view::Live::Is(comma_tokens::space_md))
+    .padding(view::Live::Is((pad, pad, pad, pad)))
+    .says(view::Live::By(fn() { Some(view::said(view::Role::Group, label=label())) }))
+    comma_ui::face(card, fn() { comma_tokens::radius_xl }, fn() { comma_ui::colors().bg_popup_secondary }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_lg, comma_tokens::shadow_dark_lg) })
+    let _ = card.edge(view::Live::By(fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) }))
+    body(card)
+  })
+}
+
+// (the head: `flex items-center gap-md`, the Comma mark `size-4` by its `viewBox`, its words `text-mini`, shining
+// (`comma-shiny-text`) but while paused: `text-disabled`, the mark ai-input-panel-icon-disabled over 50ms)
+fn recording_head(card : view::View, words : () -> String, paused : () -> Bool) -> Unit {
+  let _ = card.box(fn(head : view::View) -> Unit {
+    let _ = head.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md))
+    let _ = head.box(fn(mk : view::View) -> Unit {
+      let _ = mk.width(view::Live::Is(Some(comma_tokens::space_xl))).height(view::Live::Is(Some(comma_tokens::space_xl))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+      let dim = comma_ui::eased_by(mk, paused, 50.0, css_ease_out)
+      let _ = comma_mark_node(mk, recorder_mark(comma_tokens::space_xl), fn() { comma_ui::mix(comma_ui::colors().ai_input_panel_icon_disabled, dim.shown(mk), comma_ui::colors().text_primary) })
+    })
+    let _ = head.box(fn(w : view::View) -> Unit {
+      let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).says(view::Live::By(fn() { Some(view::said(view::Role::Status, label=words())) }))
+      let _ = words_node(w, words, comma_tokens::type_mini, fn() { if paused() { comma_ui::colors().text_disabled } else { shine_ink(w, fn() { true }) } }, max_lines=1)
+    })
+  })
+}
+
+// The recording or paused block: its head, the waveform (`h-6 w-full`), the capture's warning (`text-xs
+// text-fg-warning-secondary`, its triangle `size-3.5`), and Pause or Resume beside Stop
+// (`grid-cols-[minmax(0,1fr)_minmax(0,1.4fr)] gap-xs`, each `h-[26px] px-xs`).
+fn live_block(parent : view::View, f : Frame, silent : () -> Bool) -> Unit {
+  let m = f.model
+  let paused = fn() { m.more.meeting_paused.get() }
+  recording_card(parent, fn() { msg("ui_meeting_recorder_label") }, fn(card : view::View) -> Unit {
+    recording_head(card, fn() { msg(if paused() { "ui_meeting_recorder_paused" } else { "ui_meeting_recorder_block_recording" }) }, paused)
+    recording_waveform(card, paused)
+    card.switch_by(fn() { block_warning(m, silent) }, contents=true, fn(w : view::View, warns : BlockWarning) -> Unit {
+      let (words, denied) = match warns {
+        BlockWarning::WarnNone => return
+        BlockWarning::WarnDenied => (msg("ui_meeting_recorder_block_no_audio"), true)
+        BlockWarning::WarnCapture(issue) => (if issue != "" { issue } else { msg("ui_meeting_recorder_block_mic_unavailable") }, false)
+      }
+      let ink = fn() { comma_ui::colors().fg_warning_secondary }
+      let snug = comma_tokens::TypeRole::{ ..comma_tokens::type_scale_text_xs, line: comma_tokens::type_scale_text_xs.size * 1.375 }
+      let _ = w.box(fn(r : view::View) -> Unit {
+        // (`items-center gap-xs`; what is not the grant's `items-start`, its triangle `mt-xxs`)
+        let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(if denied { view::Along::Middle } else { view::Along::Start }))).gap(view::Live::Is(comma_tokens::space_xs))
+        let _ = r.box(fn(i : view::View) -> Unit {
+          let _ = i.shrink(view::Live::Is(0.0)).margin(view::Live::Is((0.0, if denied { 0.0 } else { comma_tokens::space_xxs }, 0.0, 0.0)))
+          let _ = comma_ui::icon_node(i, ic("ExclamationTriangleIcon"), comma_ui::tw(3.5), ink)
+        })
+        let _ = r.box(fn(p : view::View) -> Unit {
+          let _ = p.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).says(view::Live::Is(Some(view::said(view::Role::Status, label=words))))
+          if denied {
+            let _ = words_node(p, fn() { words }, snug, ink, wrap=true)
+          } else {
+            let _ = words_node(p, fn() { words }, snug, ink, wrap=true, max_lines=2)
+          }
+        })
+        if denied && can_open_mic_settings(m) {
+          let _ = comma_ui::button_node(r, fn() { msg("ui_meeting_recorder_block_open_settings") }, fn() { open_mic_settings(m) }, hierarchy=comma_ui::Hierarchy::LinkColor, size=comma_ui::Size::Small, words=comma_tokens::type_scale_text_xs)
+        }
+      })
+    })
+    let _ = card.box(fn(acts : view::View) -> Unit {
+      let _ = acts.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_xs))
+      let _ = acts.box(fn(cell : view::View) -> Unit {
+        let _ = cell.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
+        cell.switch_by(paused, fn(b : view::View, off : Bool) -> Unit {
+          let _ = block_button(b, msg(if off { "ui_meeting_recorder_block_resume" } else { "ui_meeting_recorder_block_pause" }), if off { "PlayIcon" } else { "PauseIcon" }, comma_ui::Hierarchy::SecondaryGray, fn() {
+            m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::MeetingPause(!off)))
+          })
+        })
+      })
+      let _ = acts.box(fn(cell : view::View) -> Unit {
+        let _ = cell.grow(view::Live::Is(1.4)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
+        let _ = block_button(cell, msg("ui_meeting_recorder_block_stop"), "StopIcon", comma_ui::Hierarchy::Destructive, fn() {
+          meeting_does(m, comma_app_state::MeetingEvent::StopRecording(signals::untracked(fn() { m.clock.get() })))
+        })
+      })
+    })
+  })
+}
+
+fn meeting_does(m : comma_app_state::AppModel, e : comma_app_state::MeetingEvent) -> Unit {
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(e)))
+}
+
+fn block_button(cell : view::View, label : String, icon : String, hierarchy : comma_ui::Hierarchy, press : () -> Unit) -> view::View {
+  // (`size="small"`: `rounded-md`, buttonSizeClasses)
+  comma_ui::button_node(cell, fn() { label }, press, hierarchy~, size=comma_ui::Size::Small, leading=ic(icon), full_width=true, height=26.0, compact=(comma_tokens::space_xs, 0.0), corner=comma_tokens::radius_md)
+}
+
+// (the capture's warning (`permissionWarn`, `captureWarn`))
+#derive(Eq)
+enum BlockWarning {
+  WarnNone
+  // the system's grant suspected missing (`suspected_denied`)
+  WarnDenied
+  // the capture's own issue, or "" where the microphone is alone unavailable
+  WarnCapture(String)
+}
+
+fn block_warning(m : comma_app_state::AppModel, silent : () -> Bool) -> BlockWarning {
+  let no_input = m.more.meeting_tracks_ready.get() && !m.more.meeting_sys_active.get() && !m.more.meeting_mic_active.get()
+  let issue = m.more.meeting_capture_issue.get()
+  if silent() {
+    BlockWarning::WarnDenied
+  } else if no_input || issue == "no_input" {
+    BlockWarning::WarnCapture(msg("recording_no_audio_input_short"))
+  } else if issue != "" {
+    BlockWarning::WarnCapture(issue)
+  } else {
+    match m.more.meeting.get() {
+      comma_app_state::MeetingRecorder::Recording(_, true) => BlockWarning::WarnCapture("")
+      _ => BlockWarning::WarnNone
+    }
+  }
+}
+
+// The saving block: its head and the upload's bar (`h-1.5 rounded-full bg-quaternary`, its fill `bg-brand-solid` as wide
+// as the parts done, 30% where not known, `transition-[width] duration-200`).
+fn saving_block(parent : view::View, m : comma_app_state::AppModel) -> Unit {
+  let progress = parent.memo_by(fn() { upload_progress(m.more.meeting_pending_syncs.get()) }, fn(a, b) { a == b })
+  let words = fn() {
+    match progress() {
+      Some((done, total)) => msg("ui_meeting_recorder_block_uploading", args=[("done", done.to_string()), ("total", total.to_string())])
+      None => msg("ui_meeting_recorder_block_saving")
+    }
+  }
+  recording_card(parent, fn() { msg("ui_meeting_recorder_label") }, fn(card : view::View) -> Unit {
+    recording_head(card, words, fn() { false })
+    let _ = card.box(fn(track : view::View) -> Unit {
+      let high = comma_ui::tw(1.5)
+      let _ = track.height(view::Live::Is(Some(high))).radius(view::Live::Is(high / 2.0)).clips(view::Live::Is(true)).ground(view::Live::By(fn() { comma_ui::colors().bg_quaternary }))
+      let _ = track.box(fn(fill : view::View) -> Unit {
+        let at = comma_ui::Eased::new(signals::untracked(fn() { upload_percent(progress()) }))
+        fill.reacts(fn() { upload_percent(progress()) }, fn(to : Double) { at.go(fill, to, 200.0, comma_tokens::ease_soft_in_out) }, at_start=false)
+        // (the track's room: 240 less the card's `p-md` and border on both sides)
+        let room = 240.0 - 2.0 * (comma_tokens::space_md + comma_tokens::border_width_default)
+        let _ = fill.width(view::Live::By(fn() { Some(room * at.shown(fill) / 100.0) })).height(view::Live::Is(Some(high))).radius(view::Live::Is(high / 2.0)).ground(view::Live::By(fn() { comma_ui::colors().bg_brand_solid }))
+      })
+    })
+  })
+}
+
+// (the recording itself failed: Open folder always, Retry only where its file is kept and can be sent again)
+fn failed_block(parent : view::View, m : comma_app_state::AppModel, why : String) -> Unit {
+  let kept = signals::untracked(fn() { m.more.meeting_local_path.get() }) != "" && !capture_failure(why)
+  recording_error_card(
+    parent,
+    m,
+    msg("ui_meeting_recorder_block_error"),
+    recording_failure_words(why),
+    retry=if kept { Some(fn() { meeting_does(m, comma_app_state::MeetingEvent::Retry) }) } else { None },
+    rebind=None,
+    fn() { meeting_does(m, comma_app_state::MeetingEvent::Discard) },
+  )
+}
+
+// (a recording's Task sync failed: put away until it fails otherwise, its file and its place in Settings kept. The
+// recorder's own meeting put away or sent again is the recorder's to follow too)
+fn sync_block(parent : view::View, m : comma_app_state::AppModel, it : comma_app_state::MeetingPendingSync, dismiss : () -> Unit) -> Unit {
+  let (issue, mismatch) = failed_sync_issue(it, signals::untracked(fn() { m.ui.workspace_id.get() }))
+  let own = fn() {
+    signals::untracked(fn() {
+      it.local_path != "" && it.local_path == m.more.meeting_local_path.get() && (match m.more.meeting.get() {
+        comma_app_state::MeetingRecorder::UploadFailed(_, _) => true
+        _ => false
+      })
+    })
+  }
+  let again = fn(rebind : Bool) { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::RetryPendingSync(it.id, rebind)))) }
+  recording_error_card(
+    parent,
+    m,
+    msg("ui_meeting_recorder_block_sync_error"),
+    issue,
+    retry=Some(fn() { if own() { meeting_does(m, comma_app_state::MeetingEvent::Retry) } else { again(false) } }),
+    rebind=if mismatch { Some(fn() { again(true) }) } else { None },
+    fn() {
+      dismiss()
+      if own() {
+        meeting_does(m, comma_app_state::MeetingEvent::Discard)
+      }
+    },
+  )
+}
+
+// The error block (`phase === "error"`): ExclamationTriangle and `title` in `text-mini font-medium text-error-primary`
+// with its X; the issue in `line-clamp-2 text-xs leading-snug text-secondary` (an alert); Open folder (secondary-gray)
+// beside Retry (primary) in `grid-cols-2 gap-sm`, each `h-7 rounded-sm text-xs` with a `size-3.5` icon; Retry in this
+// workspace (secondary-gray, whole width) under them where the recording belongs to another workspace.
+fn recording_error_card(
+  parent : view::View,
+  m : comma_app_state::AppModel,
+  title : String,
+  issue : String,
+  retry~ : Option[() -> Unit],
+  rebind~ : Option[() -> Unit],
+  dismiss : () -> Unit,
+) -> Unit {
+  recording_card(parent, fn() { title }, fn(card : view::View) -> Unit {
+    let _ = card.box(fn(head : view::View) -> Unit {
+      let _ = head.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md))
+      let _ = head.box(fn(i : view::View) -> Unit {
+        // (`size-4`, the triangle filling it)
+        let _ = i.shrink(view::Live::Is(0.0))
+        let _ = comma_ui::icon_node(i, ic("ExclamationTriangleIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().text_error_primary })
+      })
+      let _ = head.box(fn(w : view::View) -> Unit {
+        let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+        let _ = words_node(w, fn() { title }, comma_tokens::type_mini, fn() { comma_ui::colors().text_error_primary }, weight=comma_tokens::weight_medium, max_lines=1)
+      })
+      let _ = comma_ui::close_button_node(head, fn() { msg("ui_meeting_recorder_block_dismiss") }, dismiss, size=comma_ui::CloseSize::CloseMd)
+    })
+    if issue != "" {
+      let snug = comma_tokens::TypeRole::{ ..comma_tokens::type_scale_text_xs, line: comma_tokens::type_scale_text_xs.size * 1.375 }
+      let _ = card.box(fn(p : view::View) -> Unit {
+        let _ = p.min_width(view::Live::Is(Some(0.0))).says(view::Live::Is(Some(view::said(view::Role::Alert, label=issue))))
+        let _ = words_node(p, fn() { issue }, snug, fn() { comma_ui::colors().text_secondary }, wrap=true, max_lines=2)
+      })
+    }
+    let action = fn(row : view::View, label : String, icon : String, hierarchy : comma_ui::Hierarchy, press : () -> Unit) {
+      let _ = row.box(fn(cell : view::View) -> Unit {
+        let _ = cell.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
+        let _ = comma_ui::button_node(cell, fn() { label }, press, hierarchy~, size=comma_ui::Size::Small, leading=ic(icon), full_width=true, height=comma_ui::tw(7.0), words=comma_tokens::type_scale_text_xs, icon_side=comma_ui::tw(3.5))
+      })
+    }
+    let _ = card.box(fn(acts : view::View) -> Unit {
+      let _ = acts.gap(view::Live::Is(comma_tokens::space_xs))
+      let _ = acts.box(fn(row : view::View) -> Unit {
+        let _ = row.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_sm))
+        action(row, msg("ui_meeting_recorder_block_open_folder"), "FolderIcon", comma_ui::Hierarchy::SecondaryGray, fn() {
+          m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::OpenRecordingsFolder)))
+        })
+        match retry {
+          Some(go) => action(row, msg("common_retry"), "ReloadIcon", comma_ui::Hierarchy::Primary, go)
+          None => ()
+        }
+      })
+      match rebind {
+        Some(go) => {
+          let _ = acts.box(fn(row : view::View) -> Unit {
+            let _ = row.row(view::Live::Is(true))
+            action(row, msg("ui_meeting_recorder_block_retry_in_workspace"), "ReloadIcon", comma_ui::Hierarchy::SecondaryGray, go)
+          })
+        }
+        None => ()
+      }
+    })
+  })
+}
+
+// ---- the waveform (AiInputVoiceWaveform.tsx, voiceRecording.ts `DictationStrip`) ----
+
+// (a bar `strip_bar` wide each `strip_step`, the strip `strip_high`)
+let strip_bar : Double = 2.5
+
+let strip_step : Double = 5.5
+
+let strip_high : Double = 24.0
+
+// (a bar enters each 110ms, grows over 700ms; a wait past 100ms (the window put away) is no travel: 16ms of it is)
+let strip_step_ms : Double = 110.0
+
+let strip_grow_ms : Double = 700.0
+
+let strip_stall_ms : Double = 100.0
+
+let strip_frame_ms : Double = 16.0
+
+// (what lies left of the first bar: dots at 0.4; the strip's first 24 fade in, ease-in-out cubic)
+let strip_resting : Double = 0.4
+
+let strip_fade : Double = 24.0
+
+///|
+/// The waveform's bars and clock: a bar enters at the right end each step with the loudest level heard since the last,
+/// the strip going left at a steady 50 a second.
+pub struct RecordingStrip {
+  priv mut start : Double
+  priv mut last : Double
+  priv mut peak : Double
+  // the bars entered since it started
+  mut entered : Int
+  // the newest bars' levels, the newest last
+  priv mut levels : Array[Double]
+}
+
+///|
+/// A strip with no bar yet.
+pub fn RecordingStrip::new() -> RecordingStrip {
+  RecordingStrip::{ start: -1.0, last: 0.0, peak: 0.0, entered: 0, levels: [] }
+}
+
+///|
+/// The strip at `now` (ms), `level` (0 to 1) heard now.
+pub fn RecordingStrip::advance(self : RecordingStrip, now : Double, level : Double) -> Unit {
+  if self.start < 0.0 {
+    self.start = now
+    self.last = now
+  }
+  if now - self.last > strip_stall_ms {
+    self.start = self.start + (now - self.last - strip_frame_ms)
+  }
+  self.last = now
+  if level > self.peak {
+    self.peak = if level > 1.0 { 1.0 } else { level }
+  }
+  while (self.entered + 1).to_double() * strip_step_ms <= now - self.start + 0.000001 {
+    self.levels.push(self.peak)
+    self.entered = self.entered + 1
+    self.peak = 0.0
+  }
+  // (what has left the strip is let go: it holds under fifty)
+  if self.levels.length() > 128 {
+    let kept : Array[Double] = []
+    for i in (self.levels.length() - 64)..<self.levels.length() {
+      kept.push(self.levels[i])
+    }
+    self.levels = kept
+  }
+}
+
+///|
+/// The bars a strip `width` wide shows, each `(its middle, its height, whether it is a bar entered)`; `still`: while
+/// motion is reduced it steps a whole bar at a time, each at its full height.
+pub fn RecordingStrip::bars(self : RecordingStrip, width : Double, still : Bool) -> Array[(Double, Double, Bool)] {
+  let gone = if self.start < 0.0 { 0.0 } else { self.last - self.start }
+  let origin = width - (if still { self.entered.to_double() } else { gone / strip_step_ms }) * strip_step
+  let out : Array[(Double, Double, Bool)] = []
+  for i in ((0.0 - origin - strip_step) / strip_step).floor().to_int()..<self.entered {
+    let x = origin + i.to_double() * strip_step + strip_bar / 2.0
+    let kept = self.levels.length() - (self.entered - i)
+    if i < 0 || kept < 0 {
+      out.push((x, strip_bar, false))
+    } else {
+      let age = (gone - (i + 1).to_double() * strip_step_ms) / strip_grow_ms
+      let k = if still || age >= 1.0 { 1.0 } else if age <= 0.0 { 0.0 } else { age * age * (3.0 - 2.0 * age) }
+      out.push((x, strip_bar + self.levels[kept] * (strip_high - strip_bar) * k, true))
+    }
+  }
+  out
+}
+
+// (`easeInOutCubic`, the strip's left edge: a bar's share of its ink by where its middle is)
+fn strip_seen(x : Double) -> Double {
+  let p = x / strip_fade
+  if p <= 0.0 { 0.0 } else if p >= 1.0 { 1.0 } else if p < 0.5 { 4.0 * p * p * p } else { let q = 2.0 - 2.0 * p; 1.0 - q * q * q / 2.0 }
+}
+
+// (drawn by the frame while it moves, as the canvas is by requestAnimationFrame; each step alone while motion is
+// reduced. Paused, it goes on with nothing heard; its name is not read out then (`aria-hidden`))
+fn recording_waveform(parent : view::View, paused : () -> Bool) -> Unit {
+  let strip = RecordingStrip::new()
+  let stepped = signals::signal(0)
+  let _ = parent.box(fn(w : view::View) -> Unit {
+    let heard = fn() {
+      signals::untracked(fn() {
+        match meeting_level_port.get() {
+          Some(l) if !paused() => meeting_waveform_level(l)
+          _ => 0.0
+        }
+      })
+    }
+    let next : signals::Ref[() -> Unit] = signals::ref_new(fn() { })
+    next.v = fn() {
+      let _ = w.at_moment(w.cause_at() + strip_step_ms, fn() {
+        if signals::untracked(fn() { ui::reduced_motion() }) {
+          stepped.set(signals::untracked(fn() { stepped.get() }) + 1)
+          (next.v)()
+        }
+      }, later=true)
+    }
+    w.reacts(fn() { ui::reduced_motion() }, fn(on : Bool) { if on { (next.v)() } })
+    let _ = w.height(view::Live::Is(Some(strip_high))).points(view::Live::Is(false)).clips(view::Live::Is(true))
+    .says(view::Live::By(fn() { if paused() { None } else { Some(view::said(view::Role::Image, label=msg("ui_meeting_recorder_block_recording"))) } }))
+    .shapes(view::Live::By(fn() {
+      let still = ui::reduced_motion()
+      let now = if still { stepped.get().to_double() * strip_step_ms } else { w.cycle(strip_cycle_ms) * strip_cycle_ms }
+      strip.advance(now, heard())
+      let ink = comma_ui::colors().fg_primary
+      let whole : Array[(Array[Double], Bool)] = []
+      let dots : Array[(Array[Double], Bool)] = []
+      let out : Array[paint::Shape] = []
+      let wide = match w.laid_size_told() { Some((x, _)) => x; None => 0.0 }
+      for b in strip.bars(wide, still) {
+        let (x, tall, entered) = b
+        let seen = strip_seen(x)
+        if seen < 1.0 {
+          if seen > 0.0 {
+            out.push(paint::shape_of([waveform_bar(x, tall)], fill=comma_ui::alpha(ink, if entered { seen } else { seen * strip_resting })))
+          }
+        } else if entered {
+          whole.push(waveform_bar(x, tall))
+        } else {
+          dots.push(waveform_bar(x, tall))
+        }
+      }
+      if whole.length() > 0 {
+        out.push(paint::shape_of(whole, fill=ink))
+      }
+      if dots.length() > 0 {
+        out.push(paint::shape_of(dots, fill=comma_ui::alpha(ink, strip_resting)))
+      }
+      out
+    }))
+  })
+}
+
+// (the clock the strip reads: a cycle longer than any meeting, so it never turns over)
+let strip_cycle_ms : Double = 1.0e9

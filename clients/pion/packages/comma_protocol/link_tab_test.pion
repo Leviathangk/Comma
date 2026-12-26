@@ -1,0 +1,228 @@
+// What a link previews as (comma/schemas.ts `linkPreviewSchema`): every kind the server answers with read whole, a value
+// the schema has as null none, and one not as the schema has it no preview. The Task list's model and text, whose
+// lengths count UTF-16 units as zod's do.
+
+import "json"
+
+fn lt_json(s : String) -> json::Json {
+  match json::parse(s) {
+    Ok(v) => v
+    Err(_) => {
+      debug_assert(false, "bad json: " + s)
+      json::Json::Null
+    }
+  }
+}
+
+fn lt_read(s : String) -> Option[LinkTabPreview] {
+  match decode_link_tab(lt_json(s), "$") {
+    Ok(p) => p
+    Err(_) => None
+  }
+}
+
+fn lt_times(s : String, n : Int) -> String {
+  let sb = StringBuilder::new()
+  for _ in 0..<n {
+    sb.write_string(s)
+  }
+  sb.to_string()
+}
+
+// (`s` with its one `from` as `to`)
+fn lt_with(s : String, from : String, to : String) -> String {
+  let mut at = -1
+  for i in 0..<(s.length() - from.length() + 1) {
+    if at < 0 && s.slice(i, i + from.length()) == from {
+      at = i
+    }
+  }
+  debug_assert(at >= 0, "`" + from + "` in " + s)
+  s.slice(0, at).to_string() + to + s.slice(at + from.length(), s.length()).to_string()
+}
+
+// (each `from` made `to` leaves the preview `s` unread: no preview)
+fn lt_refused(s : String, swaps : Array[(String, String)]) -> Unit {
+  debug_assert(lt_read(s) is Some(_), "read as it is: " + s)
+  for x in swaps {
+    debug_assert(lt_read(lt_with(s, x.0, x.1)) is None, "`" + x.1 + "` for `" + x.0 + "` is no preview")
+  }
+}
+
+let LT_PULL : String = "{\"kind\":\"github_pull_request\",\"href\":\"https://github.com/acme/web/pull/42\",\"title\":\"修复登录\",\"repository\":\"acme/web\",\"number\":42,\"state\":\"merged\",\"author\":{\"login\":\"lin\",\"avatarUrl\":null,\"avatarRef\":\"ref_1\"},\"additions\":120,\"deletions\":0,\"changedFiles\":null,\"updatedAt\":1720000000000}"
+
+test "P-508 a GitHub pull request's preview is read whole" {
+  match lt_read(LT_PULL) {
+    Some(LinkTabPreview::PullTab(p)) => {
+      debug_assert(p.href == "https://github.com/acme/web/pull/42" && p.title == "修复登录" && p.repository == "acme/web" && p.number == 42L && p.state == "merged", "what it is")
+      debug_assert(p.author == Some(LinkPerson::{ name: "lin", avatar_ref: "ref_1", avatar_url: "" }), "its author by login")
+      debug_assert(p.additions == Some(120L) && p.deletions == Some(0L) && p.changed_files is None, "none said is not zero")
+      debug_assert(p.updated_ms == 1720000000000L, "when")
+    }
+    _ => debug_assert(false, "a pull request")
+  }
+  lt_refused(LT_PULL, [
+    ("\"number\":42", "\"number\":0"), ("\"state\":\"merged\"", "\"state\":\"queued\""), ("\"additions\":120", "\"additions\":-1"),
+    ("\"title\":\"修复登录\"", "\"title\":\"\""), ("\"login\":\"lin\"", "\"login\":\"\""), ("\"avatarRef\":\"ref_1\"", "\"avatarRef\":\"\""),
+    ("\"author\":{\"login\":\"lin\",\"avatarUrl\":null,\"avatarRef\":\"ref_1\"},", ""), (",\"changedFiles\":null", ""), (",\"updatedAt\":1720000000000", ""), ("\"repository\":\"acme/web\"", "\"repository\":\"\""),
+  ])
+  debug_assert(lt_read(lt_with(LT_PULL, "{\"login\":\"lin\",\"avatarUrl\":null,\"avatarRef\":\"ref_1\"}", "null")) is Some(LinkTabPreview::PullTab(_)), "no author said")
+}
+
+let LT_ISSUE : String = "{\"kind\":\"linear_issue\",\"href\":\"https://linear.app/acme/issue/ENG-7\",\"title\":\"Slow start\",\"identifier\":\"ENG-7\",\"state\":{\"color\":\"#f2c94c\",\"name\":\"In Review\",\"type\":\"started\"},\"assignee\":{\"name\":\"Lin\",\"avatarUrl\":\"https://example.com/a.png\"},\"priority\":2,\"priorityLabel\":\"High\",\"project\":\"Boot\",\"team\":null,\"updatedAt\":null}"
+
+test "P-508 a Linear issue's preview is read whole" {
+  match lt_read(LT_ISSUE) {
+    Some(LinkTabPreview::IssueTab(p)) => {
+      debug_assert(p.href == "https://linear.app/acme/issue/ENG-7" && p.title == "Slow start" && p.identifier == "ENG-7", "what it is")
+      debug_assert(p.state == Some(("#f2c94c", "In Review", "started")), "its state")
+      debug_assert(p.assignee == Some(LinkPerson::{ name: "Lin", avatar_ref: "", avatar_url: "https://example.com/a.png" }), "whose")
+      debug_assert(p.priority == Some(2L) && p.priority_label == "High" && p.project == "Boot" && p.team == "" && p.updated_ms == 0L, "the rest")
+    }
+    _ => debug_assert(false, "an issue")
+  }
+  lt_refused(LT_ISSUE, [
+    ("\"type\":\"started\"", "\"type\":\"doing\""), ("\"identifier\":\"ENG-7\"", "\"identifier\":\"\""), ("\"team\":null,", ""),
+    ("\"name\":\"In Review\"", "\"name\":\"\""), ("\"priority\":2,", ""), ("\"priorityLabel\":\"High\"", "\"priorityLabel\":3"),
+    ("\"state\":{\"color\":\"#f2c94c\",\"name\":\"In Review\",\"type\":\"started\"},", ""),
+    ("\"assignee\":{\"name\":\"Lin\",\"avatarUrl\":\"https://example.com/a.png\"},", ""),
+  ])
+  match lt_read(lt_with(lt_with(LT_ISSUE, "\"type\":\"started\"", "\"type\":\"canceled\""), "\"priority\":2", "\"priority\":-1")) {
+    Some(LinkTabPreview::IssueTab(p)) => debug_assert(p.state == Some(("#f2c94c", "In Review", "canceled")) && p.priority == Some(-1L), "one canceled; a priority is any whole number")
+    _ => debug_assert(false, "an issue canceled")
+  }
+}
+
+let LT_NOTION : String = "{\"kind\":\"notion_page\",\"href\":\"https://www.notion.so/p\",\"title\":\"Plan\",\"icon\":\"🗺️\",\"parent\":\"database\",\"archived\":true,\"createdAt\":1710000000000,\"updatedAt\":1720000000000}"
+let LT_EVENT : String = "{\"kind\":\"google_calendar_event\",\"href\":\"https://calendar.google.com/calendar/event?eid=x\",\"title\":\"Standup\",\"status\":\"tentative\",\"allDay\":false,\"startsAt\":1720000000000,\"endsAt\":1720001800000,\"location\":\"Room 2\",\"meetingUrl\":\"https://meet.example.com/a\",\"organizer\":{\"name\":\"Lin\"},\"attendeeCount\":5,\"updatedAt\":null}"
+let LT_SLACK : String = "{\"kind\":\"slack_message\",\"href\":\"https://acme.slack.com/archives/C1/p1720000000000000\",\"channel\":{\"id\":\"C1\",\"name\":\"launch\"},\"author\":{\"name\":\"Lin\",\"avatarUrl\":null},\"text\":\"\",\"postedAt\":1720000000000}"
+let LT_DRIVE : String = "{\"kind\":\"google_drive_file\",\"href\":\"https://docs.google.com/document/d/abcdefghij\",\"title\":\"Budget\",\"fileKind\":\"spreadsheet\",\"owner\":{\"name\":\"Lin\",\"avatarUrl\":null,\"avatarRef\":null},\"size\":2048,\"modifiedAt\":1720000000000}"
+
+test "P-508 a Notion page's, a Google Calendar event's, a Slack message's and a Drive file's previews are read whole" {
+  match lt_read(LT_NOTION) {
+    Some(LinkTabPreview::NotionTab(p)) => debug_assert(p == NotionPagePreview::{ href: "https://www.notion.so/p", title: "Plan", icon: "🗺️", parent: "database", archived: true, created_ms: 1710000000000L, updated_ms: 1720000000000L }, "the page")
+    _ => debug_assert(false, "a Notion page")
+  }
+  lt_refused(LT_NOTION, [("\"parent\":\"database\"", "\"parent\":\"block\""), ("\"archived\":true", "\"archived\":null"), ("\"icon\":\"🗺️\",", ""), ("\"title\":\"Plan\"", "\"title\":\"\""), ("\"createdAt\":1710000000000,", "")])
+  match lt_read(LT_EVENT) {
+    Some(LinkTabPreview::EventTab(p)) => debug_assert(p == CalendarEventPreview::{
+      href: "https://calendar.google.com/calendar/event?eid=x", title: "Standup", status: "tentative", all_day: false, starts_ms: Some(1720000000000L), ends_ms: Some(1720001800000L),
+      location: "Room 2", meeting_url: "https://meet.example.com/a", organizer: "Lin", attendees: Some(5L), updated_ms: 0L,
+    }, "the event")
+    _ => debug_assert(false, "an event")
+  }
+  lt_refused(LT_EVENT, [("\"status\":\"tentative\"", "\"status\":\"maybe\""), ("\"startsAt\":1720000000000,", ""), ("\"organizer\":{\"name\":\"Lin\"}", "\"organizer\":{\"name\":\"\"}"), ("\"attendeeCount\":5", "\"attendeeCount\":-5"), ("\"allDay\":false,", ""), ("\"organizer\":{\"name\":\"Lin\"},", "")])
+  match lt_read(LT_SLACK) {
+    Some(LinkTabPreview::SlackTab(p)) => debug_assert(p == SlackMessagePreview::{ href: "https://acme.slack.com/archives/C1/p1720000000000000", channel_id: "C1", channel: "launch", text: "", author: Some(LinkPerson::{ name: "Lin", avatar_ref: "", avatar_url: "" }), posted_ms: 1720000000000L }, "the message, its words may be none")
+    _ => debug_assert(false, "a Slack message")
+  }
+  lt_refused(LT_SLACK, [("{\"id\":\"C1\",\"name\":\"launch\"}", "null"), ("\"id\":\"C1\"", "\"id\":\"\""), ("\"text\":\"\"", "\"text\":null"), (",\"avatarUrl\":null", ""), (",\"postedAt\":1720000000000", "")])
+  match lt_read(LT_DRIVE) {
+    Some(LinkTabPreview::DriveTab(p)) => debug_assert(p == DriveFilePreview::{ href: "https://docs.google.com/document/d/abcdefghij", title: "Budget", file_kind: "spreadsheet", owner: Some(LinkPerson::{ name: "Lin", avatar_ref: "", avatar_url: "" }), size: Some(2048L), modified_ms: 1720000000000L }, "the file")
+    _ => debug_assert(false, "a Drive file")
+  }
+  lt_refused(LT_DRIVE, [("\"fileKind\":\"spreadsheet\"", "\"fileKind\":\"video\""), ("\"size\":2048", "\"size\":-1"), ("\"size\":2048,", ""), ("\"owner\":{\"name\":\"Lin\"", "\"owner\":{\"name\":\"\""), ("\"owner\":{\"name\":\"Lin\",\"avatarUrl\":null,\"avatarRef\":null},", "")])
+  match lt_read(lt_with(LT_DRIVE, "\"spreadsheet\"", "\"file\"")) {
+    Some(LinkTabPreview::DriveTab(p)) => debug_assert(p.file_kind == "file", "a file of no kind of its own")
+    _ => debug_assert(false, "any other file")
+  }
+}
+
+let LT_PAGE : String = "{\"kind\":\"web_page\",\"href\":\"https://example.com/post\",\"title\":\"A post\",\"description\":\"About it\",\"siteName\":\"Example\",\"image\":\"https://example.com/i.png\",\"icon\":null}"
+let LT_OUTLOOK : String = "{\"kind\":\"outlook_event\",\"href\":\"https://outlook.office.com/calendar/item/1\",\"title\":\"Review\",\"sender\":\"Lin\",\"startsAt\":1720000000000,\"receivedAt\":1710000000000,\"excerpt\":\" Agenda \"}"
+
+test "P-508 a web page's preview, an Outlook event's kind, times and excerpt apart, and a kind not known" {
+  match lt_read(LT_PAGE) {
+    Some(LinkTabPreview::PageTab(p)) => debug_assert(p == WebPagePreview::{ href: "https://example.com/post", title: "A post", description: "About it", site: "Example", image: "https://example.com/i.png", icon: "" }, "the page")
+    _ => debug_assert(false, "a web page")
+  }
+  lt_refused(LT_PAGE, [("\"title\":\"A post\"", "\"title\":\"\""), ("\"siteName\":\"Example\",", ""), ("\"description\":\"About it\",", ""), (",\"icon\":null", "")])
+  match lt_read(LT_OUTLOOK) {
+    Some(LinkTabPreview::MailTab(m)) => {
+      debug_assert(m.kind == "outlook_event" && m.excerpt == " Agenda " && m.starts_ms == 1720000000000L && m.received_ms == 1710000000000L, "its kind and both times")
+      debug_assert(m.at_ms == 1710000000000L && m.body == "Agenda", "what a tab shows of it is as before")
+    }
+    _ => debug_assert(false, "an event")
+  }
+  match lt_read(lt_with(LT_OUTLOOK, "\"receivedAt\":1710000000000,", "")) {
+    Some(LinkTabPreview::MailTab(m)) => debug_assert(m.at_ms == 1720000000000L && m.received_ms == 0L, "when it starts, where it does not say when it came")
+    _ => debug_assert(false, "an event not said to have come")
+  }
+  lt_refused(LT_OUTLOOK, [("\"title\":\"Review\"", "\"title\":\"\""), ("\"startsAt\":1720000000000", "\"startsAt\":\"soon\"")])
+  debug_assert(decode_link_tab(lt_json(lt_with(LT_PAGE, "web_page", "figma_file")), "$") is Ok(None), "a kind not known is none, not an error")
+  debug_assert(decode_link_tab(lt_json("{\"href\":\"https://example.com\"}"), "$") is Err(_), "no kind said")
+}
+
+let LT_CHAT : String = "{\"kind\":\"stillfail_chat\",\"href\":\"https://app.still.fail/c/1\",\"title\":\"Launch prep\",\"stationName\":\"station-1\",\"status\":\"running\",\"offline\":false,\"updatedAt\":1720000000000,\"messages\":[]}"
+
+test "P-508 a still.fail chat's preview says when it last changed" {
+  match lt_read(LT_CHAT) {
+    Some(LinkTabPreview::StillfailTab(p)) => debug_assert(p.updated_ms == 1720000000000L && p.status == "running" && p.station == "station-1", "when")
+    _ => debug_assert(false, "a chat")
+  }
+}
+
+test "P-508 a string's least length counts characters too: two Chinese ones are not three" {
+  let read = fn(s : String) { req_str_bounded(lt_json("{\"email\":\"" + s + "\"}"), "email", "$", 3, 320) }
+  debug_assert(read("中文") is Err(_) && read("a🚀") is Ok(_) && read("中文字") is Ok(_), "the least")
+  debug_assert(read(lt_times("字", 320)) is Ok(_) && read(lt_times("字", 321)) is Err(_), "the most")
+}
+
+fn lt_task(more : String) -> Option[TaskConversation] {
+  match decode_task(lt_json("{\"group_id\":\"g\",\"id\":\"t\",\"kind\":\"agent_task\",\"status\":\"active\",\"title\":\"T\"" + more + "}"), "$") {
+    Ok(t) => Some(t)
+    Err(_) => None
+  }
+}
+
+fn lt_model(model : String) -> Option[TaskModelSummary] {
+  match lt_task(",\"model\":" + model) {
+    Some(t) => t.model
+    None => {
+      debug_assert(false, "a Task's model never fails its list: " + model)
+      None
+    }
+  }
+}
+
+test "P-508 a Task's row keeps the model it runs on; one unreadable leaves the Task without, never fails its list" {
+  debug_assert(lt_model("{\"kind\":\"catalog\",\"name\":\"opus\",\"provider\":\"anthropic\",\"vendor\":\"claude\",\"more\":1}") == Some(TaskModelSummary::{ kind: "catalog", name: "opus", provider: "anthropic", vendor: "claude" }), "all it says")
+  debug_assert(lt_model("{\"kind\":\"platform\",\"name\":null}") == Some(TaskModelSummary::{ kind: "platform", name: "", provider: "", vendor: "" }), "null and absent are not said")
+  debug_assert(lt_model("{\"kind\":\"runtime\",\"provider\":\"codex\"}") == Some(TaskModelSummary::{ kind: "runtime", name: "", provider: "codex", vendor: "" }), "a provider's own")
+  for bad in ["null", "\"opus\"", "{}", "{\"kind\":\"other\"}", "{\"kind\":\"catalog\",\"name\":\"\"}", "{\"kind\":\"catalog\",\"name\":5}", "{\"kind\":\"runtime\",\"provider\":\"" + lt_times("p", 129) + "\"}", "{\"kind\":\"catalog\",\"name\":\"" + lt_times("型", 257) + "\"}"] {
+    debug_assert(lt_model(bad) is None, "not a model: " + bad)
+  }
+  debug_assert(lt_model("{\"kind\":\"catalog\",\"name\":\"" + lt_times("型", 256) + "\"}") is Some(_), "256 characters, not 256 bytes")
+  match lt_task("") { Some(t) => debug_assert(t.model is None, "none said"); None => debug_assert(false, "read") }
+}
+
+fn lt_latest(s : String) -> String {
+  match lt_task(",\"latest_agent_text\":\"" + s + "\"") {
+    Some(t) => t.latest_agent_text.unwrap_or("(none)")
+    None => "(unread)"
+  }
+}
+
+test "P-508 a Task's latest text is cut at 2048 characters as Electron counts them, never inside one" {
+  let full = lt_times("进", 2048)
+  debug_assert(lt_latest(full) == full, "2048 Chinese characters are kept whole")
+  debug_assert(lt_latest(full + "度") == full, "one more is cut")
+  // (an emoji is two UTF-16 units: at 2047 it does not fit and goes whole)
+  debug_assert(lt_latest(lt_times("a", 2047) + "🚀b") == lt_times("a", 2047), "an emoji past the limit goes whole")
+  debug_assert(lt_latest(lt_times("a", 2046) + "🚀b") == lt_times("a", 2046) + "🚀", "one that fits stays")
+  debug_assert(lt_latest("a" + full) == "a" + lt_times("进", 2047), "off a character's bytes")
+}
+
+test "P-508 a Task's other bounded words count characters: a long Chinese title does not take the Task away" {
+  let long = lt_times("题", 2048)
+  debug_assert(decode_task(lt_json("{\"group_id\":\"g\",\"id\":\"t\",\"kind\":\"agent_task\",\"status\":\"active\",\"title\":\"" + long + "\"}"), "$") is Ok(_), "2048 characters are within the title's bound")
+  debug_assert(decode_task(lt_json("{\"group_id\":\"g\",\"id\":\"t\",\"kind\":\"agent_task\",\"status\":\"active\",\"title\":\"" + long + "题\"}"), "$") is Err(_), "one more is not")
+  match lt_task(",\"origin_thread_preview\":\"" + long + "\"") {
+    Some(t) => debug_assert(t.origin_thread_preview == Some(long), "nor its thread's first sentence")
+    None => debug_assert(false, "read")
+  }
+  match lt_task(",\"origin_thread_preview\":\"" + long + "题\"") {
+    Some(t) => debug_assert(t.origin_thread_preview is None, "one past its bound is none")
+    None => debug_assert(false, "read")
+  }
+}

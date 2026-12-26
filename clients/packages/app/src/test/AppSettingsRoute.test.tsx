@@ -302,6 +302,21 @@ describe("AppSettingsRoute", () => {
     ).not.toBeChecked();
   });
 
+  it("keeps Whiteboard off by default and persists Debug toggles", async () => {
+    renderSettings();
+    await user.click(screen.getByRole("button", { name: "Debug" }));
+    const whiteboard = setting("debug.whiteboard.enabled").getByRole("switch", {
+      name: /Whiteboard/,
+    });
+    expect(whiteboard).not.toBeChecked();
+    await user.click(whiteboard);
+    expect(whiteboard).toBeChecked();
+    expect(readStoredClientSettings().whiteboardEnabled).toBe(true);
+    await user.click(whiteboard);
+    expect(whiteboard).not.toBeChecked();
+    expect(readStoredClientSettings().whiteboardEnabled).toBe(false);
+  });
+
   it("turns /new-task's remembered choices on in General, and changes what it makes there", async () => {
     const core = createScriptedCore({
       values: (topic) => {

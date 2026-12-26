@@ -36,7 +36,7 @@ fn la_rig(w : World) -> LaRig {
   let _ = fs_write(w, root + "/docs/hello.md", "local-node-hello")
   let _ = fs_write(w, root + "/empty.txt", "")
   let _ = fs_write(w, outside + "/secret.txt", "top-secret")
-  let _ = proc_exec_capture(w, ["/bin/ln", "-s", outside + "/secret.txt", root + "/docs/leak.txt"])
+  debug_assert(px_link(w, outside + "/secret.txt", root + "/docs/leak.txt"), "the link out made")
   let st = SynchWorkerState::new()
   st.data_dir = dir
   st.local_root = root
@@ -81,8 +81,22 @@ fn la_rig(w : World) -> LaRig {
   LaRig::{ dir, root, outside, st, app, b, cmds, uploads }
 }
 
+// (a file of `size` bytes, zeros but for `parts` at their places)
+fn la_sparse(w : World, path : String, size : Int64, parts : Array[(Int64, String)]) -> Unit {
+  match fs::create(w, path) {
+    Ok(f) => {
+      debug_assert(fs::set_len(w, f, size) is Ok(_), "its size: " + path)
+      for p in parts {
+        debug_assert(fs::write_at(w, f, p.0, p.1.to_bytes()) == Ok(p.1.length()), "its bytes: " + path)
+      }
+      debug_assert(fs::close(w, f) is Ok(_), "closed: " + path)
+    }
+    Err(_) => debug_assert(false, "made: " + path)
+  }
+}
+
 fn la_done(w : World, r : LaRig) -> Unit {
-  let _ = proc_exec_capture(w, ["/bin/rm", "-rf", r.dir])
+  px_done(w, r.dir)
 }
 
 test "P-455: read_local_synch_file_for_attach enforces containment, symlink refusal, default 50 MiB cap, multi-chunk >10 MiB read, and held launch" (w : World) {
@@ -96,8 +110,8 @@ test "P-455: read_local_synch_file_for_attach enforces containment, symlink refu
   // while a >10 MiB multi-chunk file (> 10_000_000 chunk_max) reads back with exact length and boundary bytes.
   let over50 = r.root + "/over50m.bin"
   let over10 = r.root + "/over10m.bin"
-  let _ = proc_exec_capture(w, ["/bin/sh", "-c", "dd if=/dev/zero of=\"$1\" bs=1 count=0 seek=52428801 2>/dev/null", "_", over50])
-  let _ = proc_exec_capture(w, ["/bin/sh", "-c", "printf 'HEAD' > \"$1\" && dd if=/dev/zero of=\"$1\" bs=1 count=0 seek=10500000 2>/dev/null && printf 'TAIL' | dd of=\"$1\" bs=1 seek=10500000 conv=notrunc 2>/dev/null", "_", over10])
+  la_sparse(w, over50, 52428801L, [])
+  la_sparse(w, over10, 10500004L, [(0L, "HEAD"), (10500000L, "TAIL")])
   let def_over = read_local_synch_file_for_attach(w, r.st, "synch:notes:over50m.bin", desktop_os())
   debug_assert(def_over is Err("too_large"), "default 50 MiB cap rejects 52428801-byte file with too_large")
   let def_10m = read_local_synch_file_for_attach(w, r.st, "synch:notes:over10m.bin", desktop_os())
@@ -187,7 +201,7 @@ test "P-455: install_synch_host runs real Configure and uploads exact local Driv
   la_done(w, r)
 }
 
-test "P-455 R5: refuses peer-B versions, peer-filtered views, and changed roots without reading or uploading local bytes" (w : World) {
+test "P-455 R5: peer-B versions and peer-filtered views go to the node, changed roots are refused, none reading or uploading local bytes" (w : World) {
   let r = la_rig(w)
   let _ = fs_write(w, r.root + "/docs/report.pdf", "device-A-bytes")
   let worker = SynchLink::new()
@@ -221,7 +235,13 @@ test "P-455 R5: refuses peer-B versions, peer-filtered views, and changed roots 
       _ => None
     }
   }
-  // 1) A/B same path, different bytes: local file exists on A, but directory picks peer-B -> refused, zero uploads.
+  // (what the worker is to read through the node of the ask just made: the device whose version, "" none)
+  let node_from = fn() -> String {
+    let jobs = cfg_st.pending_reads
+    cfg_st.pending_reads = []
+    if jobs.length() == 1 { jobs[0].origin } else { "" }
+  }
+  // 1) A/B same path, different bytes: local file exists on A, but directory picks peer-B -> read from peer-B, zero uploads of A's.
   let m1 : Map[String, (String, String)] = Map::new()
   m1.set(report_id, ("peer-B", "root-B"))
   r.b.model.local_node_said.set(m1)
@@ -229,9 +249,9 @@ test "P-455 R5: refuses peer-B versions, peer-filtered views, and changed roots 
   w1.set(report_id, ("peer-B", "root-B"))
   cfg_st.listed_said = w1
   let ev1 = step_read(report_id, "report.pdf")
-  debug_assert(ev1 is Some(SynchEv::FileReadForAttach(_, Err("remote_version_unsupported"))), "A/B collision with peer-B version refused")
+  debug_assert(ev1 is None && node_from() == "peer-B", "A/B collision with peer-B version read from peer-B")
   debug_assert(r.uploads.length() == 0, "must never upload device A bytes when peer-B version is selected")
-  // 2) Only B has the file: refused as remote_version_unsupported (not not_found), zero uploads.
+  // 2) Only B has the file: read from peer-B (not not_found here).
   let m2 : Map[String, (String, String)] = Map::new()
   m2.set(peer_only_id, ("peer-B", "root-B2"))
   r.b.model.local_node_said.set(m2)
@@ -239,14 +259,14 @@ test "P-455 R5: refuses peer-B versions, peer-filtered views, and changed roots 
   w2.set(peer_only_id, ("peer-B", "root-B2"))
   cfg_st.listed_said = w2
   let ev2 = step_read(peer_only_id, "only-on-b.pdf")
-  debug_assert(ev2 is Some(SynchEv::FileReadForAttach(_, Err("remote_version_unsupported"))), "peer-B-only file refused before disk lookup")
+  debug_assert(ev2 is None && node_from() == "peer-B", "peer-B-only file read from it")
   debug_assert(r.uploads.length() == 0, "zero uploads for peer-B-only file")
-  // 3) Peer-filtered view with no expected_origin: refused before touching disk, zero uploads.
+  // 3) Peer-filtered view with no expected_origin: that peer's.
   cfg_st.origin = "peer-B"
   cfg_st.listed_said = Map::new()
   r.b.model.local_node_said.set(Map::new())
   let ev3 = step_read(report_id, "report.pdf")
-  debug_assert(ev3 is Some(SynchEv::FileReadForAttach(_, Err("remote_version_unsupported"))), "peer-filtered view refused without expected_origin")
+  debug_assert(ev3 is None && node_from() == "peer-B", "peer-filtered view read from that peer")
   debug_assert(r.uploads.length() == 0, "zero uploads under peer filter")
   cfg_st.origin = ""
   // 4) Version changed between pick (root-1) and worker read (root-2): refused, zero uploads.
@@ -260,7 +280,7 @@ test "P-455 R5: refuses peer-B versions, peer-filtered views, and changed roots 
   debug_assert(ev4 is Some(SynchEv::FileReadForAttach(_, Err("version_changed"))), "changed root refused before reading")
   debug_assert(r.uploads.length() == 0, "zero uploads after root changed")
   // 5) R6 independent checks:
-  // (a) peer-B filter rejects even when expected and listed both retain stale peer-A entries.
+  // (a) peer-B filter keeps the local folder out even when expected and listed both retain stale peer-A entries.
   let sa : Map[String, (String, String)] = Map::new()
   sa.set(report_id, ("peer-A", "root-1"))
   let wa : Map[String, (String, String)] = Map::new()
@@ -269,7 +289,7 @@ test "P-455 R5: refuses peer-B versions, peer-filtered views, and changed roots 
   r.b.model.local_node_said.set(sa)
   cfg_st.listed_said = wa
   let eva = step_read(report_id, "report.pdf")
-  debug_assert(eva is Some(SynchEv::FileReadForAttach(_, Err("remote_version_unsupported"))), "R6a: peer filter rejects stale peer-A entries")
+  debug_assert(eva is None && node_from() == "peer-A", "R6a: peer filter keeps the local folder out; the picked version asked of the node")
   debug_assert(r.uploads.length() == 0, "R6a: zero uploads")
   cfg_st.origin = ""
   // (b) expected_root set, but entry disappeared from listed_said or listed_root became empty -> version_changed.
@@ -289,7 +309,7 @@ test "P-455 R5: refuses peer-B versions, peer-filtered views, and changed roots 
   let evb2 = step_read(report_id, "report.pdf")
   debug_assert(evb2 is Some(SynchEv::FileReadForAttach(_, Err("version_changed"))), "R6b2: empty listed_root rejects when expected_root is set")
   debug_assert(r.uploads.length() == 0, "R6b2: zero uploads")
-  // (c) expected=(peer-A, root-1), listed=(peer-B, root-1) -> listed_origin check rejects independently.
+  // (c) expected=(peer-A, root-1), listed=(peer-B, root-1) -> listed_origin alone keeps the local folder out.
   let sc : Map[String, (String, String)] = Map::new()
   sc.set(report_id, ("peer-A", "root-1"))
   let wc : Map[String, (String, String)] = Map::new()
@@ -297,9 +317,9 @@ test "P-455 R5: refuses peer-B versions, peer-filtered views, and changed roots 
   r.b.model.local_node_said.set(sc)
   cfg_st.listed_said = wc
   let evc = step_read(report_id, "report.pdf")
-  debug_assert(evc is Some(SynchEv::FileReadForAttach(_, Err("remote_version_unsupported"))), "R6c: listed_origin rejects independently")
+  debug_assert(evc is None && node_from() == "peer-A", "R6c: listed_origin alone keeps the local folder out")
   debug_assert(r.uploads.length() == 0, "R6c: zero uploads")
-  // (d) expected=(peer-B, root-1), listed=(peer-A, root-1) -> expected_origin check rejects independently.
+  // (d) expected=(peer-B, root-1), listed=(peer-A, root-1) -> expected_origin alone keeps the local folder out.
   let sd : Map[String, (String, String)] = Map::new()
   sd.set(report_id, ("peer-B", "root-1"))
   let wd : Map[String, (String, String)] = Map::new()
@@ -307,7 +327,7 @@ test "P-455 R5: refuses peer-B versions, peer-filtered views, and changed roots 
   r.b.model.local_node_said.set(sd)
   cfg_st.listed_said = wd
   let evd = step_read(report_id, "report.pdf")
-  debug_assert(evd is Some(SynchEv::FileReadForAttach(_, Err("remote_version_unsupported"))), "R6d: expected_origin rejects independently")
+  debug_assert(evd is None && node_from() == "peer-B", "R6d: expected_origin alone keeps the local folder out")
   debug_assert(r.uploads.length() == 0, "R6d: zero uploads")
   // 6) Matching local version (own_origin == expected_origin == listed_origin == peer-A, matching root): uploads exact A bytes.
   let match5 : Map[String, (String, String)] = Map::new()
@@ -320,4 +340,21 @@ test "P-455 R5: refuses peer-B versions, peer-filtered views, and changed roots 
   debug_assert(ev5 is Some(SynchEv::FileReadForAttach(_, Ok(_))), "matching local version reads cleanly")
   debug_assert(r.uploads.length() == 1 && r.uploads[0].0 == "report.pdf" && r.uploads[0].1 == "device-A-bytes", "uploads exact local device-A bytes")
   la_done(w, r)
+}
+
+test "P-474: signing out stops the reads through the node its worker was given" (w : World) {
+  let r = la_rig(w)
+  let worker = SynchLink::new()
+  let _ = install_synch_host(r.b, worker, r.dir, r.root, "")
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::AttachDriveFile("home", "synch:notes:far.md", "far.md"))))
+  let mut asked = 0
+  while worker.cmds.recv_timeout(0L) is Ok(Some(cmd)) {
+    if cmd is SynchCmd::ReadFileForAttach(req_id, _, _, _) { asked = req_id }
+  }
+  let before = worker.reads_dropped.load()
+  r.b.act(comma_app_state::AppAction::SignOut)
+  r.b.sync()
+  la_done(w, r)
+  debug_assert(asked > 0 && before < asked, "its read left to run while signed in")
+  debug_assert(worker.reads_dropped.load() >= asked, "stopped with the session")
 }

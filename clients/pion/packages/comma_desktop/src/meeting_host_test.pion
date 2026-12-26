@@ -36,17 +36,17 @@ fn test_tmp_dir() -> String {
 }
 
 fn inspect_wav(path : String) -> Option[(Int64, Int64, Int64)] {
-  let ps = ptr_alloc(8L)
-  let pr = ptr_alloc(8L)
-  let pd = ptr_alloc(8L)
-  let rc = comma_wav_inspect_file(path.as_cstr(), ps, pr, pd)
+  let ps = unsafe { ptr_alloc(8L) }
+  let pr = unsafe { ptr_alloc(8L) }
+  let pd = unsafe { ptr_alloc(8L) }
+  let rc = unsafe { comma_wav_inspect_file(path.as_cstr(), ps, pr, pd) }
   let _ = path.length()
-  let sz = ptr_read_i64(ps, 0L)
-  let rf = ptr_read_i64(pr, 0L)
-  let dt = ptr_read_i64(pd, 0L)
-  ptr_free(ps)
-  ptr_free(pr)
-  ptr_free(pd)
+  let sz = unsafe { ptr_read_i64(ps, 0L) }
+  let rf = unsafe { ptr_read_i64(pr, 0L) }
+  let dt = unsafe { ptr_read_i64(pd, 0L) }
+  unsafe { ptr_free(ps) }
+  unsafe { ptr_free(pr) }
+  unsafe { ptr_free(pd) }
   if rc == 0 { Some((sz, rf, dt)) } else { None }
 }
 
@@ -65,7 +65,7 @@ fn test_bridge() -> (comma_bridge::DemoApp, comma_bridge::Bridge) {
 test "Streaming WavSink writes directly to disk with constant memory and repairs crash-interrupted data_size=0 headers" {
   let tmp = test_tmp_dir()
   let wav_path = tmp + "/recording-stream-1.wav"
-  comma_wav_discard(0, wav_path.as_cstr())
+  unsafe { comma_wav_discard(0, wav_path.as_cstr()) }
 
   // Open streaming sink (writes 44-byte placeholder header with data_size=0)
   let sink = match WavSink::open_at(wav_path, 48000, 2) {
@@ -108,13 +108,13 @@ test "Streaming WavSink writes directly to disk with constant memory and repairs
 
   // Simulate a kill -9 interrupted recording file with data_size == 0 and 8000 PCM bytes (without calling finalize_file)
   let crash_path = tmp + "/recording-crash-2.wav"
-  comma_wav_discard(0, crash_path.as_cstr())
-  let h = comma_wav_open(crash_path.as_cstr(), 16000)
+  unsafe { comma_wav_discard(0, crash_path.as_cstr()) }
+  let h = unsafe { comma_wav_open(crash_path.as_cstr(), 16000) }
   debug_assert(h > 0, "opened simulated crash WAV")
   let pcm = Bytes::new(8000).to_string()
-  debug_assert(comma_wav_write(h, pcm.as_cstr(), 8000) == 0, "wrote 8000 PCM bytes")
+  debug_assert(unsafe { comma_wav_write(h, pcm.as_cstr(), 8000) } == 0, "wrote 8000 PCM bytes")
   let _ = pcm.length()
-  debug_assert(comma_wav_flush(h) == 0, "flushed PCM bytes to disk")
+  debug_assert(unsafe { comma_wav_flush(h) } == 0, "flushed PCM bytes to disk")
   // Leave header unfinalized (data_size == 0) and run repair_wav_file
   debug_assert(repair_wav_file(crash_path), "repair_wav_file patches crash-interrupted data_size=0 header")
   match inspect_wav(crash_path) {
@@ -126,8 +126,8 @@ test "Streaming WavSink writes directly to disk with constant memory and repairs
   // Second repair pass is idempotent
   debug_assert(!repair_wav_file(crash_path), "second repair pass returns false on already-valid WAV")
 
-  comma_wav_discard(h, crash_path.as_cstr())
-  comma_wav_discard(0, wav_path.as_cstr())
+  unsafe { comma_wav_discard(h, crash_path.as_cstr()) }
+  unsafe { comma_wav_discard(0, wav_path.as_cstr()) }
 }
 
 test "AudioHost wires level, runs utility commands without blocking capture, hot-switches mic, and shuts down by mode" {
@@ -218,7 +218,7 @@ fn frames(t : ui::Tester) -> Unit {
   }
 }
 
-fn lane_rig(files : Map[String, Int64], written : Array[String], answer_cloud_bot~ : Bool = true) -> (comma_bridge::DemoApp, comma_bridge::Bridge, AudioHost, MoreHost, Array[String], ui::Tester) {
+fn lane_rig(files : Map[String, Int64], written : Array[String], answer_cloud_bot~ : Bool = true, mono_ms~ : () -> Int64 = more_mono_ms) -> (comma_bridge::DemoApp, comma_bridge::Bridge, AudioHost, MoreHost, Array[String], ui::Tester) {
   // (the window first: the workers made after it answer on its frames)
   let t = ui::Tester::tree(fn(_r : view::View) { () }, w=64.0, h=64.0)
   let app = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 7L), comma_bridge::apply_settings)
@@ -268,7 +268,7 @@ fn lane_rig(files : Map[String, Int64], written : Array[String], answer_cloud_bo
     }
   })
   let audio = AudioHost::new(bridge, worker, "/data/recordings", util_worker=util)
-  let mh = MoreHost::new(bridge, audio~, reveal=fn(_p : String) { true })
+  let mh = MoreHost::new(bridge, audio~, reveal=fn(_p : String) { true }, mono_ms~)
   // Wire production reducer -> Effect::More -> MoreHost::effect path (matches main.pion:227).
   bridge.on_shell(fn(e : comma_app_state::Effect) {
     match e {
@@ -300,7 +300,7 @@ fn recorder(b : comma_bridge::Bridge) -> comma_app_state::MeetingRecorder {
 
 fn lane_debug(app : comma_bridge::DemoApp, b : comma_bridge::Bridge, mh : MoreHost) -> String {
   let es = b.ports.core.meeting_entries()
-  let mut out = "entries=" + es.length().to_string() + " key=" + mh.meeting_key + " awaiting=" + mh.awaiting_sync.to_string() + " meeting=" + mh.meeting.to_string()
+  let mut out = "entries=" + es.length().to_string() + " key=" + mh.meeting_key + " saving=" + (match mh.saving { MeetingSave::NotSaving => "no"; MeetingSave::Inspecting => "inspecting"; MeetingSave::Syncing => "syncing" }) + " meeting=" + mh.meeting.to_string()
   for e in es {
     out = out + " [" + e.key + " v" + e.version.to_string() + " " + e.action + " final=" + e.final_.is_some().to_string() + "]"
   }
@@ -347,7 +347,7 @@ test "MoreHost: a stopped meeting is inspected and finalized into its Task throu
   audio.select_mic("off")
   let occ = lane_record(app, b, audio, mh, "/data/recordings/recording-1.wav", t)
   debug_assert(devices == ["off"], "the off microphone passed as it is")
-  debug_assert(recorder(b) == comma_app_state::MeetingRecorder::Uploading(60000L) && mh.awaiting_sync && !mh.waits(), "uploading, never Saved yet, no frame asked for meanwhile")
+  debug_assert(recorder(b) == comma_app_state::MeetingRecorder::Uploading(60000L) && mh.saving == MeetingSave::Syncing && !mh.waits(), "uploading, never Saved yet, no frame asked for meanwhile")
   debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/uploads", 201, "{\"upload_id\":\"up_d\",\"part_size\":8388608}"), "upload begun: " + lane_debug(app, b, mh))
   mh.sync_lane()
   let feed = signals::untracked(fn() { b.model.more.meeting_pending_syncs.get() })
@@ -357,7 +357,7 @@ test "MoreHost: a stopped meeting is inspected and finalized into its Task throu
   debug_assert(recorder(b) == comma_app_state::MeetingRecorder::Uploading(60000L), "still not Saved before the Task took it")
   debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks/" + occ, 200, lane_receipt(occ, "processing", 2)), "finalized")
   mh.sync_lane()
-  debug_assert(recorder(b) == comma_app_state::MeetingRecorder::Saved("task:ws_demo:t_meet") && !mh.awaiting_sync, "Saved once its Task took it")
+  debug_assert(recorder(b) == comma_app_state::MeetingRecorder::Saved("task:ws_demo:t_meet") && mh.saving == MeetingSave::NotSaving, "Saved once its Task took it")
   debug_assert(signals::untracked(fn() { b.model.more.meeting_local_path.get() }) == "/data/recordings/recording-1.wav", "local path preserved for reveal")
   // (the summary's outputs, read from the Task, written next to the recording)
   let task = "{\"status\":\"active\",\"title\":\"x\",\"messages\":[{\"message_id\":\"m1\",\"seq\":3,\"actor_type\":\"agent\",\"content\":[{\"type\":\"file\",\"file_name\":\"recording-1.transcript.txt\"},{\"type\":\"file\",\"file_name\":\"recording-1.transcript.json\"},{\"type\":\"file\",\"file_name\":\"recording-1.summary.md\"}]}]}"
@@ -377,7 +377,7 @@ test "MoreHost: a stopped meeting is inspected and finalized into its Task throu
 test "WavSink live hot-switch resamples arbitrary sample rates (48k -> 44.1k -> 22.05k) into 16kHz WAV accurately" {
   let tmp = test_tmp_dir()
   let path = tmp + "/recording-resamp-switch.wav"
-  comma_wav_discard(0, path.as_cstr())
+  unsafe { comma_wav_discard(0, path.as_cstr()) }
   let sink = match WavSink::open_at(path, 48000, 2) {
     Ok(s) => s
     Err(e) => {
@@ -428,7 +428,7 @@ test "WavSink live hot-switch resamples arbitrary sample rates (48k -> 44.1k -> 
     }
     None => debug_assert(false, "inspect_wav failed")
   }
-  comma_wav_discard(0, path.as_cstr())
+  unsafe { comma_wav_discard(0, path.as_cstr()) }
 }
 
 test "MoreHost: the card's Retry resends the same meeting; Settings' Retry waits while it uploads; a card the lane never took fails" {
@@ -463,10 +463,10 @@ test "MoreHost: the card's Retry resends the same meeting; Settings' Retry waits
   b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::StartManual(5000L))))
   b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::StopRecording(9000L))))
   mh.meeting_key = "manual:none:1"
-  mh.awaiting_sync = true
+  mh.saving = MeetingSave::Syncing
   mh.lane_rev = -1
   mh.sync_lane()
-  debug_assert((match recorder(b) { comma_app_state::MeetingRecorder::UploadFailed("missing_recording", _) => true; _ => false }) && !mh.awaiting_sync, "failed and let go")
+  debug_assert((match recorder(b) { comma_app_state::MeetingRecorder::UploadFailed("missing_recording", _) => true; _ => false }) && mh.saving == MeetingSave::NotSaving, "failed and let go")
 }
 
 test "MoreHost: at a sign-in a recording a crash interrupted is repaired, inspected, queued and finalized; nothing before the sign-in" {
@@ -532,6 +532,324 @@ test "MoreHost: at a sign-in a recording a crash interrupted is repaired, inspec
   let _ = mh
 }
 
+
+// The app started again after a crash that left two meetings, `crash` with its recording and `stale` entered and never
+// recorded; signed in, its recovery under way. The utility thread's answers wait for `answer`, in their order.
+struct Restarted {
+  app : comma_bridge::DemoApp
+  b : comma_bridge::Bridge
+  audio : AudioHost
+  mh : MoreHost
+  t : ui::Tester
+  held : Array[() -> Unit]
+  // (the files not readable now)
+  unread : Array[String]
+  crash : String
+  stale : String
+}
+
+fn restarted() -> Restarted {
+  let (app, b, _, _, _, _) = lane_rig(Map::new(), [])
+  let lane = fn(c : comma_core::MeetingCmd) { (b.ports.dispatch)(comma_core::CoreCmd::Meeting(c)) }
+  let entered = fn(key : String) -> String {
+    lane(comma_core::MeetingCmd::Enter(key, "", 0, false))
+    let occ = b.ports.core.meeting_occurrence(key)
+    debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks", 200, lane_receipt(occ, "awaiting_recording", 0)), "entered")
+    occ
+  }
+  let crash = entered("manual:crash:1")
+  lane(comma_core::MeetingCmd::Change("manual:crash:1", "recording", "/data/recordings/crash.wav"))
+  debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks/" + crash, 200, lane_receipt(crash, "recording", 1)), "recording")
+  let stale = entered("manual:stale:1")
+  let journal = app.host.store.get(comma_protocol::MEETING_JOURNAL_KEY).unwrap_or("")
+  // (killed here)
+  let t2 = ui::Tester::tree(fn(_r : view::View) { () }, w=64.0, h=64.0)
+  let app2 = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 7L), comma_bridge::apply_settings)
+  app2.host.store.set(comma_protocol::MEETING_JOURNAL_KEY, journal)
+  app2.host.files.set("/data/recordings/crash.wav", 640044L)
+  let b2 = comma_bridge::Bridge::new(app2.ports(fn(_u : String) { () }, comma_app_state::Platform::MacOS, true))
+  app2.on_step(fn() { b2.sync() })
+  app2.start()
+  let held : Array[() -> Unit] = []
+  let unread : Array[String] = []
+  let util : ui::Worker[AudioUtilCmd, AudioEv] = ui::Worker::inline(fn(cmd : AudioUtilCmd, emit : (AudioEv) -> Unit) {
+    match cmd {
+      AudioUtilCmd::RepairRecordings(_, _, notify, ep) => held.push(fn() { emit(AudioEv::Repaired(1, notify, ep)) })
+      AudioUtilCmd::Inspect(tag, paths) =>
+        held.push(fn() {
+          let out : Array[(String, WavInspect)] = []
+          for p in paths.to_array() {
+            out.push((p, if unread.contains(p) { WavInspect::ReadFailed("permission_denied") } else if app2.host.files.get(p) == Some(44L) { WavInspect::ConfirmedEmpty } else { WavInspect::Valid(640044L, 16000, 1, 640000L) }))
+          }
+          emit(AudioEv::Inspected(tag, out.to_imm()))
+        })
+      _ => ()
+    }
+  })
+  let worker : ui::Worker[AudioCmd, AudioEv] = ui::Worker::inline(fn(_c : AudioCmd, _e : (AudioEv) -> Unit) { () })
+  let audio2 = AudioHost::new(b2, worker, "/data/recordings", util_worker=util)
+  let mh2 = MoreHost::new(b2, audio=audio2, reveal=fn(_p : String) { true })
+  b2.on_shell(fn(e : comma_app_state::Effect) {
+    match e {
+      comma_app_state::Effect::More(c) => mh2.effect(c)
+      _ => ()
+    }
+  })
+  b2.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b2.act(comma_app_state::AppAction::SubmitEmail)
+  b2.act(comma_app_state::AppAction::TypeCode("424242"))
+  b2.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["meeting", comma_app_state::app_menu]))))
+  mh2.check_session_isolation()
+  frames(t2)
+  let r = Restarted::{ app: app2, b: b2, audio: audio2, mh: mh2, t: t2, held, unread, crash, stale }
+  debug_assert(mh2.recovering && held.length() == 1 && r.entry(crash).final_.is_none() && r.entry(stale).action != "dismiss", "its recovery under way: " + lane_debug(app2, b2, mh2))
+  r
+}
+
+fn Restarted::answer(self : Restarted) -> Unit {
+  debug_assert(self.held.length() > 0, "asked of the utility thread")
+  (self.held.remove(0))()
+  frames(self.t)
+}
+
+fn Restarted::entry(self : Restarted, occ : String) -> comma_protocol::MeetingEntry {
+  for e in self.b.ports.core.meeting_entries() {
+    if e.occurrence_id == occ {
+      return e
+    }
+  }
+  abort("no entry of " + occ + ": " + lane_debug(self.app, self.b, self.mh))
+}
+
+// (what the card shows and the lane has, for a failed check)
+fn Restarted::said(self : Restarted) -> String {
+  let card = match recorder(self.b) {
+    comma_app_state::MeetingRecorder::Uploading(n) => "uploading " + n.to_string()
+    comma_app_state::MeetingRecorder::UploadFailed(why, _) => "failed " + why
+    comma_app_state::MeetingRecorder::Saved(r) => "saved " + r
+    comma_app_state::MeetingRecorder::Recording(_, _) => "recording"
+    _ => "none"
+  }
+  card + "; " + lane_debug(self.app, self.b, self.mh)
+}
+
+fn Restarted::meeting(self : Restarted, ev : comma_app_state::MeetingEvent) -> Unit {
+  self.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(ev)))
+}
+
+// A meeting started: its occurrence and its file.
+fn Restarted::records(self : Restarted, at : Int64) -> (String, String) {
+  self.meeting(comma_app_state::MeetingEvent::StartManual(at))
+  self.audio.heard(AudioEv::Started(16000, 1))
+  let occ = self.b.ports.core.meeting_occurrence(self.mh.meeting_key)
+  debug_assert(self.app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks", 200, lane_receipt(occ, "awaiting_recording", 0)), "entered: " + self.said())
+  debug_assert(self.app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks/" + occ, 200, lane_receipt(occ, "recording", 1)), "recording")
+  self.app.host.files.set(self.audio.active_path, 640044L)
+  (occ, self.audio.active_path)
+}
+
+fn Restarted::stops(self : Restarted, at : Int64, path : String) -> Unit {
+  self.meeting(comma_app_state::MeetingEvent::StopRecording(at))
+  self.audio.heard(AudioEv::Saved(path, 20000L, ImmArray::new()))
+  self.mh.tick()
+  frames(self.t)
+}
+
+// The upload under way, `occ`'s, carried through: its finalize asked of its own Task.
+fn Restarted::sent(self : Restarted, occ : String) -> Unit {
+  let up = "/v1/comma/groups/g_demo/uploads"
+  let id = "up_" + occ.slice(0, 8)
+  debug_assert(self.app.host.respond("POST", up, 201, "{\"upload_id\":\"" + id + "\",\"part_size\":8388608}"), "begun: " + lane_debug(self.app, self.b, self.mh))
+  debug_assert(self.app.host.respond("PUT", up + "/" + id + "/parts/1", 200, "{\"etag\":\"a\"}"), "part")
+  debug_assert(self.app.host.respond("POST", up + "/" + id + "/complete", 201, "{\"path\":\"/uploads/AbCdEfGhIjKlMnOpQrStUv-rec.wav\",\"name\":\"rec.wav\",\"size\":640044}"), "completed")
+  let task = "/v1/comma/groups/g_demo/meeting-tasks/" + occ
+  match self.app.host.find("POST", task) {
+    Some(r) => debug_assert(r.req.body.unwrap_or("").contains("\"action\":\"finalize\""), "finalized: " + r.req.body.unwrap_or(""))
+    None => debug_assert(false, "the finalize of " + occ + ": " + lane_debug(self.app, self.b, self.mh))
+  }
+}
+
+fn Restarted::uploads(self : Restarted, occ : String) -> Unit {
+  self.sent(occ)
+  debug_assert(self.app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks/" + occ, 200, lane_receipt(occ, "processing", 2)), "taken")
+  let _ = self.app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks/" + self.stale, 200, lane_receipt(self.stale, "dismissed", 1))
+  self.mh.sync_lane()
+}
+
+// What the crash left, as its recovery should leave it: the recording being sent, the one with none closed.
+fn Restarted::recovered(self : Restarted) -> Unit {
+  debug_assert(!self.mh.recovering && self.entry(self.crash).final_.is_some(), "the crash's recording recovered: " + lane_debug(self.app, self.b, self.mh))
+  let stale = self.entry(self.stale)
+  debug_assert(stale.final_.is_none() && (stale.action == "dismiss" || stale.action == "discard"), "the one never recorded closed: " + stale.action)
+}
+
+test "MoreHost: a meeting recorded and stopped while a crash's recovery is under way is saved into its Task, what the crash left recovered" {
+  // (stopped as the crash's recording is inspected, or before the folder is repaired)
+  for early in [false, true] {
+    let r = restarted()
+    if !early {
+      r.answer()
+    }
+    let (occ, path) = r.records(1000L)
+    r.stops(21000L, path)
+    debug_assert(r.held.length() == 2 && r.mh.recovering, "its own inspection behind the recovery's")
+    r.answer()
+    if early {
+      // (its own inspection, then the recovery's)
+      debug_assert(r.mh.recovering && r.entry(occ).final_.is_none(), "neither inspected yet")
+      r.answer()
+      debug_assert(r.mh.recovering && r.entry(occ).final_.is_some(), "its own first")
+      r.answer()
+    } else {
+      debug_assert(r.entry(occ).action == "recording" && r.entry(occ).final_.is_none(), "not closed as the crash's: " + lane_debug(r.app, r.b, r.mh))
+      debug_assert(recorder(r.b) == comma_app_state::MeetingRecorder::Uploading(20000L), "its card still saving: " + r.said())
+      r.answer()
+    }
+    debug_assert(r.held.length() == 0, "each inspected once")
+    r.recovered()
+    debug_assert(r.entry(occ).final_.is_some(), "its recording kept: " + lane_debug(r.app, r.b, r.mh))
+    r.uploads(if early { occ } else { r.crash })
+    r.uploads(if early { r.crash } else { occ })
+    debug_assert(recorder(r.b) == comma_app_state::MeetingRecorder::Saved("task:ws_demo:t_meet"), "Saved")
+  }
+}
+
+test "MoreHost: a crash's recovery closes neither of two meetings recorded since, the first's file not readable" {
+  let r = restarted()
+  let (first, path) = r.records(1000L)
+  r.unread.push(path)
+  r.stops(21000L, path)
+  r.answer()
+  r.answer()
+  debug_assert(recorder(r.b) is comma_app_state::MeetingRecorder::UploadFailed("local_read", _), "another may be recorded: " + r.said())
+  let (second, _) = r.records(30000L)
+  r.answer()
+  r.recovered()
+  for occ in [first, second] {
+    debug_assert(r.entry(occ).action == "recording" && r.entry(occ).final_.is_none(), "not closed: " + r.said())
+  }
+  debug_assert(r.mh.meeting && r.held.length() == 0, "the second still records")
+}
+
+test "MoreHost: a meeting whose file was not readable is saved by Retry, its card saving until it is" {
+  let r = restarted()
+  let (occ, path) = r.records(1000L)
+  r.unread.push(path)
+  r.stops(21000L, path)
+  r.answer()
+  r.answer()
+  debug_assert(recorder(r.b) is comma_app_state::MeetingRecorder::UploadFailed("local_read", _), "not readable: " + r.said())
+  r.meeting(comma_app_state::MeetingEvent::Retry)
+  // (the recovery ends as the file is read again)
+  r.answer()
+  r.recovered()
+  r.mh.tick()
+  debug_assert(r.held.length() == 1 && recorder(r.b) is comma_app_state::MeetingRecorder::Uploading(_), "not saved before it is read: " + r.said())
+  r.unread.clear()
+  r.answer()
+  r.uploads(r.crash)
+  r.uploads(occ)
+  debug_assert(recorder(r.b) == comma_app_state::MeetingRecorder::Saved("task:ws_demo:t_meet"), "Saved: " + r.said())
+}
+
+test "MoreHost: a meeting with no sound in its file says so, whatever its lane does next" {
+  let r = restarted()
+  r.answer()
+  r.answer()
+  r.recovered()
+  r.uploads(r.crash)
+  let (occ, path) = r.records(1000L)
+  r.app.host.files.set(path, 44L)
+  r.stops(21000L, path)
+  r.answer()
+  let _ = r.app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks/" + occ, 200, lane_receipt(occ, "discarded", 2))
+  r.mh.sync_lane()
+  debug_assert(recorder(r.b) is comma_app_state::MeetingRecorder::UploadFailed("no_audio", _), "no sound: " + r.said())
+}
+
+test "MoreHost: a meeting recorded after one was refused is the recorder's own: never told the refused one's end" {
+  let r = restarted()
+  r.answer()
+  r.answer()
+  r.recovered()
+  r.uploads(r.crash)
+  let (occ, path) = r.records(1000L)
+  r.stops(21000L, path)
+  r.answer()
+  r.sent(occ)
+  debug_assert(r.app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks/" + occ, 400, "{\"error\":\"invalid\"}"), "refused")
+  r.mh.sync_lane()
+  debug_assert(recorder(r.b) is comma_app_state::MeetingRecorder::UploadFailed(_, _), "failed: " + r.said())
+  let _ = r.records(30000L)
+  r.mh.sync_lane()
+  debug_assert(r.mh.meeting && recorder(r.b) is comma_app_state::MeetingRecorder::Recording(_, _), "still recording: " + r.said())
+}
+
+test "MoreHost: a meeting not saved as its person signs out is what the next sign-in recovers" {
+  let r = restarted()
+  r.answer()
+  r.answer()
+  r.recovered()
+  r.uploads(r.crash)
+  let (occ, path) = r.records(1000L)
+  r.stops(21000L, path)
+  // (signed out before its file was inspected)
+  r.b.act(comma_app_state::AppAction::SignOut)
+  r.mh.check_session_isolation()
+  r.answer()
+  debug_assert(r.mh.session_gen() < 0 && r.held.length() == 0, "signed out")
+  r.b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  r.b.act(comma_app_state::AppAction::SubmitEmail)
+  r.b.act(comma_app_state::AppAction::TypeCode("424242"))
+  r.mh.check_session_isolation()
+  frames(r.t)
+  r.answer()
+  r.answer()
+  debug_assert(!r.mh.recovering && r.entry(occ).final_.is_some(), "recovered: " + lane_debug(r.app, r.b, r.mh))
+}
+
+test "MoreHost: a meeting given up as its file is inspected leaves the next one's card free: refused, sent again, Saved" {
+  for signed_out in [true, false] {
+    let r = restarted()
+    r.answer()
+    r.answer()
+    r.recovered()
+    r.uploads(r.crash)
+    let (occ, path) = r.records(1000L)
+    r.stops(21000L, path)
+    debug_assert(r.held.length() == 1, "its file being inspected")
+    if signed_out {
+      r.b.act(comma_app_state::AppAction::SignOut)
+      r.mh.check_session_isolation()
+      r.b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+      r.b.act(comma_app_state::AppAction::SubmitEmail)
+      r.b.act(comma_app_state::AppAction::TypeCode("424242"))
+      r.mh.check_session_isolation()
+      frames(r.t)
+      // (its own answer, the former session's; then the recovery's two)
+      r.answer()
+      r.answer()
+      r.answer()
+      r.uploads(occ)
+    } else {
+      r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::DiscardPendingSync(occ))))
+      r.answer()
+    }
+    debug_assert(r.held.length() == 0 && recorder(r.b) == comma_app_state::MeetingRecorder::NotRecording, "let go, signed_out=\{signed_out}: " + r.said())
+    let (next, file) = r.records(30000L)
+    r.stops(51000L, file)
+    r.answer()
+    r.sent(next)
+    let task = "/v1/comma/groups/g_demo/meeting-tasks/" + next
+    debug_assert(r.app.host.respond("POST", task, 400, "{\"error\":\"invalid\"}"), "refused")
+    r.mh.sync_lane()
+    debug_assert(recorder(r.b) is comma_app_state::MeetingRecorder::UploadFailed(_, _), "failed, signed_out=\{signed_out}: " + r.said())
+    r.meeting(comma_app_state::MeetingEvent::Retry)
+    debug_assert(r.app.host.respond("POST", task, 200, lane_receipt(next, "processing", 2)), "sent again")
+    r.mh.sync_lane()
+    debug_assert(recorder(r.b) == comma_app_state::MeetingRecorder::Saved("task:ws_demo:t_meet"), "Saved, signed_out=\{signed_out}: " + r.said())
+  }
+}
 
 test "MoreHost: a recovery while a meeting records leaves that meeting alone (its file still grows)" {
   let files : Map[String, Int64] = Map::new()
@@ -1230,63 +1548,6 @@ test "R2 P1 #6 + P2-3 + P2-4 (Astra adversarial 3): Manual start during Ask offe
   t.dispose()
 }
 
-test "R2 P1 #7: Bounded BrowserMeetingProbe distinguishes lobby vs joined, detects muted/background Google Meet, rotates <= 4 tabs/tick, and prunes on leave/close" {
-  let probe = BrowserMeetingProbe::new()
-  let no_procs : Array[ActiveAudioProcess] = []
-  let wv_mic = [ActiveAudioProcess::{ pid: 7001, identifier: "com.apple.WebKit.GPU", name: "WebKit", mic_active: true }]
-
-  // 1. Lobby / pre-join page is NOT detected (both explicit joined=Some(false) and fallback without active media).
-  let lobby = BrowserMeetingPage::{ id: "tab:1", tab_id: 1, visible: true, url: "https://meet.google.com/abc-defg-hij", title: "Google Meet", loading: false, media_granted: false, joined: Some(false) }
-  debug_assert(probe.sample([lobby], no_procs).length() == 0, "lobby with joined=Some(false) is not detected")
-  let fallback_lobby = BrowserMeetingPage::{ id: "tab:1", tab_id: 1, visible: true, url: "https://meet.google.com/abc-defg-hij", title: "Ready to join - Google Meet", loading: false, media_granted: true, joined: None }
-  debug_assert(probe.sample([fallback_lobby], wv_mic).length() == 0, "fallback ignores non-joined lobby title")
-
-  // 2. Joined muted background tab (processes=[] and visible=false) IS detected with stable key.
-  let joined_bg = BrowserMeetingPage::{ id: "tab:1", tab_id: 1, visible: false, url: "https://meet.google.com/abc-defg-hij", title: "Meet - abc-defg-hij", loading: false, media_granted: true, joined: Some(true) }
-  let res1 = probe.sample([joined_bg], no_procs)
-  debug_assert(res1 == [("tab:1:/abc-defg-hij", "Google Meet")], "joined muted background Google Meet detected")
-
-  // 3. No trusted per-tab joined signal (joined=None): NEVER upgrade machine-wide WebView mic to per-tab joined!
-  let lobby_a = BrowserMeetingPage::{ id: "tab:2", tab_id: 2, visible: true, url: "https://meet.google.com/xyz-uvwx-yzq", title: "Meet - xyz-uvwx-yzq", loading: false, media_granted: true, joined: None }
-  let lobby_b = BrowserMeetingPage::{ id: "tab:3", tab_id: 3, visible: false, url: "https://meet.google.com/def-ghij-klm", title: "Meet - def-ghij-klm", loading: false, media_granted: true, joined: None }
-  probe.clear()
-  debug_assert(probe.sample([lobby_a, lobby_b], wv_mic).length() == 0, "two media-granted lobby tabs + unrelated WebView mic must yield 0 joined meetings")
-  // Same-tab room switch: joined room immediately pruned when tab navigates to another room without trusted joined=Some(true).
-  let room1 = BrowserMeetingPage::{ id: "tab:2", tab_id: 2, visible: true, url: "https://meet.google.com/abc-defg-hij", title: "Meet - abc", loading: false, media_granted: true, joined: Some(true) }
-  debug_assert(probe.sample([room1], no_procs) == [("tab:2:/abc-defg-hij", "Google Meet")], "room 1 joined")
-  let room2_lobby = BrowserMeetingPage::{ id: "tab:2", tab_id: 2, visible: true, url: "https://meet.google.com/xyz-uvwx-yzq", title: "Meet - xyz", loading: false, media_granted: true, joined: None }
-  debug_assert(probe.sample([room2_lobby], wv_mic).length() == 0, "same-tab navigation to new room clears old joined state immediately")
-
-  // 4. Bounded batching: 6 background Meet tabs -> each tick probes <= 4 tabs, rotates to find all joined tabs, and preserves cached background observations.
-  probe.clear()
-  let six : Array[BrowserMeetingPage] = [
-    BrowserMeetingPage::{ id: "tab:10", tab_id: 10, visible: true, url: "https://meet.google.com/aaa-aaaa-aaa", title: "Meet - aaa", loading: false, media_granted: true, joined: Some(true) },
-    BrowserMeetingPage::{ id: "tab:11", tab_id: 11, visible: false, url: "https://meet.google.com/bbb-bbbb-bbb", title: "Meet - bbb", loading: false, media_granted: true, joined: Some(false) },
-    BrowserMeetingPage::{ id: "tab:12", tab_id: 12, visible: false, url: "https://meet.google.com/ccc-cccc-ccc", title: "Meet - ccc", loading: false, media_granted: true, joined: Some(false) },
-    BrowserMeetingPage::{ id: "tab:13", tab_id: 13, visible: false, url: "https://meet.google.com/ddd-dddd-ddd", title: "Meet - ddd", loading: false, media_granted: true, joined: Some(false) },
-    BrowserMeetingPage::{ id: "tab:14", tab_id: 14, visible: false, url: "https://meet.google.com/eee-eeee-eee", title: "Meet - eee", loading: false, media_granted: true, joined: Some(true) },
-    BrowserMeetingPage::{ id: "tab:15", tab_id: 15, visible: false, url: "https://meet.google.com/fff-ffff-fff", title: "Meet - fff", loading: false, media_granted: true, joined: Some(true) },
-  ]
-  let probed_ids : Array[String] = []
-  let r_tick1 = probe.sample(six, no_procs, probe_joined=fn(p : BrowserMeetingPage) { probed_ids.push(p.id); p.joined })
-  debug_assert(probed_ids.length() == BROWSER_MEETING_BATCH_MAX, "tick 1 bounded to <= 4 tabs: \{probed_ids.length()}")
-  debug_assert(probed_ids[0] == "tab:10", "visible Meet tab prioritized first")
-  debug_assert(r_tick1.length() == 1, "tick 1 found visible joined tab")
-
-  probed_ids.clear()
-  let r_tick2 = probe.sample(six, no_procs, probe_joined=fn(p : BrowserMeetingPage) { probed_ids.push(p.id); p.joined })
-  debug_assert(probed_ids.length() == BROWSER_MEETING_BATCH_MAX, "tick 2 bounded to <= 4 tabs: \{probed_ids.length()}")
-  debug_assert(r_tick2.length() == 3, "tick 2 rotated to background tabs 14 & 15 while keeping cached observations: \{r_tick2.length()}")
-
-  // 5. Leaving or closing a tab prunes it immediately on next tick.
-  let after_close : Array[BrowserMeetingPage] = [
-    BrowserMeetingPage::{ id: "tab:10", tab_id: 10, visible: true, url: "https://example.com", title: "Example", loading: false, media_granted: false, joined: None },
-    BrowserMeetingPage::{ id: "tab:14", tab_id: 14, visible: false, url: "https://meet.google.com/eee-eeee-eee", title: "Meet - eee", loading: false, media_granted: true, joined: Some(false) },
-  ]
-  let r_after = probe.sample(after_close, no_procs)
-  debug_assert(r_after.length() == 0, "navigated/closed/left tabs pruned immediately: \{r_after.length()}")
-}
-
 test "R2 P1 #8: Isolated probe_worker never blocks util_worker and probe Err never triggers false auto-stop" {
   // Part A: blocked probe_worker does not block util_worker (Devices / Repair / Inspect / WriteFile).
   let (_, bridge) = test_bridge()
@@ -1421,81 +1682,51 @@ test "R2 P1 #10 + P2-5: NoInput stops silent spin, MicRestored emits MicBack, an
   t.dispose()
 }
 
-test "R3 P1 #1 (Astra adversarial): Two media-granted Meet lobby tabs + unrelated WebView mic trigger 0 auto-starts or Ask offers" {
-  let files : Map[String, Int64] = Map::new()
-  let written : Array[String] = []
-  let (_app, b, audio, mh, _, t) = lane_rig(files, written)
-  let two_lobbies : Array[BrowserMeetingPage] = [
-    BrowserMeetingPage::{ id: "tab:1", tab_id: 1, visible: true, url: "https://meet.google.com/abc-defg-hij", title: "Meet - abc-defg-hij", loading: false, media_granted: true, joined: None },
-    BrowserMeetingPage::{ id: "tab:2", tab_id: 2, visible: false, url: "https://meet.google.com/xyz-uvwx-yzq", title: "Meet - xyz-uvwx-yzq", loading: false, media_granted: true, joined: None },
-  ]
-  let mh_tabs = MoreHost::new(b, audio~, browser_pages=fn() { two_lobbies }, reveal=fn(_p : String) { true })
-  b.on_shell(fn(e : comma_app_state::Effect) {
-    match e {
-      comma_app_state::Effect::More(c) => mh_tabs.effect(c)
-      _ => ()
-    }
-  })
-  mh_tabs.check_session_isolation()
-  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("meetingStartRecording", "auto"))))
-  b.act(comma_app_state::AppAction::Clock(20000L))
-  // Deliver an unrelated WebView mic process via the real MeetingProcesses event path.
-  audio.heard(AudioEv::MeetingProcesses(mh_tabs.host_epoch, Ok(["9999\tcom.apple.WebKit.GPU\tWebKit\t1"].to_imm())))
-  debug_assert(!mh_tabs.meeting && recorder(b) == comma_app_state::MeetingRecorder::NotRecording, "unrelated WebView mic + 2 lobby tabs must NEVER trigger auto-start")
-  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("meetingStartRecording", "ask"))))
-  audio.heard(AudioEv::MeetingProcesses(mh_tabs.host_epoch, Ok(["9999\tcom.apple.WebKit.GPU\tWebKit\t1"].to_imm())))
-  debug_assert(!mh_tabs.meeting && recorder(b) == comma_app_state::MeetingRecorder::NotRecording, "unrelated WebView mic + 2 lobby tabs must NEVER trigger Ask offer")
-  let _ = mh
-  t.dispose()
-}
-
-test "R3 P1 #2 (Astra adversarial): Late cloud-bot settings=false + active bot after OS presence never starts local recording; allowed late response starts cleanly; manual never stopped" {
+// (recorder.ts `#offerMeeting` asks `suppressesLocalDetection`, which is false until the settings and the meetings are read)
+test "cloud assistant not read yet: a meeting is offered at once; the answers taken late withdraw the offer, never a recording" {
   let zoom_on = [ActiveAudioProcess::{ pid: 9101, identifier: "us.zoom.xos", name: "Zoom", mic_active: true }]
+  let taken = fn(app : comma_bridge::DemoApp, mh : MoreHost) {
+    // (the settings last: the host is told by them too, not by the meetings alone)
+    debug_assert(app.host.respond("GET", "/v1/comma/groups/g_demo/personal-meetings?limit=20", 200, "{\"meetings\":[{\"meeting_id\":\"pm_late\",\"status\":\"active\"}]}"), "late active bot")
+    mh.sync_lane()
+    debug_assert(app.host.respond("GET", "/v1/comma/groups/g_demo/personal-meetings/settings", 200, "{\"prefer_local_when_desktop_active\":false}"), "late settings")
+    mh.sync_lane()
+  }
 
-  // Order A (late suppression): Zoom arrives BEFORE cloud-bot settings & list return.
+  // Asked: the card is up before any answer, and goes once the assistant is known to be in the meeting.
   let files1 : Map[String, Int64] = Map::new()
   let written1 : Array[String] = []
   let (app1, b1, _audio1, mh1, _, t1) = lane_rig(files1, written1, answer_cloud_bot=false)
-  debug_assert(b1.ports.core.meeting_cloud_bot_gate() == comma_core::CloudBotGate::Unknown, "initial cloud bot gate is Unknown while HTTP is in flight")
-  b1.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("meetingStartRecording", "auto"))))
   b1.act(comma_app_state::AppAction::Clock(10000L))
   mh1.observe_processes(10000L, zoom_on)
-  debug_assert(!mh1.meeting && recorder(b1) == comma_app_state::MeetingRecorder::NotRecording, "auto defers while cloud bot gate is Unknown")
-  // Now cloud bot settings (false) and active bot arrive late: MUST stay suppressed, ZERO local recording ever started!
-  debug_assert(app1.host.respond("GET", "/v1/comma/groups/g_demo/personal-meetings/settings", 200, "{\"prefer_local_when_desktop_active\":false}"), "late settings")
-  debug_assert(app1.host.respond("GET", "/v1/comma/groups/g_demo/personal-meetings?limit=20", 200, "{\"meetings\":[{\"meeting_id\":\"pm_late\",\"status\":\"active\"}]}"), "late active bot")
-  mh1.sync_lane()
-  debug_assert(b1.ports.core.meeting_cloud_bot_gate() == comma_core::CloudBotGate::Suppressed, "gate resolved to Suppressed")
-  debug_assert(!mh1.meeting && recorder(b1) == comma_app_state::MeetingRecorder::NotRecording, "late cloud bot suppression prevented duplicate local recording")
-  // Manual recording started by user is NEVER stopped even while cloud bot suppresses!
+  debug_assert(recorder(b1) == comma_app_state::MeetingRecorder::Detected("Zoom"), "offered with neither answer in")
+  taken(app1, mh1)
+  debug_assert(b1.ports.core.meeting_cloud_bot_suppresses() && recorder(b1) == comma_app_state::MeetingRecorder::NotRecording, "withdrawn once the assistant has it")
   mh1.start_manual()
-  debug_assert(mh1.meeting && comma_protocol::is_manual_meeting_key(mh1.meeting_key), "manual recording starts even when cloud bot suppresses auto")
+  debug_assert(mh1.meeting && comma_protocol::is_manual_meeting_key(mh1.meeting_key), "a manual recording starts all the same")
   mh1.observe_processes(15000L, zoom_on)
-  debug_assert(mh1.meeting && !mh1.stopping, "manual recording is never stopped by cloud bot suppression")
+  debug_assert(mh1.meeting && !mh1.stopping, "and is never stopped by it")
   t1.dispose()
 
-  // Order B (late allowed): Zoom arrives while Unknown -> server responds empty list -> auto starts immediately once resolved, AND 30s bounded refresh discovers later bot!
+  // Auto: started before any answer, and it goes on (`personalBotChanged` stops no recording).
   let files2 : Map[String, Int64] = Map::new()
   let written2 : Array[String] = []
   let (app2, b2, audio2, mh2, _, t2) = lane_rig(files2, written2, answer_cloud_bot=false)
   b2.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("meetingStartRecording", "auto"))))
   b2.act(comma_app_state::AppAction::Clock(10000L))
   mh2.observe_processes(10000L, zoom_on)
-  debug_assert(!mh2.meeting, "deferred while Unknown")
-  debug_assert(app2.host.respond("GET", "/v1/comma/groups/g_demo/personal-meetings/settings", 200, "{\"prefer_local_when_desktop_active\":false}"), "settings resolved")
-  debug_assert(app2.host.respond("GET", "/v1/comma/groups/g_demo/personal-meetings?limit=20", 200, "{\"meetings\":[]}"), "empty list resolved")
-  mh2.sync_lane()
-  debug_assert(b2.ports.core.meeting_cloud_bot_gate() == comma_core::CloudBotGate::Allowed, "gate resolved to Allowed on empty list")
-  debug_assert(mh2.meeting && mh2.meeting_key == "us.zoom.xos:10000", "auto starts immediately once Unknown resolves to Allowed")
-  // Discard Zoom, advance 30s bounded refresh timer -> empty -> active cloud bot discovered automatically!
+  debug_assert(mh2.meeting && mh2.meeting_key == "us.zoom.xos:10000", "auto starts with neither answer in")
   audio2.heard(AudioEv::Started(16000, 1))
+  taken(app2, mh2)
+  mh2.observe_processes(15000L, zoom_on)
+  debug_assert(b2.ports.core.meeting_cloud_bot_suppresses() && mh2.meeting && !mh2.stopping, "the recording goes on")
+  // Discarded: with the assistant in the meeting it is not started again, and the 30 s read sees the assistant gone.
   b2.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::Discard)))
   audio2.heard(AudioEv::Cancelled)
-  app2.host.advance(30000L)
-  debug_assert(app2.host.respond("GET", "/v1/comma/groups/g_demo/personal-meetings/settings", 200, "{\"prefer_local_when_desktop_active\":false}"), "30s bounded refresh re-fetched settings")
-  debug_assert(app2.host.respond("GET", "/v1/comma/groups/g_demo/personal-meetings?limit=20", 200, "{\"meetings\":[{\"meeting_id\":\"pm_new\",\"status\":\"joining\"}]}"), "30s bounded refresh discovered empty->active bot")
+  app2.host.advance(5000L)
+  debug_assert(app2.host.respond("GET", "/v1/comma/groups/g_demo/personal-meetings?limit=20", 200, "{\"meetings\":[]}"), "read again while the assistant is active")
   mh2.sync_lane()
-  debug_assert(b2.ports.core.meeting_cloud_bot_gate() == comma_core::CloudBotGate::Suppressed, "30s bounded refresh transitioned empty -> Suppressed")
+  debug_assert(!b2.ports.core.meeting_cloud_bot_suppresses(), "the assistant gone")
   t2.dispose()
 }
 
@@ -1535,6 +1766,51 @@ test "R3 P1 #3 (Astra adversarial): 10s detected -> 12s empty sample -> probe ti
   debug_assert(mh.meeting && !mh.stopping, "24s: 4s < 5s still recording")
   mh.observe_processes(25000L, none_on)
   debug_assert(mh.stopping, "25s: 5s of confirmed valid absence cleanly triggers AutoStop")
+  t.dispose()
+}
+
+// P-509. Old: a meeting gone from a complete read still waited the 5 s grace. New (recorder.ts `#updateEnding`): it stops
+// at once; one still listed as ending keeps its grace, and a grace already running is not cut short.
+test "meeting presence: P-509 a recording stops at once as its meeting leaves the list, never on an unread one" {
+  let recording = comma_app_state::MeetingRecorder::Recording(1000L, false)
+  let meet = fn(status : String) {
+    DetectedMeeting::{ key: "browser:t1:1000", app_id: "browser:t1", name: "Google Meet", kind: MeetingAppKind::Browser, pid: 0, since: 1000L, status }
+  }
+  let policy = fn(manual : Bool) {
+    let p = MeetingPresencePolicy::new()
+    p.recording_key = "browser:t1:1000"
+    p.recording_app = "Google Meet"
+    p.recording_manual = manual
+    p
+  }
+  let stop = PresenceDecision::AutoStop("browser:t1:1000")
+  let gone : Array[DetectedMeeting] = []
+  let p = policy(false)
+  debug_assert(p.step(2000L, "auto", true, recording, [meet("active")]) == [], "in the call")
+  debug_assert(p.step(4000L, "auto", true, recording, gone, probe_partial=true) == [], "a partial read is no departure")
+  debug_assert(p.step(4500L, "auto", true, recording, gone, probe_healthy=false) == [], "nor a failed one")
+  debug_assert(p.step(5000L, "auto", true, recording, gone) == [stop], "gone: stopped at once")
+  // (its microphone closed: listed as ending, 5 s)
+  let q = policy(false)
+  debug_assert(q.step(2000L, "auto", true, recording, [meet("ending")]) == [PresenceDecision::EndingChanged(true)], "ending: the grace starts")
+  debug_assert(q.step(6000L, "auto", true, recording, gone) == [], "gone within it: the grace it has")
+  debug_assert(q.step(7000L, "auto", true, recording, gone) == [PresenceDecision::EndingChanged(false), stop], "then stopped")
+  debug_assert(policy(true).step(5000L, "auto", true, recording, gone) == [], "one started by hand is the person's to stop")
+}
+
+test "meeting presence: P-509 a browser call that closes stops its recording in the read that misses it" {
+  let files : Map[String, Int64] = Map::new()
+  let written : Array[String] = []
+  let (_app, b, audio, mh, _, t) = lane_rig(files, written)
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("meetingStartRecording", "auto"))))
+  b.act(comma_app_state::AppAction::Clock(10000L))
+  mh.observe_processes(10000L, [], browser_meetings=[("t1:/abc-defg-hij", "Google Meet")])
+  audio.heard(AudioEv::Started(16000, 1))
+  debug_assert(mh.meeting && !mh.stopping, "recording the call: " + mh.meeting_key)
+  mh.observe_processes(12000L, [], partial_failure=true)
+  debug_assert(mh.meeting && !mh.stopping, "a partial read keeps it")
+  mh.observe_processes(14000L, [])
+  debug_assert(mh.stopping, "gone: stopped")
   t.dispose()
 }
 
@@ -1617,10 +1893,10 @@ test "R3 P1 #4: Linux slow/unavailable system monitor and presence probe respect
     return
   }
   let t0 = clock_monotonic_us()
-  let h = comma_audio_open_system(48000, 2)
+  let h = unsafe { comma_audio_open_system(48000, 2) }
   let open_ms = (clock_monotonic_us() - t0) / 1000L
   if h > 0 {
-    comma_audio_close(h)
+    unsafe { comma_audio_close(h) }
   }
   debug_assert(open_ms < 1500L, "comma_audio_open_system bounded by 500ms deadline: \{open_ms} ms")
 
@@ -1630,62 +1906,107 @@ test "R3 P1 #4: Linux slow/unavailable system monitor and presence probe respect
   debug_assert(probe_ms < 1500L, "meeting_audio_processes bounded by 500ms deadline: \{probe_ms} ms")
 }
 
-test "R4 P1 #1a (Astra adversarial): HTTP 503 on cloud bot settings with active bot keeps Unknown (no auto), keeps manual recording alive during retries, and resolves Suppressed on recovery" {
-  let files : Map[String, Int64] = Map::new()
-  let written : Array[String] = []
-  let (app, b, audio, mh, _, t) = lane_rig(files, written, answer_cloud_bot=false)
-  let _ = app.host.respond("GET", "/v1/comma/groups/g_demo/personal-meetings/settings", 503, "{\"error\":\"unavailable\"}")
-  let _ = app.host.respond("GET", "/v1/comma/groups/g_demo/personal-meetings?limit=20", 200, "{\"meetings\":[{\"meeting_id\":\"pm_503\",\"status\":\"active\"}]}")
-  mh.sync_lane()
-  debug_assert(b.ports.core.meeting_cloud_bot_gate() == comma_core::CloudBotGate::Unknown, "settings 503 MUST stay Unknown (never Allowed)")
-
-  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("meetingStartRecording", "auto"))))
+test "cloud assistant's settings or meetings refused (503): a meeting is still offered; read on the 5 s retry, the assistant takes it" {
   let zoom = [ActiveAudioProcess::{ pid: 5101, identifier: "us.zoom.xos", name: "Zoom", mic_active: true }]
-  mh.observe_processes(10000L, zoom)
-  debug_assert(!mh.meeting && signals::untracked(fn() { b.model.more.meeting.get() }) == comma_app_state::MeetingRecorder::NotRecording, "settings 503 + active bot MUST NOT trigger local auto recording")
+  let settings = "/v1/comma/groups/g_demo/personal-meetings/settings"
+  let list = "/v1/comma/groups/g_demo/personal-meetings?limit=20"
+  let local_off = "{\"prefer_local_when_desktop_active\":false}"
+  let active = "{\"meetings\":[{\"meeting_id\":\"pm_503\",\"status\":\"active\"}]}"
+  let refused = "{\"error\":\"unavailable\"}"
+  for which in ["settings", "list"] {
+    let files : Map[String, Int64] = Map::new()
+    let written : Array[String] = []
+    let (app, b, _audio, mh, _, t) = lane_rig(files, written, answer_cloud_bot=false)
+    let _ = if which == "settings" { app.host.respond("GET", settings, 503, refused) } else { app.host.respond("GET", settings, 200, local_off) }
+    let _ = if which == "list" { app.host.respond("GET", list, 503, refused) } else { app.host.respond("GET", list, 200, active) }
+    mh.sync_lane()
+    b.act(comma_app_state::AppAction::Clock(10000L))
+    mh.observe_processes(10000L, zoom)
+    debug_assert(recorder(b) == comma_app_state::MeetingRecorder::Detected("Zoom"), "\{which} refused: offered")
+    app.host.advance(5000L)
+    debug_assert(app.host.respond("GET", settings, 200, local_off), "\{which}: settings read again")
+    debug_assert(app.host.respond("GET", list, 200, active), "\{which}: meetings read again")
+    mh.sync_lane()
+    debug_assert(b.ports.core.meeting_cloud_bot_suppresses() && recorder(b) == comma_app_state::MeetingRecorder::NotRecording, "\{which}: withdrawn once read")
+    t.dispose()
+  }
+}
 
-  // Manual recording still works while cloud bot gate is Unknown and stays running across bounded retries + recovery.
-  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::StartManual(11000L))))
-  debug_assert(mh.meeting && mh.policy.recording_manual, "manual start works even when cloud bot gate is Unknown")
-
-  // Bounded 5s retry fires; service recovers with prefer_local=false + active bot -> Suppressed, manual keeps running!
-  app.host.advance(5000L)
-  debug_assert(app.host.respond("GET", "/v1/comma/groups/g_demo/personal-meetings/settings", 200, "{\"prefer_local_when_desktop_active\":false}"), "5s retry re-fetched settings")
-  debug_assert(app.host.respond("GET", "/v1/comma/groups/g_demo/personal-meetings?limit=20", 200, "{\"meetings\":[{\"meeting_id\":\"pm_503\",\"status\":\"active\"}]}"), "5s retry re-fetched list")
+test "cloud assistant in the meeting: another session of the same account leaves it the meeting until read again; signed in anew nothing is known of it" {
+  let zoom = [ActiveAudioProcess::{ pid: 5301, identifier: "us.zoom.xos", name: "Zoom", mic_active: true }]
+  let settings = "/v1/comma/groups/g_demo/personal-meetings/settings"
+  let list = "/v1/comma/groups/g_demo/personal-meetings?limit=20"
+  let local_off = "{\"prefer_local_when_desktop_active\":false}"
+  for mode in ["ask", "auto"] {
+    let (app, b, _audio, mh, _, t) = lane_rig(Map::new(), [], answer_cloud_bot=false)
+    b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("meetingStartRecording", mode))))
+    let here = fn() { mh.meeting || recorder(b) == comma_app_state::MeetingRecorder::Detected("Zoom") }
+    debug_assert(app.host.respond("GET", settings, 200, local_off) && app.host.respond("GET", list, 200, "{\"meetings\":[{\"meeting_id\":\"pm_1\",\"status\":\"in_meeting\"}]}"), "\{mode}: in the meeting")
+    mh.sync_lane()
+    b.act(comma_app_state::AppAction::Clock(10000L))
+    mh.observe_processes(10000L, zoom)
+    debug_assert(b.ports.core.meeting_cloud_bot_suppresses() && !here(), "\{mode}: the assistant's")
+    mh_session_changed(app, b, mh, t, "s_other", before_told=fn() {
+      debug_assert(b.ports.core.meeting_cloud_bot_suppresses(), "\{mode}: as the session changes")
+    })
+    mh.observe_processes(15000L, zoom)
+    debug_assert(b.ports.core.meeting_cloud_bot_suppresses() && !here(), "\{mode}: neither offered nor recorded here before the new session's answers")
+    debug_assert(app.host.respond("GET", settings, 200, local_off) && app.host.respond("GET", list, 200, "{\"meetings\":[]}"), "\{mode}: read again in it")
+    mh.sync_lane()
+    mh.observe_processes(20000L, zoom)
+    debug_assert(!b.ports.core.meeting_cloud_bot_suppresses() && here(), "\{mode}: the assistant gone, it is this device's")
+    t.dispose()
+  }
+  // the settings alone read before the session changed: they stand until read again
+  {
+    let (app, b, _audio, mh, _, t) = lane_rig(Map::new(), [], answer_cloud_bot=false)
+    debug_assert(app.host.respond("GET", settings, 200, local_off) && app.host.respond("GET", list, 500, "{}"), "the meetings refused")
+    mh.sync_lane()
+    mh_session_changed(app, b, mh, t, "s_other")
+    debug_assert(!b.ports.core.meeting_cloud_bot_suppresses(), "no meeting read yet")
+    debug_assert(app.host.respond("GET", list, 200, "{\"meetings\":[{\"meeting_id\":\"pm_1\",\"status\":\"in_meeting\"}]}"), "the meetings read, the settings not yet")
+    mh.sync_lane()
+    debug_assert(b.ports.core.meeting_cloud_bot_suppresses(), "by the settings read before")
+    t.dispose()
+  }
+  // signed out and in again: what was read before is no one's
+  let (app, b, _audio, mh, _, t) = lane_rig(Map::new(), [], answer_cloud_bot=false)
+  debug_assert(app.host.respond("GET", settings, 200, local_off) && app.host.respond("GET", list, 200, "{\"meetings\":[{\"meeting_id\":\"pm_1\",\"status\":\"in_meeting\"}]}"), "in the meeting")
   mh.sync_lane()
-  debug_assert(b.ports.core.meeting_cloud_bot_gate() == comma_core::CloudBotGate::Suppressed, "gate recovered cleanly to Suppressed")
-  debug_assert(mh.meeting && !mh.stopping, "manual recording stays running during retry and after Suppressed transition")
-  let _ = audio
+  debug_assert(b.ports.core.meeting_cloud_bot_suppresses(), "the assistant's")
+  b.act(comma_app_state::AppAction::SignOut)
+  b.sync()
+  debug_assert(!b.ports.core.meeting_cloud_bot_suppresses(), "signed out")
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  b.sync()
+  debug_assert(mh.session_gen() >= 0 && !b.ports.core.meeting_cloud_bot_suppresses(), "signed in, not read yet")
+  mh.check_session_isolation()
+  debug_assert(app.host.respond("GET", settings, 200, local_off), "only the settings read")
+  mh.sync_lane()
+  debug_assert(!b.ports.core.meeting_cloud_bot_suppresses(), "the meetings before are not this one's")
   t.dispose()
 }
 
-test "R4 P1 #1b (Astra adversarial): prefer_local=false with HTTP 503 on list keeps Unknown (no auto), recovers to Allowed on 5s retry, and expires stale snapshot past TTL" {
+test "cloud assistant in the meeting: refused reads leave what was read before, however long they last" {
   let files : Map[String, Int64] = Map::new()
   let written : Array[String] = []
   let (app, b, _audio, mh, _, t) = lane_rig(files, written, answer_cloud_bot=false)
-  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("meetingStartRecording", "auto"))))
-  let zoom = [ActiveAudioProcess::{ pid: 5201, identifier: "us.zoom.xos", name: "Zoom", mic_active: true }]
-  mh.observe_processes(10000L, zoom)
-
-  // Settings confirms prefer_local=false (cloud bot priority), but list returns 503 -> MUST stay Unknown!
-  debug_assert(app.host.respond("GET", "/v1/comma/groups/g_demo/personal-meetings/settings", 200, "{\"prefer_local_when_desktop_active\":false}"), "settings 200")
-  debug_assert(app.host.respond("GET", "/v1/comma/groups/g_demo/personal-meetings?limit=20", 503, "{\"error\":\"unavailable\"}"), "list 503")
+  let settings = "/v1/comma/groups/g_demo/personal-meetings/settings"
+  let list = "/v1/comma/groups/g_demo/personal-meetings?limit=20"
+  debug_assert(app.host.respond("GET", settings, 200, "{\"prefer_local_when_desktop_active\":false}"), "settings")
+  debug_assert(app.host.respond("GET", list, 200, "{\"meetings\":[{\"meeting_id\":\"pm_1\",\"status\":\"active\"}]}"), "in the meeting")
   mh.sync_lane()
-  debug_assert(b.ports.core.meeting_cloud_bot_gate() == comma_core::CloudBotGate::Unknown, "prefer_local=false + list 503 MUST stay Unknown")
-  debug_assert(!mh.meeting && signals::untracked(fn() { b.model.more.meeting.get() }) == comma_app_state::MeetingRecorder::NotRecording, "list 503 MUST NOT start local auto recording")
-
-  // Service recovers on 5s bounded retry with empty list -> gate becomes Allowed and auto starts Zoom!
-  app.host.advance(5000L)
-  debug_assert(app.host.respond("GET", "/v1/comma/groups/g_demo/personal-meetings/settings", 200, "{\"prefer_local_when_desktop_active\":false}"), "retry settings 200")
-  debug_assert(app.host.respond("GET", "/v1/comma/groups/g_demo/personal-meetings?limit=20", 200, "{\"meetings\":[]}"), "retry list 200 empty")
-  mh.sync_lane()
-  debug_assert(b.ports.core.meeting_cloud_bot_gate() == comma_core::CloudBotGate::Allowed, "gate recovered to Allowed on empty list")
-  debug_assert(mh.meeting && mh.meeting_key == "us.zoom.xos:10000", "auto started once cloud bot list recovered to Allowed")
-
-  // Snapshot freshness TTL: if clock advances past 120s without a fresh successful snapshot (repeated 503s),
-  // gate downgrades back to Unknown rather than trusting an indefinitely stale snapshot.
-  app.host.advance(130000L)
-  debug_assert(b.ports.core.meeting_cloud_bot_gate() == comma_core::CloudBotGate::Unknown, "stale snapshot past 120s TTL downgrades to Unknown")
+  for wait in [5000L, 5000L, 10000L, 30000L, 30000L, 30000L, 30000L] {
+    app.host.advance(wait)
+    let _ = app.host.respond("GET", settings, 503, "{\"error\":\"unavailable\"}")
+    let _ = app.host.respond("GET", list, 503, "{\"error\":\"unavailable\"}")
+    mh.sync_lane()
+  }
+  b.act(comma_app_state::AppAction::Clock(200000L))
+  mh.observe_processes(200000L, [ActiveAudioProcess::{ pid: 5201, identifier: "us.zoom.xos", name: "Zoom", mic_active: true }])
+  debug_assert(b.ports.core.meeting_cloud_bot_suppresses() && recorder(b) == comma_app_state::MeetingRecorder::NotRecording, "still the assistant's after two minutes of refusals")
   t.dispose()
 }
 
@@ -1779,7 +2100,7 @@ test "POST /personal-meetings/join 200 joining immediately suppresses desktop au
   let meet_url = "https://meet.google.com/abc-defg-hij"
   let zoom_on = [ActiveAudioProcess::{ pid: 9012, identifier: "us.zoom.xos", name: "Zoom", mic_active: true }]
 
-  // Initial sync: prefer_local=false, enabled=true, and empty active sessions -> Allowed before join.
+  // Initial sync: prefer_local=false, enabled=true, and empty active sessions: not suppressed before join.
   debug_assert(app.host.respond("GET", prefix + "/settings", 200, "{\"enabled\":true,\"revision\":1,\"prefer_local_when_desktop_active\":false}"), "initial settings responded")
   debug_assert(app.host.respond("GET", prefix + "?limit=20", 200, "{\"meetings\":[]}"), "initial empty list responded")
   mh.sync_lane()
@@ -1820,7 +2141,7 @@ test "R19 dual-track silence: mic audio with silent system track still triggers 
   }
   ui_t1.run_shown(300.0)
   debug_assert(b1.model.more.meeting_silent_denied.get(), "mic-only audio must NOT suppress system-audio suspected_denied")
-  debug_assert(ui_t1.query(view::Role::Button, label=comma_app::msg("ui_meeting_recorder_open_settings")).is_some(), "Open Settings visible when system track stayed silent despite mic speech")
+  debug_assert(ui_t1.query(view::Role::Button, label=comma_app::msg("ui_meeting_recorder_block_open_settings")).is_some(), "Open Settings visible when system track stayed silent despite mic speech")
   comma_app::meeting_level_unwired()
   ui_t1.dispose()
   t1.dispose()
@@ -1843,7 +2164,7 @@ test "R19 dual-track silence: mic audio with silent system track still triggers 
   }
   ui_t2.run_shown(300.0)
   debug_assert(!b2.model.more.meeting_silent_denied.get(), "valid system-track audio latches saw_signal and prevents suspected_denied")
-  debug_assert(ui_t2.query(view::Role::Button, label=comma_app::msg("ui_meeting_recorder_open_settings")).is_none(), "Open Settings stays hidden after valid system-track audio")
+  debug_assert(ui_t2.query(view::Role::Button, label=comma_app::msg("ui_meeting_recorder_block_open_settings")).is_none(), "Open Settings stays hidden after valid system-track audio")
   comma_app::meeting_level_unwired()
   ui_t2.dispose()
   t2.dispose()
@@ -1857,13 +2178,13 @@ test "meeting presence: the next probe's frame is woken by the app's clock 2 s o
   mh.wake = Some(clock)
   mh.poll_presence()
   debug_assert(mh.presence_last_ms >= 0L, "a probe asked")
-  match clock.ch.recv_timeout(0L) {
-    Ok(Some(at)) => debug_assert(at == mh.presence_last_ms + MEETING_PRESENCE_POLL_MS, "woken 2 s after the probe: \{at - mh.presence_last_ms} ms")
+  match clock.hub.ch.recv_timeout(0L) {
+    Ok(Some(WakeHubIn::WakeArm(0, at))) => debug_assert(at == mh.presence_last_ms + MEETING_PRESENCE_POLL_MS, "woken 2 s after the probe: \{at - mh.presence_last_ms} ms")
     _ => panic("the next probe's frame was not asked of the clock")
   }
   // (a frame before that time, the probe still out: nothing asked again)
   mh.poll_presence()
-  debug_assert(clock.ch.recv_timeout(0L) is Err(_), "asked once per probe")
+  debug_assert(clock.hub.ch.recv_timeout(0L) is Err(_), "asked once per probe")
 }
 
 test "system audio grant (#8067): read once before the first frame; undecided read again each 2 s heard until answered, then never" {
@@ -1935,7 +2256,7 @@ test "system audio grant (#8067): the recorder says what the system answered; un
   audio.heard(AudioEv::Started(16000, 1))
   ui_t.run_shown(300.0)
   debug_assert(b.model.more.meeting_silent_denied.get(), "denied: said before any level")
-  debug_assert(ui_t.query(view::Role::Button, label=comma_app::msg("ui_meeting_recorder_open_settings")).is_some(), "denied: Open Settings at once")
+  debug_assert(ui_t.query(view::Role::Button, label=comma_app::msg("ui_meeting_recorder_block_open_settings")).is_some(), "denied: Open Settings at once")
   audio.heard(AudioEv::Cancelled)
   b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::Discard)))
   ui_t.run_shown(300.0)
@@ -2035,7 +2356,7 @@ test "system audio grant (#8067): a tap that drops under a grant is no missing g
   tap_drops()
   ui_t.run_shown(300.0)
   debug_assert(!b.model.more.meeting_silent_denied.get(), "dropped after the silence: no missing grant said")
-  debug_assert(ui_t.query(view::Role::Button, label=comma_app::msg("ui_meeting_recorder_open_settings")).is_none(), "no Open Settings over the dropped track")
+  debug_assert(ui_t.query(view::Role::Button, label=comma_app::msg("ui_meeting_recorder_block_open_settings")).is_none(), "no Open Settings over the dropped track")
   end()
   // 2. the tap drops first, then 4.5 s of a silent microphone alone
   start(20000L)
@@ -2045,7 +2366,7 @@ test "system audio grant (#8067): a tap that drops under a grant is no missing g
   }
   ui_t.run_shown(300.0)
   debug_assert(!b.model.more.meeting_silent_denied.get(), "dropped, then a silent microphone: no missing grant said")
-  debug_assert(ui_t.query(view::Role::Button, label=comma_app::msg("ui_meeting_recorder_open_settings")).is_none(), "no Open Settings for the microphone's silence")
+  debug_assert(ui_t.query(view::Role::Button, label=comma_app::msg("ui_meeting_recorder_block_open_settings")).is_none(), "no Open Settings for the microphone's silence")
   end()
   // 3. control: the system track live, nothing read (unknown): 4 s of its silence still suspects
   b.act(comma_app_state::AppAction::Clock(30000L))
@@ -2076,23 +2397,22 @@ test "w4 P-426: synced meeting sends task_id to Uploaded while keeping local pat
   debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/uploads/up_426/complete", 201, "{\"path\":\"/uploads/AbCdEfGhIjKlMnOpQrStUv-rec-synced-426.wav\",\"name\":\"rec-synced-426.wav\",\"size\":640044}"), "upload completed")
   let receipt_ok = "{\"group_id\":\"g_demo\",\"task_id\":\"t-synced-426\",\"status\":\"active\",\"meeting\":{\"occurrence_id\":\"" + occ + "\",\"name\":\"Design Sync\",\"archive_date\":\"2023-11-15\",\"started_at\":1,\"phase\":\"saved\",\"version\":2}}"
   debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks/" + occ, 200, receipt_ok), "finalized with task_id")
-  let notices_before_sync = signals::untracked(fn() { b.model.ui.notice_queue.get() }).length()
   mh.sync_lane()
+  let (said, _) = mh_toast(b)
+  debug_assert(said.said == "chat_voice_capture_saved" && said.said_args == [("name", "rec-synced-426.wav")], "the app's window says it was kept in a toast: \{said.said}")
   let ui_t = ui::Tester::tree(fn(root : view::View) { comma_bridge::render_app(root, b) }, w=1440.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0)
   ui_t.run_shown(300.0)
-  debug_assert(signals::untracked(fn() { b.model.ui.notice_queue.get() }).length() == notices_before_sync, "visible RecSaved card emits no duplicate toast covering its buttons")
   debug_assert(signals::untracked(fn() { b.model.more.meeting_pending_syncs.get() }).length() == 0, "synced item dropped from meeting_pending_syncs")
   debug_assert(recorder(b) == comma_app_state::MeetingRecorder::Saved("task:ws_demo:t-synced-426"), "Uploaded receives task:<ws>:<tid> when synced task is present")
   debug_assert(signals::untracked(fn() { b.model.more.meeting_local_path.get() }) == wav, "meeting_local_path preserved for Show in Folder")
   let jump = comma_app::msg("recording_check_summary")
-  let reveal = comma_app::msg("file_download_show_in_folder")
+  let reveal = comma_app::msg("settings_meeting_recovery_open_folder")
   debug_assert(ui_t.query(view::Role::Button, label=jump) is Some(_), "Check the summary button rendered for synced desktop recording")
-  debug_assert(ui_t.query(view::Role::Button, label=reveal) is Some(_), "Show in Folder preserved alongside Check the summary")
+  debug_assert(ui_t.query(view::Role::Button, label=reveal) is Some(_), "Open folder beside Check the summary")
   ui_t.click(view::Role::Button, label=jump)
   ui_t.run_shown(300.0)
   let tv = signals::untracked(fn() { b.model.tasks_view.get() })
   debug_assert(signals::untracked(fn() { b.model.route.get() }) == comma_app_state::Route::Tasks(tv, None, Some("t-synced-426")), "clicking Check the summary navigates to t-synced-426")
-  debug_assert(recorder(b) == comma_app_state::MeetingRecorder::NotRecording, "clicking Check the summary acknowledges saved notice")
   ui_t.dispose()
   t.dispose()
 
@@ -2122,11 +2442,11 @@ test "w4 P-426: synced meeting sends task_id to Uploaded while keeping local pat
   debug_assert(recorder(b2) == comma_app_state::MeetingRecorder::Saved(wav_fb), "empty task_id falls back to meeting_local_path")
   debug_assert(ui_t2.query(view::Role::Button, label=comma_app::msg("recording_check_summary")) is None, "fallback omits Check the summary")
   debug_assert(ui_t2.query(view::Role::Button, label=comma_app::msg("recording_view_meeting")) is None, "fallback omits View meeting")
-  debug_assert(ui_t2.query(view::Role::Button, label=comma_app::msg("file_download_show_in_folder")) is Some(_), "fallback keeps Show in Folder")
+  debug_assert(ui_t2.query(view::Role::Button, label=comma_app::msg("settings_meeting_recovery_open_folder")) is Some(_), "fallback keeps Open folder")
   ui_t2.dispose()
   t2.dispose()
 
-  // 3. When meetingHideRecorder=true hides the RecSaved card, the saved toast is still emitted.
+  // 3. The setting that hides the recorder's own window hides no toast.
   let wav_hd = "/data/recordings/rec-hidden-426.wav"
   let files3 : Map[String, Int64] = Map::new()
   files3.set(wav_hd, 640044L)
@@ -2141,7 +2461,216 @@ test "w4 P-426: synced meeting sends task_id to Uploaded while keeping local pat
   debug_assert(app3.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks/" + occ3, 200, receipt_hd), "hd finalized")
   let n_before_hd = signals::untracked(fn() { b3.model.ui.notice_queue.get() }).length()
   mh3.sync_lane()
-  debug_assert(signals::untracked(fn() { b3.model.ui.notice_queue.get() }).length() == n_before_hd + 1, "hidden RecSaved card still emits saved toast")
+  debug_assert(signals::untracked(fn() { b3.model.ui.notice_queue.get() }).length() == n_before_hd + 1, "the saved toast all the same")
   debug_assert(recorder(b3) == comma_app_state::MeetingRecorder::Saved("task:ws_demo:t-hidden-426"), "hidden RecSaved still stores task:<ws>:<tid>")
   t3.dispose()
+}
+
+// The last toast, its title, and its actions' names.
+fn mh_toast(b : comma_bridge::Bridge) -> (comma_app_state::Notice, Array[String]) {
+  let q = signals::untracked(fn() { b.model.ui.notice_queue.get() })
+  let n = q[q.length() - 1]
+  let names : Array[String] = []
+  for a in n.actions {
+    names.push(a.0)
+  }
+  (n, names)
+}
+
+fn mh_block(b : comma_bridge::Bridge) -> comma_app::BlockShows {
+  signals::untracked(fn() { comma_app::recording_block_shows(b.model.more.meeting.get(), b.model.more.meeting_pending_syncs.get(), b.model.more.meeting_local_path.get(), false, "") })
+}
+
+test "MoreHost: a recording put away in Settings' queue while it waits or after it failed ends in the recorder too, never left saving" {
+  let wav = "/data/recordings/recording-5.wav"
+  let files : Map[String, Int64] = Map::new()
+  files.set(wav, 1000044L)
+  let (app, b, audio, mh, _, t) = lane_rig(files, [])
+  let occ = lane_record(app, b, audio, mh, wav, t)
+  let (kept, names) = mh_toast(b)
+  debug_assert(kept.said == "recording_summary_preparing" && names == ["settings_meeting_recovery_open_folder"], "kept, its summary being made: \{kept.said} \{names.join(",")}")
+  debug_assert(mh_block(b) == comma_app::BlockShows::BlockSaving, "saving")
+  // (its upload refused for good)
+  debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/uploads", 400, "{\"error\":\"invalid\"}"), "refused: " + lane_debug(app, b, mh))
+  mh.sync_lane()
+  debug_assert(match mh_block(b) { comma_app::BlockShows::BlockSync(it) => it.id == occ; _ => false }, "failed")
+  let (failed, after) = mh_toast(b)
+  debug_assert(failed.key == kept.key && failed.tone == comma_app_state::NoticeTone::NoticeFailed && after.contains("common_retry") && after.contains("settings_meeting_recovery_open_folder"), "the same toast says it failed, with Retry: \{after.join(",")}")
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::DiscardPendingSync(occ))))
+  mh.sync_lane()
+  debug_assert(recorder(b) == comma_app_state::MeetingRecorder::NotRecording && mh_block(b) == comma_app::BlockShows::BlockNone && !mh.waits(), "nothing left of it")
+  debug_assert(mh.meeting_key == "" && mh.saving == MeetingSave::NotSaving && mh.told_status == "", "the host follows it no more")
+  // (another, put away while it is sent)
+  let occ2 = lane_record(app, b, audio, mh, wav, t)
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::DiscardPendingSync(occ2))))
+  mh.sync_lane()
+  debug_assert(recorder(b) == comma_app_state::MeetingRecorder::NotRecording && mh_block(b) == comma_app::BlockShows::BlockNone, "put away as it is sent: gone")
+  debug_assert(mh.meeting_key == "" && mh.saving == MeetingSave::NotSaving && mh.told_status == "", "nor this one")
+  t.dispose()
+}
+
+test "MoreHost: another account taken up directly while a meeting records or is saved leaves nothing of it in the recorder" {
+  for stopped in [false, true] {
+    let wav = "/data/recordings/recording-6.wav"
+    let files : Map[String, Int64] = Map::new()
+    files.set(wav, 1000044L)
+    let t = ui::Tester::tree(fn(_r : view::View) { () }, w=64.0, h=64.0)
+    let r = dl_rig(kept=true)
+    let mh = MoreHost::new(r.b, audio=r.audio, reveal=fn(_p : String) { true })
+    r.b.on_shell(fn(e : comma_app_state::Effect) {
+      match e {
+        comma_app_state::Effect::More(c) => mh.effect(c)
+        _ => ()
+      }
+    })
+    r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["meeting"]))))
+    mh.check_session_isolation()
+    r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::StartManual(1000L))))
+    if stopped {
+      r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::StopRecording(61000L))))
+    }
+    debug_assert(mh_block(r.b) == (if stopped { comma_app::BlockShows::BlockSaving } else { comma_app::BlockShows::BlockLive }), "the meeting of the account before")
+    debug_assert(mh.meeting && r.asked.length() == 1 && r.audio.ctl.load() == (if stopped { 2 } else { 0 }), "its capture under way, stopped=\{stopped}")
+    let epoch = mh.host_epoch
+    r.host.cmd(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::SwitchAccount("u_2")))
+    dl_settle(r)
+    mh.check_session_isolation()
+    mh.sync_lane()
+    debug_assert(signals::untracked(fn() { r.b.model.user_id.get() }) == "u_2", "the other account")
+    debug_assert(mh.host_epoch > epoch, "what its files and probes still answer reaches no one")
+    debug_assert(r.audio.ctl.load() == 3, "its capture told to end and leave no file, stopped=\{stopped}")
+    debug_assert(recorder(r.b) == comma_app_state::MeetingRecorder::NotRecording && mh_block(r.b) == comma_app::BlockShows::BlockNone && !mh.meeting && mh.saving == MeetingSave::NotSaving, "nothing of it left, stopped=\{stopped}")
+    t.dispose()
+  }
+}
+
+// (a request of the session answered 409, the session read again under another id of the same account, as the host's next
+// frames see it)
+fn mh_session_changed(app : comma_bridge::DemoApp, b : comma_bridge::Bridge, mh : MoreHost, t : ui::Tester, sid : String, before_told~ : () -> Unit = fn() { () }) -> Unit {
+  let was = mh.session_gen()
+  let user = signals::untracked(fn() { b.model.user_id.get() })
+  // (asked of the host itself: the demo's own dispatch answers everything at once)
+  app.host.cmd(comma_core::CoreCmd::RefreshTasks)
+  let mut refused = false
+  for q in app.host.waiting() {
+    if !refused && q.req.method == "GET" && q.req.path.contains("/conversations?") && q.req.lease.is_some() {
+      refused = true
+      app.host.answer_id(q.id, 409, [], "{\"error\":\"session_changed\"}".to_bytes())
+    }
+  }
+  debug_assert(refused, "a request of the session refused")
+  debug_assert(app.host.respond("GET", "/v1/comma/auth/session", 200, "{\"expires_at\":2000000000,\"session_id\":\"" + sid + "\",\"user\":{\"id\":\"" + user + "\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}"), "the session read again")
+  // (the core has the new session, the host not told yet)
+  before_told()
+  app.settle()
+  b.sync()
+  mh.tick()
+  mh.sync_lane()
+  frames(t)
+  debug_assert(mh.session_gen() >= 0 && mh.session_gen() != was && signals::untracked(fn() { b.model.user_id.get() }) == user, "the same account in another session")
+}
+
+// What is left of a meeting's way into its Task answered, whichever step it is at: how many times its audio was put
+// together there. (A request of the session before is answered too, to no one.)
+fn mh_send_rest(app : comma_bridge::DemoApp, b : comma_bridge::Bridge, mh : MoreHost, t : ui::Tester, occ : String) -> Int {
+  let mut sent = 0
+  for _ in 0..<12 {
+    let _ = app.host.respond("POST", "/v1/comma/groups/g_demo/uploads", 201, "{\"upload_id\":\"up_d\",\"part_size\":8388608}")
+    let _ = app.host.respond("PUT", "/v1/comma/groups/g_demo/uploads/up_d/parts/1", 200, "{\"etag\":\"a\"}")
+    if app.host.respond("POST", "/v1/comma/groups/g_demo/uploads/up_d/complete", 201, "{\"path\":\"/uploads/AbCdEfGhIjKlMnOpQrStUv-recording-7.wav\",\"name\":\"recording-7.wav\",\"size\":1000044}") {
+      sent = sent + 1
+    }
+    let _ = app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks/" + occ, 200, lane_receipt(occ, "processing", 2))
+    mh.tick()
+    mh.sync_lane()
+    b.sync()
+    frames(t)
+  }
+  sent
+}
+
+test "MoreHost: a meeting recorded, stopped or on its way into its Task goes on when the same account's session changes, and ends saved" {
+  for stage in ["recording", "stopped", "filed", "sending"] {
+    let wav = "/data/recordings/recording-7.wav"
+    let files : Map[String, Int64] = Map::new()
+    files.set(wav, 1000044L)
+    let (app, b, audio, mh, devices, t) = lane_rig(files, [])
+    b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::StartManual(1000L))))
+    audio.heard(AudioEv::Started(16000, 1))
+    let key = mh.meeting_key
+    let occ = b.ports.core.meeting_occurrence(key)
+    debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks", 200, lane_receipt(occ, "awaiting_recording", 0)), "entered")
+    debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks/" + occ, 200, lane_receipt(occ, "recording", 1)), "told it records")
+    let stop = fn() { b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::StopRecording(61000L)))) }
+    let file = fn() {
+      audio.heard(AudioEv::Saved(wav, 60000L, ImmArray::new()))
+      mh.tick()
+      frames(t)
+    }
+    if stage != "recording" { stop() }
+    if stage == "filed" || stage == "sending" { file() }
+    if stage == "sending" {
+      debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/uploads", 201, "{\"upload_id\":\"up_d\",\"part_size\":8388608}"), "upload begun")
+    }
+    let shown = mh_block(b)
+    debug_assert(shown == (if stage == "recording" { comma_app::BlockShows::BlockLive } else { comma_app::BlockShows::BlockSaving }), "before, \{stage}")
+    mh_session_changed(app, b, mh, t, "s_other")
+    debug_assert(mh_block(b) == shown && mh.meeting_key == key, "the same card in the new session, \{stage}: " + lane_debug(app, b, mh))
+    if stage == "recording" {
+      debug_assert(mh.meeting && signals::untracked(fn() { audio.phase.get() }) == RecPhase::RecRecording && devices.length() == 1 && audio.ctl.load() == 0, "the one capture goes on, its file kept")
+      stop()
+    }
+    if stage == "recording" || stage == "stopped" { file() }
+    let sent = mh_send_rest(app, b, mh, t, occ)
+    debug_assert(recorder(b) == comma_app_state::MeetingRecorder::Saved("task:ws_demo:t_meet") && mh.saving == MeetingSave::NotSaving && !mh.meeting, "saved into its Task, \{stage}: " + lane_debug(app, b, mh))
+    debug_assert(sent == 1, "its audio sent once, \{stage}: \{sent}")
+    debug_assert(b.ports.core.meeting_entries().length() == 1, "one meeting, \{stage}")
+    debug_assert(b.ports.core.meeting_entries()[0].account == b.ports.core.meeting_account(), "the account's own, \{stage}")
+    t.dispose()
+  }
+}
+
+test "MoreHost: the same account's next session is taken up once, whatever the frames after it" {
+  let (app, b, _, mh, _, t) = lane_rig(Map::new(), [])
+  let settings = "/v1/comma/groups/g_demo/personal-meetings/settings"
+  let before = lane_count(app, "GET", settings)
+  mh_session_changed(app, b, mh, t, "s_other")
+  for _ in 0..<4 {
+    let _ = app.host.respond("GET", settings, 200, "{\"prefer_local_when_desktop_active\":true}")
+    let _ = app.host.respond("GET", "/v1/comma/groups/g_demo/personal-meetings?limit=20", 200, "{\"meetings\":[]}")
+    mh.tick()
+    frames(t)
+  }
+  let asked = lane_count(app, "GET", settings) - before
+  debug_assert(asked == 1, "the meeting assistant's settings read once in it: " + asked.to_string())
+  t.dispose()
+}
+
+test "MoreHost: signed out while a meeting records cancels it" {
+  let (_, b, audio, mh, _, t) = lane_rig(Map::new(), [])
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::StartManual(1000L))))
+  audio.heard(AudioEv::Started(16000, 1))
+  debug_assert(mh.meeting, "recording")
+  let epoch = mh.host_epoch
+  b.act(comma_app_state::AppAction::SignOut)
+  b.sync()
+  mh.check_session_isolation()
+  debug_assert(mh.session_gen() < 0 && !mh.meeting && mh.meeting_key == "", "let go")
+  debug_assert(mh.host_epoch > epoch, "what its files and probes still answer reaches no one")
+  debug_assert(audio.ctl.load() == 3, "its capture told to end and leave no file")
+  t.dispose()
+}
+
+test "MoreHost: the same account's session changed leaves a meeting kept or failed as it is" {
+  let wav = "/data/recordings/recording-8.wav"
+  for kept in [false, true] {
+    let (app, b, _, mh, _, t) = lane_rig(Map::new(), [])
+    b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::Record(1000L))))
+    let end = if kept { comma_app_state::MeetingEvent::Uploaded(wav) } else { comma_app_state::MeetingEvent::UploadError("microphone") }
+    b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(end)))
+    let was = recorder(b)
+    mh_session_changed(app, b, mh, t, "s_other")
+    debug_assert(recorder(b) == was && was != comma_app_state::MeetingRecorder::NotRecording, "kept=\{kept}")
+    t.dispose()
+  }
 }

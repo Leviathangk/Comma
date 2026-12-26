@@ -2,33 +2,18 @@
 // (clients/apps/electron/src/main/test/analytics-launch.test.ts) and the oracle's eleven: the record of this app or,
 // failing that, the Electron app's; earlier data of either; what does not read or write counts nothing; the Electron
 // app's directory is never written (its files' bytes, identity and modification times, and its listing, the same
-// after). POSIX here (chmod, symlink(2), stat(2)); on Windows the same through the app itself: scripts/launch-check.ps1
-// (comma-pion-windows.yml).
+// after). On Windows too, each answer what Node gives there; what needs a mode of 0 or a named pipe is POSIX alone. The
+// same through the app itself on Windows: scripts/launch-check.ps1 (comma-pion-windows.yml).
 
 import "comma_net"
+import "fs"
 
-// (`chmod` is declared in electron_handoff_test.pion, the same package)
-extern "C" fn stat(path : Ptr, buf : Ptr) -> Int
-extern "C" fn symlink(target : Ptr, path : Ptr) -> Int
-extern "C" fn mkfifo(path : Ptr, mode : Int) -> Int
-
-fn al_link(target : String, path : String) -> Bool {
-  let rc = symlink(target.as_cstr(), path.as_cstr())
-  let _ = target.length()
-  let _ = path.length()
-  rc == 0
-}
-
-// (a file's modification time as seconds and nanoseconds: `struct stat`'s st_mtim on Linux (x86-64 and arm64, at 88)
-// and st_mtimespec on macOS (arm64, at 48))
-fn al_mtime(path : String) -> (Int64, Int64) {
-  let buf = ptr_alloc(512L)
-  let rc = stat(path.as_cstr(), buf)
-  let _ = path.length()
-  let at = if desktop_os() == DesktopOs::MacOS { 48L } else { 88L }
-  let out = if rc == 0 { (ptr_read_i64(buf, at), ptr_read_i64(buf, at + 8L)) } else { (-1L, -1L) }
-  ptr_free(buf)
-  out
+// (a file's modification time, a link followed, as milliseconds and the nanoseconds within its second)
+fn al_mtime(w : World, path : String) -> (Int64, Int) {
+  match fs::stat(w, path) {
+    Ok(m) => (m.mtime_ms, m.mtime_nsec)
+    Err(_) => (-1L, -1)
+  }
 }
 
 struct AlPlace {
@@ -52,33 +37,27 @@ fn al_record(p : AlPlace) -> String {
 }
 
 // (everything in the Electron app's directory, one level down: each name with its bytes, identity and time)
-fn al_snapshot(dir : String) -> String {
+fn al_snapshot(w : World, dir : String) -> String {
   let mut out = ""
   let names = ls_fs_list_dir(dir)
   names.sort()
   for n in names {
     let p = dir + "/" + n
-    let t = al_mtime(p)
+    let t = al_mtime(w, p)
     out = out + n + "|" + ls_fs_kind(p) + "|" + t.0.to_string() + "." + t.1.to_string() + "|" + ls_fs_read_text(p).unwrap_or("<dir>") + "\n"
   }
   out
 }
 
-test "launch: the stat(2) reader reads a file's time (the time copied onto another file reads the same)" {
-  if desktop_os() == DesktopOs::Windows {
-    return
-  }
+test "launch: the time reader reads a file's time (the time copied onto another file reads the same)" (w : World) {
   let p = al_place("mtime")
   let _ = fs_write_atomic(p.old + "/a", "a", mode_0600=true)
   let _ = fs_write_atomic(p.old + "/b", "b", mode_0600=true)
-  debug_assert(al_mtime(p.old + "/a").0 > 1600000000L, "a time after 2020: " + al_mtime(p.old + "/a").0.to_string())
-  debug_assert(ls_fs_copy_mtime(p.old + "/a", p.old + "/b") && al_mtime(p.old + "/a") == al_mtime(p.old + "/b"), "the same time read back")
+  debug_assert(al_mtime(w, p.old + "/a").0 > 1600000000000L, "a time after 2020: " + al_mtime(w, p.old + "/a").0.to_string())
+  debug_assert(ls_fs_copy_mtime(p.old + "/a", p.old + "/b") && al_mtime(w, p.old + "/a") == al_mtime(w, p.old + "/b"), "the same time read back")
 }
 
 test "launch: a fresh profile counts once, then returning, version_changed on an update, returning again" {
-  if desktop_os() == DesktopOs::Windows {
-    return
-  }
   let p = al_place("fresh")
   debug_assert(al_observe(p, "1.0.0") == Some("new_profile"), "new")
   debug_assert(al_record(p) == "{\"appVersion\":\"1.0.0\"}", "recorded in this app's directory: " + al_record(p))
@@ -92,18 +71,15 @@ test "launch: a fresh profile counts once, then returning, version_changed on an
   debug_assert(observe_desktop_launch(q.new_dir, None, "1.0.0") == Some("new_profile"), "no legacy")
 }
 
-test "launch: only the Electron app's record: read, never written; this app's then written and read first" {
-  if desktop_os() == DesktopOs::Windows {
-    return
-  }
+test "launch: only the Electron app's record: read, never written; this app's then written and read first" (w : World) {
   let p = al_place("legacy-record")
   let _ = fs_write_atomic(p.old + "/analytics-launch.json", "{\"appVersion\":\"0.9.0\"}", mode_0600=true)
   let _ = fs_write_atomic(p.old + "/app-preferences.json", "{}", mode_0600=true)
   let _ = fs_mkdir_private(p.old + "/core")
-  let before = al_snapshot(p.old)
+  let before = al_snapshot(w, p.old)
   debug_assert(al_observe(p, "0.9.0") == Some("returning"), "the Electron app's same version")
   debug_assert(al_record(p) == "{\"appVersion\":\"0.9.0\"}", "this app's record written")
-  debug_assert(al_snapshot(p.old) == before, "the Electron app's directory: bytes, identity, times and names the same")
+  debug_assert(al_snapshot(w, p.old) == before, "the Electron app's directory: bytes, identity, times and names the same")
   let q = al_place("legacy-record-older")
   let _ = fs_write_atomic(q.old + "/analytics-launch.json", "{\"appVersion\":\"0.9.0\"}", mode_0600=true)
   debug_assert(al_observe(q, "1.0.0") == Some("version_changed"), "an older Electron version")
@@ -112,17 +88,14 @@ test "launch: only the Electron app's record: read, never written; this app's th
   debug_assert(al_observe(q, "1.0.0") == Some("returning"), "this app's record read, the Electron app's not")
 }
 
-test "launch: no record but earlier data, of either app: existing_profile, never new" {
-  if desktop_os() == DesktopOs::Windows {
-    return
-  }
+test "launch: no record but earlier data, of either app: existing_profile, never new" (w : World) {
   for name in ["app-preferences.json", "secure-session.bin", "core", "comma.sqlite", "local-file-index", "synchronicity"] {
     let p = al_place("old-" + name)
     let _ = fs_write_atomic(p.old + "/" + name, "{}", mode_0600=true)
-    let before = al_snapshot(p.old)
+    let before = al_snapshot(w, p.old)
     debug_assert(al_observe(p, "1.0.0") == Some("existing_profile"), "the Electron app's " + name)
     debug_assert(al_observe(p, "1.0.0") == Some("returning"), "then returning: " + name)
-    debug_assert(al_snapshot(p.old) == before, "the Electron app's directory the same: " + name)
+    debug_assert(al_snapshot(w, p.old) == before, "the Electron app's directory the same: " + name)
   }
   // (an unsigned-in Electron profile: only its data directory)
   let d = al_place("old-core-dir")
@@ -137,9 +110,6 @@ test "launch: no record but earlier data, of either app: existing_profile, never
 }
 
 test "launch: a record that does not read, is no object or names no version counts nothing and writes nothing" {
-  if desktop_os() == DesktopOs::Windows {
-    return
-  }
   for text in ["truncated{", "[]", "null", "\"1.0.0\"", "{}", "{\"appVersion\":\"\"}", "{\"appVersion\":1}"] {
     // (this app's record)
     let p = al_place("bad-own")
@@ -160,9 +130,6 @@ test "launch: a record that does not read, is no object or names no version coun
 }
 
 test "launch: a record that cannot be written counts nothing" {
-  if desktop_os() == DesktopOs::Windows {
-    return
-  }
   // (where this app's directory goes a file stands: nothing can be made under it, and a path through a file reads as
   // none there, so the record is the only thing that fails)
   let p = al_place("write-fails")
@@ -172,6 +139,7 @@ test "launch: a record that cannot be written counts nothing" {
 }
 
 test "launch: earlier data that cannot be told there or not counts nothing, even with a record" {
+  // (POSIX: Windows has no mode bits that shut a directory or a file to its owner)
   if desktop_os() == DesktopOs::Windows {
     return
   }
@@ -179,10 +147,10 @@ test "launch: earlier data that cannot be told there or not counts nothing, even
   let p = al_place("untold")
   let _ = fs_mkdir_private(p.new_dir)
   let _ = fs_write_atomic(p.new_dir + "/analytics-launch.json", "{\"appVersion\":\"1.0.0\"}", mode_0600=true)
-  let _ = chmod(p.old.as_cstr(), 0)
+  let _ = unsafe { comma_browser_chmod_path(p.old.as_cstr(), 0) }
   let untold = ls_fs_kind(p.old + "/app-preferences.json") == "unknown"
   let r = al_observe(p, "1.0.0")
-  let _ = chmod(p.old.as_cstr(), 448)
+  let _ = unsafe { comma_browser_chmod_path(p.old.as_cstr(), 448) }
   // (as root a mode of 0 stops nothing: then there is nothing to show)
   if untold {
     debug_assert(r is None, "not told: nothing counted")
@@ -190,35 +158,39 @@ test "launch: earlier data that cannot be told there or not counts nothing, even
   }
   // (the Electron app's record itself cannot be told there or not: unreadable)
   let q = al_place("untold-record")
-  let _ = chmod(q.old.as_cstr(), 0)
+  let _ = unsafe { comma_browser_chmod_path(q.old.as_cstr(), 0) }
   let r2 = al_observe(q, "1.0.0")
-  let _ = chmod(q.old.as_cstr(), 448)
+  let _ = unsafe { comma_browser_chmod_path(q.old.as_cstr(), 448) }
   if untold {
     debug_assert(r2 is None && !ls_fs_exists(q.new_dir + "/analytics-launch.json"), "not counted, nothing written")
   }
 }
 
 // (the three the review ran against the Electron app's `observeDesktopLaunch` on Linux, Node's answers kept)
-test "launch: a dangling link is no earlier data, as Node's access says: new_profile" {
-  if desktop_os() == DesktopOs::Windows {
-    return
-  }
+test "launch: a dangling link is no earlier data, as Node's access says: new_profile (on Windows Node says it is there: existing_profile)" (w : World) {
   let p = al_place("dangling-core")
-  debug_assert(al_link(p.old + "/nowhere", p.old + "/core"), "the link made")
-  let before = al_snapshot(p.old)
-  debug_assert(al_observe(p, "1.0.0") == Some("new_profile"), "a link to nothing is not data")
+  debug_assert(px_link(w, p.old + "/nowhere", p.old + "/core"), "the link made")
+  let before = al_snapshot(w, p.old)
+  // (libuv asks GetFileAttributesW there, which answers for the link itself: analytics_launch.pion's head)
+  let want = if desktop_os() == DesktopOs::Windows { "existing_profile" } else { "new_profile" }
+  debug_assert(al_observe(p, "1.0.0") == Some(want), "a link to nothing, as Node says it here: " + want)
   debug_assert(al_record(p) == "{\"appVersion\":\"1.0.0\"}", "recorded")
-  debug_assert(al_snapshot(p.old) == before && ls_fs_kind(p.old + "/core") == "other", "the link left as it was")
+  debug_assert(al_snapshot(w, p.old) == before && ls_fs_kind(p.old + "/core") == "other", "the link left as it was")
 }
 
-test "launch: where the Electron app's userData would be a file stands: ENOTDIR, nothing counted, nothing written" {
-  if desktop_os() == DesktopOs::Windows {
-    return
-  }
+test "launch: where the Electron app's userData would be a file stands: ENOTDIR, nothing counted, nothing written (on Windows Node says ENOENT: a new profile)" {
   let p = al_place("old-is-file")
   let file = p.old + "-file"
   let _ = fs_write_atomic(file, "a file", mode_0600=true)
   let q = AlPlace::{ new_dir: p.new_dir, old: file }
+  if desktop_os() == DesktopOs::Windows {
+    // (a path through a file is ERROR_PATH_NOT_FOUND, which Node calls ENOENT: no record, no earlier data)
+    debug_assert(al_observe(q, "1.0.0") == Some("new_profile"), "nothing there: new")
+    debug_assert(al_record(p) == "{\"appVersion\":\"1.0.0\"}", "recorded")
+    debug_assert(al_observe(q, "1.0.0") == Some("returning"), "then returning")
+    debug_assert(ls_fs_read_text(file) == Some("a file"), "the file left as it was")
+    return
+  }
   debug_assert(al_observe(q, "1.0.0") is None, "not told: nothing counted")
   debug_assert(!ls_fs_exists(p.new_dir + "/analytics-launch.json"), "no record written")
   debug_assert(ls_fs_read_text(file) == Some("a file"), "the file left as it was")
@@ -229,37 +201,33 @@ test "launch: where the Electron app's userData would be a file stands: ENOTDIR,
   debug_assert(al_record(p) == "{\"appVersion\":\"1.0.0\"}", "this app's record left as it was")
 }
 
-test "launch: the Electron app's record a link to a record of this version: followed, returning; link and target kept" {
-  if desktop_os() == DesktopOs::Windows {
-    return
-  }
+test "launch: the Electron app's record a link to a record of this version: followed, returning; link and target kept" (w : World) {
   let p = al_place("record-link")
   let elsewhere = p.old + "-elsewhere"
   let _ = fs_mkdir_private(elsewhere)
   let _ = fs_write_atomic(elsewhere + "/launch.json", "{\"appVersion\":\"1.0.0\"}", mode_0600=true)
-  debug_assert(al_link(elsewhere + "/launch.json", p.old + "/analytics-launch.json"), "the link made")
-  let before = al_snapshot(p.old)
-  let target_before = al_snapshot(elsewhere)
+  debug_assert(px_link(w, elsewhere + "/launch.json", p.old + "/analytics-launch.json"), "the link made")
+  let before = al_snapshot(w, p.old)
+  let target_before = al_snapshot(w, elsewhere)
   debug_assert(al_observe(p, "1.0.0") == Some("returning"), "the record read through its link")
   debug_assert(al_record(p) == "{\"appVersion\":\"1.0.0\"}", "this app's record written")
-  debug_assert(al_snapshot(p.old) == before && ls_fs_kind(p.old + "/analytics-launch.json") == "other", "the link kept")
-  debug_assert(al_snapshot(elsewhere) == target_before, "its target the same: bytes, identity, time")
+  debug_assert(al_snapshot(w, p.old) == before && ls_fs_kind(p.old + "/analytics-launch.json") == "other", "the link kept")
+  debug_assert(al_snapshot(w, elsewhere) == target_before, "its target the same: bytes, identity, time")
   // (this app's own record a link: followed the same)
   let q = al_place("own-record-link")
   let _ = fs_mkdir_private(q.new_dir)
-  debug_assert(al_link(elsewhere + "/launch.json", q.new_dir + "/analytics-launch.json"), "the own link made")
+  debug_assert(px_link(w, elsewhere + "/launch.json", q.new_dir + "/analytics-launch.json"), "the own link made")
   debug_assert(al_observe(q, "1.1.0") == Some("version_changed"), "this app's record read through its link")
 }
 
-test "launch: a record that is a named pipe with no writer is refused at once, never waited on: nothing counted" {
+test "launch: a record that is a named pipe with no writer is refused at once, never waited on: nothing counted" (w : World) {
+  // (POSIX: no file of a Windows directory is a pipe)
   if desktop_os() == DesktopOs::Windows {
     return
   }
   let p = al_place("record-fifo")
   let rec = p.old + "/analytics-launch.json"
-  let rc = mkfifo(rec.as_cstr(), 384)
-  let _ = rec.length()
-  debug_assert(rc == 0, "the pipe made")
+  debug_assert(px_fifo(w, rec), "the pipe made")
   debug_assert(al_observe(p, "1.0.0") is None, "no plain file: unreadable")
   debug_assert(!ls_fs_exists(p.new_dir + "/analytics-launch.json"), "nothing written")
   debug_assert(ls_fs_kind(rec) == "other", "the pipe left as it was")

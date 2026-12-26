@@ -544,14 +544,17 @@ int32_t comma_browser_mkdir_private(const char *path) {
   wchar_t *wp = bi_wide(path);
   if (!wp) return -1;
   PSECURITY_DESCRIPTOR sd = NULL;
-  int has_sd = bi_win_owner_sd(&sd);
+  if (!bi_win_owner_sd(&sd)) {
+    free(wp);
+    return -2;
+  }
   SECURITY_ATTRIBUTES sa;
   sa.nLength = sizeof(sa);
   sa.lpSecurityDescriptor = sd;
   sa.bInheritHandle = FALSE;
-  BOOL ok = CreateDirectoryW(wp, has_sd ? &sa : NULL);
+  BOOL ok = CreateDirectoryW(wp, &sa);
   DWORD e = ok ? 0 : GetLastError();
-  if (sd) LocalFree(sd);
+  LocalFree(sd);
   free(wp);
   return (ok || e == ERROR_ALREADY_EXISTS) ? 0 : -2;
 #else
@@ -567,15 +570,18 @@ int32_t comma_browser_write_private(const char *path, const uint8_t *data, int64
   wchar_t *wp = bi_wide(path);
   if (!wp) return -1;
   PSECURITY_DESCRIPTOR sd = NULL;
-  int has_sd = bi_win_owner_sd(&sd);
+  if (!bi_win_owner_sd(&sd)) {
+    free(wp);
+    return -2;
+  }
   SECURITY_ATTRIBUTES sa;
   sa.nLength = sizeof(sa);
   sa.lpSecurityDescriptor = sd;
   sa.bInheritHandle = FALSE;
   HANDLE h = CreateFileW(
-      wp, GENERIC_WRITE, 0, has_sd ? &sa : NULL, CREATE_ALWAYS,
+      wp, GENERIC_WRITE, 0, &sa, CREATE_ALWAYS,
       FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
-  if (sd) LocalFree(sd);
+  LocalFree(sd);
   free(wp);
   if (h == INVALID_HANDLE_VALUE) return -2;
   int64_t off = 0;
@@ -1442,7 +1448,14 @@ static int32_t comma_fs_write_atomic_impl(const char *path, const uint8_t *data,
   PSECURITY_DESCRIPTOR sd = NULL;
   SECURITY_ATTRIBUTES sa;
   SECURITY_ATTRIBUTES *psa = NULL;
-  if (mode_0600 && bi_win_owner_sd(&sd)) {
+  if (mode_0600) {
+    if (!bi_win_owner_sd(&sd)) {
+      comma_fs_err_stage = 1;
+      comma_fs_err_code = (int32_t)GetLastError();
+      free(wtmp);
+      free(wdst);
+      return -1;
+    }
     sa.nLength = sizeof(sa);
     sa.lpSecurityDescriptor = sd;
     sa.bInheritHandle = FALSE;
@@ -2342,6 +2355,178 @@ int comma_fs_open_check(const char *path, int *out_kind, int64_t *out_size) {
 #endif
 }
 
+// A file copied a chunk at a time (snapshot-store.ts `snapshot`): `src` open for reading and its metadata as it was
+// opened, and `dst`, made by this copy (O_EXCL) and private to its owner, open for writing. comma_fs_copy_open gives
+// the copy, or 0 with *out_err 1 (`src` is not a plain file that opens) or 2 (`dst` could not be made); *out_size is
+// the source's size as opened.
+typedef struct {
+#ifdef _WIN32
+  HANDLE src, dst;
+  BY_HANDLE_FILE_INFORMATION id;
+  FILE_BASIC_INFO times;
+#else
+  int src, dst;
+  struct stat st;
+#endif
+} comma_fs_copy_t;
+
+#ifdef _WIN32
+static int comma_fs_copy_stat(HANDLE h, BY_HANDLE_FILE_INFORMATION *id, FILE_BASIC_INFO *times) {
+  // (first: a pipe or a device is no plain file, and may not answer what is asked of one)
+  return GetFileType(h) == FILE_TYPE_DISK && GetFileInformationByHandle(h, id) && GetFileInformationByHandleEx(h, FileBasicInfo, times, sizeof *times) &&
+         (id->dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0;
+}
+#endif
+
+int64_t comma_fs_copy_open(const char *src, const char *dst, int64_t *out_size, int32_t *out_err) {
+  *out_size = -1;
+  *out_err = 1;
+  if (!src || !*src || !dst || !*dst) return 0;
+  comma_fs_copy_t *c = (comma_fs_copy_t *)calloc(1, sizeof *c);
+  if (!c) return 0;
+#ifdef _WIN32
+  wchar_t *ws = bi_wide(src);
+  wchar_t *wd = bi_wide(dst);
+  if (!ws || !wd) {
+    free(ws);
+    free(wd);
+    free(c);
+    return 0;
+  }
+  c->src = CreateFileW(ws, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+                       FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+  free(ws);
+  if (c->src == INVALID_HANDLE_VALUE || !comma_fs_copy_stat(c->src, &c->id, &c->times)) {
+    if (c->src != INVALID_HANDLE_VALUE) CloseHandle(c->src);
+    free(wd);
+    free(c);
+    return 0;
+  }
+  PSECURITY_DESCRIPTOR sd = NULL;
+  if (!bi_win_owner_sd(&sd)) {
+    CloseHandle(c->src);
+    free(wd);
+    free(c);
+    *out_err = 2;
+    return 0;
+  }
+  SECURITY_ATTRIBUTES sa;
+  sa.nLength = sizeof(sa);
+  sa.lpSecurityDescriptor = sd;
+  sa.bInheritHandle = FALSE;
+  c->dst = CreateFileW(wd, GENERIC_WRITE, 0, &sa, CREATE_NEW,
+                       FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+  LocalFree(sd);
+  free(wd);
+  if (c->dst == INVALID_HANDLE_VALUE) {
+    CloseHandle(c->src);
+    free(c);
+    *out_err = 2;
+    return 0;
+  }
+  *out_size = ((int64_t)c->id.nFileSizeHigh << 32) | (int64_t)c->id.nFileSizeLow;
+#else
+  // (O_NONBLOCK: a pipe at the path is told as not a plain file, never waited on)
+  c->src = open(src, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+  if (c->src < 0 || fstat(c->src, &c->st) != 0 || !S_ISREG(c->st.st_mode)) {
+    if (c->src >= 0) close(c->src);
+    free(c);
+    return 0;
+  }
+  c->dst = open(dst, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+  if (c->dst < 0) {
+    close(c->src);
+    free(c);
+    *out_err = 2;
+    return 0;
+  }
+  *out_size = (int64_t)c->st.st_size;
+#endif
+  *out_err = 0;
+  return (int64_t)(intptr_t)c;
+}
+
+// The next chunk, at most `cap` bytes, read into `buf`: how many (0: the file's end), or -1 where it does not read.
+int32_t comma_fs_copy_read(int64_t h, uint8_t *buf, int32_t cap) {
+  // (room for none is no file's end)
+  if (!h || !buf || cap <= 0) return -1;
+  comma_fs_copy_t *c = (comma_fs_copy_t *)(intptr_t)h;
+#ifdef _WIN32
+  DWORD n = 0;
+  return ReadFile(c->src, buf, (DWORD)cap, &n, NULL) ? (int32_t)n : -1;
+#else
+  ssize_t n;
+  do n = read(c->src, buf, (size_t)cap);
+  while (n < 0 && errno == EINTR);
+  return (int32_t)n;
+#endif
+}
+
+// `len` bytes of `buf` written after what the copy holds: 0 once all are, else -1.
+int32_t comma_fs_copy_write(int64_t h, const uint8_t *buf, int32_t len) {
+  if (!h || len < 0 || (!buf && len > 0)) return -1;
+  comma_fs_copy_t *c = (comma_fs_copy_t *)(intptr_t)h;
+  int32_t off = 0;
+  while (off < len) {
+#ifdef _WIN32
+    DWORD n = 0;
+    if (!WriteFile(c->dst, buf + off, (DWORD)(len - off), &n, NULL) || n == 0) return -1;
+#else
+    ssize_t n = write(c->dst, buf + off, (size_t)(len - off));
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) return -1;
+#endif
+    off += (int32_t)n;
+  }
+  return 0;
+}
+
+// Whether the source is still as it was opened (snapshot-store.ts `sameSourceSnapshot`): the same plain file, its mode,
+// its times of change and its size, which is the `total` bytes read of it.
+int32_t comma_fs_copy_same(int64_t h, int64_t total) {
+  if (!h) return 0;
+  comma_fs_copy_t *c = (comma_fs_copy_t *)(intptr_t)h;
+#ifdef _WIN32
+  BY_HANDLE_FILE_INFORMATION id;
+  FILE_BASIC_INFO times;
+  if (!comma_fs_copy_stat(c->src, &id, &times)) return 0;
+  return id.dwVolumeSerialNumber == c->id.dwVolumeSerialNumber && id.nFileIndexHigh == c->id.nFileIndexHigh &&
+         id.nFileIndexLow == c->id.nFileIndexLow && id.nFileSizeHigh == c->id.nFileSizeHigh &&
+         id.nFileSizeLow == c->id.nFileSizeLow && (((int64_t)id.nFileSizeHigh << 32) | (int64_t)id.nFileSizeLow) == total &&
+         times.LastWriteTime.QuadPart == c->times.LastWriteTime.QuadPart &&
+         times.ChangeTime.QuadPart == c->times.ChangeTime.QuadPart;
+#else
+  struct stat st;
+  if (fstat(c->src, &st) != 0) return 0;
+#ifdef __APPLE__
+  int times = st.st_mtimespec.tv_sec == c->st.st_mtimespec.tv_sec && st.st_mtimespec.tv_nsec == c->st.st_mtimespec.tv_nsec &&
+              st.st_ctimespec.tv_sec == c->st.st_ctimespec.tv_sec && st.st_ctimespec.tv_nsec == c->st.st_ctimespec.tv_nsec;
+#else
+  int times = st.st_mtim.tv_sec == c->st.st_mtim.tv_sec && st.st_mtim.tv_nsec == c->st.st_mtim.tv_nsec &&
+              st.st_ctim.tv_sec == c->st.st_ctim.tv_sec && st.st_ctim.tv_nsec == c->st.st_ctim.tv_nsec;
+#endif
+  return times && st.st_dev == c->st.st_dev && st.st_ino == c->st.st_ino && st.st_mode == c->st.st_mode &&
+         st.st_size == c->st.st_size && (int64_t)st.st_size == total;
+#endif
+}
+
+// Ends the copy: `keep` puts what was written on the disk first. 0, or -1 where that (or closing it) failed.
+int32_t comma_fs_copy_close(int64_t h, int32_t keep) {
+  if (!h) return -1;
+  comma_fs_copy_t *c = (comma_fs_copy_t *)(intptr_t)h;
+#ifdef _WIN32
+  int ok = !keep || FlushFileBuffers(c->dst);
+  if (!CloseHandle(c->dst)) ok = 0;
+  CloseHandle(c->src);
+#else
+  int ok = !keep || fsync(c->dst) == 0;
+  if (close(c->dst) != 0) ok = 0;
+  close(c->src);
+#endif
+  free(c);
+  return ok ? 0 : -1;
+}
+
 /* --- A path asked as Node asks it (the Electron app's `fs.access` and `fs.readFile`: links followed), for what the
  * Electron app counted (analytics_launch.pion) ---
  * Missing is what Node calls ENOENT (on Windows libuv's uv_translate_sys_error: a file or path not found, an invalid
@@ -2698,6 +2883,8 @@ int32_t comma_proactivity_watch_start(const char *dl_dir, const char *ss_dir) {
   /* (resolved before the lock is taken: the quit's comma_proactivity_watch_shutdown never waits for a volume) */
   char dl[PATH_MAX], ss[PATH_MAX]; pw_norm_dir(dl_dir, dl); pw_norm_dir(ss_dir, ss);
   pthread_mutex_lock(&g_pw_ctrl_mu);
+  /* (another start may have come in meanwhile: its stream is let go, never written over) */
+  pw_stop_ctrl_locked();
   if ((!dl[0] && !ss[0]) || (!g_pw_q && !(g_pw_q = dispatch_queue_create("surf.comma.proactivity.fs", DISPATCH_QUEUE_SERIAL)))) { pthread_mutex_unlock(&g_pw_ctrl_mu); return 0; }
   pthread_mutex_lock(&g_pw_mu);
   if (g_pw_shutdown) { pthread_mutex_unlock(&g_pw_mu); pthread_mutex_unlock(&g_pw_ctrl_mu); return 0; }

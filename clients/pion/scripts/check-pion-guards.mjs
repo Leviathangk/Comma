@@ -30,7 +30,7 @@ const rules = {
     hint: "keep the button view and bind tooltip_node(layer, button, label)",
     pattern: /\blet\s+_\s*=\s*(?:comma_ui\s*::\s*)?(?:icon_button_node|shell_icon_button_node(?:_toggle)?|toolbar_icon_button)\s*\(/g,
     caps: {
-      "comma_app/src/apps.pion": 6,
+      "comma_app/src/apps.pion": 2,
       "comma_app/src/cards.pion": 2,
       "comma_app/src/chat.pion": 3,
       "comma_app/src/document_editor.pion": 1,
@@ -38,7 +38,7 @@ const rules = {
       "comma_app/src/file_preview_views.pion": 4,
       "comma_app/src/login.pion": 1,
       "comma_app/src/new_task.pion": 1,
-      "comma_app/src/pdf_pages.pion": 3,
+      "comma_app/src/pdf_pages.pion": 1,
       "comma_app/src/settings_pages.pion": 1,
       "comma_app/src/shell_overlays.pion": 1,
       "comma_app/src/sidebar.pion": 5,

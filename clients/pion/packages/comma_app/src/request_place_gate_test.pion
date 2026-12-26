@@ -1,0 +1,269 @@
+// Where an Inbox request's Task runs (NewStationTaskDialog.tsx's request card, `machineItems`): the place it starts on, the
+// menu's rows and sections, and what a computer that has nothing to run or goes away does. Made-up data.
+
+import "comma_app_state"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn rpl_run(key : String) -> comma_app_state::NewTaskComputerRun {
+  comma_app_state::NewTaskComputerRun::{ key, profile: key, profile_name: "Lin", runtime: "codex", model: key, efforts: ["low", "high"] }
+}
+
+fn rpl_said(m : comma_app_state::AppModel, t : ui::Tester, station : String, runs : Array[comma_app_state::NewTaskComputerRun], failed~ : String = "") -> Unit {
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::RequestRuns({ ..comma_app_state::new_task_computer_none, station, runs, failed }))))
+  t.run_for(300.0)
+}
+
+// (the request `title` open, `machines` listed and those of `reached` reached)
+fn rpl_open(machines : Array[NewTaskMachine], reached : Array[(String, Bool)], installs~ : Array[NewTaskInstall] = [], team~ : Bool = false, known~ : Bool = true) -> (comma_app_state::AppModel, Array[comma_app_state::Effect], ui::Tester, NtSource) {
+  let (m, fx, t) = rp_inbox(rp_feed(false, "pending_review"))
+  m.ui.workspace_id.set("ws_1")
+  m.workspace_team.set(team)
+  let src = nt_source(nt_example_repos(0))
+  src.machines.set((true, machines, installs))
+  m.act(comma_app_state::AppAction::NewTaskPlacesKnown(if known { Some(reached) } else { None }, true))
+  t.click(view::Role::Button, label="Audit release notes")
+  t.run_for(400.0)
+  (m, fx, t, src)
+}
+
+fn rpl_at(t : ui::Tester, place : String) -> Bool {
+  t.query(view::Role::Button, label=place) is Some(_)
+}
+
+fn rpl_done(t : ui::Tester) -> Unit {
+  set_new_task_source(None)
+  t.dispose()
+}
+
+test "An Inbox request has no place and no Create until the computers are known, then the first one reached, or the cloud with none" {
+  let (m, fx, t) = rp_inbox(rp_feed(false, "pending_review"))
+  let src = nt_source([])
+  m.act(comma_app_state::AppAction::NewTaskPlacesKnown(None, true))
+  t.click(view::Role::Button, label="Audit release notes")
+  t.run_for(400.0)
+  debug_assert(rpl_at(t, msg("station_task_machine")) && rsb_waits(t), "waiting: \{joined(drawn_words(t))}")
+  let model = fn() -> ui::SemNode { t.get(view::Role::Button, label=msg("station_task_model")) }
+  debug_assert(marks_in(t, t.get(view::Role::Button, label=msg("station_task_machine")).rect) == 2, "a spinner and the chevron")
+  debug_assert(model().disabled && marks_in(t, model().rect) == 0, "no model yet")
+  debug_assert(tlf_more(fx, comma_app_state::MoreCmd::RequestStationRuns("")), "the computers read")
+  // An offline one and one this app does not reach are passed over.
+  src.machines.set((true, [nt_machine("st-0", "Attic", false), nt_machine("st-1", "Garage", true), nt_machine("st-2", "Studio", true)], []))
+  m.act(comma_app_state::AppAction::NewTaskPlacesKnown(Some([("st-0", false), ("st-1", false), ("st-2", true)]), true))
+  t.run_for(300.0)
+  debug_assert(rpl_at(t, "Studio") && rsb_waits(t) && tlf_more(fx, comma_app_state::MoreCmd::RequestStationRuns("st-2")), "the first reached, its runs read: \{joined(drawn_words(t))}")
+  debug_assert(model().disabled && marks_in(t, model().rect) == 1, "its models being read")
+  rpl_said(m, t, "st-2", [rpl_run("gpt-a")])
+  t.click(view::Role::Button, label=msg("station_task_create"))
+  t.run_for(300.0)
+  // (no Connector device known for it: the station itself)
+  debug_assert(rsb_accepted(fx) == [comma_app_state::RequestPlace::RequestStation("st-2", "codex", "gpt-a", "")], "it goes there")
+  // Another computer reached first later changes nothing.
+  m.act(comma_app_state::AppAction::NewTaskPlacesKnown(Some([("st-0", false), ("st-1", true), ("st-2", true)]), true))
+  t.run_for(300.0)
+  debug_assert(rpl_at(t, "Studio"), "it stays chosen")
+  rpl_done(t)
+}
+
+test "An Inbox request passes over a computer nobody chose that has nothing to run, but not one that could not be read, nor the person's own choice" {
+  let (m, _, t, _) = rpl_open([nt_machine("st-1", "Garage", true), nt_machine("st-2", "Studio", true)], [("st-1", true), ("st-2", true)])
+  debug_assert(rpl_at(t, "Garage"), "the first")
+  rpl_said(m, t, "st-1", [])
+  debug_assert(rpl_at(t, "Studio"), "the next: \{joined(drawn_words(t))}")
+  rpl_said(m, t, "st-2", [])
+  debug_assert(rpl_at(t, msg("station_task_cloud")) && !rsb_waits(t), "none left: the cloud")
+  // Chosen by the person, it stays though it has nothing to run.
+  rsb_place(t, msg("station_task_cloud"), "Garage")
+  rpl_said(m, t, "st-1", [])
+  debug_assert(rpl_at(t, "Garage") && rsb_waits(t), "their choice")
+  rpl_done(t)
+  let (m3, fx3, t3, _) = rpl_open([nt_machine("st-1", "Garage", true), nt_machine("st-2", "Studio", true)], [("st-1", true), ("st-2", true)])
+  rsb_place(t3, "Garage", "Studio")
+  debug_assert(tlf_more(fx3, comma_app_state::MoreCmd::RequestStationRuns("st-2")), "the one they chose is read")
+  rsb_place(t3, "Studio", "Garage")
+  rpl_said(m3, t3, "st-1", [])
+  debug_assert(rpl_at(t3, "Garage"), "chosen by the person now, though it was the first")
+  rpl_done(t3)
+  let (m2, _, t2, _) = rpl_open([nt_machine("st-1", "Garage", true), nt_machine("st-2", "Studio", true)], [("st-1", true), ("st-2", true)])
+  rpl_said(m2, t2, "st-1", [], failed="machine_offline")
+  debug_assert(rpl_at(t2, "Garage") && shows(t2, msg("compute_workload_problem_host_unreachable")), "said, not passed over")
+  rpl_done(t2)
+}
+
+test "An Inbox request's computer starts on its first model again once another place was chosen" {
+  let (m, _, t, _) = rpl_open([nt_machine("st-1", "Garage", true)], [("st-1", true)])
+  let runs = [{ ..rpl_run("gpt-a"), efforts: [] }, { ..rpl_run("gpt-b"), efforts: [] }]
+  rpl_said(m, t, "st-1", runs)
+  t.click(view::Role::Button, label="gpt-a")
+  t.run_for(400.0)
+  t.click(view::Role::MenuItem, label="gpt-b Lin")
+  t.run_for(400.0)
+  debug_assert(rpl_at(t, "gpt-b"), "the model chosen: \{joined(drawn_words(t))}")
+  rsb_place(t, "Garage", msg("station_task_cloud"))
+  rsb_place(t, msg("station_task_cloud"), "Garage")
+  rpl_said(m, t, "st-1", runs)
+  debug_assert(rpl_at(t, "gpt-a") && !rpl_at(t, "gpt-b"), "the first again: \{joined(drawn_words(t))}")
+  rpl_done(t)
+}
+
+test "An Inbox request opened after another starts on the first computer again, not on what the other found there" {
+  let (m, fx, t, _) = rpl_open([nt_machine("st-1", "Garage", true)], [("st-1", true)])
+  rpl_said(m, t, "st-1", [])
+  debug_assert(rpl_at(t, msg("station_task_cloud")), "nothing to run there")
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Inbox)))
+  t.run_for(300.0)
+  t.click(view::Role::Button, label="Audit release notes")
+  t.run_for(400.0)
+  debug_assert(rpl_at(t, "Garage") && rsb_waits(t) && rsb_accepted(fx).length() == 0, "read anew: \{joined(drawn_words(t))}")
+  rpl_done(t)
+}
+
+test "An Inbox request's computer gone offline stays chosen and holds Create back until it is reached again" {
+  let (m, _, t, _) = rpl_open([nt_machine("st-2", "Studio", true)], [("st-2", true)])
+  rpl_said(m, t, "st-2", [rpl_run("gpt-a")])
+  debug_assert(!rsb_waits(t), "ready")
+  m.act(comma_app_state::AppAction::NewTaskPlacesKnown(Some([("st-2", false)]), true))
+  t.run_for(300.0)
+  debug_assert(rpl_at(t, msg("station_task_machine")) && !shows(t, "Studio") && rsb_waits(t), "gone: \{joined(drawn_words(t))}")
+  debug_assert(marks_in(t, t.get(view::Role::Button, label=msg("station_task_machine")).rect) == 1, "the chevron alone")
+  m.act(comma_app_state::AppAction::NewTaskPlacesKnown(Some([("st-2", true)]), true))
+  t.run_for(300.0)
+  debug_assert(rpl_at(t, "Studio") && !rsb_waits(t), "back")
+  rpl_done(t)
+}
+
+test "An Inbox request's place menu: Comma's places, then Your devices with the computers reached, those that need their station, and Add device last" {
+  let (m, fx, t, _) = rpl_open([nt_machine("st-1", "Studio", true), nt_machine("st-2", "Studio", true), nt_machine("st-0", "Attic", false)], [("st-1", true), ("st-2", true), ("st-0", false)], installs=[NewTaskInstall::{ device_id: "dev_air", name: "Air", outdated: false, needs_access: false }])
+  m.act(comma_app_state::AppAction::NewTaskDevicesLoaded([comma_app_state::NewTaskDevice::{ id: "sf", name: "Lab workspace", own_station: "st_sf", stations: [], task_models: [] }]))
+  rpl_said(m, t, "st-1", [rpl_run("gpt-a")])
+  t.click(view::Role::Button, label="Studio")
+  t.run_for(400.0)
+  let y = fn(words : String) -> Double { let mut at = -1.0; for w in t.drawn() { if at < 0.0 && w.words == words { at = w.y } }; at }
+  let order = [msg("coding_sandbox"), msg("devices_section"), short_device_id("st-1"), short_device_id("st-2"), msg("station_task_device_needs_station"), msg("settings_devices_add")]
+  let mut last = y(msg("station_task_cloud"))
+  debug_assert(last > 0.0, "the cloud first")
+  for w in order {
+    debug_assert(y(w) > last, "\{w} next: \{joined(drawn_words(t))}")
+    last = y(w)
+  }
+  debug_assert(!shows(t, msg("station_task_workspace_default")) && !shows(t, "Lab workspace") && !shows(t, "Attic"), "nothing else: \{joined(drawn_words(t))}")
+  for label in [msg("station_task_cloud"), msg("coding_sandbox"), "Air", msg("settings_devices_add")] {
+    debug_assert(marks_in(t, t.get(view::Role::MenuItem, label~).rect) == 1, "its mark: " + label)
+  }
+  // It is as wide as its rows (nothing cut), a note beside a whole name; its names in the primary ink, the check in the row's.
+  let menu = t.get(view::Role::Menu, label=msg("station_task_machine")).rect
+  debug_assert(menu.2 > comma_ui::tw(60.0) && menu.2 < comma_ui::tw(80.0), "as wide as its rows: \{menu.2}")
+  debug_assert((t.get(view::Role::MenuItem, label=msg("station_task_cloud")).rect.1 - menu.1 - comma_tokens::space_xs).abs() < 1.0, "its first row 4 below its top")
+  for w in t.drawn() {
+    if w.words == "Air" || w.words == "Studio" && w.y > menu.1 && w.y < menu.1 + menu.3 {
+      debug_assert(w.ink == comma_ui::colors().text_primary, "its name's ink: " + w.words)
+    }
+  }
+  // Add device opens over the card, and nothing is chosen.
+  t.click(view::Role::MenuItem, label=msg("settings_devices_add"))
+  t.run_for(600.0)
+  debug_assert(m.settings_dialog.get() == comma_app_state::SettingsDialog::AddDevice && nt_enroll_asked(fx) == 1 && t.query(view::Role::Dialog, label=msg("settings_devices_add")) is Some(_), "Add device")
+  t.key(ui::key_escape)
+  t.run_for(600.0)
+  debug_assert(rpl_at(t, "Studio") && !rsb_waits(t), "the card as it was")
+  // A computer that needs its station: the card closes and Settings opens on Devices.
+  t.click(view::Role::Button, label="Studio")
+  t.run_for(400.0)
+  t.click(view::Role::MenuItem, label="Air")
+  t.run_for(600.0)
+  debug_assert(m.settings.get() == Some(comma_app_state::SettingsTab::Devices) && m.route.get() == comma_app_state::Route::Place(comma_app_state::Nav::Inbox), "Settings over the Inbox")
+  rpl_done(t)
+}
+
+test "An Inbox request in a Team Workspace waits in the cloud and offers Comma's places alone" {
+  let (_, _, t, _) = rpl_open([nt_machine("st-1", "Garage", true)], [("st-1", true)], installs=[NewTaskInstall::{ device_id: "dev_air", name: "Air", outdated: false, needs_access: false }], team=true, known=false)
+  debug_assert(!rsb_waits(t) && rpl_at(t, msg("station_task_cloud")), "ready at once, its computers not known")
+  t.click(view::Role::Button, label=msg("station_task_cloud"))
+  t.run_for(400.0)
+  debug_assert(shows(t, msg("coding_sandbox")) && !shows(t, msg("devices_section")) && !shows(t, "Garage") && !shows(t, "Air") && !shows(t, msg("settings_devices_add")), "no computer: \{joined(drawn_words(t))}")
+  debug_assert(t.get(view::Role::Menu, label=msg("station_task_machine")).rect.2 == comma_ui::tw(44.0), "no narrower than 176")
+  rpl_done(t)
+}
+
+test "The place menu says what Comma's places are beside the row the pointer is on, and its chip shows it holds the menu" {
+  let (_, _, t, _) = rpl_open([], [])
+  let chip = t.get(view::Role::Button, label=msg("station_task_cloud")).rect
+  let lit = fn() -> Bool {
+    let mut on = false
+    for d in t.drawn() { if d.ground == comma_ui::colors().bg_tertiary && (d.x - chip.0).abs() < 1.0 && (d.y - chip.1).abs() < 1.0 && (d.w - chip.2).abs() < 1.0 { on = true } }
+    on
+  }
+  debug_assert(!lit(), "at rest it has no ground")
+  debug_assert(chip.3 == comma_ui::tw(6.0), "24 high: \{chip.3}")
+  t.click(view::Role::Button, label=msg("station_task_cloud"))
+  t.run_for(400.0)
+  debug_assert(lit(), "open")
+  let over = fn(role : view::Role, label : String) {
+    let r = t.get(role, label=label).rect
+    t.move_to(r.0 + r.2 / 2.0, r.1 + r.3 / 2.0)
+    t.run_for(400.0)
+  }
+  over(view::Role::MenuItemCheckbox, msg("station_task_cloud"))
+  debug_assert(shows(t, msg("station_task_cloud_hint")) && !shows(t, msg("station_task_code_hint")), "the cloud's: \{joined(drawn_words(t))}")
+  let menu = t.get(view::Role::Menu, label=msg("station_task_machine")).rect
+  let tip = t.get(view::Role::Tooltip, label=msg("station_task_cloud_hint")).rect
+  debug_assert((tip.0 - (menu.0 + menu.2) - comma_tokens::space_lg).abs() < 1.0, "beside the menu: \{tip.0} \{menu.0 + menu.2}")
+  over(view::Role::MenuItem, msg("coding_sandbox"))
+  debug_assert(shows(t, msg("station_task_code_hint")) && !shows(t, msg("station_task_cloud_hint")), "Code's")
+  rpl_done(t)
+}
+
+test "The place menu is no wider than 384 (`container-xs`): a computer's long name is cut, not the menu's edge" {
+  let name = "A computer with a name far longer than any menu has the room to show on one line"
+  let (_, _, t, _) = rpl_open([nt_machine("st-1", name, true)], [("st-1", true)])
+  t.click(view::Role::Button, label=name)
+  t.run_for(400.0)
+  let w = t.get(view::Role::Menu, label=msg("station_task_machine")).rect.2
+  debug_assert(w == comma_tokens::width_xs, "384: \{w}")
+  rpl_done(t)
+}
+
+test "The place menu closed from the keys gives its chip the keys back and shows it; a pointer's pick or a press outside leaves no ring" {
+  let open = signals::signal(false)
+  let picked : signals::Ref[Int] = signals::ref_new(0)
+  let chip : signals::Ref[Option[view::View]] = signals::ref_new(None)
+  let item = fn(key : String, label : String) -> PlaceItem {
+    PlaceItem::{ key, section: "", label, chip: label, note: "", icon: "CloudIcon", checked: false, act: PlaceAct::AddDevice }
+  }
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let layer = comma_ui::Layer::new()
+    comma_ui::layer_node(root, layer)
+    let c = property_chip(root, fn() { "Place" }, "Place", fn() { comma_ui::cause(fn() { open.set(!open.untracked()) }) }, ghost=true, chevron=true)
+    chip.v = Some(c)
+    place_menu(layer, c, open, fn() { [item("a", "First"), item("b", "Second")] }, fn(_a : PlaceAct) { picked.v = picked.v + 1 }, label="Places")
+  }, w=600.0, h=400.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(200.0)
+  let ringed = fn() -> Bool { match chip.v { Some(c) => signals::untracked(fn() { c.focus_shown() }); None => false } }
+  let opened = fn() {
+    t.click(view::Role::Button, label="Place")
+    t.run_for(400.0)
+    debug_assert(open.get(), "open")
+  }
+  opened()
+  t.click(view::Role::MenuItem, label="First")
+  t.run_for(400.0)
+  debug_assert(!open.get() && picked.v == 1 && !ringed(), "picked by the pointer")
+  opened()
+  t.key(ui::key_code_down)
+  t.run_for(200.0)
+  t.key(ui::key_enter)
+  t.run_for(400.0)
+  debug_assert(!open.get() && picked.v == 2 && ringed(), "picked from the keys")
+  opened()
+  t.move_to(590.0, 390.0)
+  t.click(view::Role::Button, label="Close Places")
+  t.run_for(400.0)
+  debug_assert(!open.get() && picked.v == 2 && !ringed(), "a press outside")
+  opened()
+  t.key(ui::key_escape)
+  t.run_for(400.0)
+  debug_assert(!open.get() && picked.v == 2 && ringed(), "Escape")
+  t.dispose()
+}

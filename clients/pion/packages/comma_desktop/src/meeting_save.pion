@@ -1,0 +1,299 @@
+// A finished meeting recording made the file it is kept as (audio-capture/index.ts `stop`, encoder.ts,
+// drive-recordings.ts `save`): encoded to M4A where this system can (native/meeting_audio.c), named by its meeting
+// (`Zoom 2026-10-09 14.30-15.15.m4a`) in `recording/<day>/` of the person's Drive folder, or of this device's own
+// recordings where its workspace has no local Drive. On a thread of its own, so a long encode holds up neither the
+// window nor the recordings' other work.
+//
+// More lenient than Electron in one way: what cannot be encoded (no encoder here, a failure, 120 s gone) is kept as the
+// WAV it is, under the same name, and still goes to its Task; Electron gives such a recording up.
+
+import "comma_protocol"
+
+extern "C" fn comma_recording_encode_here() -> Int
+extern "C" fn comma_recording_encode_open(from : Ptr, to : Ptr) -> Ptr
+extern "C" fn comma_recording_encode_step(h : Ptr) -> Int
+extern "C" fn comma_recording_encode_close(h : Ptr) -> Int
+extern "C" fn comma_recording_copy_open(from : Ptr, to : Ptr) -> Ptr
+extern "C" fn comma_recording_copy_step(h : Ptr) -> Int
+extern "C" fn comma_recording_copy_close(h : Ptr) -> Int
+extern "C" fn comma_recording_link(from : Ptr, to : Ptr) -> Int
+extern "C" fn comma_recording_rename(from : Ptr, to : Ptr) -> Int
+
+///|
+/// How long an encode may take before the WAV is kept instead (encoder.ts).
+pub let RECORDING_ENCODE_MS : Int64 = 120000L
+
+///|
+/// How long a recording waits for a Drive node that is starting before it is kept on this device alone.
+pub let RECORDING_DRIVE_WAIT_MS : Int64 = 20000L
+
+///|
+/// The names of one meeting tried at most: `stem`, `stem (2)`...
+let RECORDING_NAMES_MAX : Int = 1000
+
+///|
+/// What the saving thread is asked.
+pub enum MeetingSaveCmd {
+  Save(MeetingSaveAsk, AtomicInt)
+  // Files this app made and nothing names any more: a WAV whose kept file is in the journal, a file kept for a meeting
+  // given up meanwhile.
+  Discard(ImmArray[String])
+}
+
+///|
+/// One recording to keep: its WAV, the folder it goes under and the day in it, its name without the extension, and the
+/// names Drive lists in that day's folder (another device's may not be on this disk).
+pub struct MeetingSaveAsk {
+  pub id : Int
+  pub wav : String
+  pub root : String
+  pub day : String
+  pub stem : String
+  pub taken : ImmArray[String]
+}
+
+///|
+pub enum MeetingSaveEv {
+  // (the ask, where it is kept, its name, its bytes, why it is not an M4A: "" it is)
+  Kept(Int, String, String, Int64, String)
+  // (nothing kept, the WAV where it was, and why)
+  Failed(Int, String)
+  // (told to stop first: nothing kept, the WAV where it was)
+  Stopped(Int)
+}
+
+///|
+/// Where the person's Drive keeps recordings on this device now.
+#derive(Eq)
+pub enum RecordingDriveAt {
+  // (the space, its folder)
+  DriveAt(String, String)
+  DriveStarting
+  DriveAway
+}
+
+///|
+/// The person's Drive as the recorder uses it (synchronicity_host.pion): where it is, the names it lists in one of its
+/// folders, and a file put there, told so it is listed and sent on (its space, path, name, bytes).
+pub struct RecordingDrive {
+  pub at : () -> RecordingDriveAt
+  pub names : (String) -> Array[String]
+  pub took : (String, String, String, Int64) -> Unit
+}
+
+///|
+/// Makes `to` the M4A of the WAV `from`; `goes` says before each step whether to go on. A file left at `to` by a
+/// failure is the caller's to remove.
+pub struct RecordingEncoder {
+  pub here : Bool
+  pub run : (String, String, () -> Bool) -> Result[Unit, String]
+}
+
+///|
+/// This system's own: AudioToolbox's on macOS, none elsewhere (Electron's encoder is a macOS helper too).
+pub fn system_recording_encoder() -> RecordingEncoder {
+  RecordingEncoder::{
+    here: (unsafe { comma_recording_encode_here() }) == 1,
+    run: fn(from : String, to : String, goes : () -> Bool) -> Result[Unit, String] {
+      let h = unsafe { comma_recording_encode_open(from.as_cstr(), to.as_cstr()) }
+      let _ = from.length() + to.length()
+      if ptr_is_null(h) {
+        return Err("the encoder could not begin")
+      }
+      let mut went = true
+      let mut said = 1
+      while said == 1 && went {
+        went = goes()
+        if went {
+          said = unsafe { comma_recording_encode_step(h) }
+        }
+      }
+      let closed = unsafe { comma_recording_encode_close(h) }
+      if !went {
+        Err("stopped")
+      } else if said != 0 || closed != 0 {
+        Err("the encoder failed")
+      } else {
+        Ok(())
+      }
+    },
+  }
+}
+
+///|
+/// `to` made another name of the file `from`: 0 made, 1 the name is taken, 2 this volume (or these two) cannot, -1.
+pub fn system_recording_link(from : String, to : String) -> Int {
+  let rc = unsafe { comma_recording_link(from.as_cstr(), to.as_cstr()) }
+  let _ = from.length() + to.length()
+  rc
+}
+
+///|
+/// The saving thread's step.
+pub fn meeting_save_step(
+  w : World,
+  cmd : MeetingSaveCmd,
+  emit : (MeetingSaveEv) -> Unit,
+  encoder~ : RecordingEncoder = system_recording_encoder(),
+  now_ms~ : () -> Int64 = fn() { clock_monotonic_us() / 1000L },
+  link~ : (String, String) -> Int = system_recording_link,
+) -> Unit {
+  match cmd {
+    MeetingSaveCmd::Discard(paths) => {
+      for p in paths.to_array() {
+        let _ = fs_remove(w, p)
+      }
+    }
+    MeetingSaveCmd::Save(ask, stop) => emit(save_recording(w, ask, encoder, fn() { stop.load() != 0 }, now_ms, link))
+  }
+}
+
+fn save_recording(w : World, ask : MeetingSaveAsk, encoder : RecordingEncoder, stopped : () -> Bool, now_ms : () -> Int64, link : (String, String) -> Int) -> MeetingSaveEv {
+  if stopped() {
+    return MeetingSaveEv::Stopped(ask.id)
+  }
+  // (named after its WAV: one a kill left is this recording's, and is replaced here when it is recovered)
+  let scratch = ask.wav + ".partial.m4a"
+  let _ = fs_remove(w, scratch)
+  let until = now_ms() + RECORDING_ENCODE_MS
+  let encoded : Result[Unit, String] = if !encoder.here {
+    Err("no encoder on this system")
+  } else {
+    match (encoder.run)(ask.wav, scratch, fn() { !stopped() && now_ms() < until }) {
+      Ok(_) => if fs_size(w, scratch) > 0L { Ok(()) } else { Err("the encoder wrote nothing") }
+      Err(why) => Err(if now_ms() >= until { "the encoder took too long" } else { why })
+    }
+  }
+  let (from, ext, why) = match encoded {
+    Ok(_) => (scratch, ".m4a", "")
+    Err(why) => (ask.wav, ".wav", why)
+  }
+  let kept = if stopped() { Err("stopped") } else { keep_named(w, ask, from, ext, stopped, link) }
+  let size = fs_size(w, from)
+  let _ = fs_remove(w, scratch)
+  match kept {
+    Ok((path, name)) =>
+      if stopped() {
+        let _ = fs_remove(w, path)
+        MeetingSaveEv::Stopped(ask.id)
+      } else {
+        MeetingSaveEv::Kept(ask.id, path, name, size, why)
+      }
+    Err(e) => if stopped() { MeetingSaveEv::Stopped(ask.id) } else { MeetingSaveEv::Failed(ask.id, e) }
+  }
+}
+
+// The file `from` put in its day's folder under the first name no file there has, a recording's outputs counted
+// (drive-recordings.ts `#unusedName`: `stem`, `stem (2)`...). Never over a file, whoever makes one meanwhile.
+fn keep_named(w : World, ask : MeetingSaveAsk, from : String, ext : String, stopped : () -> Bool, link : (String, String) -> Int) -> Result[(String, String), String] {
+  let os = desktop_os()
+  let folder = ["recording", ask.day]
+  // (before a folder is made for it; a number added to the name makes none unsafe)
+  if safe_drive_rel_path(folder, ask.stem + ext) is None {
+    return Err("Unsafe file name")
+  }
+  let dir = drive_folder_under(w, ask.root, folder, os)?
+  let sep = if os == DesktopOs::Windows { "\\" } else { "/" }
+  let taken = ask.taken.to_array()
+  for f in fs_list_dir(w, dir) {
+    taken.push(f)
+  }
+  // (what is linked into the folder: the file itself where the volume is the same, else a hidden copy of it there)
+  let mut whole = from
+  let mut copied = ""
+  let mut out : Result[(String, String), String] = Err("Too many recordings of this name")
+  let mut n = 1
+  while n <= RECORDING_NAMES_MAX {
+    let stem = if n == 1 { ask.stem } else { ask.stem + " (" + n.to_string() + ")" }
+    let name = stem + ext
+    let mut free = true
+    for f in taken {
+      free = free && !f.starts_with(stem + ".")
+    }
+    if !free {
+      n = n + 1
+      continue
+    }
+    let dest = dir + sep + name
+    let mut rc = link(whole, dest)
+    if rc == 2 && copied == "" {
+      let at = dir + sep + "." + base_name(ask.wav) + ".partial"
+      let _ = fs_remove(w, at)
+      copied = at
+      match copy_file(from, at, stopped) {
+        Ok(_) => ()
+        Err(e) => {
+          out = Err(e)
+          break
+        }
+      }
+      whole = at
+      rc = link(whole, dest)
+    }
+    // (a volume without a second name for a file: the copy itself renamed)
+    if rc == 2 {
+      rc = unsafe { comma_recording_rename(whole.as_cstr(), dest.as_cstr()) }
+    }
+    let _ = whole.length() + dest.length()
+    if rc == 0 {
+      out = Ok((dest, name))
+      break
+    }
+    if rc != 1 {
+      out = Err("Could not write the recording: " + name)
+      break
+    }
+    n = n + 1
+  }
+  if copied != "" {
+    let _ = fs_remove(w, copied)
+  }
+  out
+}
+
+fn copy_file(from : String, to : String, stopped : () -> Bool) -> Result[Unit, String] {
+  let h = unsafe { comma_recording_copy_open(from.as_cstr(), to.as_cstr()) }
+  let _ = from.length() + to.length()
+  if ptr_is_null(h) {
+    return Err("Could not copy the recording")
+  }
+  let mut said = 1
+  while said == 1 {
+    said = if stopped() { -1 } else { unsafe { comma_recording_copy_step(h) } }
+  }
+  let closed = unsafe { comma_recording_copy_close(h) }
+  if said == 0 && closed == 0 { Ok(()) } else { Err("Could not copy the recording") }
+}
+
+///|
+/// When a recording's capture began, as its WAV's name says it (`recording-<ms>-<n>.wav`, `AudioHost::start`); 0 it
+/// does not.
+pub fn capture_started_ms(wav : String) -> Int64 {
+  let name = base_name(wav)
+  if !name.starts_with(RECORDING_PREFIX) {
+    return 0L
+  }
+  let rest = name.slice(RECORDING_PREFIX.length(), name.length())
+  let mut n = 0L
+  let mut i = 0
+  while i < rest.length() && i < 16 && rest.code_unit_at(i) >= 0x30 && rest.code_unit_at(i) <= 0x39 {
+    n = n * 10L + (rest.code_unit_at(i) - 0x30).to_int64()
+    i = i + 1
+  }
+  if i < rest.length() && rest.code_unit_at(i) == 0x2D { n } else { 0L }
+}
+
+///|
+/// The name a meeting's recording takes for its app (meeting-recorder/index.ts `start`): `Meeting` for one started by
+/// hand and for one in another browser, whose name is no platform.
+pub fn meeting_file_platform(key : String, app : String) -> String {
+  if app == "" || comma_protocol::is_manual_meeting_key(key) {
+    return "Meeting"
+  }
+  for a in meeting_apps_catalog() {
+    if a.name == app && a.kind == MeetingAppKind::Browser {
+      return "Meeting"
+    }
+  }
+  app
+}

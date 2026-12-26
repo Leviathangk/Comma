@@ -53,6 +53,7 @@ describe("Button icon slot sizing", () => {
       { name: "larger", rootFontSize: 20 },
     ] as const;
     const expectedHeights = { small: 24, medium: 28, normal: 32, large: 36 } as const;
+    const expectedRadii = { small: 6, medium: 6, normal: 8, large: 8 } as const;
     const expectedSlotSizes = { small: 14, medium: 14, normal: 16, large: 16 } as const;
 
     try {
@@ -91,6 +92,9 @@ describe("Button icon slot sizing", () => {
             const iconOnlyRect = iconOnly!.getBoundingClientRect();
             const iconOnlySlotRect = iconOnlySlot!.getBoundingClientRect();
             expect(buttonRect.height).toBeCloseTo(expectedHeight, 2);
+            expect(
+              Number.parseFloat(getComputedStyle(button!).borderTopLeftRadius)
+            ).toBeCloseTo(expectedRadii[size], 1);
             expect(iconOnlyRect.width).toBeCloseTo(expectedHeight, 2);
             expect(iconOnlyRect.height).toBeCloseTo(expectedHeight, 2);
             expect(iconOnlySlotRect.left).toBeGreaterThanOrEqual(

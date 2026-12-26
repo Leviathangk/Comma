@@ -132,16 +132,18 @@ test "bridge attachments: a pasted image and dropped files go to the workspace's
   let r = signed_in()
   r.b.attach("home", [("p1", "shot.png", "PNG".to_bytes())], true)
   r.b.attach("home", [("p1", "shot.png", "PNG".to_bytes()), ("d1", "plan.txt", "plan".to_bytes()), ("d2", "empty.txt", "".to_bytes())], false)
-  debug_assert(sent(r, "UploadGroupFile") == 2, "each once; an empty one refused")
+  r.b.refuse_attachments("home", [("huge.iso", "too large")])
+  debug_assert(sent(r, "UploadGroupFile") == 3, "each once, an empty one too")
   let a = r.b.attachments().of("home")
-  debug_assert(a.items.length() == 3 && a.items[2].name == "empty.txt" && !a.ready(), "empty file retained, send blocked")
-  r.b.remove_attachment(a.items[2].key)
+  debug_assert(a.items.length() == 4 && a.items[3].name == "huge.iso" && !a.ready(), "refused file retained, send blocked")
+  r.b.remove_attachment(a.items[3].key)
   let ready = r.b.attachments().of("home")
-  debug_assert(ready.ready() && ready.paths().length() == 2, "uploaded: ready after removal")
+  debug_assert(ready.ready() && ready.paths().length() == 3, "uploaded: ready after removal")
   r.b.clear_attachments()
   debug_assert(r.b.attachments().of("home").items.length() == 0, "sent: let go")
   // (another workspace, or another account: none of them carried over)
-  r.b.attach("home", [("p2", "next.png", "PNG".to_bytes()), ("p-empty", "empty", Bytes::new(0))], true)
+  r.b.attach("home", [("p2", "next.png", "PNG".to_bytes())], true)
+  r.b.refuse_attachments("home", [("huge.iso", "too large")])
   debug_assert(!r.b.attachments().of("home").ready(), "failure before workspace switch")
   r.b.team(comma_core::TeamCmd::CreateTeam("Smoke Team", ""))
   debug_assert(r.b.attachments().by.length() == 0, "a workspace switch lets them go")
@@ -219,7 +221,7 @@ test "P-491 direct account switch clears rejected attachments even with the same
   let first = m.user_id.get()
   let ws = m.rt.workspace.get()
   r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::SetDraft("home", "first draft"))))
-  r.b.attach("home", [("drop-empty", "empty.txt", Bytes::new(0))], false)
+  r.b.refuse_attachments("home", [("huge.iso", "too large")])
   debug_assert(m.draft_for("home") == "first draft" && m.pasted_for("home").items.length() == 1 && !m.pasted_for("home").ready(), "first account holds the refusal")
   hold.on = true
   r.app.host.cmd(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::AddAccount))
@@ -243,7 +245,7 @@ test "P-491 direct Home send preserves a ready picked file while an intake failu
   let (r, home) = attach_run()
   r.b.picked(comma_app_state::PickFor::PickAttach, [("ready.txt", "ready".to_bytes())])
   attach_answer(r, 201, "{\"path\":\"/uploads/ready.txt\",\"name\":\"ready.txt\",\"size\":5}")
-  r.b.refuse_attachments("home", [("empty.txt", "empty")])
+  r.b.refuse_attachments("home", [("huge.iso", "too large")])
   r.b.act(comma_app_state::AppAction::SendTo("home", "Read"))
   debug_assert(home.length() == 0 && r.b.model.attachments_for("home").length() == 1, "no partial direct send")
   let key = r.b.model.pasted_for("home").items[0].key
@@ -257,26 +259,101 @@ test "P-491 phones and question cards never get non-removable intake errors" {
   let info = test_info()
   let app = DemoApp::new({ ..info, client_kind: comma_protocol::ClientKind::Ios }, fn(_s : comma_core::Settings) { () })
   let phone = Bridge::new(app.ports(fn(_) { () }, comma_app_state::Platform::Linux, false))
-  phone.attach("home", [("paste-1", "empty.png", Bytes::new(0))], true)
-  debug_assert(phone.attachments().of("home").items.length() == 0, "no hidden phone gate")
+  let pasted : Array[(String, String, Bytes)] = []
+  let picked : Array[(String, Bytes)] = []
+  for i in 0..<(comma_app_state::ATTACHMENTS_MAX + 1) {
+    let name = "shot-" + i.to_string() + ".png"
+    pasted.push(("paste-" + i.to_string(), name, "PNG".to_bytes()))
+    picked.push((name, "PNG".to_bytes()))
+  }
+  let failed = fn(items : Array[comma_app_state::DraftAttachment]) {
+    let mut n = 0
+    for a in items {
+      if a.key.starts_with(comma_app_state::intake_failure_prefix) { n = n + 1 }
+    }
+    n
+  }
+  phone.attach("home", pasted, true)
+  let on_phone = phone.attachments().of("home").items
+  debug_assert(on_phone.length() == comma_app_state::ATTACHMENTS_MAX && failed(on_phone) == 0, "no hidden phone gate")
   let r = signed_in()
-  r.b.picked(comma_app_state::PickFor::PickCardImages("q"), [("empty.png", Bytes::new(0))])
-  debug_assert(r.b.model.card_images("q").items.length() == 0, "no dead retry")
+  r.b.picked(comma_app_state::PickFor::PickCardImages("q"), picked)
+  let on_card = r.b.model.card_images("q").items
+  debug_assert(on_card.length() == comma_app_state::ATTACHMENTS_MAX && failed(on_card) == 0, "no dead retry")
   r.b.assert_current()
   phone.assert_current()
 }
 
+test "camera photos: with no maker, a card's, a composer's and New task's are left out and said once; what is beside them goes" {
+  let photos = [("IMG_1.HEIC", "PHOTO".to_bytes()), ("shot.png", "PNG".to_bytes()), ("two.heif", "PHOTO".to_bytes())]
+  let names = fn(b : Bridge, thread : String) -> String {
+    let out : Array[String] = []
+    for a in b.attachments().of(thread).items { out.push(a.name) }
+    for a in signals::untracked(fn() { b.model.attachments_for(thread) }) { out.push(a.name) }
+    out.join(",")
+  }
+  let said = fn(b : Bridge) -> Int {
+    let mut n = 0
+    for x in signals::untracked(fn() { b.model.ui.notice_queue.get() }) { if x.said == "chat_heic_unsupported_browser" { n = n + 1 } }
+    n
+  }
+  let card = comma_app_state::card_thread("q")
+  let r = signed_in()
+  for i, x in [(comma_app_state::PickFor::PickCardImages("q"), card), (comma_app_state::PickFor::PickNewTask, comma_app_state::new_task_thread), (comma_app_state::PickFor::PickAttach, "t-pick")] {
+    r.b.picked_for("t-pick", x.0, photos)
+    debug_assert(names(r.b, x.1) == "shot.png" && said(r.b) == i + 1, "picked for " + x.1 + ": " + names(r.b, x.1))
+  }
+  r.b.attach("t-paste", [("p1", "IMG_1.HEIC", "PHOTO".to_bytes()), ("p2", "shot.png", "PNG".to_bytes())], true)
+  debug_assert(names(r.b, "t-paste") == "shot.png" && said(r.b) == 4, "pasted")
+  r.b.attach("t-paste", [("p3", "IMG_2.HEIC", "PHOTO".to_bytes())], true)
+  debug_assert(names(r.b, "t-paste") == "shot.png" && said(r.b) == 5, "alone")
+  // (a maker takes a conversation's and a card's, never New task's; a card's stand on it at once, in their places)
+  let made : Array[String] = []
+  r.b.on_held_photos(Some(fn(p : HeldPhoto) { made.push(p.thread + " " + p.name) }))
+  r.b.on_camera_photos(Some(fn(thread : String, given : Array[(String, Bytes)]) { for g in given { made.push(thread + " " + g.0) } }))
+  r.b.picked_for("t-made", comma_app_state::PickFor::PickAttach, photos)
+  r.b.picked_for("t-made", comma_app_state::PickFor::PickCardImages("q2"), photos)
+  debug_assert(made == ["t-made IMG_1.HEIC", "t-made two.heif", comma_app_state::card_thread("q2") + " IMG_1.HEIC", comma_app_state::card_thread("q2") + " two.heif"] && said(r.b) == 5, "handed to it: " + made.join(","))
+  debug_assert(names(r.b, comma_app_state::card_thread("q2")) == "IMG_1.HEIC,shot.png,two.heif", "on the card: " + names(r.b, comma_app_state::card_thread("q2")))
+  r.b.attach(comma_app_state::new_task_thread, [("p4", "IMG_3.HEIC", "PHOTO".to_bytes())], true)
+  debug_assert(made.length() == 4 && said(r.b) == 6, "New task's never")
+  r.b.assert_current()
+  // (a phone's go as they are)
+  let info = test_info()
+  let app = DemoApp::new({ ..info, client_kind: comma_protocol::ClientKind::Ios }, fn(_s : comma_core::Settings) { () })
+  let phone = Bridge::new(app.ports(fn(_) { () }, comma_app_state::Platform::Linux, false))
+  phone.attach("home", [("p1", "IMG_1.HEIC", "PHOTO".to_bytes())], true)
+  debug_assert(names(phone, "home") == "IMG_1.HEIC" && said(phone) == 0, "a phone's")
+}
+
 test "P-491 a failed row does not consume the final local restore slot" {
   let r = signed_in()
-  r.b.refuse_attachments("home", [("bad.txt", "empty")])
+  r.b.refuse_attachments("home", [("bad.txt", "too large")])
   let files : Array[(String, String, String, String, Int64)] = []
-  for i in 0..<comma_app_state::ATTACHMENTS_MAX {
+  for i in 0..<comma_app_state::LOCAL_FILES_MAX {
     let name = "note-" + i.to_string() + ".txt"
     files.push((name, "/fixture/" + name, name, "text/plain", 4L))
   }
   r.b.restore_local_items("home", files)
   let draft = r.b.attachments().of("home")
-  debug_assert(draft.attachment_count() == comma_app_state::ATTACHMENTS_MAX && draft.attachment_count(include_local=false) == 0, "all local receipts restored")
-  debug_assert(draft.items.length() == comma_app_state::ATTACHMENTS_MAX + 1 && !draft.ready(), "unresolved failure still gates send")
+  debug_assert(draft.attachment_count() == comma_app_state::LOCAL_FILES_MAX && draft.attachment_count(include_local=false) == 0, "all local receipts restored")
+  debug_assert(draft.items.length() == comma_app_state::LOCAL_FILES_MAX + 1 && !draft.ready(), "unresolved failure still gates send")
+  r.b.assert_current()
+}
+
+test "local files: a message full of uploads takes files from this computer still, and gets back those it had" {
+  let r = signed_in()
+  let pasted : Array[(String, String, Bytes)] = []
+  for i in 0..<comma_app_state::ATTACHMENTS_MAX { pasted.push(("u" + i.to_string(), "u" + i.to_string() + ".txt", "x".to_bytes())) }
+  r.b.attach("home", pasted, false)
+  r.b.attach_paths("home", [("path-1", "a.zip", "/fixture/a.zip", 9L), ("path-2", "shot.png", "/fixture/shot.png", 9L)])
+  let names = fn() {
+    let out : Array[String] = []
+    for d in r.b.attachments().of("home").items { if d.is_local() { out.push(d.key) } }
+    out
+  }
+  debug_assert(names() == ["path-1"] && r.b.attachments().of("home").attachment_count() == comma_app_state::ATTACHMENTS_MAX + 1, "the archive, not the picture")
+  r.b.restore_local_items("home", [("note", "/fixture/note.txt", "note.txt", "text/plain", 4L)])
+  debug_assert(names() == ["path-1", "note"], "given back: " + names().join(","))
   r.b.assert_current()
 }

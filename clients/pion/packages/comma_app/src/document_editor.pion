@@ -9,6 +9,7 @@
 // written over the newer one.
 
 import "comma_app_state"
+import "comma_protocol"
 import "comma_tokens"
 import "comma_ui"
 import "hostapi"
@@ -103,7 +104,11 @@ pub let doc_write_ms : Double = 250.0
 pub struct DocEditing {
   // (it is read, never edited: drawn by the same rows, so that its words are where they are edited)
   reading : Bool
+  // (it is two versions compared, whose code is plain words)
+  mut compared : Bool
   mut passage : Option[PassageTarget]
+  // (a conversation's document: its pictures are the conversation's, not the host's)
+  mut pictures : Option[ChatPictures]
   file : String
   front : String
   ed : comma_app_state::PmEditor
@@ -153,6 +158,10 @@ pub struct DocEditing {
   // (the page drawn, while it is: how wide a picture may be; and each line's node)
   page : signals::Ref[Option[view::View]]
   nodes : Map[String, view::View]
+  // (each row's node, with the space over it)
+  rows : Map[String, view::View]
+  // (the whole version, where the page is one being typed in: its outline is of all of it)
+  mut whole : Option[comma_app_state::PmNode]
   // (the panel the page is read in, whose edges what stands over the page keeps to; none: the page's own box)
   frame : signals::Ref[Option[view::View]]
   // (each cell of a table drawn, by its first line's name)
@@ -195,22 +204,24 @@ fn picture_named(alt : String) -> String {
   msg("file_preview_remote_image", args=[("name", if alt != "" { alt } else { "image" })])
 }
 
-// (a document's page, kept by none but who has it; `reading`: it takes no edit)
-fn doc_editing_made(id : String, markdown : String, etag : String, edited : (String) -> Unit, reading : Bool) -> DocEditing {
-  let (front, doc) = comma_app_state::document_page(markdown, read=reading, named=picture_named)
+// (a document's page, kept by none but who has it; `reading`: it takes no edit; `page`: one made already)
+fn doc_editing_made(id : String, markdown : String, etag : String, edited : (String) -> Unit, reading : Bool, page? : comma_app_state::PmNode) -> DocEditing {
+  let (front, doc) = match page { Some(p) => ("", p); None => comma_app_state::document_page(markdown, read=reading, named=picture_named) }
   let writing = comma_app_state::page_writing()
   let baseline = comma_app_state::page_markdown(front, doc, last=writing)
   let keys = hostapi::keys_platform()
-  let page = comma_app_state::page_view(doc)
+  let rows = comma_app_state::page_view(doc)
   DocEditing::{
     reading,
+    compared: false,
     passage: None,
+    pictures: None,
     file: id,
     front,
     ed: comma_app_state::pm_editor(doc, mac=keys == 0 || keys == 1),
-    view: page,
+    view: rows,
     surface: signals::ref_new(None),
-    order: signals::signal(page.shown([])),
+    order: signals::signal(rows.shown([])),
     picked: signals::signal(0),
     changed: signals::signal(0),
     written: signals::signal(0),
@@ -237,6 +248,8 @@ fn doc_editing_made(id : String, markdown : String, etag : String, edited : (Str
     edited,
     page: signals::ref_new(None),
     nodes: Map::new(),
+    rows: Map::new(),
+    whole: None,
     frame: signals::ref_new(None),
     cells: Map::new(),
     press: no_press,
@@ -440,11 +453,18 @@ fn DocEditing::focus(self : DocEditing) -> Unit {
 ///|
 /// The page's headings, of its own blocks: where each starts, its level and its words (the outline).
 pub fn DocEditing::headings(self : DocEditing) -> Array[(Int, Int, String)] {
+  headings_in(self.whole.unwrap_or(self.ed.doc))
+}
+
+fn headings_in(doc : comma_app_state::PmNode) -> Array[(Int, Int, String)] {
   let out : Array[(Int, Int, String)] = []
   let mut at = 0
-  for k in self.ed.doc.kids {
+  for k in doc.kids {
     if k.kind == comma_app_state::PmKind::PmHeading {
-      out.push((at, k.num, comma_app_state::line_text(k)))
+      // (of two versions compared, as the newer has them)
+      if comma_app_state::diff_of(k.marks) >= 0 {
+        out.push((at, k.num, comma_protocol::split_es_whitespace(comma_app_state::line_text_now(k)).join(" ")))
+      }
     }
     at += k.node_size()
   }
@@ -481,25 +501,6 @@ pub fn DocEditing::toggle_section(self : DocEditing, pos : Int) -> Unit {
     })
   })
   self.did(sight=false)
-}
-
-///|
-/// The caret put in the heading that starts at `pos`, whatever folds it away shown first; `reveal` given its line once it
-/// is laid out.
-pub fn DocEditing::go_to(self : DocEditing, pos : Int, reveal~ : (view::View) -> Unit) -> Unit {
-  self.pick(self.ed.doc.near(pos + 1))
-  self.focus()
-  match (self.page.v, self.view.spot(pos + 1)) {
-    (Some(page), Some((line, _))) if page.alive() => {
-      let _ = ui::after(page, 1.0, fn() {
-        match self.nodes.get(line.key) {
-          Some(v) if v.alive() => reveal(v)
-          _ => ()
-        }
-      })
-    }
-    _ => ()
-  }
 }
 
 
@@ -1039,12 +1040,13 @@ fn pictures_among(files : Array[(String, Bytes)]) -> Array[(String, Bytes)] {
 /// of its own after the page's block that holds the place `at` (none: the caret's), its words its file's name without its
 /// extension; anything else left out; none while the document is being saved.
 pub fn take_pictures(e : DocEditing, files : Array[(String, Bytes)], at~ : Int = -1) -> Unit {
-  let host = match document_pictures.v { Some(h) => h; None => return }
+  let host = match e.pictures_host() { Some(h) if e.takes_pictures() => h; _ => return }
   // (none taken while the document is being saved)
   if e.held() {
     return
   }
-  let pictures = pictures_among(files)
+  // (a conversation's names its own)
+  let pictures = if e.pictures is Some(_) { files } else { pictures_among(files) }
   if pictures.length() == 0 {
     return
   }

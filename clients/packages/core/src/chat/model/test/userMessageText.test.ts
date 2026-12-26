@@ -92,6 +92,27 @@ Q3 Revenue
     });
   });
 
+  it("leaves a whiteboard edit's or selection's context to the agent and shows the words", () => {
+    const edit = [
+      "Make it misty blue wool",
+      "",
+      "<user-reminder>",
+      '<whiteboard_edit_context board_id="wb_t1" placeholder_node_id="n_2" source_node_id="n_1" action="quick_edit" source_file_path="/uploads/abcdefghijklmnopqrstuv-cloak.png" source_title="Cloak"/>',
+      "</user-reminder>",
+    ].join("\n");
+    expect(decodeUserMessage(edit).body).toBe("Make it misty blue wool");
+    const selection = [
+      "Compare these",
+      "",
+      "<user-reminder>",
+      '<whiteboard_selection_context board_id="wb_t1" board_title="Coats">',
+      '  <node id="n_1" title="Cloak" file_path="/uploads/abcdefghijklmnopqrstuv-cloak.png" size="640x640" crop="0.00,0.00,1.00,1.00"/>',
+      "</whiteboard_selection_context>",
+      "</user-reminder>",
+    ].join("\n");
+    expect(decodeUserMessage(selection).body).toBe("Compare these");
+  });
+
   it("shows an attached text sent alone, and leaves a header without quoted lines as words", () => {
     expect(
       decodeUserMessage(

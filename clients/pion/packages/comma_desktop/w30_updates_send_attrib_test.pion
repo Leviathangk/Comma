@@ -110,15 +110,10 @@ fn w30_velo_ledger(data : Bytes, version : String, feed : String, state : VeloSt
 }
 
 fn w30_velo_stage_files(w : World, c : VeloCtx, pkg : Bytes, helper : String) -> Unit {
+  // (elsewhere than on Windows `\` is a letter of a name, and these directories of no use)
+  debug_assert(fs_mkdir_p(w, velo_packages(c)) && fs_mkdir_p(w, c.data), "the packages' and the app's directories")
   debug_assert(fs_write_bytes(w, velo_packages(c) + sep() + "p-full.nupkg", pkg) is Ok(_), "write staged nupkg")
   debug_assert(fs_write_bytes(w, c.install.root + sep() + "Update.exe", helper.to_bytes()) is Ok(_), "write Update.exe")
-}
-
-fn w30_velo_clean(w : World, c : VeloCtx, tmp : String) -> Unit {
-  let _ = fs_remove(w, velo_ledger_path(c))
-  let _ = fs_remove(w, velo_packages(c) + sep() + "p-full.nupkg")
-  let _ = fs_remove(w, c.install.root + sep() + "Update.exe")
-  let _ = fs_remove(w, tmp)
 }
 
 test "w30 desktop P-467: auto-first dedupe, same-file skip, real hostapi polling, and velopack Assets:[] recheck" (w : World) {
@@ -134,8 +129,7 @@ test "w30 desktop P-467: auto-first dedupe, same-file skip, real hostapi polling
   let last_fetch_name = signals::ref_new("")
   let applied_args : Array[String] = []
 
-  let velo_tmp = "/tmp/comma-w30-velo-shell-" + comma_net::os_random_i64().abs().to_string()
-  let _ = fs_mkdir_private(velo_tmp)
+  let velo_tmp = px_dir(w, "w30-velo-shell")
   let velo_feed_url = "https://updates.example.com/releases.staging.json"
   let velo_ctx = w30_velo_ctx(velo_tmp, "2.0.0-pion.1", velo_feed_url)
   let velo_helper = "updater 1.2.0"
@@ -329,7 +323,7 @@ test "w30 desktop P-467: auto-first dedupe, same-file skip, real hostapi polling
   shell.feed_said(UpdateEv::VeloDone(VeloOutcome::VeloReadyAt("2.0.0-pion.3")))
   debug_assert(signals::untracked(fn() { m.update.get() }) == comma_app_state::UpdateView::ReadyOnRestart("2.0.0-pion.3"), "VeloReadyAt(v2) upgrades to v2")
 
-  w30_velo_clean(w, velo_ctx, velo_tmp)
+  px_done(w, velo_tmp)
   native.update_fetch = prior_fetch
   native.update_state = prior_state
   native.update_apply = prior_apply
@@ -340,8 +334,7 @@ test "w30 desktop P-467: auto-first dedupe, same-file skip, real hostapi polling
 }
 
 test "w30 desktop P-467: velopack still_ready shares velo_gate and full_check on Assets:[] and VeloFailedBefore" (w : World) {
-  let tmp = "/tmp/comma-w30-velo-gate-" + comma_net::os_random_i64().abs().to_string()
-  let _ = fs_mkdir_private(tmp)
+  let tmp = px_dir(w, "w30-velo-gate")
   let feed = "https://updates.example.com/releases.staging.json"
   let other_feed = "https://other.example.com/releases.staging.json"
   let helper = "updater 1.2.0"
@@ -385,7 +378,7 @@ test "w30 desktop P-467: velopack still_ready shares velo_gate and full_check on
   debug_assert(write_ledger(c, w30_velo_ledger(pkg, "2.0.0-pion.2", feed, VeloState::VeloReady, [])), "restore ready ledger")
   debug_assert(velo_check_feed(w, c, empty_feed, noop_prog) == VeloOutcome::VeloReadyAt("2.0.0-pion.2"), "intact matching VeloReady stays ready on Assets:[]")
 
-  w30_velo_clean(w, c, tmp)
+  px_done(w, tmp)
 }
 
 test "w30 desktop P-470: device attribution follows real status.json connected/disconnected/error/missing ticks and isolates stale session epochs" {
@@ -609,11 +602,13 @@ test "w30 desktop P-470: station abnormal exit revokes connected device attribut
   let station_dir = tmp + "/station"
   let _ = fs_mkdir_private(station_dir)
   let keep = station_dir + "/keep"
-  let stub = tmp + "/stub-station.sh"
-  let stub_script = "#!/bin/sh\nSLEEP=/bin/sleep\n[ -x \"$SLEEP\" ] || SLEEP=/usr/bin/sleep\n[ -x \"$SLEEP\" ] || SLEEP=sleep\ni=0\nwhile [ -f \"$COMMA_STATION_DATA/keep\" ] && [ \"$i\" -lt 600 ]; do\n  i=$((i + 1))\n  \"$SLEEP\" 0.05 || break\ndone\nexit 1\n"
+  // (Windows: a batch file, started as the station is, by its path with `\\`; `ping` lets a moment pass between looks)
+  let win = desktop_os() == DesktopOs::Windows
+  let stub = if win { tmp.replace("/", "\\") + "\\stub-station.cmd" } else { tmp + "/stub-station.sh" }
+  let stub_script = if win { "@echo off\r\nset i=0\r\n:look\r\nif not exist \"%COMMA_STATION_DATA%\\keep\" exit 1\r\nset /a i+=1\r\nif %i% geq 3000 exit 1\r\n\"%SystemRoot%\\System32\\ping.exe\" -n 1 127.0.0.1 >nul\r\ngoto look\r\n" } else { "#!/bin/sh\nSLEEP=/bin/sleep\n[ -x \"$SLEEP\" ] || SLEEP=/usr/bin/sleep\n[ -x \"$SLEEP\" ] || SLEEP=sleep\ni=0\nwhile [ -f \"$COMMA_STATION_DATA/keep\" ] && [ \"$i\" -lt 600 ]; do\n  i=$((i + 1))\n  \"$SLEEP\" 0.05 || break\ndone\nexit 1\n" }
   debug_assert(fs_write_atomic(keep, "1", mode_0600=true), "write keep flag")
-  debug_assert(fs_write_atomic(stub, stub_script, mode_0600=true), "write stub-station.sh")
-  debug_assert(ls_fs_chmod_exec(stub), "chmod +x stub-station.sh")
+  debug_assert(fs_write_atomic(stub, stub_script, mode_0600=true), "write the stub station")
+  debug_assert(ls_fs_chmod_exec(stub), "the stub station made to run")
 
   let st = StationWorkerState::new(tmp, tmp, tmp, desktop_os(), bin_override=stub)
   let events : Array[(String, String)] = []
@@ -658,7 +653,7 @@ test "w30 desktop P-470: station abnormal exit revokes connected device attribut
 
   // Restore stub and keep flag -> process restarts, but stale updated_at=1000 stays rejected until fresh status is written
   debug_assert(fs_write_atomic(keep, "1", mode_0600=true), "restore keep flag")
-  debug_assert(fs_write_atomic(stub, stub_script, mode_0600=true), "restore stub-station.sh")
+  debug_assert(fs_write_atomic(stub, stub_script, mode_0600=true), "restore the stub station")
   debug_assert(ls_fs_chmod_exec(stub), "chmod +x restored stub")
   events.clear()
   station_step_at(1020_000L, "", st, StationCmd::Tick, cap)

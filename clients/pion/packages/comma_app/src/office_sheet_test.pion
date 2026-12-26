@@ -1,0 +1,562 @@
+// A workbook's preview (SheetFilePreview.tsx): what each cell says by its number format, merged cells, columns' widths,
+// what is hidden, links, the bounds, and the grid as it is laid out and scrolled.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_tokens"
+import "comma_ui"
+import "ui"
+import "view"
+
+// ---- Its files
+
+// (a workbook: `sheets` each a name, a `state` ("" shown) and its part's inside; `styles` the inside of `styles.xml`; `book`
+// what the workbook says before its sheets; `links` the first sheet's relationships, an id and an address each)
+fn osh_book(sheets : Array[(String, String, String)], styles~ : String = "", book~ : String = "", links~ : Array[(String, String)] = []) -> Bytes {
+  let names = StringBuilder()
+  let rels = StringBuilder()
+  let parts : Array[(String, String)] = []
+  for i, s in sheets {
+    names.write_string("<sheet name=\"" + s.0 + "\" sheetId=\"\{i + 1}\"" + (if s.1 == "" { "" } else { " state=\"" + s.1 + "\"" }) + " r:id=\"rId\{i + 1}\"/>")
+    rels.write_string("<Relationship Id=\"rId\{i + 1}\" Type=\"w\" Target=\"worksheets/sheet\{i + 1}.xml\"/>")
+    parts.push(("xl/worksheets/sheet\{i + 1}.xml", ct_head + "<worksheet " + op_ns + ">" + s.2 + "</worksheet>"))
+  }
+  parts.push(("xl/workbook.xml", ct_head + "<workbook " + op_ns + ">" + book + "<sheets>" + names.to_string() + "</sheets></workbook>"))
+  parts.push(("xl/_rels/workbook.xml.rels", ct_head + "<Relationships>" + rels.to_string() + "</Relationships>"))
+  parts.push(("xl/styles.xml", ct_head + "<styleSheet " + op_ns + ">" + styles + "</styleSheet>"))
+  let mine = StringBuilder()
+  for l in links {
+    mine.write_string("<Relationship Id=\"" + l.0 + "\" Type=\"h\" Target=\"" + l.1 + "\" TargetMode=\"External\"/>")
+  }
+  parts.push(("xl/worksheets/_rels/sheet1.xml.rels", ct_head + "<Relationships>" + mine.to_string() + "</Relationships>"))
+  op_package(parts)
+}
+
+fn osh_sheets(b : Bytes) -> Array[SheetGrid] {
+  match read_office("book.xlsx", b) {
+    OfficeDoc::SheetDoc(s) => s
+    _ => {
+      debug_assert(false, "a workbook")
+      []
+    }
+  }
+}
+
+fn osh_one(inside : String, styles~ : String = "", book~ : String = "", links~ : Array[(String, String)] = []) -> SheetGrid {
+  osh_sheets(osh_book([("One", "", inside)], styles~, book~, links~))[0]
+}
+
+fn osh_text(at : String, s : String) -> String {
+  "<c r=\"" + at + "\" t=\"inlineStr\"><is><t>" + s + "</t></is></c>"
+}
+
+fn osh_num(at : String, v : String, s~ : Int = 0) -> String {
+  "<c r=\"" + at + "\" s=\"\{s}\"><v>" + v + "</v></c>"
+}
+
+fn osh_open(b : Bytes, w~ : Double = 620.0, h~ : Double = 480.0, open~ : (String) -> Unit = fn(_u : String) { () }) -> ui::Tester {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  ui::set_pointing(None)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.box(fn(v : view::View) -> Unit { let _ = v.fill(); sheet_file_node(v, "book.xlsx", b, open) })
+  }, w~, h~, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(300.0)
+  t
+}
+
+fn osh_near(a : Double, b : Double) -> Bool {
+  (a - b).abs() < 0.6
+}
+
+fn osh_cell(t : ui::Tester, words : String) -> (Double, Double, Double, Double) {
+  t.get(view::Role::Cell, label=words).rect
+}
+
+let osh_row : Double = 30.5
+
+// ---- What is read
+
+test "P-623 number formats: each number says what Excel shows" {
+  let cases : Array[(String, Double, Option[String])] = [
+    ("m/d/yy", 45000.0, Some("3/15/23")),
+    ("yyyy-mm-dd", 45000.0, Some("2023-03-15")),
+    ("yyyy-mm-dd", 60.0, Some("1900-02-29")),
+    ("yyyy-mm-dd hh:mm:ss", 45123.6041666667, Some("2023-07-16 14:30:00")),
+    ("h:mm AM/PM", 0.75, Some("6:00 PM")),
+    ("[h]:mm:ss", 2.5, Some("60:00:00")),
+    ("mm:ss", 0.0416666, Some("00:00")),
+    ("d-mmm-yy", 36526.0, Some("1-Jan-00")),
+    ("dddd, mmmm d", 45000.0, Some("Wednesday, March 15")),
+    ("yyyy\"年\"m\"月\"d\"日\"", 45000.0, Some("2023年3月15日")),
+    ("m/d/yy h:mm", 45000.5, Some("3/15/23 12:00")),
+    ("0%", 0.125, Some("13%")),
+    ("0.00%", 0.0825, Some("8.25%")),
+    ("0.0%", -0.5, Some("-50.0%")),
+    ("#,##0", 1234567.0, Some("1,234,567")),
+    ("#,##0.00", -1234.567, Some("-1,234.57")),
+    ("0.00", 2.675, Some("2.68")),
+    ("0.000", 0.0625, Some("0.063")),
+    ("#,##0.00", 0.125, Some("0.13")),
+    ("0.00E+00", 1.125, Some("1.13E+00")),
+    ("0.0E+00", 1.25, Some("1.3E+00")),
+    ("#,##0;(#,##0)", -1234.0, Some("(1,234)")),
+    ("0.00E+00", 12345.678, Some("1.23E+04")),
+    ("##0.0E+0", 12345.0, Some("12.3E+3")),
+    ("General", 0.1, Some("0.1")),
+    ("General", 1.0e21, Some("1E+21")),
+    ("General", 1234567890123.0, Some("1.23457E+12")),
+    ("General", -0.5, Some("-0.5")),
+    ("\"$\"#,##0.00", 18450.5, Some("$18,450.50")),
+    ("\"$\"#,##0.00_);\\(\"$\"#,##0.00\\)", -40384.25, Some("($40,384.25)")),
+    ("[$€-407]#,##0.00", 566451.75, Some("€566,451.75")),
+    ("[$¥-804]#,##0.00", 12.5, Some("¥12.50")),
+    ("_(\"$\"* #,##0.00_);_(\"$\"* (#,##0.00);_(\"$\"* \"-\"??_);_(@_)", 0.0, Some(" $-   ")),
+    ("# ?/?", 3.75, Some("3 3/4")),
+    ("# ??/??", 0.3333333333, Some("  1/3 ")),
+    ("0.0,\"k\"", 12345.0, Some("12.3k")),
+    ("000-00-0000", 123456789.0, Some("123-45-6789")),
+    ("[>=1000]#,##0;[<0]-0;0.00", 12.0, Some("12.00")),
+    ("0;-0;\"zero\"", 0.0, Some("zero")),
+    ("0\" kg\"", 5.0, Some("5 kg")),
+    (".00", 0.5, Some(".50")),
+    ("?.??", 1.5, None),
+    ("yyyy年m月d日", 45000.0, None),
+    ("0.00.0\"", 1.0, None),
+  ]
+  for c in cases {
+    let got = format_number(c.0, c.1)
+    debug_assert(got == c.2, "\{c.0} of \{number_words(c.1)}: \{got.unwrap_or("none")}, wants \{c.2.unwrap_or("none")}")
+  }
+  debug_assert(format_number("yyyy-mm-dd", 43538.0, from_1904=true) == Some("2023-03-15"), "dates counted from 1904")
+  debug_assert(format_text("0;0;0;\"[\"@\"]\"", "abc") == Some("[abc]") && format_text("0.00", "abc") == Some("abc"), "words by their own section")
+}
+
+test "P-623 a workbook's cells: dates, percents, thousands and money by their styles, set right; words, flags and errors as they are" {
+  // (`cellStyleXfs` counts for nothing; 164 and 9 are looked up, one the workbook writes over a built-in one too)
+  let styles = "<numFmts count=\"3\"><numFmt numFmtId=\"164\" formatCode=\"yyyy\\-mm\\-dd\"/><numFmt numFmtId=\"165\" formatCode=\"&quot;$&quot;#,##0.00\"/><numFmt numFmtId=\"3\" formatCode=\"#,##0.0\"/></numFmts>" +
+    "<cellStyleXfs count=\"1\"><xf numFmtId=\"10\"/></cellStyleXfs>" +
+    "<cellXfs count=\"7\"><xf numFmtId=\"0\"/><xf numFmtId=\"164\" applyNumberFormat=\"1\"><alignment/></xf><xf numFmtId=\"9\"/><xf numFmtId=\"3\"/><xf numFmtId=\"165\"/><xf numFmtId=\"11\"/><xf numFmtId=\"999\"/></cellXfs>"
+  let g = osh_one("<sheetData><row r=\"1\">" + osh_num("A1", "45000", s=1) + osh_num("B1", "0.25", s=2) + osh_num("C1", "1234567", s=3) + osh_num("D1", "18450.5", s=4) + osh_num("E1", "12345", s=5) + osh_num("F1", "7", s=6) + osh_num("G1", "45000") + "</row>" +
+    "<row r=\"2\"><c r=\"A2\" t=\"b\"><v>1</v></c><c r=\"B2\" t=\"e\"><v>#DIV/0!</v></c><c r=\"C2\" t=\"str\"><f>A1&amp;B1</f><v>joined</v></c><c r=\"D2\" t=\"d\" s=\"1\"><v>2024-02-29T12:00:00</v></c><c r=\"E2\" s=\"1\"/><c r=\"F2\"><v>not a number</v></c></row></sheetData>", styles~)
+  debug_assert(g.rows[0] == ["2023-03-15", "25%", "1,234,567.0", "$18,450.50", "1.23E+04", "7", "45000"], "the first row: \{g.rows[0].join(" | ")}")
+  debug_assert(g.rows[1] == ["TRUE", "#DIV/0!", "joined", "2024-02-29", "", "not a number"], "the second: \{g.rows[1].join(" | ")}")
+  debug_assert(g.right == [0, 1, 2, 3, 4, 5, 6, sheet_cols_max + 3], "the numbers and dates are set right: \{g.right.length()}")
+  debug_assert(!g.cut && g.used == (2, 7), "all of it: \{g.used.0} × \{g.used.1}")
+  let old = osh_one("<sheetData><row>" + osh_num("A1", "43538", s=1) + "<c r=\"B1\" t=\"d\" s=\"1\"><v>2023-03-15</v></c></row></sheetData>", styles~, book="<workbookPr date1904=\"1\"/>")
+  debug_assert(old.rows[0] == ["2023-03-15", "2023-03-15"], "a workbook that counts from 1904: \{old.rows[0].join(" | ")}")
+}
+
+test "P-623 a shared string keeps its cell's style; its phonetic reading is no part of an inline one" {
+  let b = op_package([
+    ("xl/workbook.xml", ct_head + "<workbook " + op_ns + "><sheets><sheet name=\"S\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>"),
+    ("xl/_rels/workbook.xml.rels", "<Relationships><Relationship Id=\"rId1\" Type=\"w\" Target=\"/xl/worksheets/sheet1.xml\"/></Relationships>"),
+    ("xl/styles.xml", "<styleSheet><numFmts><numFmt numFmtId=\"170\" formatCode=\"0;0;0;&quot;No. &quot;@\"/></numFmts><cellXfs><xf numFmtId=\"0\"/><xf numFmtId=\"170\"/></cellXfs></styleSheet>"),
+    ("xl/sharedStrings.xml", "<sst><si><t>first</t></si><si><t>second</t></si></sst>"),
+    ("xl/worksheets/sheet1.xml", "<worksheet><sheetData><row><c t=\"s\" s=\"1\"><v>1</v></c><c t=\"s\"><v>0</v></c><c t=\"inlineStr\"><is><t>base</t><rPh sb=\"0\" eb=\"1\"><t>read aloud</t></rPh></is></c></row></sheetData></worksheet>"),
+  ])
+  debug_assert(osh_sheets(b)[0].rows[0] == ["No. second", "first", "base"], "\{osh_sheets(b)[0].rows[0].join(" | ")}")
+}
+
+test "P-623 merged cells, widths, what is hidden and links are read; what is past the bounds is cut" {
+  let g = osh_one("<dimension ref=\"A1:D5\"/><cols><col min=\"1\" max=\"1\" width=\"20.7109375\" customWidth=\"1\"/><col min=\"2\" max=\"2\" width=\"0\" hidden=\"1\"/><col min=\"3\" max=\"4\" width=\"9000\"/></cols>" +
+    "<sheetData><row r=\"1\">" + osh_text("A1", "Title") + osh_text("C1", "Site") + osh_text("D1", "Trick") + "</row><row r=\"3\" hidden=\"1\"/><row r=\"4\" hidden=\"true\">" + osh_text("A4", "gone") + "</row><row r=\"5\" hidden=\"0\">" + osh_text("A5", "end") + "</row></sheetData>" +
+    "<mergeCells count=\"5\"><mergeCell ref=\"A1:B1\"/><mergeCell ref=\"C2:$C$4\"/><mergeCell ref=\"D5:D5\"/><mergeCell ref=\"AX499:BZ900\"/><mergeCell ref=\"AY1:AZ2\"/></mergeCells>" +
+    "<hyperlinks><hyperlink ref=\"C1\" r:id=\"rId7\" location=\"part\"/><hyperlink ref=\"D1\" r:id=\"rId8\"/><hyperlink ref=\"A5\" location=\"Sheet2!A1\"/></hyperlinks>",
+    links=[("rId7", "https://example.com/a?b=1&amp;c=2"), ("rId8", "javascript:alert(1)")])
+  debug_assert(g.widths == [145, -1, sheet_col_most, sheet_col_most], "widths in pixels, a hidden one, one held to the most: \{g.widths[0]} \{g.widths[1]} \{g.widths[2]}")
+  debug_assert(g.hidden_rows == [2, 3], "the hidden rows")
+  debug_assert(g.merges == [(0, 0, 0, 1), (1, 2, 3, 2), (498, 49, 499, 49)], "the merged cells, one within the bounds, none of one cell: \{g.merges.length()}")
+  debug_assert(g.links == [(2, "https://example.com/a?b=1&c=2#part")], "only what opens in the browser: \{g.links.length()}")
+  debug_assert(g.used == (5, 4) && !g.cut, "as large as it says")
+  let over = osh_one("<sheetData><row r=\"1\">" + osh_text("A1", "a") + "</row></sheetData><hyperlinks><hyperlink ref=\"A1:B2\" r:id=\"a\"/></hyperlinks>", links=[("a", "https://example.com")])
+  let keys : Array[Int] = []
+  for l in over.links {
+    keys.push(l.0)
+  }
+  debug_assert(keys == [0, 1, sheet_cols_max, sheet_cols_max + 1], "a link over cells is each one's: \{keys.length()}")
+}
+
+test "P-623 a column's pixels are found from the file's first width, as the font is not said" {
+  let widths = fn(first : String) -> Array[Int] { osh_one("<cols><col min=\"1\" max=\"1\" width=\"" + first + "\"/><col min=\"2\" max=\"3\" width=\"10\"/></cols><sheetData><row>" + osh_num("A1", "1") + "</row></sheetData>").widths }
+  // (SheetJS 0.20.3's own answers)
+  debug_assert(widths("20.7109375") == [145, 70, 70], "20.7109375")
+  debug_assert(widths("8.43") == [118, 140, 140], "8.43")
+  debug_assert(widths("9.140625") == [64, 70, 70], "9.140625")
+  debug_assert(widths("12.83203125") == [77, 60, 60], "12.83203125")
+  debug_assert(widths("30.6640625") == [184, 60, 60], "30.6640625")
+  debug_assert(widths("5.5") == [33, 60, 60], "5.5")
+  debug_assert(widths("255") == [1530, 60, 60], "255")
+  let two = osh_one("<cols><col min=\"1\" max=\"1\" width=\"20.7109375\"/><col min=\"2\" max=\"2\" width=\"12.83203125\"/></cols><sheetData><row r=\"1\">" + osh_num("A1", "1") + "</row></sheetData>").widths
+  debug_assert(two == [145, 90], "the first's for every other: \{two[1]}")
+}
+
+test "P-623 a hidden sheet is not shown; a workbook of hidden sheets alone is not read" {
+  let row = "<sheetData><row>" + osh_num("A1", "1") + "</row></sheetData>"
+  let s = osh_sheets(osh_book([("Secret", "hidden", row), ("Shown", "", row), ("Deep", "veryHidden", row), ("Also", "visible", row)]))
+  debug_assert(s.length() == 2 && s[0].name == "Shown" && s[1].name == "Also", "the two that are not: \{s.length()}")
+  debug_assert(read_office("book.xlsx", osh_book([("Secret", "hidden", row), ("Deep", "veryHidden", row)])) == OfficeDoc::OfficeUnread(msg("file_preview_failed")), "none to show")
+}
+
+test "P-623 a sheet past 500 rows or 50 columns is cut there and says so; its merged cells and links are still read" {
+  let long = StringBuilder()
+  for i in 1..<700 {
+    long.write_string("<row r=\"\{i}\">" + osh_num("A\{i}", "\{i}") + osh_text("BA\{i}", "far") + "</row>")
+  }
+  let after = "<mergeCells><mergeCell ref=\"B1:C2\"/></mergeCells><hyperlinks><hyperlink ref=\"A500\" r:id=\"rId1\"/></hyperlinks>"
+  let data = "<sheetData>" + long.to_string() + "</sheetData>"
+  let links = [("rId1", "mailto:lin@example.com")]
+  let g = osh_one("<dimension ref=\"A1:BA699\"/>" + data + after, links~)
+  debug_assert(g.cut && g.full == (699, 53) && g.used == (500, 50) && g.rows.length() == 500 && g.rows[499] == ["500"], "its first 500 rows, 50 columns: \{g.rows.length()}")
+  debug_assert(g.merges == [(0, 1, 1, 2)] && g.links == [(499 * sheet_cols_max, "mailto:lin@example.com")], "what comes after its rows")
+  debug_assert(osh_one(data + after, links~).cut, "a part that does not say its size, too")
+  // (a size said far past what is there: only as far as there is something)
+  let few = osh_one("<dimension ref=\"A1:XFD1048576\"/><sheetData><row r=\"2\">" + osh_num("C2", "1") + "</row></sheetData>")
+  debug_assert(few.cut && few.used == (2, 3) && few.full.0 == 1048576, "the rows and columns with something: \{few.used.0} × \{few.used.1}")
+  let t = osh_open(osh_book([("Few", "", "<dimension ref=\"A1:C900\"/><sheetData><row r=\"1\">" + osh_num("A1", "1") + "</row></sheetData>")]))
+  let said = msg("file_preview_sheet_cut", args=[("rows", "500"), ("columns", "3")])
+  let note = t.get(view::Role::Status, label=said).rect
+  let grid = t.get(view::Role::ScrollArea, label="office-sheet-grid").rect
+  debug_assert(osh_near(note.1, 0.0) && osh_near(note.1 + note.3, grid.1), "said over the grid, as many as are shown: \{note.1} \{grid.1}")
+  t.dispose()
+  let wide = osh_open(osh_book([("Wide", "", "<dimension ref=\"A1:BZ3\"/><sheetData><row r=\"1\">" + osh_num("A1", "1") + "</row></sheetData>")]))
+  debug_assert(wide.query(view::Role::Status, label=msg("file_preview_sheet_cut", args=[("rows", "3"), ("columns", "50")])) is Some(_), "all of its three rows")
+  wide.dispose()
+}
+
+test "P-623 a sheet as it crosses threads is as it was read" {
+  let b = osh_book([("One", "", "<cols><col min=\"2\" max=\"2\" hidden=\"1\"/></cols><sheetData><row r=\"1\" hidden=\"1\">" + osh_num("A1", "1") + "</row><row r=\"9\">" + osh_text("C9", "x") + "</row></sheetData><mergeCells><mergeCell ref=\"C1:D3\"/></mergeCells><hyperlinks><hyperlink ref=\"C9\" r:id=\"a\"/></hyperlinks>")], links=[("a", "http://example.com")])
+  let g = osh_sheets(b)[0]
+  debug_assert(g.links.length() == 1 && g.merges.length() == 1 && g.right.length() == 1 && g.widths.length() == 2 && g.hidden_rows.length() == 1, "something of each")
+  debug_assert(OfficeAsk::{ name: "b.xlsx", data: b.to_string(), gone: AtomicInt::new(0), cover: false }.read().doc() == OfficeDoc::SheetDoc([g]), "the same")
+}
+
+// ---- The grid
+
+// (A 145 wide, B hidden, C and D the default 64; row 3 hidden; A1:D1 and A4:A6 merged)
+fn osh_layout() -> Bytes {
+  let rows = StringBuilder()
+  rows.write_string("<row r=\"1\">" + osh_text("A1", "Title") + "</row><row r=\"2\">" + osh_text("A2", "Name") + osh_text("B2", "unseen") + osh_num("C2", "12") + "</row><row r=\"3\" hidden=\"1\">" + osh_text("A3", "unseen too") + "</row>")
+  rows.write_string("<row r=\"4\">" + osh_text("A4", "Tall") + osh_text("C4", "Link") + osh_num("D4", "5") + "</row><row r=\"5\">" + osh_text("C5", "mid") + "</row><row r=\"7\">" + osh_text("A7", "Last") + "</row>")
+  osh_book([("Layout", "", "<cols><col min=\"1\" max=\"1\" width=\"20.7109375\"/><col min=\"2\" max=\"2\" hidden=\"1\"/></cols><sheetData>" + rows.to_string() + "</sheetData><mergeCells><mergeCell ref=\"A1:D1\"/><mergeCell ref=\"A4:A6\"/></mergeCells><hyperlinks><hyperlink ref=\"C4\" r:id=\"a\"/></hyperlinks>"), ("Empty", "", "<sheetData/>")], links=[("a", "https://example.com/report")])
+}
+
+test "P-623 the grid: letters over the columns, numbers beside the rows, what is hidden left out, merged cells across theirs, numbers set right" {
+  let t = osh_open(osh_layout())
+  debug_assert(shows(t, "A") && !shows(t, "B") && shows(t, "C") && !shows(t, "unseen") && !shows(t, "unseen too"), "the hidden column and row left out")
+  debug_assert(shows(t, "2") && !shows(t, "3") && shows(t, "4"), "the numbers are the sheet's own")
+  let a = t.get(view::Role::ColumnHeader, label="A").rect
+  let c = t.get(view::Role::ColumnHeader, label="C").rect
+  debug_assert(osh_near(a.0, 40.0) && osh_near(a.2, 145.0) && osh_near(c.0, 185.0) && osh_near(c.2, 64.0) && osh_near(a.3, osh_row), "the file's widths, the default where it says none: \{a.0} \{a.2} \{c.0} \{c.2}")
+  let title = osh_cell(t, "Title")
+  debug_assert(osh_near(title.0, 40.0) && osh_near(title.2, 273.0) && osh_near(title.3, osh_row), "across its three shown columns: \{title.2}")
+  let tall = osh_cell(t, "Tall")
+  debug_assert(osh_near(tall.1, 3.0 * osh_row) && osh_near(tall.3, 3.0 * osh_row), "down its three rows, right after row 2: \{tall.1} \{tall.3}")
+  // (its words at its foot)
+  let word = dpg_at(t, "Tall")
+  debug_assert(word.1 > tall.1 + 2.0 * osh_row, "at the merged cell's foot: \{word.1}")
+  let twelve = dpg_at(t, "12")
+  debug_assert(osh_near(twelve.0 + twelve.2, 185.0 + 64.0 - comma_tokens::space_md - 0.5), "a number at its cell's right: \{twelve.0 + twelve.2}")
+  debug_assert(osh_near(dpg_at(t, "mid").0, 185.0 + comma_tokens::space_md), "words at its left")
+  t.dispose()
+}
+
+test "P-623 a column no width of the file's holds is as wide as its words; a merged cell's words widen what it spans" {
+  let long = "A note a good deal longer than sixty-four pixels"
+  let t = osh_open(osh_book([("S", "", "<sheetData><row r=\"1\">" + osh_text("A1", long) + osh_text("B1", "b") + osh_text("C1", "c") + osh_text("D1", "Quarterly") + "</row><row r=\"2\">" + osh_text("B2", long) + "</row></sheetData><mergeCells><mergeCell ref=\"B2:C2\"/></mergeCells>")]), w=1400.0)
+  let head = fn(n : String) -> (Double, Double, Double, Double) { t.get(view::Role::ColumnHeader, label=n).rect }
+  let look = comma_tokens::type_mini
+  let words = ui::measure_text_width(long, look.size, weight=comma_tokens::weight_regular) + look.size * look.tracking * long.length().to_double()
+  debug_assert(osh_near(head("A").2, words + 2.0 * comma_tokens::space_md + 0.5), "its words and the room round them: \{head("A").2}, words \{words}")
+  debug_assert(osh_near(head("B").2 + head("C").2, head("A").2) && osh_near(head("B").2, head("C").2), "the two columns share the merged cell's: \{head("B").2} \{head("C").2}")
+  // (and one only a little wider than its column)
+  let some = ui::measure_text_width("Quarterly", look.size, weight=comma_tokens::weight_regular) + look.size * look.tracking * 9.0 + 2.0 * comma_tokens::space_md + 0.5
+  debug_assert(some > 64.0 && some < 90.0 && osh_near(head("D").2, some), "a little wider: \{head("D").2}, words \{some}")
+  t.dispose()
+}
+
+test "P-623 a column is as wide as its widest words, though many cells of as many letters come first" {
+  let rows = StringBuilder()
+  for r in 1..<41 {
+    rows.write_string("<row r=\"\{r}\">" + osh_text("A\{r}", "JJJJJJJJJJJJ") + "</row>")
+  }
+  let last = "WWWWWWWWWWWW"
+  let t = osh_open(osh_book([("First", "", "<sheetData/>"), ("S", "", "<sheetData>" + rows.to_string() + "<row r=\"41\">" + osh_text("A41", last) + "</row></sheetData>")]))
+  // (letters as Inter's are, a W three times a J)
+  t.use_inter_advances()
+  t.click(view::Role::Tab, label="S")
+  t.run_for(300.0)
+  let look = comma_tokens::type_mini
+  let words = ui::measure_text_width(last, look.size, weight=comma_tokens::weight_regular) + look.size * look.tracking * last.length().to_double()
+  let had = t.get(view::Role::ColumnHeader, label="A").rect.2
+  debug_assert(osh_near(had, words + 2.0 * comma_tokens::space_md + 0.5), "\{had}, its last words \{words}")
+  t.dispose()
+}
+
+test "P-623 a merged cell over another is none; one that starts far above still shows" {
+  let rows = StringBuilder()
+  for r in 4..<401 {
+    rows.write_string("<row r=\"\{r}\">" + (if r == 4 { osh_text("A4", "long") } else { "" }) + osh_text("B\{r}", "row \{r}") + "</row>")
+  }
+  let t = osh_open(osh_book([("S", "", "<sheetData><row r=\"1\">" + osh_text("A1", "one") + "</row><row r=\"3\">" + osh_text("C3", "three") + "</row>" + rows.to_string() + "</sheetData><mergeCells><mergeCell ref=\"A1:B2\"/><mergeCell ref=\"B2:C3\"/><mergeCell ref=\"A4:A400\"/></mergeCells>")]))
+  debug_assert(shows(t, "one") && shows(t, "three"), "the second is left out, its cells as they are")
+  let area = t.get(view::Role::ScrollArea, label="office-sheet-grid").rect
+  t.wheel(area.0 + 200.0, area.1 + 200.0, 5000.0)
+  t.run_for(600.0)
+  debug_assert(!shows(t, "row 4") && t.query(view::Role::Cell, label="long") is Some(_), "the merged cell, its top far above")
+  t.dispose()
+}
+
+// (a sheet of `rows` by 50, each cell its row and column)
+fn osh_wide(rows : Int) -> Bytes {
+  let sb = StringBuilder()
+  for r in 1..<(rows + 1) {
+    sb.write_string("<row r=\"\{r}\">")
+    for c in 0..<sheet_cols_max {
+      let at = column_name(c) + "\{r}"
+      sb.write_string(osh_text(at, "at " + at))
+    }
+    sb.write_string("</row>")
+  }
+  osh_book([("Wide", "", "<sheetData>" + sb.to_string() + "</sheetData>"), ("Other", "", "<sheetData><row>" + osh_text("A1", "other") + "</row></sheetData>")])
+}
+
+test "P-623 25,000 cells: only those in view are made; the letters and the numbers stay as it scrolls both ways, to its last cell" {
+  let t = osh_open(osh_wide(500))
+  let cells = fn() -> Int { t.all(view::Role::Cell).length() }
+  debug_assert(cells() > 40 && cells() < 600, "the cells in view and a few round them: \{cells()}")
+  debug_assert(t.drawn_shadows().length() == 0, "no edge held over anything yet")
+  let area = t.get(view::Role::ScrollArea, label="office-sheet-grid").rect
+  let (x, y) = (area.0 + 300.0, area.1 + 200.0)
+  t.wheel(x, y, 5000.0)
+  t.run_for(600.0)
+  let letter = t.get(view::Role::ColumnHeader, label="A").rect
+  debug_assert(osh_near(letter.1, area.1) && !shows(t, "at A1") && cells() < 600, "the letters held at the top: \{letter.1}, \{cells()} cells")
+  let row = t.get(view::Role::Row, label="170").rect
+  let number = dpg_at(t, "170")
+  debug_assert(number.1 > row.1 && number.1 + number.3 < row.1 + row.3 + 0.6, "a number beside its row: \{number.1} in \{row.1}")
+  t.wheel(x, y, 1000000.0)
+  t.wheel_with(x, y, 1000000.0, 0.0, 0)
+  t.run_for(800.0)
+  let last = osh_cell(t, "at AX500")
+  let letters = t.get(view::Role::ColumnHeader, label="AX").rect
+  debug_assert(osh_near(last.1 + last.3, area.1 + area.3) && osh_near(letters.0, last.0) && osh_near(letters.1, area.1), "the last cell at the foot, its letters over it: \{last.1 + last.3}")
+  let at = dpg_at(t, "500")
+  debug_assert(at.0 >= area.0 && at.0 < area.0 + 40.0, "the numbers held at the left: \{at.0}")
+  debug_assert(osh_near(last.0 + last.2 + 2.0 * comma_tokens::space_md, area.0 + area.2), "the filler after the last column: \{last.0 + last.2}")
+  debug_assert(cells() < 600, "never all of them: \{cells()}")
+  debug_assert(t.drawn_shadows().length() >= 2, "the held letters and numbers cast a shadow: \{t.drawn_shadows().length()}")
+  let mut corner = false
+  for q in t.drawn_rects() {
+    if osh_near(q.0, area.0) && osh_near(q.1, area.1) && q.2 < 60.0 && osh_near(q.3, osh_row) && q.4 == comma_ui::colors().bg_secondary {
+      corner = true
+    }
+  }
+  debug_assert(corner, "the corner held over both")
+  // (another sheet opens at its A1)
+  t.click(view::Role::Tab, label="Other")
+  t.run_for(300.0)
+  let other = osh_cell(t, "other")
+  debug_assert(osh_near(other.0, area.0 + 40.0) && osh_near(other.1, area.1 + osh_row), "at its A1: \{other.0} \{other.1}")
+  t.dispose()
+}
+
+// (the ground drawn under a point of the cell of `words`)
+fn osh_ground(t : ui::Tester, words : String) -> Int64 {
+  let r = osh_cell(t, words)
+  let (x, y) = (r.0 + r.2 - 3.0, r.1 + 3.0)
+  let mut ink = 0L
+  for d in t.drawn() {
+    if d.words == "" && d.ground != 0L && x >= d.x && x < d.x + d.w && y >= d.y && y < d.y + d.h {
+      ink = d.ground
+    }
+  }
+  ink
+}
+
+test "P-623 the row under the pointer is lit, a merged cell with the row it starts in; a link opens in the browser" {
+  let opened : Array[String] = []
+  let t = osh_open(osh_layout(), open=fn(u : String) { opened.push(u) })
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  let k = comma_ui::colors()
+  let to = fn(words : String) {
+    let r = osh_cell(t, words)
+    t.move_to(r.0 + r.2 / 2.0, r.1 + 6.0)
+    t.run_for(200.0)
+  }
+  to("12")
+  debug_assert(osh_ground(t, "Name") == k.bg_secondary_hover && osh_ground(t, "Tall") == k.bg_primary, "the pointer's row, no other")
+  to("mid")
+  debug_assert(osh_ground(t, "mid") == k.bg_secondary_hover && osh_ground(t, "Tall") == k.bg_primary, "a merged cell not by a row it runs over")
+  to("Tall")
+  debug_assert(osh_ground(t, "Tall") == k.bg_secondary_hover && osh_ground(t, "Link") == k.bg_secondary_hover && osh_ground(t, "mid") == k.bg_primary, "but with the row it starts in: \{osh_ground(t, "mid")}")
+  let tall = osh_cell(t, "Tall")
+  t.move_to(tall.0 + 10.0, tall.1 + tall.3 - 6.0)
+  t.run_for(200.0)
+  debug_assert(osh_ground(t, "Tall") == k.bg_secondary_hover && osh_ground(t, "Link") == k.bg_secondary_hover, "over its last row, too")
+  let under = fn() -> Bool {
+    let mut on = false
+    for d in t.drawn() {
+      for w in d.runs {
+        if w.text == "Link" && w.underline {
+          on = true
+        }
+      }
+    }
+    on
+  }
+  debug_assert(!under(), "no line under a link away from the pointer")
+  let link = t.get(view::Role::Link, label="Link").rect
+  t.move_to(link.0 + 4.0, link.1 + link.3 / 2.0)
+  t.run_for(200.0)
+  debug_assert(under(), "a line under it at the pointer")
+  ui::set_pointing(Some(ui::Pointing::Finger))
+  t.run_for(200.0)
+  debug_assert(osh_ground(t, "Link") == k.bg_primary, "nor the row a mouse was left over")
+  let held = osh_cell(t, "12")
+  t.touch(0, held.0 + held.2 / 2.0, held.1 + 6.0)
+  t.run_for(200.0)
+  debug_assert(osh_ground(t, "Name") == k.bg_primary, "a finger lights no row")
+  t.touch(2, held.0 + held.2 / 2.0, held.1 + 6.0)
+  ui::set_pointing(None)
+  t.click(view::Role::Link, label="Link")
+  debug_assert(opened == ["https://example.com/report"], "opened: \{opened.length()}")
+  t.dispose()
+}
+
+test "P-623 a sheet of no cells says it is empty; a workbook that cannot be read says so" {
+  let t = osh_open(osh_layout())
+  t.click(view::Role::Tab, label="Empty")
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Status, label=msg("file_preview_sheet_empty")) is Some(_) && t.query(view::Role::Table) is None, "empty, no grid")
+  t.dispose()
+  let bad = osh_open(osh_book([("Secret", "hidden", "<sheetData/>")]))
+  debug_assert(bad.query(view::Role::Alert, label=msg("file_preview_failed")) is Some(_) && bad.query(view::Role::TabList) is None, "failed, no tabs")
+  let words = dpg_at(bad, msg("file_preview_failed"))
+  debug_assert(osh_near(words.0 + words.2 / 2.0, 310.0) && osh_near(words.1 + words.3 / 2.0, 240.0), "in the middle: \{words.0} \{words.1}")
+  bad.dispose()
+}
+
+// ---- Where it is shown
+
+test "P-623 Drive: a workbook fills its panel, its tabs at the foot, its facts after the sheet in the same scroll" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Drive))
+  let files = m.files.get().copy()
+  files.push(dpg_file("f-book", "book.xlsm", kind=comma_app_state::kind_of_name("book.xlsm")))
+  m.files.set(files)
+  let bytes : Map[String, Bytes] = Map::new()
+  bytes.set("f-book", osh_wide(60))
+  dpg_reader(bytes)
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  ui::set_pointing(None)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.box(fn(v : view::View) -> Unit { let _ = v.fill(); drive_preview_tab(v, m, "f-book", None) })
+  }, w=620.0, h=700.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(400.0)
+  let grid = t.get(view::Role::ScrollArea, label="office-sheet-grid").rect
+  let tabs = t.get(view::Role::TabList, label=msg("file_preview_sheet_tabs")).rect
+  debug_assert(osh_near(grid.0, 0.0) && osh_near(grid.2, 620.0) && osh_near(grid.1, comma_ui::tw(11.0)) && osh_near(tabs.1 + tabs.3, 700.0) && osh_near(grid.1 + grid.3, tabs.1), "from edge to edge, down to its tabs: \{grid.1} \{grid.3} \{tabs.1}")
+  let fact = msg("drive_preview_meta_path")
+  t.wheel(300.0, 300.0, 100000.0)
+  t.run_for(600.0)
+  let end = osh_cell(t, "at A60")
+  let seen = dpg_at(t, fact)
+  debug_assert(seen.1 > end.1 + end.3 && seen.1 < tabs.1, "the facts under its last row: \{seen.1} after \{end.1 + end.3}")
+  set_file_reader(None)
+  t.dispose()
+}
+
+// (what the app was asked to open: in its browser tabs, or outside)
+fn osh_asked(m : comma_app_state::AppModel, fx : Array[comma_app_state::Effect]) -> Array[String] {
+  let out : Array[String] = []
+  for x in m.ui.browser_tabs.get() {
+    out.push(x.url)
+  }
+  for e in fx {
+    match e {
+      comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::OpenUrl(u)) => out.push(u)
+      _ => ()
+    }
+  }
+  out
+}
+
+// (`t`'s grid from edge to edge, its tabs at `foot`; its link pressed)
+fn osh_shown(t : ui::Tester, foot : Double, what : String) -> Unit {
+  let grid = t.get(view::Role::ScrollArea, label="office-sheet-grid").rect
+  let tabs = t.get(view::Role::TabList, label=msg("file_preview_sheet_tabs")).rect
+  debug_assert(osh_near(grid.1 + grid.3, tabs.1) && osh_near(tabs.1 + tabs.3, foot) && osh_near(grid.0, tabs.0) && osh_near(grid.2, tabs.2), what + ": \{grid.1} \{grid.3}, tabs \{tabs.1} \{tabs.3}")
+  t.click(view::Role::Link, label="Link")
+  t.run_for(200.0)
+}
+
+test "P-623 a workbook with macros or without, in Drive, the Chat Sidebar and a shared page: the same grid, its links open" {
+  let kind = "application/octet-stream"
+  let url = "https://example.com/report"
+  // (a chat's file)
+  let (m, t) = cfp_open("book.xlsm", kind, osh_layout())
+  let fx = effects_of(m)
+  osh_shown(t, 900.0, "a chat's")
+  debug_assert(osh_asked(m, fx).contains(url), "a chat's link")
+  t.dispose()
+  // (Drive's page, and a Drive file in the sidebar)
+  for page in [true, false] {
+    let dm = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Drive))
+    let files = dm.files.get().copy()
+    files.push(dpg_file("f-links", "links.xlsx", kind=comma_app_state::kind_of_name("links.xlsx")))
+    dm.files.set(files)
+    let bytes : Map[String, Bytes] = Map::new()
+    bytes.set("f-links", osh_layout())
+    dpg_reader(bytes)
+    let dt = ui::Tester::tree(fn(root : view::View) {
+      let layer = comma_ui::Layer::new()
+      comma_ui::layer_node(root, layer)
+      let _ = root.box(fn(v : view::View) -> Unit {
+        let _ = v.fill()
+        if page { drive_preview_tab(v, dm, "f-links", None) } else { preview_tab_panel(v, dm, "f-links", layer) }
+      })
+    }, w=620.0, h=700.0, theme=comma_ui::ui_theme, platform=0)
+    dt.run_for(400.0)
+    let dfx = effects_of(dm)
+    osh_shown(dt, 700.0, if page { "Drive's page" } else { "a Drive file in the sidebar" })
+    debug_assert(osh_asked(dm, dfx).contains(url), "Drive's link: \{page}")
+    dt.dispose()
+  }
+  set_file_reader(None)
+  // (a shared page)
+  let more : Array[comma_app_state::MoreCmd] = []
+  let (sm, st) = wr_share_direct(900.0, 800.0, more)
+  wr_feed(sm, comma_app_state::PublicShareState::PublicShareDocument("book.xlsx", osh_layout().length().to_int64(), 1720000000000L, osh_layout(), kind, false))
+  st.run_for(400.0)
+  let sfx = effects_of(sm)
+  let grid = st.get(view::Role::ScrollArea, label="office-sheet-grid").rect
+  let tabs = st.get(view::Role::TabList, label=msg("file_preview_sheet_tabs")).rect
+  debug_assert(osh_near(grid.1 + grid.3, tabs.1) && tabs.1 > 700.0 && grid.2 > 860.0, "a shared page's: \{grid.1} \{grid.3}, \{grid.2} wide, tabs \{tabs.1}")
+  st.click(view::Role::Link, label="Link")
+  st.run_for(200.0)
+  debug_assert(osh_asked(sm, sfx).contains(url), "a shared page's link")
+  st.dispose()
+}
+
+test "P-623 Drive: a workbook that cannot be read says so over its facts" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Drive))
+  let files = m.files.get().copy()
+  files.push(dpg_file("f-bad", "bad.xlsx", kind=comma_app_state::kind_of_name("bad.xlsx")))
+  m.files.set(files)
+  let bytes : Map[String, Bytes] = Map::new()
+  bytes.set("f-bad", "no workbook".to_bytes())
+  dpg_reader(bytes)
+  set_locale(comma_i18n::Locale::En)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.box(fn(v : view::View) -> Unit { let _ = v.fill(); drive_preview_tab(v, m, "f-bad", None) })
+  }, w=620.0, h=700.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::Alert, label=msg("file_preview_failed")) is Some(_), "said")
+  t.wheel(300.0, 300.0, 100000.0)
+  t.run_for(600.0)
+  let fact = dpg_at(t, msg("drive_preview_meta_path"))
+  debug_assert(fact.1 > 0.0 && fact.1 < 700.0, "its facts under it: \{fact.1}")
+  set_file_reader(None)
+  t.dispose()
+}

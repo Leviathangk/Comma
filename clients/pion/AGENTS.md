@@ -66,7 +66,7 @@ to this file.
   `mobile_tokens`; its icons are Invar's by name, and only a brand's mark is Comma's own (`brand.pion`).
   What `mobile_ui` lacks is added there first. Its `mobile_audit` tests hold every page.
 - Pure packages (`comma_tokens`, `comma_icons`, `comma_i18n`, `comma_workspace`, `comma_ui`, `comma_app_state`, `comma_app`) depend only
-  on Invar's pure packages, so `pionc test packages/<p>` runs on Linux without a GPU. Only `comma_ui_shots` depends on `host` and `film`. `pionc test .`
+  on Invar's pure packages, each other and `comma_protocol`, so `pionc test packages/<p>` runs on Linux without a GPU. Only `comma_ui_shots` depends on `host` and `film`. `pionc test .`
   runs the workspace's `default-members` (the packages without native code or a GPU); never `pionc test --workspace`.
 
 ## Commands
@@ -87,6 +87,7 @@ PIONC=<pionc2> clients/pion/scripts/shots.sh [dir]  # light and dark PNGs, macOS
 pionc run clients/pion/packages/comma_net/e2e      # the core and the native host over loopback sockets
 PIONC=<pionc2> clients/pion/packages/comma_mesh/e2e/run.sh  # the desktop's mesh to a loopback station
 PIONC=<pionc2> clients/pion/packages/comma_net/mesh_e2e/run.sh  # the core and native host to an own computer's loopback station
+PIONC=<pionc2> clients/pion/packages/comma_net/live_e2e/run.sh [--controls]  # the same against a real Comma server from CI's image, on Docker or Podman; by hand or nightly, never in the merge queue
 PIONC=<pionc2> clients/pion/packages/comma_desktop/scripts/package.sh <dir> [--identity inherit]   # release build, .app/.dmg/.tar.gz, sizes
 node clients/pion/packages/comma_desktop/scripts/velopack-bridge.mjs --app <app> --version <v> --out <dir>  # an inheriting build as the Electron app's next Velopack release (drills; the workflow's identity inherit): never notarized
 DOTNET_ROOT=<.NET> VPK=<vpk 1.2.0> bash clients/pion/packages/comma_desktop/scripts/velopack-bridge-matrix.sh  # macOS: the bridge with the real vpk, every way; rerun after changing it

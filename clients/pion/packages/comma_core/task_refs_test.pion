@@ -1,0 +1,211 @@
+// A Task a chat mentions: its preview read as its hover card shows (core/src/task-previews.ts), and its archiving, which
+// always ends with an answer said (useTaskArchive.ts), whatever happened to the session or the workspace meanwhile.
+
+import "comma_protocol"
+import "json"
+
+fn tr_path(id : String) -> String { "/v1/comma/groups/g_1/conversations/" + id + "/preview" }
+
+fn tr_body(id : String, status : String, title : String, extra~ : String = "") -> String {
+  "{\"activity_status\":\"working\",\"freshness\":{\"state\":\"fresh\"},\"id\":\"\{id}\",\"group_id\":\"g_1\",\"kind\":\"agent_task\",\"status\":\"\{status}\",\"title\":\"\{title}\",\"updated_at\":42\{extra}}"
+}
+
+fn tr_show(h : FakeHost, id : String) -> Unit { h.cmd(CoreCmd::ShowTaskRef("g_1", id)) }
+
+fn tr_leave(h : FakeHost, id : String) -> Unit { h.cmd(CoreCmd::LeaveTaskRef("g_1", id)) }
+
+fn tr_said(h : FakeHost, id : String) -> String {
+  for x in h.core.task_ref_previews() {
+    if x.1 == id {
+      return match x.2 {
+        RefPreview::Loading => "loading"
+        RefPreview::Ready(t) => "ready " + t.status + " " + t.title
+        RefPreview::Failed => "failed"
+        RefPreview::Revoked => "revoked"
+      }
+    }
+  }
+  "not shown"
+}
+
+fn tr_asks(h : FakeHost, id : String) -> Int { sa_count(h, "GET", tr_path(id)) }
+
+test "a mentioned Task's preview: read as its card shows, kept 20 s while it runs and 5 min once ended" {
+  let h = pb_host()
+  tr_show(h, "t9")
+  debug_assert(tr_said(h, "t9") == "loading" && tr_asks(h, "t9") == 1, "asked")
+  // (a second card of it asks nothing of its own)
+  tr_show(h, "t9")
+  debug_assert(tr_asks(h, "t9") == 1, "one read in flight")
+  tr_leave(h, "t9")
+  let v = h.core.task_ref_preview_version()
+  debug_assert(h.respond("GET", tr_path("t9"), 200, tr_body("t9", "active", "Budget", extra=",\"labels\":[\"l_1\"],\"origin\":\"slack\",\"runs_on\":{\"kind\":\"stillfail\",\"workspace\":\"acme\"},\"loop\":{\"state\":\"active\",\"started_at\":1,\"wake_count\":1}")), "answered")
+  debug_assert(tr_said(h, "t9") == "ready active Budget" && h.core.task_ref_preview_version() != v, "said: \{tr_said(h, "t9")}")
+  match h.core.task_ref_previews()[0].2 {
+    RefPreview::Ready(t) => debug_assert(t.labels == ["l_1"] && t.origin == Some("slack") && t.runs_on == Some("acme") && t.activity_status == Some("working") && t.task_loop is None, "its chips, never a Loop")
+    _ => debug_assert(false, "ready")
+  }
+  tr_leave(h, "t9")
+  debug_assert(tr_said(h, "t9") == "not shown", "closed")
+  h.advance(19000L)
+  tr_show(h, "t9")
+  debug_assert(tr_said(h, "t9") == "ready active Budget" && tr_asks(h, "t9") == 1, "kept 20 s")
+  tr_leave(h, "t9")
+  h.advance(2000L)
+  tr_show(h, "t9")
+  debug_assert(tr_asks(h, "t9") == 2, "then read again")
+  debug_assert(h.respond("GET", tr_path("t9"), 200, tr_body("t9", "completed", "Budget")), "ended")
+  tr_leave(h, "t9")
+  h.advance(299000L)
+  tr_show(h, "t9")
+  debug_assert(tr_asks(h, "t9") == 2, "kept 5 min once ended")
+  tr_leave(h, "t9")
+  h.advance(2000L)
+  tr_show(h, "t9")
+  debug_assert(tr_asks(h, "t9") == 3, "then read again")
+}
+
+test "a mentioned Task's preview: a failure is asked again by the next card, 403 and 404 stay revoked 5 min" {
+  let h = pb_host()
+  for i, status in [500, 429, 200] {
+    let id = "f\{i}"
+    tr_show(h, id)
+    // (a 200 that is not a preview is a failure too)
+    debug_assert(h.respond("GET", tr_path(id), status, "{\"id\":\"\{id}\"}"), "answered")
+    debug_assert(tr_said(h, id) == "failed", "\{status}: \{tr_said(h, id)}")
+    tr_leave(h, id)
+    tr_show(h, id)
+    debug_assert(tr_said(h, id) == "loading" && tr_asks(h, id) == 2, "asked again")
+    debug_assert(h.respond("GET", tr_path(id), 200, tr_body(id, "active", "Back")), "answered")
+    debug_assert(tr_said(h, id) == "ready active Back", "there")
+  }
+  // (named twice, one card opening as the other still shows its failure: read again, and one leaving gives nothing up)
+  tr_show(h, "two")
+  debug_assert(h.respond("GET", tr_path("two"), 500, "{}") && tr_said(h, "two") == "failed", "failed")
+  tr_show(h, "two")
+  debug_assert(tr_said(h, "two") == "loading" && tr_asks(h, "two") == 2, "the second card asks again")
+  tr_leave(h, "two")
+  debug_assert(h.respond("GET", tr_path("two"), 200, tr_body("two", "active", "Two")) && tr_said(h, "two") == "ready active Two", "answered for the one left")
+  h.advance(20001L)
+  tr_show(h, "two")
+  debug_assert(tr_asks(h, "two") == 3, "and once what is kept no longer holds")
+  // (no answer at all ends too)
+  tr_show(h, "slow")
+  h.advance(comma_protocol::REQUEST_TIMEOUT_MS + 1L)
+  debug_assert(tr_said(h, "slow") == "failed", "timed out: \{tr_said(h, "slow")}")
+  for i, status in [403, 404] {
+    let id = "r\{i}"
+    tr_show(h, id)
+    debug_assert(h.respond("GET", tr_path(id), status, "{\"error\":\"not_found\"}"), "answered")
+    debug_assert(tr_said(h, id) == "revoked", "\{status}: \{tr_said(h, id)}")
+    tr_leave(h, id)
+    h.advance(299000L)
+    tr_show(h, id)
+    debug_assert(tr_said(h, id) == "revoked" && tr_asks(h, id) == 1, "still")
+    tr_leave(h, id)
+    h.advance(2000L)
+    tr_show(h, id)
+    debug_assert(tr_asks(h, id) == 2, "asked again after 5 min")
+  }
+}
+
+test "a mentioned Task's preview: leaving gives its read up, and 128 at most are kept, none shown let go" {
+  let h = pb_host()
+  tr_show(h, "gone")
+  tr_leave(h, "gone")
+  debug_assert(!h.has_request("GET", tr_path("gone")), "given up")
+  // (one its station hosts is not the server's to say)
+  h.cmd(CoreCmd::ShowTaskRef("g_1", "station:st1:th1"))
+  debug_assert(h.core.task_ref_previews().length() == 0, "not asked")
+  tr_show(h, "stays")
+  let _ = h.respond("GET", tr_path("stays"), 200, tr_body("stays", "completed", "Stays"))
+  for i in 0..<130 {
+    tr_show(h, "k\{i}")
+    debug_assert(h.respond("GET", tr_path("k\{i}"), 200, tr_body("k\{i}", "completed", "K")), "answered")
+    tr_leave(h, "k\{i}")
+    // (the first one shown again and again is never the next to go)
+    tr_show(h, "k0")
+    tr_leave(h, "k0")
+  }
+  debug_assert(h.core.ref_previews.kept.length() == 128, "kept: \{h.core.ref_previews.kept.length()}")
+  debug_assert(tr_said(h, "stays") == "ready completed Stays", "the shown one stays")
+  tr_show(h, "k0")
+  debug_assert(tr_asks(h, "k0") == 1, "k0 kept")
+  tr_show(h, "k1")
+  debug_assert(tr_asks(h, "k1") == 2, "the oldest let go")
+}
+
+test "a mentioned Task's preview: one that cannot be asked for has failed at once, never left reading" {
+  let h = pb_host()
+  h.cmd(CoreCmd::Extra(ExtraCmd::AddAccount))
+  tr_show(h, "t9")
+  debug_assert(tr_said(h, "t9") == "failed" && tr_asks(h, "t9") == 0, "no session: \{tr_said(h, "t9")}")
+  tr_leave(h, "t9")
+  pb_signed_in(h, "u_2", "kai@example.com", "bearer-2")
+  tr_show(h, "t9")
+  debug_assert(tr_said(h, "t9") == "loading" && tr_asks(h, "t9") == 1, "the next card asks")
+}
+
+test "a mentioned Task's preview: another account forgets it and reads what still shows; the same one's new session keeps the read" {
+  let h = pb_host()
+  tr_show(h, "t9")
+  // (the session changes under the same account: the answer on its way is still this account's)
+  c409_change(h, "u_1", "s_9")
+  debug_assert(h.respond("GET", tr_path("t9"), 200, tr_body("t9", "completed", "Budget")), "answered")
+  debug_assert(tr_said(h, "t9") == "ready completed Budget", "ends: \{tr_said(h, "t9")}")
+  h.cmd(CoreCmd::Extra(ExtraCmd::AddAccount))
+  debug_assert(tr_said(h, "t9") == "loading" && tr_asks(h, "t9") == 1, "nothing of the one before: \{tr_said(h, "t9")}")
+  pb_signed_in(h, "u_2", "kai@example.com", "bearer-2")
+  debug_assert(tr_asks(h, "t9") == 2, "read again")
+  debug_assert(h.respond("GET", tr_path("t9"), 403, "{}"), "answered")
+  debug_assert(tr_said(h, "t9") == "revoked", "for this account")
+}
+
+let TR_SUMMARIES : String = "/v1/comma/groups/g_1/task-summaries?ids=t9"
+let TR_ARCHIVE : String = "/v1/comma/groups/g_1/conversations/t9/archive"
+
+fn tr_known(h : FakeHost) -> Unit {
+  h.cmd(CoreCmd::ReadTaskSummaries("g_1", ["t9"].to_imm()))
+  debug_assert(h.respond("GET", TR_SUMMARIES, 200, "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"t9\",\"kind\":\"agent_task\",\"status\":\"completed\",\"title\":\"Budget\",\"updated_at\":77}]}"), "summary")
+}
+
+fn tr_status(h : FakeHost) -> String {
+  match h.core.task_summary("g_1", "t9") { Some(t) => t.status; None => "none" }
+}
+
+test "a mentioned Task not in the list is archived by its summary, which says so at once" {
+  let h = pb_host()
+  h.cmd(CoreCmd::Extra(ExtraCmd::Archive("t9")))
+  debug_assert(h.core.task_archive("t9") == Some(TaskArchiving::Refused) && sa_count(h, "POST", TR_ARCHIVE) == 0, "unknown: refused")
+  tr_known(h)
+  h.cmd(CoreCmd::Extra(ExtraCmd::Archive("t9")))
+  h.cmd(CoreCmd::Extra(ExtraCmd::Archive("t9")))
+  debug_assert(h.core.task_archive("t9") == Some(TaskArchiving::Asked) && sa_count(h, "POST", TR_ARCHIVE) == 1, "asked once")
+  match h.find("POST", TR_ARCHIVE) {
+    Some(r) => debug_assert(r.req.body.unwrap_or("").contains("77"), "the version it was seen at: \{r.req.body.unwrap_or("")}")
+    None => debug_assert(false, "sent")
+  }
+  debug_assert(h.respond("POST", TR_ARCHIVE, 409, "{\"error\":\"conflict\"}"), "refused")
+  debug_assert(h.core.task_archive("t9") == Some(TaskArchiving::Refused) && tr_status(h) == "completed" && h.core.extra().busy.length() == 0, "over, as it was")
+  h.cmd(CoreCmd::Extra(ExtraCmd::Archive("t9")))
+  debug_assert(h.respond("POST", TR_ARCHIVE, 200, "{}"), "taken")
+  debug_assert(h.core.task_archive("t9") == Some(TaskArchiving::Done) && tr_status(h) == "archived", "archived: \{tr_status(h)}")
+}
+
+test "archiving a Task always ends: over a new session, with no answer, with another account" {
+  let h = pb_host()
+  tr_known(h)
+  h.cmd(CoreCmd::Extra(ExtraCmd::Archive("t9")))
+  c409_change(h, "u_1", "s_9")
+  debug_assert(h.core.task_archive("t9") == Some(TaskArchiving::Asked), "still on its way")
+  debug_assert(h.respond("POST", TR_ARCHIVE, 200, "{}"), "taken")
+  debug_assert(h.core.task_archive("t9") == Some(TaskArchiving::Done), "done")
+  let h2 = pb_host()
+  tr_known(h2)
+  h2.cmd(CoreCmd::Extra(ExtraCmd::Archive("t9")))
+  h2.advance(comma_protocol::REQUEST_TIMEOUT_MS + 1L)
+  debug_assert(h2.core.task_archive("t9") == Some(TaskArchiving::Refused), "timed out")
+  h2.cmd(CoreCmd::Extra(ExtraCmd::Archive("t9")))
+  h2.cmd(CoreCmd::Extra(ExtraCmd::AddAccount))
+  debug_assert(h2.core.task_archive("t9") is None, "another account's is none of this one's")
+}

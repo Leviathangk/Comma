@@ -17,9 +17,7 @@ let BT_ID : String = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 let BT_PNG : String = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
 
 fn bt_dir(w : World, tag : String) -> String {
-  let d = "/tmp/comma-blender-" + tag + "-" + os_random_hex(6)
-  let _ = fs_mkdir_p(w, d)
-  d
+  px_dir(w, "blender-" + tag)
 }
 
 // (whether `ready` came to hold within 5000 looks, 2 ms let pass after each)
@@ -129,7 +127,7 @@ fn bt_rep(c : String, n : Int) -> String {
 
 fn bt_hello(w : World, port : Int, token : String, worker : String) -> Int {
   let fd = tcp_connect(w, "127.0.0.1", port)
-  let _ = tcp_write(w, fd, blender_frame(json::parse("{\"type\":\"hello\",\"protocol\":1,\"token\":\"" + token + "\",\"instance\":{\"id\":\"" + BT_ID + "\",\"pid\":4242,\"version\":\"4.2.23 LTS\",\"binary\":\"" + worker + "\",\"platform\":\"linux\"}}").unwrap_or(json::Json::null())))
+  let _ = tcp_write(w, fd, blender_frame(json::parse("{\"type\":\"hello\",\"protocol\":1,\"token\":\"" + token + "\",\"instance\":{\"id\":\"" + BT_ID + "\",\"pid\":4242,\"version\":\"4.2.23 LTS\",\"binary\":\"" + worker.replace("\\", "\\\\") + "\",\"platform\":\"linux\"}}").unwrap_or(json::Json::null())))
   fd
 }
 
@@ -195,9 +193,7 @@ test "blender: the bridge and the MCP over the client control, a render job, and
   let png = scripts + "/out.png"
   let _ = fs_write_bytes(w, png, base64::decode(BT_PNG).unwrap_or(Bytes::new(0)))
   // (a background "Blender": once `gate` is there, the picture and its result where the job file says)
-  let worker = scripts + "/blender"
-  let _ = fs_write(w, worker, "#!/bin/sh\nout=$(sed 's/.*\"output\":\"\\([^\"]*\\)\".*/\\1/' \"$6\")\nwhile [ ! -f " + scripts + "/gate ]; do sleep 0.02; done\ncp " + png + " \"$out\"\nprintf '{\"state\":\"done\",\"seconds\":42.5,\"resolution\":[1920,1080]}' > \"$out.result.json\"\n")
-  let _ = fs_chmod(w, worker, 493)
+  let worker = px_program(w, scripts + "/blender", "#!/bin/sh\nout=$(sed 's/.*\"output\":\"\\([^\"]*\\)\".*/\\1/' \"$6\")\nwhile [ ! -f " + scripts + "/gate ]; do sleep 0.02; done\ncp " + png + " \"$out\"\nprintf '{\"state\":\"done\",\"seconds\":42.5,\"resolution\":[1920,1080]}' > \"$out.result.json\"\n")
   let (cfd, cport) = match blender_control_listen(w) { Some(x) => x; None => (-1, 0) }
   let asks : Channel[BlenderAsk] = Channel::new(0)
   let said : Channel[String] = Channel::new(0)
@@ -386,10 +382,19 @@ test "blender: a reply its reader never takes is let go, when the reader goes an
   let big = StringBuilder::new()
   for _i in 0..<256 { big.write_string(chunk.to_string()) }
   let reply = big.to_string()
+  // (Windows takes a write of any size whole while its buffer has room: filled first, there is none for the reply)
+  let fill = fn(fd : Int) {
+    let mut n = 0
+    while desktop_os() == DesktopOs::Windows && n < 64 && tcp_write_nb(w, fd, reply, 0) == reply.length() {
+      n = n + 1
+    }
+    debug_assert(n < 64, "its buffer fills")
+  }
   // (a reader that goes after a part of it)
   let gone = tcp_connect(w, "127.0.0.1", port)
   let a = tcp_accept(w, l)
   let _ = tcp_set_nonblock(w, a, true)
+  fill(a)
   s.send(w, a, reply, close=true)
   debug_assert(s.outbox.contains(a), "16 MiB: a part written, the rest queued")
   let _ = tcp_read(w, gone, 65536)
@@ -405,6 +410,7 @@ test "blender: a reply its reader never takes is let go, when the reader goes an
   let b = tcp_accept(w, l)
   let _ = tcp_set_nonblock(w, b, true)
   s.write_ms = 0L
+  fill(b)
   s.send(w, b, reply, close=true)
   debug_assert(s.outbox.contains(b), "queued")
   s.tick(w)
@@ -441,10 +447,8 @@ test "blender: one readiness that writes a reply out and finds its socket broken
 
 test "blender: a probe under way stops at once when stopping begins; workers stopped together by one deadline" (w : World) {
   let dir = bt_dir(w, "stop")
-  let slow = dir + "/slow"
   // (a probe that never ends on its own: only being stopped ends it, else the test never does)
-  let _ = fs_write(w, slow, "#!/bin/sh\n: > " + dir + "/started\nwhile :; do sleep 1; done\n")
-  let _ = fs_chmod(w, slow, 493)
+  let slow = px_program(w, dir + "/slow", "#!/bin/sh\n: > " + dir + "/started\nwhile :; do sleep 1; done\n")
   let stop = AtomicInt::new(0)
   debug_assert(blender_version_said(blender_run(w, ["sh", "-c", "echo 'Blender 4.2.1 LTS'"], 5000L, stop)) == "4.2", "a version read")
   let got : Channel[String] = Channel::new(1)
@@ -526,9 +530,7 @@ test "blender: a turn on that cannot be done leaves every Blender's scripts as t
 test "blender: once stopping begins no Blender is started, and an output's end is not taken for the process's" (w : World) {
   let dir = bt_dir(w, "probe")
   let mark = fn(name : String, body : String) {
-    let _ = fs_write(w, dir + "/" + name, "#!/bin/sh\n" + body + "\n")
-    let _ = fs_chmod(w, dir + "/" + name, 493)
-    dir + "/" + name
+    px_program(w, dir + "/" + name, "#!/bin/sh\n" + body + "\n")
   }
   let slow = mark("slow", ": > " + dir + "/started\nwhile :; do sleep 1; done")
   let second = mark("second", ": > " + dir + "/second-ran\necho 'Blender 4.6.0'")

@@ -577,6 +577,10 @@ defmodule Comma.Ports.CmftControl do
   def record_turn_usage(project_id, reported_by, attrs),
     do: rpc(:record_turn_usage, [project_id, reported_by, attrs])
 
+  @doc "See `BridgeForTeams.Cmft.latest_worker_session_model/3`."
+  def latest_worker_session_model(project_id, agent_id, session_id),
+    do: rpc(:latest_worker_session_model, [project_id, agent_id, session_id])
+
   def usage_summary(project_id, since), do: rpc(:usage_summary, [project_id, since])
 
   # ── Cache Helpers ──────────────────────────────────────────────────────

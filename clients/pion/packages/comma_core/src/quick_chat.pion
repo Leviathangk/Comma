@@ -347,6 +347,53 @@ fn Core::fail_in_home(self : Core, ws_id : String, crid : String, code : String,
   }
 }
 
+// Quick Chat's messages go one at a time, in the order they were asked for (quick-chat.ts `#drain`): one asked for later
+// waits while an earlier one is still being prepared, uploaded, sent or tried again, and goes once that one is sent or
+// failed. One tried again joins after those waiting. (Point to Ask's own requests take no turn: point-to-ask.ts sends
+// each by itself.)
+fn Core::quick_chat_in_order(self : Core, crid : String) -> Unit {
+  if !is_point_request(crid) && !self.live.qc_order.contains(crid) {
+    self.live.qc_order.push(crid)
+  }
+}
+
+// Whether `crid` is still to be sent or failed.
+fn Core::quick_chat_unsettled(self : Core, crid : String) -> Bool {
+  match self.live.qc_sends.get(crid) {
+    Some(QuickChatSendStatus::QuickChatPreparing(_, _)) | Some(QuickChatSendStatus::QuickChatSending(_, _)) => true
+    _ => false
+  }
+}
+
+fn Core::quick_chat_turn(self : Core, crid : String) -> Bool {
+  if is_point_request(crid) {
+    return true
+  }
+  for id in self.live.qc_order {
+    if self.quick_chat_unsettled(id) {
+      return id == crid
+    }
+  }
+  true
+}
+
+// At the end of a step: those settled leave the order, and the next goes if it waited for its turn. (One that waits for
+// its files, or for the session to be known, goes as those come.)
+fn Core::quick_chat_drain(self : Core) -> Unit {
+  while true {
+    // (wherever they stand: one that failed before its turn joins again at the end, were it sent again)
+    let left : Array[String] = []
+    for id in self.live.qc_order {
+      if self.quick_chat_unsettled(id) { left.push(id) }
+    }
+    if left.length() == self.live.qc_order.length() {
+      return
+    }
+    self.live.qc_order = left
+    self.release_held()
+  }
+}
+
 fn Core::quick_chat_prepare(self : Core, ws_id : String, crid : String, text : String) -> Unit {
   let clean = text.trim()
   if crid == "" || clean == "" || self.lease().is_none() {
@@ -361,6 +408,7 @@ fn Core::quick_chat_prepare(self : Core, ws_id : String, crid : String, text : S
   self.live.held_files.remove(crid)
   self.hold_in_home(target_ws, crid, clean)
   self.live.qc_sends.set(crid, QuickChatSendStatus::QuickChatPreparing(target_ws, clean))
+  self.quick_chat_in_order(crid)
   self.bump_qc()
 }
 
@@ -384,7 +432,7 @@ fn Core::quick_chat_fail_preparation(self : Core, ws_id : String, crid : String)
   }
 }
 
-fn Core::hold_qc_during_probe(
+fn Core::hold_qc(
   self : Core,
   ws_id : String,
   crid : String,
@@ -490,11 +538,12 @@ fn Core::quick_chat_send(self : Core, ws_id : String, crid : String, text : Stri
     }
   }
   self.live.qc_sends.set(crid, QuickChatSendStatus::QuickChatSending(ws.id, clean))
+  self.quick_chat_in_order(crid)
   // Point requests have no durable PendingSend. Only a confirmed, subscribed Home can receive one.
   if is_point_request(crid) {
     self.bump_qc()
     if self.session_probe_in_flight() {
-      self.hold_qc_during_probe(ws.id, crid, clean)
+      self.hold_qc(ws.id, crid, clean)
     } else {
       self.quick_chat_post_message(crid, ws.id, ws.group_id, self.point_home(), clean, 0)
     }
@@ -520,8 +569,8 @@ fn Core::quick_chat_send(self : Core, ws_id : String, crid : String, text : Stri
   self.live.held_files.remove(crid)
   self.hold_in_home(ws.id, crid, clean)
   self.bump_qc()
-  if self.session_probe_in_flight() {
-    self.hold_qc_during_probe(ws.id, crid, clean)
+  if self.session_probe_in_flight() || !self.quick_chat_turn(crid) {
+    self.hold_qc(ws.id, crid, clean)
     return
   }
   match self.known_home_for(ws.id) {
@@ -551,7 +600,7 @@ fn Core::quick_chat_post_message(
     _ => return
   }
   if self.session_probe_in_flight() {
-    self.hold_qc_during_probe(ws_id, crid, text, qc_retry=Some((group_id, conv, attempt)))
+    self.hold_qc(ws_id, crid, text, qc_retry=Some((group_id, conv, attempt)))
     return
   }
   match self.chats.get(conv) {
@@ -630,9 +679,24 @@ fn Core::on_quick_chat_ensure_home(
       }
     Err(e) => {
       self.fail_in_home(ws_id, crid, e.code)
-      self.live.qc_sends.set(crid, QuickChatSendStatus::QuickChatFailed(ws_id, e.code, e.message))
+      self.live.qc_sends.set(crid, QuickChatSendStatus::QuickChatFailed(ws_id, quick_chat_failure(e), e.message))
       self.bump_qc()
     }
+  }
+}
+
+///|
+/// Why a Quick Chat send failed, as its notice tells them apart (quick-chat.ts `failureOf`): out of credits
+/// (`budget_exhausted`), a Team member's cap or the Team's pool, refused by the server (any other 4xx), else the error's
+/// own code: worth trying again.
+fn quick_chat_failure(e : comma_protocol::ApiError) -> String {
+  match e.status {
+    Some(402) => {
+      let part = e.exhaustion_scope()
+      if part == "team_member_cap" { "budget_member_cap" } else if part != "" { "budget_team_pool" } else { "budget_exhausted" }
+    }
+    Some(st) if st >= 400 && st < 500 => "refused"
+    _ => e.code
   }
 }
 
@@ -710,7 +774,7 @@ fn Core::on_quick_chat_send(
         return
       }
       self.fail_in_home(ws_id, crid, e.code)
-      self.live.qc_sends.set(crid, QuickChatSendStatus::QuickChatFailed(ws_id, e.code, e.message))
+      self.live.qc_sends.set(crid, QuickChatSendStatus::QuickChatFailed(ws_id, quick_chat_failure(e), e.message))
       self.bump_qc()
     }
   }

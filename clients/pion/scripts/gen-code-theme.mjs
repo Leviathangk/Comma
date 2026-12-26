@@ -1,7 +1,8 @@
 // Writes packages/comma_app/src/code_theme_made.pion: the code colours Comma's Markdown draws code blocks in (Shiki's
 // vitesse-light and vitesse-dark, MarkdownStream.tsx's defaults), one colour per token class the native highlighter
 // (comma_app highlight.pion) tells apart: plain text, keywords, storage (declarations, `function`, `const`), strings,
-// comments, numbers, constants, types, functions, variables, properties and punctuation.
+// comments, numbers, constants, types, functions, variables, properties, punctuation, quotes, and what only regular
+// expressions, Markdown and diffs have.
 //
 //   node clients/pion/scripts/gen-code-theme.mjs [--central <node_modules dir>] [--check]
 //
@@ -22,7 +23,7 @@ const themeFile = (name) => {
 };
 
 // (the token classes, each with the TextMate scope Shiki's grammars give such a token; the theme's rule that matches
-// it most specifically wins, as in VS Code: the longest matching selector)
+// it most specifically wins, as in VS Code: the longest matching selector, the last of those as long)
 const classes = [
   ["keyword", "keyword.control"],
   ["storage", "storage.type"],
@@ -37,6 +38,20 @@ const classes = [
   ["punctuation", "delimiter.bracket"],
   ["operator", "keyword.operator"],
   ["option", "constant.other.option"],
+  ["bullet", "punctuation.definition.list.begin.markdown"],
+  ["quote", "punctuation.definition.string"],
+  ["key_quote", "punctuation.support.type.property-name"],
+  ["regex", "string.regexp"],
+  ["regex_class", "constant.other.character-class.regexp"],
+  ["regex_escape", "string.regexp constant.character.escape"],
+  ["heading", "markup.heading"],
+  ["cited", "markup.quote"],
+  ["link", "markup.underline.link.markdown"],
+  ["meta", "meta.diff.header"],
+  ["range", "meta.diff.range"],
+  ["inserted", "markup.inserted"],
+  ["deleted", "markup.deleted"],
+  ["changed", "markup.changed"],
 ];
 
 const colorOf = (theme, scope) => {
@@ -47,8 +62,9 @@ const colorOf = (theme, scope) => {
     const scopes = Array.isArray(rule.scope) ? rule.scope : String(rule.scope ?? "").split(",");
     for (const raw of scopes) {
       const sel = raw.trim();
-      if (sel.includes(" ")) continue; // (descendant selectors never match a lone token's scope)
-      if (sel && (scope === sel || scope.startsWith(sel + ".")) && sel.length > bestLen) {
+      // (descendant selectors never match a lone token's scope, but the one a class names)
+      if (sel.includes(" ") && sel !== scope) continue;
+      if (sel && (scope === sel || scope.startsWith(sel + ".")) && sel.length >= bestLen) {
         best = rule.settings.foreground;
         bestLen = sel.length;
       }

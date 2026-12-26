@@ -1,0 +1,421 @@
+// The app's chats and Tasks against the same real server (COMMA_LIVE_PART=tasks), as app.pion runs it. What is asserted is
+// what the pages read, and what the server says when it is asked beside the app. Each section holds one change of the
+// client; the pull request is named where it starts. Only the sign-in and the Tasks made are what all the others need.
+
+import "comma_app_state"
+import "comma_core"
+import "comma_net"
+import "comma_protocol"
+import "json"
+import "signals"
+
+// How many Tasks another client makes: enough that a Task's neighbours on the board are neither its neighbours in the
+// list, nor among the first the board itself reads ahead.
+let MADE : Int = 8
+let MADE_MS : Int64 = 300000L
+
+// (longer than a row shows, and past every ASCII assumption)
+let LONG_TITLE : String = "整理第三季度的客户访谈记录，逐条归类到产品、价格与交付三个主题，并写一份给产品组的摘要（含「待确认」清单）🚀"
+
+// Whether the Task's Worker answered and its Router then put it up for review. The Router is waited for each
+// time: the scripted model settles one message a round, and the server gives up on a Router left with several.
+fn settled(run : Run, conv : String) -> (Bool, String) {
+  let status = run.server_task(conv).get_str("status").unwrap_or("")
+  // (the messages alone, not the row's `latest_agent_text`)
+  let answers = run.server_says(conv, "\"text\":\"LOCAL_TASK_DONE")
+  (status == "ready_for_review" && answers == 1, status + " after " + answers.to_string() + " answers")
+}
+
+fn docked(tasks : Array[comma_app_state::DockTask], conv : String) -> Option[comma_app_state::DockTask] {
+  for t in tasks {
+    if t.item.id == conv {
+      return Some(t)
+    }
+  }
+  None
+}
+
+fn status_of(t : comma_app_state::DockTask) -> String {
+  match t.meta {
+    Some(x) => x.activity
+    None => ""
+  }
+}
+
+pub fn tasks_part(w : World, api_url : String, api : comma_net::Origin, mail : comma_net::Origin, cache : String) -> Int {
+  let run = new_run(w, "tasks", api_url, api, mail, cache)
+  let l = run.launch()
+  let (core, m, mark, email) = (l.core, l.m, run.mark, run.email)
+  let act = fn(a : comma_app_state::AppAction) { l.act(a) }
+  let do_ = fn(c : comma_app_state::MoreCmd) { l.do_(c) }
+  let open_board = fn() { act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None))) }
+  let route = fn() -> comma_app_state::Route { signals::untracked(fn() { m.route.get() }) }
+  let listed = fn() -> Array[comma_app_state::TaskItem] { signals::untracked(fn() { m.tasks.get() }) }
+  // The board's cards in reading order, as its page hands them to the Task it opens (tasks.pion `tasks_listed`).
+  let on_board = fn() -> Array[String] {
+    let out : Array[String] = []
+    for col in comma_app_state::ordered_board_columns(listed(), signals::untracked(fn() { m.more.task_orders.get() })) {
+      for t in col.1 { out.push(t.id) }
+    }
+    out
+  }
+  let home_dock = fn() -> Array[comma_app_state::DockTask] { signals::untracked(fn() { m.home_dock(m.chat.get()) }) }
+
+  let say = fn(what : String) { run.say(what) }
+  let check = fn(ok : Bool, what : String) { run.check(ok, what) }
+
+  let mut first = ""
+  let mut second = ""
+  let mut asked_again = false
+  let made : Array[String] = []
+  let mut opened = ""
+  let mut next = ""
+  let mut version = 0L
+  let mut announced = ""
+  let mut offer = ""
+  let said_archived = "said while archived " + mark
+  let said_after = "said once restored " + mark
+  let draft = "words not sent yet " + mark
+  let reply = "answered from the feed " + mark
+  let device = "Comma 小圆屏 7F3A"
+  // Archives (or restores) a Task as another client of the account.
+  let archive = fn(conv : String, on : Bool) -> Bool {
+    let at = run.server_task(conv).get_i64("updated_at").unwrap_or(0L)
+    let path = if on { comma_protocol::archive_path(run.group, conv) } else { comma_protocol::unarchive_path(run.group, conv) }
+    let (st, answer) = run.write("POST", path, comma_protocol::unarchive_body(at.to_double()))
+    run.why = st.to_string() + " " + answer
+    st == 200
+  }
+
+  // Those of the app's list, in its order.
+  let rows_made = fn() -> Array[comma_app_state::TaskItem] {
+    let out : Array[comma_app_state::TaskItem] = []
+    for t in listed() { if made.contains(t.id) { out.push(t) } }
+    out
+  }
+
+  // --- #9072: a second code -------------------------------------------------------------------------------------------
+  l.section = "sign-in"
+  l.step("the signed-out start", STEP_MS, fn(_f : Bool) -> Bool {
+    if core.session().phase_name() != "signed_out" { return false }
+    act(comma_app_state::AppAction::TypeEmail(email))
+    act(comma_app_state::AppAction::SubmitEmail)
+    true
+  })
+  l.step("the first code", STEP_MS, fn(_f : Bool) -> Bool {
+    if signals::untracked(fn() { m.login.get() }) != comma_app_state::LoginStage::Code(email, "") { return false }
+    first = mailed_code(w, mail, email)
+    if first == "" { return false }
+    // (asked beside the app, the server refuses another one for now and says for how long)
+    let (st, _, wait) = ask_waiting(w, api, "POST", comma_protocol::AUTH_EMAIL_LOGIN_PATH, None, Some(comma_protocol::encode(comma_protocol::email_login_body(email, comma_protocol::ClientKind::Electron))))
+    let left = (core.auth().resend_at.unwrap_or(0L) - core.now_ms()) / 1000L
+    check(st == 429 && wait > 0L && (left - wait).abs() <= 2L, "Resend waits as long as the server does (" + left.to_string() + " s here, " + wait.to_string() + " s there, " + st.to_string() + ")")
+    true
+  })
+  l.step("the second code", SECOND_CODE_MS + STEP_MS, fn(_f : Bool) -> Bool {
+    if !asked_again {
+      if core.now_ms() < core.auth().resend_at.unwrap_or(0L) + 1000L { return false }
+      asked_again = true
+      act(comma_app_state::AppAction::ResendCode)
+      say("Resend pressed")
+      return false
+    }
+    second = mailed_code(w, mail, email)
+    second != "" && second != first && !signals::untracked(fn() { m.login_busy.get() })
+  })
+  l.step("the first code's refusal", STEP_MS, fn(f : Bool) -> Bool {
+    if f { act(comma_app_state::AppAction::TypeCode(first)) }
+    if core.auth().error is None || core.auth().in_flight { return false }
+    check(core.session().phase_name() != "signed_in" && signals::untracked(fn() { m.trouble.get() }) is comma_app_state::LoginTrouble::CodeRejected(_), "a second code came; the first is refused now")
+    true
+  })
+  l.step("the sign-in", WORK_MS, fn(f : Bool) -> Bool {
+    if f { act(comma_app_state::AppAction::TypeCode(second)) }
+    l.at_home()
+  })
+
+  // --- #9120: the Tasks docked over Home's chat ------------------------------------------------------------------------------
+  // (first, while the Router has nothing else to do: told of what a person says in a Task, the scripted model settles
+  // nothing, and the server then drops all the Router was working on, a new question in Home with it)
+  l.section = "dock"
+  l.step("the Router's Task docked", WORK_MS, fn(f : Bool) -> Bool {
+    if f {
+      act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+      act(comma_app_state::AppAction::SendTo("home", "LOCAL_CREATE_TASK " + mark))
+    }
+    for t in home_dock() {
+      if t.message != "" && !made.contains(t.item.id) {
+        announced = t.item.id
+        run.why = status_of(t)
+        // (its Worker's answer made it wait for review)
+        if t.item.state == comma_app_state::TaskState::NeedsReview && t.run_ms > 0L {
+          check(t.reveals, "a Task the Router announced is docked, and waits for review")
+          say("its model: " + comma_protocol::encode(run.server_task(announced).get("model").unwrap_or(json::Json::Null)))
+          return true
+        }
+      }
+    }
+    false
+    // (nothing docked: whether the Router made one at all, and what became of it)
+  }, late=fn() { run.tasks_told() + "; the app lists " + listed().length().to_string() + ", docks " + home_dock().length().to_string() })
+  l.step("the archived Task out of the dock", STEP_MS, fn(f : Bool) -> Bool {
+    if f { check(archive(announced, true), "another client archives it (" + run.why.slice(0, 3) + ")") }
+    docked(home_dock(), announced) is None
+  })
+  l.step("the restored Task docked again", STEP_MS, fn(f : Bool) -> Bool {
+    if f { check(archive(announced, false), "and restores it (" + run.why.slice(0, 3) + ")") }
+    docked(home_dock(), announced) is Some(_)
+  })
+  l.step("the failed Task kept docked", STEP_MS, fn(f : Bool) -> Bool {
+    if f { io_println("NEED_FAIL " + run.group + " " + announced) }
+    run.why = "server: " + run.server_task(announced).get_str("status").unwrap_or("") + "; docked: " + (match docked(home_dock(), announced) { Some(t) => status_of(t); None => "no" })
+    match docked(home_dock(), announced) {
+      Some(t) if status_of(t) == "failed" => {
+        version = t.run_ms
+        check(true, "a failed Task stays docked until it is dismissed")
+        do_(comma_app_state::MoreCmd::DismissPanelTask(announced, version))
+        true
+      }
+      _ => false
+    }
+  })
+  l.step("the dismissal on the server", STEP_MS, fn(_f : Bool) -> Bool {
+    for x in run.get_json(comma_protocol::TASK_PANEL_DISMISSALS_PATH).get_array("data").unwrap_or([]) {
+      if x.get_str("task_id") == Some(announced) && x.get_i64("revision") == Some(version) && docked(home_dock(), announced) is None {
+        check(true, "dismissed: out of the dock, and on the server at the run it showed")
+        return true
+      }
+    }
+    false
+  })
+
+  l.section = "made"
+  l.step("the Tasks another client made", MADE_MS, fn(_f : Bool) -> Bool {
+    // (one at a time, see `settled`; the board is not open yet, or it would read the chat of each ahead)
+    if made.length() > 0 {
+      let (done, how) = settled(run, made[made.length() - 1])
+      run.why = "Task " + made.length().to_string() + " " + how
+      if !done { return false }
+    }
+    if made.length() < MADE {
+      let i = made.length()
+      let words = if i == 0 { LONG_TITLE } else { "Task " + i.to_string() + " of " + mark }
+      let (st, answer) = run.write("POST", comma_protocol::workspace_tasks_path(run.ws), comma_protocol::start_task_body("live-" + mark + "-" + i.to_string(), words))
+      let id = json::parse(answer).unwrap_or(json::Json::Null).get_str("task_id").unwrap_or("")
+      run.why = "a Task was not made: " + st.to_string() + " " + answer
+      if st == 201 && id != "" { made.push(id) }
+      return false
+    }
+    // (no row moves under the steps that follow)
+    let mut waiting = 0
+    for t in rows_made() { if t.state == comma_app_state::TaskState::NeedsReview { waiting += 1 } }
+    run.why = waiting.to_string() + " listed for review"
+    waiting == MADE
+  })
+  // --- #9070: a Task's row ----------------------------------------------------------------------------------------------
+  l.section = "rows"
+  l.step("the rows as the server has them", STEP_MS, fn(_f : Bool) -> Bool {
+    let mut same = 0
+    let mut long = false
+    for r in run.server_tasks() {
+      let id = r.get_str("id").unwrap_or("")
+      if !made.contains(id) { continue }
+      guard core.listed_task(id) is Some(t) else { continue }
+      let title = r.get_str("title").unwrap_or("")
+      let mut shown = false
+      for x in listed() { if x.id == id && x.title == title { shown = true } }
+      let of = r.get("model").unwrap_or(json::Json::Null)
+      let on = match t.model {
+        Some(x) => x.kind == of.get_str("kind").unwrap_or("") && x.name == of.get_str("name").unwrap_or("") && x.provider == of.get_str("provider").unwrap_or("") && x.vendor == of.get_str("vendor").unwrap_or("")
+        None => false
+      }
+      run.why = "server: " + title + " " + comma_protocol::encode(of) + "; here: " + t.title + (match t.model { Some(x) => " " + x.kind + "/" + x.name + "/" + x.provider + "/" + x.vendor; None => " no model" })
+      if title == "" || !shown || t.title != title || !on || t.latest_agent_text != r.get_str("latest_agent_text") { return false }
+      if id == made[0] {
+        long = LONG_TITLE.starts_with(title.slice(0, 12)) && title.length() > 60
+        say("a long title: " + title + "; the model: " + comma_protocol::encode(of))
+      }
+      same += 1
+    }
+    if same != MADE { return false }
+    check(long, "each row's title, model and last words are the server's, a long Chinese title among them")
+    true
+  })
+
+  // --- #9089: what M and K open -------------------------------------------------------------------------------------------
+  l.section = "order"
+  l.step("the board's own order", STEP_MS, fn(f : Bool) -> Bool {
+    let rows = rows_made()
+    if f {
+      open_board()
+      do_(comma_app_state::MoreCmd::LoadTaskOrder)
+      // The fifth of the list, then its last, first in their column: far apart in the list, side by side on the board.
+      let state = rows[4].state
+      opened = rows[4].id
+      next = rows[MADE - 1].id
+      let column = [opened, next]
+      for t in rows { if !column.contains(t.id) { column.push(t.id) } }
+      do_(comma_app_state::MoreCmd::SetTaskOrder(comma_app_state::task_order_bucket(state), column))
+    }
+    let (_, saved) = ask(w, api, "GET", comma_protocol::task_order_path(run.group), Some(run.bearer), None)
+    let at = saved.index_of(opened)
+    if at < 0 || saved.index_of(next) < at { return false }
+    let ids = on_board()
+    let i = ids.index_of(opened).unwrap_or(-1)
+    check(i >= 0 && i + 1 < ids.length() && ids[i + 1] == next && kept_text(core, run.group, next) == "", "the server keeps the board's order; the next card's chat was never read")
+    act(comma_app_state::AppAction::OpenListedTask(opened, ids))
+    true
+  })
+  l.step("the next card's chat read ahead", STEP_MS, fn(_f : Bool) -> Bool {
+    if kept_text(core, run.group, next) == "" || signals::untracked(fn() { m.thread_messages(opened) }).length() == 0 { return false }
+    check(core.chat_view(next) is None, "it was read ahead, not opened")
+    act(comma_app_state::AppAction::Key(comma_app_state::key("KeyM"), (clock_monotonic_us() / 1000L).to_double(), false))
+    // (no answer can have come in between: what shows now is what M finds)
+    check(route() == comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some(next)) && signals::untracked(fn() { m.thread_messages(next) }).length() > 0, "M opens the next card of the board, its chat there at once")
+    true
+  })
+
+  // --- #9084: an archived Task ------------------------------------------------------------------------------------------
+  l.section = "archive"
+  l.step("the open Task done", STEP_MS, fn(f : Bool) -> Bool {
+    if f {
+      opened = made[1]
+      open_board()
+      act(comma_app_state::AppAction::SelectTask(Some(opened)))
+    }
+    match core.chat_view(opened) {
+      Some(v) if v.live && v.rows.length() > 0 => ()
+      _ => return false
+    }
+    if run.server_task(opened).get_str("status") == Some("completed") { return true }
+    if core.task_edit(opened).status != "pending" { do_(comma_app_state::MoreCmd::SetTaskStatus(opened, "completed")) }
+    false
+  })
+  l.step("the archived Task read-only", STEP_MS, fn(f : Bool) -> Bool {
+    if f { check(archive(opened, true), "another client archives it (" + run.why.slice(0, 3) + ")") }
+    if !signals::untracked(fn() { m.task_archived(opened) }) { return false }
+    act(comma_app_state::AppAction::SendTo(opened, said_archived))
+    check(signals::untracked(fn() { m.thread_messages(opened) }).length() > 0, "it is read-only here, its chat still shown")
+    true
+  })
+  l.step("the restored Task writable", STEP_MS, fn(f : Bool) -> Bool {
+    if f { check(archive(opened, false), "another client restores it (" + run.why.slice(0, 3) + ")") }
+    if signals::untracked(fn() { m.task_archived(opened) }) { return false }
+    act(comma_app_state::AppAction::SendTo(opened, said_after))
+    true
+  })
+  l.step("the message sent once restored", STEP_MS, fn(_f : Bool) -> Bool {
+    if run.server_says(opened, said_after) < 1 { return false }
+    check(run.server_says(opened, said_archived) == 0, "what was sent once restored is on the server; what was said while archived is not")
+    true
+  })
+
+  // --- #9136: a reply from the feed -----------------------------------------------------------------------------------------
+  l.section = "feed"
+  l.step("the feed", STEP_MS, fn(f : Bool) -> Bool {
+    if f {
+      opened = made[2]
+      act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Feed, None, None)))
+      do_(comma_app_state::MoreCmd::FeedShow(false))
+      act(comma_app_state::AppAction::More(comma_app_state::MoreAct::FeedChat(opened, run.group, true)))
+      do_(comma_app_state::MoreCmd::SetDraft(opened, draft))
+    }
+    let mut entry = false
+    for e in signals::untracked(fn() { m.more.task_feed.get() }).entries { if e.conversation == opened && e.group == run.group { entry = true } }
+    run.why = "entry " + entry.to_string()
+    match core.chat_view(opened) {
+      Some(v) if entry && v.live && v.composer == draft => {
+        do_(comma_app_state::MoreCmd::FeedReply(run.group, opened, reply))
+        true
+      }
+      _ => false
+    }
+  })
+  l.step("the reply taken", STEP_MS, fn(_f : Bool) -> Bool {
+    let state = comma_app_state::feed_status_of(signals::untracked(fn() { m.more.task_feed.get() }).replies, opened)
+    run.why = "reply " + state
+    guard core.chat_view(opened) is Some(v) else { return false }
+    if state != "sent" || !has_text(v, reply) { return false }
+    let mut shown = 0
+    for r in v.rows {
+      match r {
+        comma_core::ChatRow::Message(x) => if x.text().contains(reply) { shown += 1 }
+        comma_core::ChatRow::Outgoing(x) => if x.text.contains(reply) { shown += 1 }
+        _ => ()
+      }
+    }
+    check(shown == 1, "it is one message of the open chat")
+    true
+  })
+  l.step("the draft beside the reply", 5000L, fn(_f : Bool) -> Bool {
+    let (st, body) = ask(w, api, "GET", comma_protocol::conversation_detail_path(run.group, opened, None), Some(run.bearer), None)
+    let here = match core.chat_view(opened) { Some(v) => v.composer; None => "" }
+    run.why = "draft: " + here
+    if st != 200 || !body.contains(reply) || here != draft || signals::untracked(fn() { m.draft_for(opened) }) != draft { return false }
+    check(!body.contains(draft), "the reply is on the server, and the words not sent yet are still in the chat's box")
+    act(comma_app_state::AppAction::More(comma_app_state::MoreAct::FeedChat(opened, run.group, false)))
+    true
+  })
+
+  // --- #9131: a device found nearby --------------------------------------------------------------------------------------------
+  l.section = "device"
+  // What Home's chat shows of the offer: the message's words with the device's name standing among them.
+  let offered = fn() -> Bool {
+    let mut found = false
+    for x in signals::untracked(fn() { m.chat.get() }) {
+      for p in x.parts {
+        match p {
+          comma_app_state::Part::Pieces(_, ps) => if ps.contains((device, true)) { found = true }
+          _ => ()
+        }
+      }
+    }
+    found
+  }
+  let latest = fn() -> Option[comma_protocol::DeviceSetupOffer] {
+    let held : Array[comma_protocol::SalixMessage] = []
+    match core.home_chat().chat {
+      Some(v) => {
+        for r in v.rows {
+          match r {
+            comma_core::ChatRow::Message(x) => held.push(x)
+            _ => ()
+          }
+        }
+      }
+      None => ()
+    }
+    comma_protocol::latest_setup_offers(held).get(offer)
+  }
+  l.step("the device's name in Home", STEP_MS, fn(f : Bool) -> Bool {
+    if f {
+      act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+      let found = comma_protocol::jobj([("name", comma_protocol::jstr(device)), ("model", comma_protocol::jstr("t-circle-s3")), ("state", comma_protocol::jstr("unprovisioned")), ("short_id", comma_protocol::jstr("7F3A"))])
+      let (st, answer) = run.write("POST", "/v1/comma/workspaces/" + run.ws + "/nearby-devices", comma_protocol::jobj([("request_id", comma_protocol::jstr("near-" + mark)), ("reporter_device_id", comma_protocol::jstr("phone-" + mark)), ("devices", json::Json::Array([found]))]))
+      match json::parse(answer).unwrap_or(json::Json::Null).get_array("devices") {
+        Some(xs) if xs.length() == 1 => offer = xs[0].get_str("offer_id").unwrap_or("")
+        _ => ()
+      }
+      check(st == 202 && offer != "", "a phone reports a device to set up (" + st.to_string() + ")")
+    }
+    if !offered() { return false }
+    check(true, "Home's message about it says its name")
+    true
+  })
+  l.step("the offer's update", STEP_MS, fn(f : Bool) -> Bool {
+    if f {
+      let (st, _) = run.write("POST", "/v1/comma/workspaces/" + run.ws + "/nearby-devices/offers/" + offer, comma_protocol::jobj([("action", comma_protocol::jstr("started"))]))
+      check(st == 200, "the setup starts on the phone (" + st.to_string() + ")")
+    }
+    match latest() {
+      Some(o) if o.status == "started" && o.revision > 1L => {
+        check(offered() && o.name == device, "the server's update is read (revision " + o.revision.to_string() + "), the name still said")
+        true
+      }
+      _ => false
+    }
+  })
+
+  l.go(["sign-in", "made"])
+  run.ended()
+}

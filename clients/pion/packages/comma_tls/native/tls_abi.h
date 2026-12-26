@@ -40,6 +40,9 @@ int32_t pion_tls_read(void *h, uint8_t *buf, int32_t max_bytes);
 /* With a deadline: > 0 bytes, 0 the end, -2 timed out, -3 woken, -1 an error (std/tls's tls_abi.h). */
 int32_t pion_tls_read_ex(void *h, uint8_t *buf, int32_t max_bytes, int32_t timeout_ms, char *err_buf, int32_t err_cap);
 int32_t pion_tls_write_ex(void *h, const uint8_t *data, int32_t len, int32_t timeout_ms, char *err_buf, int32_t err_cap);
+/* Ends a read of `h` under way on another thread, or its next one, with -3; nothing it holds is lost. */
+int32_t pion_tls_wake(void *h);
+
 void pion_tls_close(void *h);
 
 void *pion_tls_listen(

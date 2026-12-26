@@ -1,0 +1,117 @@
+// The stations' control plane as control.ts reads it: `meSchema` (who the account is, its workspaces, the relays and
+// which way goes first), `stationSchema` (a listed station) and `presenceEventSchema` (what a presence event says).
+
+import "json"
+
+fn sct_json(s : String) -> json::Json {
+  match json::parse(s) {
+    Ok(v) => v
+    Err(_) => abort("bad json: " + s)
+  }
+}
+
+fn sct_repeat(s : String, n : Int) -> String {
+  let sb = StringBuilder::new()
+  for _ in 0..<n {
+    sb.write_string(s)
+  }
+  sb.to_string()
+}
+
+fn sct_me(s : String) -> Option[StationsMe] {
+  match decode_stations_me(sct_json(s), "$") {
+    Ok(me) => Some(me)
+    Err(_) => None
+  }
+}
+
+test "stations/me: the account, its workspaces, the relays and the way that goes first, with the schema's defaults" {
+  match sct_me("{\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"},\"workspaces\":[{\"id\":\"ws_1\",\"name\":\"Lab\",\"role\":\"owner\"},{\"id\":\"ws_2\",\"role\":\"\"}],\"relay_urls\":[\"https://relay.example.com\",\"https://b.example.com\"],\"route_policy\":\"relay-first\"}") {
+    Some(me) => {
+      debug_assert(me.user == StationsUser::{ id: "u_1", email: "lin@example.com", name: "Lin" }, "the account")
+      debug_assert(me.workspaces.length() == 2 && me.workspaces[0] == StationsWorkspace::{ id: "ws_1", name: "Lab", role: "owner" } && me.workspaces[1] == StationsWorkspace::{ id: "ws_2", name: "", role: "" }, "its workspaces")
+      debug_assert(me.relay_urls == ["https://relay.example.com", "https://b.example.com"] && me.route_policy == "relay-first", "the relays and the way")
+    }
+    None => debug_assert(false, "read")
+  }
+  for name in ["", ",\"name\":null"] {
+    match sct_me("{\"user\":{\"id\":\"u_1\"" + name + "},\"workspaces\":[]}") {
+      Some(me) => debug_assert(me.user == StationsUser::{ id: "u_1", email: "", name: "" } && me.relay_urls.length() == 0 && me.route_policy == "", "what is not said")
+      None => debug_assert(false, "read: " + name)
+    }
+  }
+}
+
+test "stations/me: anything the schema does not take is no answer" {
+  let user = "\"user\":{\"id\":\"u_1\"}"
+  let rest = "\"workspaces\":[]"
+  for bad in [
+    rest,
+    "\"user\":null," + rest,
+    "\"user\":{\"id\":\"\"}," + rest,
+    "\"user\":{\"id\":\"u_1\",\"email\":null}," + rest,
+    "\"user\":{\"id\":\"u_1\",\"name\":7}," + rest,
+    "\"user\":{\"id\":\"u_1\",\"email\":\"" + sct_repeat("a", 4097) + "\"}," + rest,
+    user,
+    user + ",\"workspaces\":null",
+    user + ",\"workspaces\":[{\"id\":\"ws_1\"}]",
+    user + ",\"workspaces\":[{\"id\":\"\",\"role\":\"owner\"}]",
+    user + ",\"workspaces\":[{\"id\":\"ws_1\",\"name\":null,\"role\":\"owner\"}]",
+    user + ",\"workspaces\":[" + sct_repeat("{\"id\":\"w\",\"role\":\"m\"},", 500) + "{\"id\":\"w\",\"role\":\"m\"}]",
+    user + "," + rest + ",\"relay_urls\":null",
+    user + "," + rest + ",\"relay_urls\":[\"relay\"]",
+    user + "," + rest + ",\"relay_urls\":[" + sct_repeat("\"https://r.example.com\",", 32) + "\"https://r.example.com\"]",
+    user + "," + rest + ",\"route_policy\":null",
+    user + "," + rest + ",\"route_policy\":\"" + sct_repeat("p", 33) + "\"",
+  ] {
+    debug_assert(sct_me("{" + bad + "}") is None, "refused: " + bad.slice(0, if bad.length() > 90 { 90 } else { bad.length() }))
+  }
+}
+
+fn sct_text(v : json::Json) -> String {
+  match json::stringify(v) {
+    Ok(s) => s
+    Err(_) => abort("not said")
+  }
+}
+
+fn sct_row(s : String) -> String {
+  match decode_listed_station(sct_json(s)) {
+    Ok(v) => sct_text(v)
+    Err(e) => "refused: " + e
+  }
+}
+
+test "a listed station: its version, who enrolled it and when, and where it may be reached, kept; malformed ones refused or none" {
+  let whole = sct_row("{\"id\":\"st\",\"name\":\"Lab Mac\",\"version\":\"1.2.0\",\"online\":true,\"enrolled_at\":1720000000,\"enrolled_by\":\"u_1\",\"home_relay\":\"https://relay.example.com\",\"addrs\":[\"10.0.0.2:4433\"]}")
+  for said in ["\"id\":\"st\"", "\"name\":\"Lab Mac\"", "\"version\":\"1.2.0\"", "\"online\":true", "\"enrolled_at\":1720000000", "\"enrolled_by\":\"u_1\"", "\"home_relay\":\"https://relay.example.com\"", "\"addrs\":[\"10.0.0.2:4433\"]"] {
+    debug_assert(whole.contains(said), said + " in " + whole)
+  }
+  let bare = sct_row("{\"id\":\"st\"}")
+  debug_assert(bare.contains("\"name\":\"\"") && bare.contains("\"version\":null") && bare.contains("\"online\":false") && !bare.contains("enrolled") && !bare.contains("home_relay"), "the defaults: " + bare)
+  let nulls = sct_row("{\"id\":\"st\",\"version\":null,\"enrolled_at\":null,\"enrolled_by\":null,\"home_relay\":7,\"addrs\":[7]}")
+  debug_assert(nulls.contains("\"enrolled_at\":null") && nulls.contains("\"enrolled_by\":null") && nulls.contains("\"home_relay\":null") && nulls.contains("\"addrs\":null"), "none: " + nulls)
+  for bad in ["{\"id\":\"\"}", "{\"name\":\"x\"}", "{\"id\":\"st\",\"name\":null}", "{\"id\":\"st\",\"version\":7}", "{\"id\":\"st\",\"online\":null}", "{\"id\":\"st\",\"enrolled_at\":1.5}", "{\"id\":\"st\",\"enrolled_at\":\"1\"}", "{\"id\":\"st\",\"enrolled_by\":7}"] {
+    debug_assert(sct_row(bad).starts_with("refused: "), bad)
+  }
+}
+
+fn sct_presence(s : String) -> String {
+  match decode_presence_change(sct_json(s)) {
+    Some((id, change)) => id + " " + sct_text(json::Json::obj(change))
+    None => "ignored"
+  }
+}
+
+test "a presence event: online, where the station is now, its name and its version when said; one not the schema's is ignored whole" {
+  let whole = sct_presence("{\"id\":\"st\",\"online\":true,\"name\":\"Lab\",\"version\":\"1.3.0\",\"home_relay\":\"https://relay.example.com\",\"addrs\":[\"10.0.0.2:4433\"]}")
+  for said in ["st ", "\"online\":true", "\"name\":\"Lab\"", "\"version\":\"1.3.0\"", "\"home_relay\":\"https://relay.example.com\"", "\"addrs\":[\"10.0.0.2:4433\"]"] {
+    debug_assert(whole.contains(said), said + " in " + whole)
+  }
+  let bare = sct_presence("{\"id\":\"st\",\"online\":false}")
+  debug_assert(bare.contains("\"online\":false") && bare.contains("\"home_relay\":null") && bare.contains("\"addrs\":null") && !bare.contains("name") && !bare.contains("version"), "nowhere now; its name and version as they were: " + bare)
+  debug_assert(sct_presence("{\"id\":\"st\",\"online\":true,\"version\":null}").contains("\"version\":null"), "its version gone")
+  for bad in ["{\"online\":true}", "{\"id\":\"\",\"online\":true}", "{\"id\":\"st\"}", "{\"id\":\"st\",\"online\":1}", "{\"id\":\"st\",\"online\":true,\"name\":null}", "{\"id\":\"st\",\"online\":true,\"version\":7}"] {
+    debug_assert(sct_presence(bad) == "ignored", bad)
+  }
+}

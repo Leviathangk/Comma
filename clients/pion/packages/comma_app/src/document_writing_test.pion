@@ -1,0 +1,357 @@
+// A document's version as its writer types it (document_writing.pion; DocumentFilePreview.chromium.test.tsx).
+
+let dw_keys : signals::Ref[Array[String]] = signals::ref_new([])
+
+fn dw_do(m : comma_app_state::AppModel, a : comma_app_state::MoreAct) -> Unit {
+  m.act(comma_app_state::AppAction::More(a))
+}
+
+fn dw_active(m : comma_app_state::AppModel, on : Bool) -> Unit {
+  let status = cas_status("t-doc", if on { "active" } else { "stopped" })
+  dw_do(m, comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ParticipantStatus(Some(status))))
+}
+
+fn dw_read(m : comma_app_state::AppModel, key : String, text : String) -> Unit {
+  dw_do(m, comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Media(key, comma_app_state::MediaState::MediaHere(text.to_bytes(), "text/markdown"))))
+}
+
+// (the conversation with two versions of `plan.md`, its Agent at work)
+fn dw_model(first : String, second : String) -> (comma_app_state::AppModel, String, String) {
+  ui::set_reduced_motion(Some(false))
+  let (m, k1, k2) = cd_model()
+  dw_do(m, comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::DocumentSources([("m-1", "g", "t-doc"), ("m-2", "g", "t-doc")])))
+  dw_read(m, k1, first)
+  dw_read(m, k2, second)
+  dw_active(m, true)
+  dw_keys.v = [k1, k2]
+  (m, k1, k2)
+}
+
+fn dw_came(m : comma_app_state::AppModel, key : String) -> Unit {
+  dw_do(m, comma_app_state::MoreAct::DocCame(key, true))
+}
+
+// (whether the writer's name is seen at its caret, what it fades in as one group counted)
+fn dw_flag(t : ui::Tester) -> Bool {
+  for d in t.drawn() { if d.words == msg("file_preview_document_writer") && d.ink == comma_ui::colors().text_white && dof_seen(d) > 0.5 { return true } }
+  false
+}
+
+// (whether a block is dimmed as the one being written, as reduced motion has it)
+fn dw_dimmed(t : ui::Tester) -> Bool {
+  for d in t.drawn() { if d.ground == comma_ui::alpha(comma_ui::colors().main_panel_bg, 0.4) && d.h > 0.0 && dof_seen(d) > 0.5 { return true } }
+  false
+}
+
+// (the caret's bar while it is lit)
+fn dw_bar(t : ui::Tester) -> Option[view::Drawn] {
+  if dw_flag(t) {
+    for d in t.drawn() { if d.w == comma_tokens::space_xxs && d.ground == comma_ui::colors().bg_brand_solid { return Some(d) } }
+  }
+  None
+}
+
+// (where a line of the page is, by its whole words)
+fn dw_line(t : ui::Tester, words : String) -> Option[(Double, Double, Double, Double)] {
+  match t.query(view::Role::Text, label=words) {
+    Some(l) => Some(l.rect)
+    None =>
+      match t.query(view::Role::Heading, label=words) {
+        Some(l) => Some(l.rect)
+        None => {
+          // (a page that is edited says its words as one field)
+          for k in dw_keys.v {
+            match doc_editing("chat-doc:" + comma_app_state::doc_edit_key("t-doc", k, "plan.md")) {
+              Some(e) => {
+                for i in 0..<de_count(e) {
+                  if de_words(e, i) == words {
+                    match e.nodes.get(de_line(e, i).key) { Some(v) => return Some(v.rect()); None => () }
+                  }
+                }
+              }
+              None => ()
+            }
+          }
+          None
+        }
+      }
+  }
+}
+
+// (that line in the window of 800, under the panel's bars)
+fn dw_sees(t : ui::Tester, words : String) -> Bool {
+  match dw_line(t, words) { Some((_, y, _, h)) => h > 0.0 && y >= comma_ui::tw(11.0) && y + h <= 800.0; None => false }
+}
+
+fn dw_notice(t : ui::Tester) -> Bool {
+  shows(t, msg("file_preview_document_writing", args=[("name", msg("file_preview_document_writer"))]))
+}
+
+fn dw_edits(t : ui::Tester) -> Bool {
+  t.query(view::Role::Group, label=msg("file_preview_document_editor")) is Some(_)
+}
+
+// (run until `there`, 20 s at most)
+fn dw_until(t : ui::Tester, what : String, there : () -> Bool) -> Unit {
+  for _i in 0..<500 {
+    if there() {
+      return
+    }
+    t.run_for(40.0)
+  }
+  debug_assert(false, "never: " + what)
+}
+
+let dw_first : String = "# Plan\n\nThe plugin talks to the desktop.\n\n## Risks\n\nNone yet.\n"
+
+let dw_second : String = "# Plan\n\nThe plugin talks to the server.\n\n## Risks\n\nNone yet.\n"
+
+fn dw_sections(count : Int) -> String {
+  let b = StringBuilder::new()
+  b.write_string("# Plan\n")
+  for i in 1..<count + 1 { b.write_string("\n## Section \{i}\n\nWhat section \{i} says, at some length.\n") }
+  b.to_string()
+}
+
+test "P-566 writing: a version is typed under its writer's caret, and the page is the reader's as the writer stops" {
+  let (m, k1, k2) = dw_model(dw_first, dw_second)
+  let t = page(m, w=1280.0, h=800.0)
+  dw_came(m, k1)
+  t.run_for(300.0)
+  debug_assert(!dw_sees(t, "None yet."), "not all at once")
+  debug_assert(dw_sees(t, "Plan"), "its start is there")
+  debug_assert(!dw_edits(t), "no editor while it is typed")
+  dw_until(t, "typed to its end", fn() { dw_sees(t, "None yet.") })
+  t.run_for(300.0)
+  debug_assert(dw_flag(t), "the writer's name")
+  // (the next version changes one line: the caret goes there, the text after it stays)
+  dw_came(m, k2)
+  t.run_for(20.0)
+  debug_assert(dw_sees(t, "None yet.") && !dw_sees(t, "The plugin talks to the desktop."), "typed into the page")
+  dw_until(t, "the changed line", fn() { dw_sees(t, "The plugin talks to the server.") })
+  dw_until(t, "the caret lit", fn() { dw_bar(t) is Some(_) })
+  match (dw_bar(t), dw_line(t, "The plugin talks to the server."), dw_line(t, "None yet.")) {
+    (Some(b), Some((_, y, _, _)), Some((_, after, _, _))) => debug_assert(b.y >= y - 1.0 && b.y + b.h <= after, "on the line: \{b.y} \{y}")
+    _ => debug_assert(false, "drawn")
+  }
+  cd_audit(t, "document-writing")
+  // (the writer stops: the caret leaves and the page can be edited; a later turn without a version brings neither back)
+  dw_active(m, false)
+  dw_until(t, "the editor", fn() { dw_edits(t) })
+  t.run_for(300.0)
+  debug_assert(!dw_flag(t) && dw_bar(t) is None, "the caret left")
+  dw_active(m, true)
+  t.run_for(300.0)
+  debug_assert(dw_edits(t) && !dw_flag(t), "not brought back")
+  t.dispose()
+}
+
+test "P-566 writing: a version the reader picks, or a document nobody writes, is there at once" {
+  let (m, k1, k2) = dw_model(dw_first, dw_second)
+  preview_in_sidebar(m, k1)
+  let t = page(m, w=1280.0, h=800.0)
+  t.run_for(20.0)
+  debug_assert(dw_sees(t, "None yet.") && dw_edits(t), "at once")
+  doc_select(m, k1, k2)
+  t.run_for(20.0)
+  debug_assert(dw_sees(t, "The plugin talks to the server.") && !dw_flag(t), "picked")
+  t.dispose()
+}
+
+test "P-566 writing: under reduced motion the change is there at once, and its caret with it" {
+  let (m, k1, _) = dw_model(dw_first, dw_second)
+  let t = page(m, w=1280.0, h=800.0)
+  ui::set_reduced_motion(Some(true))
+  dw_came(m, k1)
+  t.run_for(300.0)
+  debug_assert(dw_sees(t, "None yet."), "whole")
+  debug_assert(dw_dimmed(t), "the block written marked")
+  for _i in 0..<8 {
+    t.run_for(300.0)
+    debug_assert(dw_bar(t) is Some(_), "the caret does not blink")
+  }
+  debug_assert(!dw_dimmed(t), "a sweep's time and no longer")
+  ui::set_reduced_motion(Some(false))
+  t.dispose()
+}
+
+test "P-566 writing: the page follows its writer; a reader who scrolls away is told, and taken back" {
+  let (m, k1, _) = dw_model(dw_sections(24), dw_second)
+  let t = page(m, w=1280.0, h=800.0)
+  dw_came(m, k1)
+  dw_until(t, "followed to the end", fn() { dw_sees(t, "What section 24 says, at some length.") })
+  dw_until(t, "the caret in sight", fn() { dw_flag(t) })
+  t.run_for(300.0)
+  debug_assert(!dw_notice(t), "in sight: nothing said")
+  let (x, y, _, _) = dw_line(t, "What section 24 says, at some length.").unwrap_or((0.0, 0.0, 0.0, 0.0))
+  t.wheel(x + 20.0, y, -9000.0)
+  dw_until(t, "scrolled up", fn() { dw_sees(t, "What section 1 says, at some length.") })
+  t.run_for(300.0)
+  debug_assert(dw_sees(t, "What section 1 says, at some length."), "left where the reader is")
+  debug_assert(dw_notice(t), "told the writer is at work")
+  cd_audit(t, "document-writing-notice")
+  t.click(view::Role::Button, label=msg("file_preview_document_writing", args=[("name", msg("file_preview_document_writer"))]))
+  t.run_for(400.0)
+  debug_assert(dw_sees(t, "What section 24 says, at some length.") && !dw_notice(t), "there again")
+  t.dispose()
+}
+
+test "P-566 writing: a shorter version that ends in code leaves no caret below the page, and its end in view" {
+  let head = dw_sections(3) + "\n## Verification\n\n```bash\nkubectl logs deploy/worker --tail=200\n```\n"
+  let (m, k1, k2) = dw_model(head + "\n" + dw_sections(24), head)
+  let t = page(m, w=1280.0, h=800.0)
+  dw_came(m, k1)
+  dw_until(t, "all typed", fn() { dw_sees(t, "What section 24 says, at some length.") })
+  t.run_for(300.0)
+  dw_came(m, k2)
+  t.run_for(400.0)
+  debug_assert(dw_sees(t, "Verification"), "in view")
+  debug_assert(!dw_flag(t) && !dw_notice(t), "no caret of the version before")
+  t.dispose()
+}
+
+test "P-566 writing: a version that ends in a table has its caret in the last cell" {
+  let head = dw_sections(3) + "\n## Escalation\n\n| Symptom | Action |\n| --- | --- |\n| Queue lag | Restart worker |\n"
+  let (m, k1, k2) = dw_model(head + "\n" + dw_sections(24), head)
+  let t = page(m, w=1280.0, h=800.0)
+  dw_came(m, k1)
+  dw_until(t, "all typed", fn() { dw_sees(t, "What section 24 says, at some length.") })
+  dw_came(m, k2)
+  t.run_for(400.0)
+  dw_until(t, "the caret lit", fn() { dw_bar(t) is Some(_) })
+  match (dw_bar(t), dw_line(t, "Restart worker")) {
+    (Some(b), Some((x, y, w, h))) => debug_assert(w > 0.0 && b.x > x && b.y >= y - 2.0 && b.y + b.h <= y + h + 2.0, "in the cell: \{b.x} \{b.y} / \{x} \{y} \{h}")
+    _ => debug_assert(false, "drawn")
+  }
+  t.dispose()
+}
+
+test "P-566 writing: a reader who scrolls away while it is typed is left there" {
+  let (m, k1, _) = dw_model(dw_sections(24), dw_second)
+  let t = page(m, w=1280.0, h=800.0)
+  dw_came(m, k1)
+  dw_until(t, "past the first section", fn() { dw_line(t, "What section 12 says, at some length.") is Some(_) })
+  let (x, y, _, _) = dw_line(t, "What section 12 says, at some length.").unwrap_or((0.0, 0.0, 0.0, 0.0))
+  t.wheel(x + 20.0, y, -9000.0)
+  dw_until(t, "typed on to its end", fn() { dw_line(t, "What section 24 says, at some length.") is Some(_) })
+  t.run_for(300.0)
+  debug_assert(dw_sees(t, "What section 1 says, at some length."), "still where the reader is")
+  t.dispose()
+}
+
+test "P-566 writing: another version of the document is read from where the one before it was scrolled to" {
+  let (m, k1, k2) = dw_model(dw_sections(24), dw_sections(25))
+  preview_in_sidebar(m, k1)
+  let t = page(m, w=1280.0, h=800.0)
+  t.run_for(300.0)
+  let (x, y, _, _) = dw_line(t, "What section 1 says, at some length.").unwrap_or((0.0, 0.0, 0.0, 0.0))
+  t.wheel(x + 20.0, y, 900.0)
+  t.run_for(600.0)
+  let at = fn() { match dw_line(t, "What section 10 says, at some length.") { Some((_, y, _, _)) => y; None => -1.0 } }
+  let was = at()
+  debug_assert(!dw_sees(t, "What section 1 says, at some length."), "scrolled")
+  doc_select(m, k1, k2)
+  t.run_for(600.0)
+  // (an earlier version has a bar over its page, the newest none)
+  debug_assert(!dw_sees(t, "What section 1 says, at some length.") && (at() - was).abs() < 60.0, "\{was} then \{at()}")
+  t.dispose()
+}
+
+test "P-566 writing: a version of 60,000 letters is typed, a longer one is there at once" {
+  ui::set_reduced_motion(Some(false))
+  for c in [(12000, true), (12001, false)] {
+    let b = StringBuilder::new()
+    for _i in 0..<c.0 { b.write_string("word ") }
+    debug_assert(doc_play("", b.to_string(), fn() { false }).typing.get() == c.1, "\{c.0 * 5} letters")
+  }
+}
+
+test "P-566 writing: a version that reads as the one before it is not typed: the page stays the reader's" {
+  let (m, k1, k2) = dw_model(dw_first, dw_first)
+  preview_in_sidebar(m, k1)
+  let t = page(m, w=1280.0, h=800.0)
+  t.run_for(300.0)
+  dw_came(m, k2)
+  t.run_for(300.0)
+  debug_assert(m.more.preview_tabs.get().active == Some(k2), "the new version")
+  debug_assert(dw_edits(t) && !dw_flag(t), "edited, no caret of a writer's")
+  t.dispose()
+}
+
+test "P-566 writing: a caret that types stays lit, and the outline has the whole version from its start" {
+  let (m, k1, _) = dw_model(dw_sections(24), dw_second)
+  let t = page(m, w=1280.0, h=800.0)
+  dw_came(m, k1)
+  dw_until(t, "the caret", fn() { dw_bar(t) is Some(_) })
+  for i in 0..<50 {
+    t.run_for(40.0)
+    debug_assert(dw_bar(t) is Some(_), "dark at step \{i}")
+  }
+  debug_assert(dw_line(t, "What section 24 says, at some length.") is None, "still typed")
+  t.click(view::Role::Button, label=msg("file_preview_document_outline"))
+  t.run_for(200.0)
+  debug_assert(t.query(view::Role::MenuItem, label="Section 24") is Some(_), "its last heading")
+  t.dispose()
+}
+
+test "P-566 writing: the notice pressed while it is typed, the page follows its writer again" {
+  let (m, k1, _) = dw_model(dw_sections(24), dw_second)
+  let t = page(m, w=1280.0, h=800.0)
+  dw_came(m, k1)
+  dw_until(t, "past the first sections", fn() { dw_line(t, "What section 8 says, at some length.") is Some(_) })
+  let (x, y, _, _) = dw_line(t, "What section 8 says, at some length.").unwrap_or((0.0, 0.0, 0.0, 0.0))
+  t.wheel(x + 20.0, y, -9000.0)
+  dw_until(t, "told", fn() { dw_notice(t) })
+  t.run_for(300.0)
+  debug_assert(dw_line(t, "What section 24 says, at some length.") is None, "still typed")
+  t.click(view::Role::Button, label=msg("file_preview_document_writing", args=[("name", msg("file_preview_document_writer"))]))
+  dw_until(t, "typed to its end", fn() { dw_line(t, "What section 24 says, at some length.") is Some(_) })
+  t.run_for(300.0)
+  debug_assert(dw_sees(t, "What section 24 says, at some length."), "followed there")
+  t.dispose()
+}
+
+test "P-566 writing: two versions compared have no writer's caret over them; the version alone again has it" {
+  let (m, k1, k2) = dw_model(dw_first, dw_second)
+  let t = page(m, w=1280.0, h=800.0)
+  dw_came(m, k1)
+  dw_until(t, "typed", fn() { dw_sees(t, "None yet.") })
+  dw_came(m, k2)
+  dw_until(t, "typed again", fn() { dw_sees(t, "The plugin talks to the server.") })
+  dw_until(t, "the caret", fn() { dw_flag(t) })
+  t.click(view::Role::Button, label=msg("file_preview_document_versions", args=[("fileName", "plan.md")]))
+  t.run_for(300.0)
+  t.click(view::Role::MenuItem, label=msg("file_preview_document_compare"))
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Group, label="document-diff") is Some(_) && !dw_flag(t), "compared")
+  t.click(view::Role::Button, label=msg("file_preview_document_compare_done"))
+  t.run_for(300.0)
+  debug_assert(dw_flag(t), "alone")
+  t.dispose()
+}
+
+test "P-566 writing: a version that came while its document was in a window of its own is not typed as it comes back" {
+  let (m, k1, _) = dw_model(dw_first, dw_second)
+  m.ui.workspace_id.set("ws-one")
+  dw_came(m, k1)
+  let away = signals::signal(true)
+  set_document_windows(Some(DocumentWindows::{ show: fn(_k) { () }, elsewhere: fn(_k) { away.get() }, back: fn(_k) { () } }))
+  let t = ui::Tester::tree(fn(root : view::View) { preview_tab_panel(root, m, k1, own_layer(root, None)) }, w=400.0, h=560.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(300.0)
+  debug_assert(!dw_edits(t), "in its window")
+  away.set(false)
+  t.run_for(100.0)
+  debug_assert(dw_edits(t), "the reader's at once")
+  t.dispose()
+  set_document_windows(None)
+}
+
+test "P-566 writing: another version picked that is not read yet leaves the one shown in its tab till it is" {
+  let (m, k1, k2) = dw_model(dw_first, dw_second)
+  dw_do(m, comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Media(k2, comma_app_state::MediaState::MediaAsked)))
+  preview_in_sidebar(m, k1)
+  doc_select(m, k1, k2)
+  debug_assert(m.more.preview_tabs.get().tabs == [k1], "still there")
+  dw_read(m, k2, dw_second)
+  debug_assert(m.more.preview_tabs.get().tabs == [k2], "in its place")
+}

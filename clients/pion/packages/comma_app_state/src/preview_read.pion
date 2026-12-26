@@ -1,0 +1,185 @@
+// What a chat file's preview reads of it (FilePreviewPanel.tsx and each kind's own preview): a file drawn only from all
+// of its bytes whole, up to its kind's limit; a table, a JSON document or a text its start; an archive its directory.
+// Read a part at a time (`files.readRange`), so none of these stops at what one read of the core takes.
+
+import "comma_protocol"
+import "signals"
+
+///|
+/// The most of a text the preview shows (FilePreviewContent.tsx `textPreviewLimit`: 256 KB).
+pub let preview_text_max : Int = 262144
+
+///|
+/// The most of a delimited file or a JSON file the preview reads (`csvPreviewMaxBytes`, `jsonPreviewMaxBytes`: 2 MB).
+pub let preview_data_max : Int = 2097152
+
+///|
+/// The largest TIFF read whole to be drawn (`tiffPreviewMaxBytes`: 32 MB).
+pub let preview_tiff_max : Int = 33554432
+
+///|
+/// The largest workbook read whole (`sheetPreviewMaxBytes`: 32 MB).
+pub let preview_sheet_max : Int = 33554432
+
+///|
+/// The largest Word document or deck read whole (`docxPreviewMaxBytes`, `slidesPreviewMaxBytes`: 64 MB).
+pub let preview_office_max : Int = 67108864
+
+///|
+/// The largest PDF read whole. The reader takes a document only whole, where PdfFilePreview reads the pages it shows at
+/// any size: no limit of Electron's, the most the Office files take.
+pub let preview_pdf_max : Int = 67108864
+
+///|
+/// The largest notebook read whole (`notebookPreviewMaxBytes`: 16 MB).
+pub let preview_notebook_max : Int = 16777216
+
+///|
+/// The largest TAR or gzip read whole, and the largest ZIP directory (`archivePreviewMaxBytes`: 64 MB).
+pub let preview_archive_max : Int = 67108864
+
+///|
+/// What a preview reads of a file.
+#derive(Eq)
+pub enum PreviewRead {
+  // The whole file in the core's one read (a picture; a kind with no preview).
+  OneRead
+  // The whole file in parts, too large past so many bytes.
+  WholeUpTo(Int)
+  // Its first bytes, at most so many: one more than is shown, which says the file goes on.
+  HeadOf(Int)
+  // A ZIP's directory; any other archive whole, too large past `preview_archive_max`.
+  ArchiveListing
+}
+
+///|
+/// What the preview of the file `name`, declared `mime` and `size` bytes long (0 not known), reads of it. Its name's
+/// extension goes before its type (`filePreviewKind`: a Windows with Excel types a `.csv` as a workbook).
+pub fn preview_read(name : String, mime : String, size : Int64) -> PreviewRead {
+  if is_html_preview(name, mime) {
+    return PreviewRead::WholeUpTo(html_preview_max_bytes)
+  }
+  // (a Markdown document one read holds is read whole: an earlier version of it is restored from all of its text)
+  let document = if size > 0L && size <= comma_protocol::FILE_READ_MAX.to_int64() { PreviewRead::OneRead } else { PreviewRead::HeadOf(preview_text_max + 1) }
+  match extension_of(name) {
+    "pdf" => return PreviewRead::WholeUpTo(preview_pdf_max)
+    "docx" | "pptx" => return PreviewRead::WholeUpTo(preview_office_max)
+    "xlsx" | "xlsm" | "xls" => return PreviewRead::WholeUpTo(preview_sheet_max)
+    "tif" | "tiff" => return PreviewRead::WholeUpTo(preview_tiff_max)
+    "csv" | "tsv" | "json" | "jsonl" | "ndjson" => return PreviewRead::HeadOf(preview_data_max + 1)
+    "mbt" => return PreviewRead::HeadOf(preview_text_max + 1)
+    _ => ()
+  }
+  match preview_as(name) {
+    PreviewAs::AsMarkdown => document
+    PreviewAs::AsCode | PreviewAs::AsText => PreviewRead::HeadOf(preview_text_max + 1)
+    PreviewAs::AsNotebook => PreviewRead::WholeUpTo(preview_notebook_max)
+    PreviewAs::AsArchive => PreviewRead::ArchiveListing
+    PreviewAs::AsNone =>
+      match normalized_mime(mime) {
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" | "application/vnd.openxmlformats-officedocument.presentationml.presentation" => PreviewRead::WholeUpTo(preview_office_max)
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" | "application/vnd.ms-excel" => PreviewRead::WholeUpTo(preview_sheet_max)
+        "application/pdf" => PreviewRead::WholeUpTo(preview_pdf_max)
+        "image/tiff" => PreviewRead::WholeUpTo(preview_tiff_max)
+        "text/markdown" => document
+        "application/json" | "application/xml" | "application/javascript" | "application/typescript" => PreviewRead::HeadOf(preview_text_max + 1)
+        m => if m.starts_with("text/") { PreviewRead::HeadOf(preview_text_max + 1) } else { PreviewRead::OneRead }
+      }
+    _ => PreviewRead::OneRead
+  }
+}
+
+///|
+/// Whether `bytes`, what the preview of that file read, are the whole file: only then are they saved, copied, opened or
+/// edited as it. A start as long as was asked for may go on, and a ZIP's listing holds none of its files.
+pub fn preview_holds_whole(name : String, mime : String, size : Int64, bytes : Bytes) -> Bool {
+  match preview_read(name, mime, size) {
+    PreviewRead::HeadOf(most) => bytes.length() < most
+    PreviewRead::ArchiveListing => !(bytes.length() >= 2 && bytes[0].to_int() == 0x50 && bytes[1].to_int() == 0x4B)
+    _ => true
+  }
+}
+
+///|
+/// Whether the read of file `f`, key `key`, ends as the preview showing it goes (its tab closed, another file or place
+/// shown: each mounted selection owns its request, FilePreviewPanel.tsx): one in parts or from a station that is not
+/// here. A document's version its tab waits for is still read.
+pub fn AppModel::preview_ends(self : AppModel, key : String, f : ChatFile) -> Bool {
+  for w in self.more.arrivals.waiting {
+    if w.key == key {
+      return false
+    }
+  }
+  match signals::untracked(fn() { self.media_of(key) }) {
+    None | Some(MediaState::MediaHere(_, _)) => false
+    _ => key.starts_with("att:station:") || preview_read(f.name, f.mime, f.size) != PreviewRead::OneRead
+  }
+}
+
+///|
+/// A preview of file `key` shows from now on: what is read of the file is kept until it goes (`preview_goes`).
+pub fn AppModel::preview_shows(self : AppModel, key : String) -> Unit {
+  self.more.previews_shown.push(key)
+}
+
+///|
+/// One of the previews showing file `key` went.
+pub fn AppModel::preview_goes(self : AppModel, key : String) -> Unit {
+  for i, k in self.more.previews_shown {
+    if k == key {
+      let _ = self.more.previews_shown.remove(i)
+      return
+    }
+  }
+}
+
+///|
+/// What an agent's file is on a card with a picture of it (AttachmentPreviewCard.tsx): a Markdown document (its first
+/// lines), a PDF (its first page), a web page (none), a deck, a Word document or a workbook (its first page), and any
+/// other office file (the picture its own app saved in it).
+#derive(Eq)
+pub enum FileCard {
+  CardDocument
+  CardPdf
+  CardPage
+  CardDeck
+  CardWord
+  CardSheet
+  CardOffice
+}
+
+///|
+/// How the file `name`, declared `mime`, shows as a card with a picture (`opensAsPreviewCard`); None is a row. Its
+/// name's extension goes before its type, as the preview has it (`filePreviewKind`); an office file is one by its name
+/// alone.
+pub fn file_card(name : String, mime : String) -> Option[FileCard] {
+  // (`name.split("/").at(-1)`)
+  let mut from = 0
+  for i in 0..<name.length() {
+    if name.code_unit_at(i) == 0x2F {
+      from = i + 1
+    }
+  }
+  let base = name.slice(from, name.length()).to_string()
+  let mut office = false
+  match extension_of(base) {
+    "md" | "markdown" => return Some(FileCard::CardDocument)
+    "pdf" => return Some(FileCard::CardPdf)
+    "html" | "htm" => return Some(FileCard::CardPage)
+    "pptx" => return Some(FileCard::CardDeck)
+    "docx" => return Some(FileCard::CardWord)
+    "xlsx" | "xls" | "xlsm" | "xlsb" | "ods" => return Some(FileCard::CardSheet)
+    // (the ones no preview reads: a picture saved in one is all there is of it)
+    "ppt" | "doc" | "key" | "pages" | "numbers" => office = true
+    _ => if preview_as(base) != PreviewAs::AsNone { return None }
+  }
+  match normalized_mime(mime) {
+    "text/markdown" => Some(FileCard::CardDocument)
+    "application/pdf" => Some(FileCard::CardPdf)
+    "text/html" => Some(FileCard::CardPage)
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation" if office => Some(FileCard::CardDeck)
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document" if office => Some(FileCard::CardWord)
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" | "application/vnd.ms-excel" if office => Some(FileCard::CardSheet)
+    _ => if office { Some(FileCard::CardOffice) } else { None }
+  }
+}

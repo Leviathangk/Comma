@@ -774,6 +774,13 @@ test "station new task: each profile's models' efforts as its check says them, a
   debug_assert(efforts.contains(("codex", "gpt-6-astra", ["low", "medium", "high", "xhigh", "max"])), "its check's efforts")
   debug_assert(efforts.contains(("codex", "gpt-5.6-sol", [])), "none said: none")
   debug_assert(efforts.length() == 2, "only the models its check names")
+  // (kept with the profiles: a restart offers the same before the station answers)
+  let kept = lc_again(h, true)
+  kept.cmd(CoreCmd::ReadStationProfiles("", "mac-1"))
+  match kept.core.station_profiles_here("mac-1") {
+    Some(v) => debug_assert(v.loading && v.profiles.length() == 1 && v.profiles[0].efforts == efforts, "kept as said")
+    None => debug_assert(false, "kept")
+  }
   h.cmd(CoreCmd::StartStationTask("task-effort", "", "check carefully", "mac-1", "codex", "work", "gpt-6-astra", "xhigh", ""))
   debug_assert(last_ask(h).1.body == Some("{\"runtime\":\"codex\",\"profile\":\"work\",\"model\":\"gpt-6-astra\",\"effort\":\"xhigh\",\"clientKey\":\"task-effort\"}"), "its effort: " + last_ask(h).1.body.unwrap_or(""))
 }
@@ -1234,8 +1241,9 @@ test "station file: only the station receipt goes with a pure attachment, includ
     let file = "{\"name\":\"a.png\",\"path\":\"/uploads/ref\",\"size\":3}"
     h.mesh_done(id, MeshResult::MeshAnswered(200, [], file.to_bytes()))
     if first {
-      h.cmd(CoreCmd::StartStationWithFiles("key_computer_1", "", "mac-1", "claude", "default", "opus", ["f"].to_imm()))
+      h.cmd(CoreCmd::StartStationWithFiles("key_computer_1", "", "mac-1", "claude", "default", "opus", "high", ["f"].to_imm()))
       debug_assert(last_ask(h).1.path == "/sessions", "make session")
+      debug_assert(last_ask(h).1.body.unwrap_or("").contains("\"model\":\"opus\",\"effort\":\"high\""), "the effort chosen goes with files too: " + last_ask(h).1.body.unwrap_or(""))
       h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], "{\"key\":\"sess_1\",\"thread\":{\"id\":7}}".to_bytes()))
     } else {
       h.cmd(CoreCmd::SendAfterUploads(conv, "", [("a.png", "f")].to_imm()))
@@ -1326,6 +1334,23 @@ test "station drafts: nine successive messages each get a fresh attachment slot"
   }
 }
 
+test "station file: eight files wait on one message; a ninth is refused, another message's is not" {
+  let h = hosted_file_host()
+  let conv = "station:mac-1:7"
+  let send = fn(key : String, owner : String) { h.cmd(CoreCmd::UploadStationFile(key, owner, "mac-1", key, "", 3L, imm_str("abc"))) }
+  for i in 0..<8 { send("f" + i.to_string(), "new-task") }
+  send("ninth", "new-task")
+  debug_assert(h.core.group_upload("f7") is Some(GroupUpload::Uploading), "the eighth goes")
+  debug_assert(h.core.group_upload("ninth") == Some(GroupUpload::UploadFailed("too_many_files")), "the ninth")
+  // (one of the eight that failed, sent again, is no ninth)
+  h.mesh_done(last_ask(h).0, MeshResult::MeshFailed("unreachable", ""))
+  debug_assert(h.core.group_upload("f0") is Some(GroupUpload::UploadFailed(_)), "the first fails")
+  send("f0", "new-task")
+  debug_assert(h.core.group_upload("f0") is Some(GroupUpload::Uploading), "the first, again")
+  send("other", conv)
+  debug_assert(h.core.group_upload("other") is Some(GroupUpload::Uploading), "the conversation's own")
+}
+
 test "station drafts: nine new tasks reuse slots and a failed creation keeps its receipt for retry" {
   let h = hosted_file_host()
   for i in 1..<10 {
@@ -1336,7 +1361,7 @@ test "station drafts: nine new tasks reuse slots and a failed creation keeps its
     h.cmd(CoreCmd::UploadStationFile(key, "new-task", "mac-1", "a.png", "", 3L, imm_str("abc")))
     debug_assert(h.core.group_upload(key) is Some(GroupUpload::Uploading) && last_ask(h).1.body == Some("abc"), "upload " + key)
     h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], file.to_bytes()))
-    let start = CoreCmd::StartStationWithFiles(task, "", "mac-1", "claude", "default", "opus", [key].to_imm())
+    let start = CoreCmd::StartStationWithFiles(task, "", "mac-1", "claude", "default", "opus", "", [key].to_imm())
     h.cmd(start)
     if i == 4 {
       let failed = last_ask(h).0

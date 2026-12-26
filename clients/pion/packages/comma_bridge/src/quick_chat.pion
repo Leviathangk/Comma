@@ -85,20 +85,6 @@ pub fn Bridge::on_quick_chat(self : Bridge, f : (comma_app_state::QuickChatFx) -
   self.qc.on_fx = Some(f)
 }
 
-fn qc_error_key(code : String) -> String {
-  if code == "too_long" {
-    "quick_chat_task_too_long"
-  } else if code == "workspace_lost" {
-    "quick_chat_task_workspace_lost"
-  } else if code == "budget_exhausted" {
-    "quick_chat_task_budget"
-  } else if code == "refused" {
-    "quick_chat_task_refused"
-  } else {
-    "quick_chat_send_failed"
-  }
-}
-
 ///|
 /// Requests a live dictation WebSocket admission ticket through `comma_core` and invokes `cb` when settled.
 pub fn Bridge::request_quick_chat_ticket(
@@ -141,18 +127,34 @@ pub fn Bridge::transcribe_quick_chat_clip(
 /// Cancels any pending Quick Chat dictation ticket or clip callbacks (called when a dictation session stops).
 /// Evicts settled tickets immediately, cancels pending tickets in `Core` (so late responses are discarded), and
 /// tracks cancelled pending IDs so any late completion is drained on the next sync without leaking callbacks.
+/// The composer's own ticket (`dictation_ticket_prefix`) is not Quick Chat's to cancel.
 pub fn Bridge::cancel_quick_chat_dictation(self : Bridge) -> Unit {
   for k in self.qc.pending_tickets.keys() {
-    match self.ports.core.take_quick_chat_ticket(k) {
-      Some(comma_core::QuickChatTicketStatus::TicketPending) => {
-        self.ports.core.cancel_quick_chat_ticket(k)
-        self.qc.cancelled_tickets.set(k, true)
-      }
-      _ => ()
+    if !k.starts_with(dictation_ticket_prefix) {
+      self.cancel_dictation_ticket(k)
     }
   }
-  self.qc.pending_tickets.clear()
   self.qc.pending_clips.clear()
+}
+
+///|
+/// What the composer's dictation names its tickets with.
+pub let dictation_ticket_prefix : String = "composer-ticket-"
+
+///|
+/// One ticket asked for (`request_quick_chat_ticket`) given up: its callback never told, a late one drained unread.
+pub fn Bridge::cancel_dictation_ticket(self : Bridge, req_id : String) -> Unit {
+  if !self.qc.pending_tickets.contains(req_id) {
+    return
+  }
+  match self.ports.core.take_quick_chat_ticket(req_id) {
+    Some(comma_core::QuickChatTicketStatus::TicketPending) => {
+      self.ports.core.cancel_quick_chat_ticket(req_id)
+      self.qc.cancelled_tickets.set(req_id, true)
+    }
+    _ => ()
+  }
+  self.qc.pending_tickets.remove(req_id)
 }
 
 fn Bridge::quick_chat_effect(self : Bridge, fx : comma_app_state::QuickChatFx) -> Unit {
@@ -298,7 +300,7 @@ fn Bridge::quick_chat_effect(self : Bridge, fx : comma_app_state::QuickChatFx) -
               key,
               name: f.name,
               size: 1L,
-              pasted: false,
+              pasted: false, disk: false,
               status: comma_app_state::AttachmentStatus::Uploaded(f.ready_path),
             })
           } else {
@@ -312,7 +314,7 @@ fn Bridge::quick_chat_effect(self : Bridge, fx : comma_app_state::QuickChatFx) -
             let mut size = 1L
             match self.qc.claimed_files.get(key) {
               Some(kf) => {
-                size = if kf.size > 0L { kf.size } else { 1L }
+                size = kf.size
                 if self.more.file_kept(key).is_none() {
                   self.more.kept.push(KeptFile::{ ..kf, workspace_id: if kf.workspace_id != "" { kf.workspace_id } else { ws } })
                 }
@@ -329,7 +331,7 @@ fn Bridge::quick_chat_effect(self : Bridge, fx : comma_app_state::QuickChatFx) -
               key,
               name: f.name,
               size,
-              pasted: false,
+              pasted: false, disk: false,
               status,
             })
           }
@@ -379,6 +381,12 @@ fn Bridge::quick_chat_from_core(self : Bridge) -> Unit {
   if qc_st.restored_from_id != "" && !send_keys.contains(qc_st.restored_from_id) {
     send_keys.push(qc_st.restored_from_id)
   }
+  // (a failed send tried again from Home's own message: its row in the Notch hears it went)
+  for s in signals::untracked(fn() { self.model.quick_chat.sends.get() }) {
+    if s.stage is comma_app_state::QuickChatSendStage::QcFailed(_) && !send_keys.contains(s.request_id) {
+      send_keys.push(s.request_id)
+    }
+  }
   for crid in send_keys {
     match self.ports.core.quick_chat_send_status(crid) {
       Some(comma_core::QuickChatSendStatus::QuickChatSent(_, _, _, _)) => {
@@ -407,7 +415,7 @@ fn Bridge::quick_chat_from_core(self : Bridge) -> Unit {
         }
         self.qc.release_claimed_for(crid)
         self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(
-          comma_app::msg(qc_error_key(code)),
+          comma_app::msg(self.model.quick_chat.failure_says(crid, code)),
           "",
           comma_app_state::NoticeTone::NoticeFailed,
         )))

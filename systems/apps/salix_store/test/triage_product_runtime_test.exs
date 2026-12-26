@@ -1619,6 +1619,90 @@ defmodule SalixStore.TriageProductRuntimeTest do
                  authority_generation: 1
                }
              )
+
+    # due_after requires due_before and cannot be combined with query
+    assert {:error, :invalid} =
+             TriageProductRuntime.list_active_context("project-1", due_after: check1)
+
+    assert {:error, :invalid} =
+             TriageProductRuntime.list_active_context("project-1",
+               due_before: check2,
+               due_after: check1,
+               query: "vendor invoice"
+             )
+  end
+
+  test "list_active_context with due_after and due_before finds a 21st newly due follow_up behind 20 older overdue items" do
+    now = ~U[2026-12-25 04:30:00Z]
+    two_hours_ago = DateTime.add(now, -7_200, :second)
+    msg_ts = DateTime.to_unix(now, :millisecond) - 3_600_000
+
+    for idx <- 1..20 do
+      old_check = DateTime.add(now, -(10 + idx) * 3_600, :second)
+      ref = "feishu://c1/oc/backlog-#{idx}"
+
+      assert {:ok, _} =
+               TriageProductRuntime.record_group_triage_context(
+                 "project-backlog",
+                 "agent-1",
+                 "ob-backlog-#{idx}",
+                 [
+                   %{
+                     "kind" => "follow_up",
+                     "subject" => "old-follow-up-#{idx}",
+                     "value" => "Old overdue item #{idx}",
+                     "confidence" => "explicit",
+                     "next_check_at" => old_check,
+                     "source_refs" => [ref],
+                     "source_attribution" => [
+                       %{
+                         "source_ref" => ref,
+                         "actor_id" => "feishu:u1",
+                         "message_ts" => msg_ts,
+                         "ts_verified" => true
+                       }
+                     ]
+                   }
+                 ]
+               )
+    end
+
+    fresh_check = DateTime.add(now, -15 * 60, :second)
+    fresh_ref = "feishu://c1/oc/backlog-21"
+
+    assert {:ok, %{"entries" => [%{"entry_id" => fresh_id}]}} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-backlog",
+               "agent-1",
+               "ob-backlog-21",
+               [
+                 %{
+                   "kind" => "follow_up",
+                   "subject" => "fresh-follow-up-21",
+                   "value" => "Newly due follow-up",
+                   "confidence" => "explicit",
+                   "next_check_at" => fresh_check,
+                   "source_refs" => [fresh_ref],
+                   "source_attribution" => [
+                     %{
+                       "source_ref" => fresh_ref,
+                       "actor_id" => "feishu:u1",
+                       "message_ts" => msg_ts,
+                       "ts_verified" => true
+                     }
+                   ]
+                 }
+               ]
+             )
+
+    assert {:ok, [%{entry_id: ^fresh_id}]} =
+             TriageProductRuntime.list_active_context("project-backlog",
+               kinds: ["follow_up"],
+               knowledge_scopes: ["project"],
+               due_after: two_hours_ago,
+               due_before: now,
+               limit: 1
+             )
   end
 
   defp insert_active_context!(entry_id, subject, value, opts \\ []) do

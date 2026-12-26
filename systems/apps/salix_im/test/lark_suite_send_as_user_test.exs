@@ -34,7 +34,7 @@ defmodule SalixIM.LarkSuiteSendAsUserTest do
           method: conn.method,
           path: conn.request_path,
           query: URI.decode_query(conn.query_string),
-          body: if(raw == "", do: nil, else: Jason.decode!(raw)),
+          body: parse_body(raw),
           authorization: conn |> get_req_header("authorization") |> List.first()
         }
 
@@ -53,6 +53,16 @@ defmodule SalixIM.LarkSuiteSendAsUserTest do
       conn
       |> put_resp_content_type("application/json")
       |> send_resp(status, Jason.encode!(body))
+    end
+
+    # An image upload is multipart, not JSON.
+    defp parse_body(""), do: nil
+
+    defp parse_body(raw) do
+      case Jason.decode(raw) do
+        {:ok, body} -> body
+        {:error, _} -> raw
+      end
     end
   end
 
@@ -86,6 +96,103 @@ defmodule SalixIM.LarkSuiteSendAsUserTest do
   end
 
   for {provider, region} <- [{"feishu", Region.feishu()}, {"lark", Region.lark()}] do
+    describe "#{provider} images and groups as the user" do
+      setup do
+        FakeOpenApi.route("POST", "/open-apis/im/v1/images", 200, %{
+          "code" => 0,
+          "data" => %{"image_key" => "img_1"}
+        })
+
+        connect = %{
+          "user_access_token" => "u-secret-token",
+          "tenant_access_token" => "t-must-not-be-used"
+        }
+
+        params = %{
+          "target_type" => "chat_id",
+          "target_id" => "oc_chat_1",
+          "image" => %{stream: ["png-", "bytes"], size: 9, filename: "chart.png"}
+        }
+
+        %{connect: connect, params: params, region: unquote(Macro.escape(region))}
+      end
+
+      test "an image alone is an image message, uploaded and sent as the user", env do
+        assert {:ok, %{"message_id" => "om_default"}} =
+                 Messages.send_as_user(env.connect, env.params, env.region)
+
+        assert [upload, sent] = FakeOpenApi.requests()
+        assert upload.path == "/open-apis/im/v1/images"
+        assert upload.body =~ "png-bytes"
+        assert upload.authorization == "Bearer u-secret-token"
+        assert sent.authorization == "Bearer u-secret-token"
+        assert sent.body["receive_id"] == "oc_chat_1"
+        assert sent.body["msg_type"] == "image"
+        assert Jason.decode!(sent.body["content"]) == %{"image_key" => "img_1"}
+      end
+
+      test "an image with text, or with only the attribution, is one message", env do
+        for {text, attribution, lines} <- [
+              {"Q3\nup 4%", false, ["Q3", "up 4%"]},
+              {nil, true, ["— Sent via Comma"]}
+            ] do
+          FakeOpenApi.reset()
+
+          FakeOpenApi.route("POST", "/open-apis/im/v1/images", 200, %{
+            "code" => 0,
+            "data" => %{"image_key" => "img_1"}
+          })
+
+          params =
+            Map.merge(env.params, %{
+              "text" => text,
+              "attribution_applied" => attribution,
+              "attribution_text" => "Sent via Comma"
+            })
+
+          assert {:ok, _} = Messages.send_as_user(env.connect, params, env.region)
+          assert [_upload, sent] = FakeOpenApi.requests()
+          assert sent.body["msg_type"] == "post"
+
+          assert [[%{"tag" => "img", "image_key" => "img_1"}] | text_lines] =
+                   Jason.decode!(sent.body["content"])["zh_cn"]["content"]
+
+          assert Enum.map(text_lines, fn [line] -> line["text"] end) == lines
+        end
+      end
+
+      test "a refused upload sends nothing", env do
+        FakeOpenApi.route("POST", "/open-apis/im/v1/images", 200, %{
+          "code" => 234_011,
+          "msg" => "Can't recognize image format"
+        })
+
+        assert {:error, {:image_upload_failed, _}} =
+                 Messages.send_as_user(env.connect, env.params, env.region)
+
+        assert [%{path: "/open-apis/im/v1/images"}] = FakeOpenApi.requests()
+      end
+
+      test "joins a public group with the user token, never as the app", env do
+        assert {:ok, %{"chat_id" => "oc_public"}} =
+                 Messages.join_chat_as_user(env.connect, "oc_public", env.region)
+
+        assert [joined] = FakeOpenApi.requests()
+        assert joined.method == "PATCH"
+        assert joined.path == "/open-apis/im/v1/chats/oc_public/members/me_join"
+        assert joined.authorization == "Bearer u-secret-token"
+
+        assert {:error, _} =
+                 Messages.join_chat_as_user(
+                   Map.delete(env.connect, "user_access_token"),
+                   "oc_public",
+                   env.region
+                 )
+
+        assert [_only_the_first] = FakeOpenApi.requests()
+      end
+    end
+
     describe "#{provider} send_as_user" do
       test "sends new message to chat_id and open_id with user_access_token and deterministic uuid" do
         region = unquote(Macro.escape(region))

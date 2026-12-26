@@ -1,0 +1,119 @@
+// A plan's windows as its row meters them (model-view.ts `quotaMeters`): each window once, of two under names of one the
+// first whose rest is known; 5-hour, Weekly, then the weeks one Claude model has to itself. The profile's own page lists
+// every window as it was reported (useModelsCategory.tsx), and the tray menu meters what the row does.
+
+import "comma_app_state"
+import "comma_i18n"
+import "ui"
+import "view"
+
+fn qm_window(period : String, percent : Int, model~ : String = "", reset_at~ : String = "") -> comma_app_state::QuotaRow {
+  comma_app_state::QuotaRow::{ period, model, percent, reset_at }
+}
+
+fn qm_plan(windows : Array[comma_app_state::QuotaRow], source~ : String = "claude") -> comma_app_state::ProfileRow {
+  comma_app_state::ProfileRow::{ ..smr_plan(0), source, windows }
+}
+
+test "quota meters: a window reported twice is metered once, the first with a known rest" {
+  set_locale(comma_i18n::Locale::En)
+  let twice = qm_plan([qm_window("5h", 80, reset_at="2026-12-07T18:00:00Z"), qm_window("week", 62), qm_window("5h", 30), qm_window("week", 5)])
+  debug_assert(meter_words(twice) == "5h 80% · Weekly 62%", meter_words(twice))
+  debug_assert(profile_meters(twice)[0].reset_at == "2026-12-07T18:00:00Z", "its own reset")
+  debug_assert(!meters_at_most(profile_meters(twice), 10), "one not metered makes nothing low")
+  let unknown = qm_plan([qm_window("5h", -1), qm_window("5h", 0), qm_window("5h", 30)])
+  debug_assert(meter_words(unknown) == "5h 0%", "nothing known of the first: " + meter_words(unknown))
+}
+
+test "quota meters: a Claude model's week once by its name, after the account's own; no other window of a model" {
+  set_locale(comma_i18n::Locale::En)
+  let windows = [
+    qm_window("week", 50, model="fable"),
+    qm_window("week", 62),
+    qm_window("week", 20, model="Fable"),
+    qm_window("week", 40, model="opus-next"),
+    qm_window("5h", 9, model="fable"),
+    qm_window("5h", 80),
+    qm_window("month", 7),
+  ]
+  let claude = qm_plan(windows)
+  debug_assert(meter_words(claude) == "5h 80% · Weekly 62% · Fable 50% · Opus-next 40%", meter_words(claude))
+  let codex = qm_plan(windows, source="codex")
+  debug_assert(meter_words(codex) == "5h 80% · Weekly 62%", meter_words(codex))
+  debug_assert(meter_words(qm_plan([])) == "", "none")
+}
+
+test "quota meters: the row shows each window once; the profile's page lists all that were reported" {
+  let (m, t) = sms_setup(comma_app_state::SettingsTab::Models)
+  let p = qm_plan([qm_window("5h", 80), qm_window("5h", 30), qm_window("week", 62), qm_window("week", 41), qm_window("week", 44, model="opus-next"), qm_window("billing_month", 17)])
+  smr_load(m, t, smr_feed(profiles=[p]))
+  debug_assert(smr_count(t, msg("settings_providers_quota_5h")) == 1 && smr_count(t, msg("settings_providers_quota_week")) == 1, drawn_words(t).join(" | "))
+  debug_assert(shows(t, "80%") && shows(t, "62%") && !shows(t, "30%") && !shows(t, "41%"), "the first of each")
+  sms_go(m, comma_app_state::ModelsPage::ModelsProfile("p1"))
+  t.run_for(400.0)
+  debug_assert(smr_count(t, msg("settings_providers_window_5h")) == 2 && smr_count(t, msg("settings_providers_quota_week")) == 2 && shows(t, "Billing_month") && shows(t, "Opus-next · " + msg("settings_providers_quota_week")), "as reported: " + drawn_words(t).join(" | "))
+  t.dispose()
+}
+
+test "quota meters: the tray menu meters each window once too" {
+  set_locale(comma_i18n::Locale::En)
+  let m = tray_test_model()
+  let p = qm_plan([qm_window("week", 50, model="fable"), qm_window("5h", 80), qm_window("5h", 30), qm_window("week", 62), qm_window("week", 20, model="Fable")])
+  let other = comma_app_state::ProfileRow::{ ..qm_plan([qm_window("month", 50)]), id: "p2", name: "Nothing to meter" }
+  let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
+    ..m.settings_feed.get(),
+    models: Some(comma_app_state::ModelsView::{ ..comma_app_state::models_view_empty, listed: true, profiles: [p, other] }),
+  })))
+  let week = msg("electron_tray_usage_week")
+  let labels : Array[String] = []
+  for w in tray_ordered_windows(p) { labels.push(w.0 + " " + w.1.percent.to_string()) }
+  debug_assert(labels == [msg("electron_tray_usage_5h") + " 80", week + " 62", "Fable · " + week + " 50"], labels.join(" | "))
+  let shown = tray_usage_profiles([p, other])
+  debug_assert(shown.length() == 1 && shown[0].id == "p1", "a plan with nothing to meter is left out")
+  let mut fable = 0
+  for r in tray_menu_snapshot(m, tray_test_extras()).rows {
+    match r {
+      TrayRowKind::MeterRow(name, _, _, _) => if name == "Fable · " + week { fable += 1 }
+      _ => ()
+    }
+  }
+  debug_assert(fable == 1, "Fable's week: \{fable}")
+}
+
+test "quota meters: a plan's name is the provider's with its first letter a capital, in Settings' line and the tray's header" {
+  set_locale(comma_i18n::Locale::En)
+  for way in [("max", "Max"), ("pro_lite", "Pro_lite"), (" max-20x\u{a0}", "Max-20x"), ("Team plan", "Team plan"), ("  ", "")] {
+    let (plan, title) = way
+    let p = comma_app_state::ProfileRow::{ ..qm_plan([qm_window("5h", 80)]), provider: "Anthropic", source_name: "Claude", plan }
+    let line = profile_line(p, false)
+    debug_assert(line == "Anthropic · " + (if title != "" { title } else { "Claude" }), line)
+    // (Windows: its headers keep their case)
+    let base = tray_test_model()
+    let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::Windows)
+    let _ = m.dispatch(comma_app_state::AppAction::AccountLoaded(base.account.untracked()))
+    let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
+      ..base.settings_feed.untracked(),
+      models: Some(comma_app_state::ModelsView::{ ..comma_app_state::models_view_empty, listed: true, profiles: [p] }),
+    })))
+    let want = if title != "" { msg("electron_tray_usage_account", args=[("provider", "Claude"), ("plan", title)]) } else { "Claude" }
+    let mut seen = false
+    let heads : Array[String] = []
+    for r in tray_menu_snapshot(m, tray_test_extras()).rows {
+      match r {
+        TrayRowKind::SectionHeader(h) => { heads.push(h); if h == want { seen = true } }
+        _ => ()
+      }
+    }
+    debug_assert(seen, want + " in " + heads.join(" | "))
+  }
+}
+
+test "quota meters: a picker says a plan with no window to meter by its provider, source and plan, a key by its last characters" {
+  set_locale(comma_i18n::Locale::En)
+  let plan = comma_app_state::ProfileRow::{ ..qm_plan([]), provider: "Anthropic", source_name: "Claude", plan: "max" }
+  debug_assert(profile_summary(plan) == "Anthropic · Claude Max subscription", profile_summary(plan))
+  let unnamed = comma_app_state::ProfileRow::{ ..plan, plan: "" }
+  debug_assert(profile_summary(unnamed) == "Anthropic · Claude subscription", profile_summary(unnamed))
+  let key = comma_app_state::ProfileRow::{ ..plan, subscription: false, key_hint: "sk-9" }
+  debug_assert(profile_summary(key) == "Anthropic · API key · sk-9", profile_summary(key))
+}

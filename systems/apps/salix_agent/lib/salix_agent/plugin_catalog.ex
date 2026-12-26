@@ -12,6 +12,7 @@ defmodule SalixAgent.PluginCatalog do
   the features that use it do nothing.
 
   Each entry is a map with `"id"`, `"name"`, `"summary"` (one line),
+  `"install_when"` (the requests its install card answers, or `""`),
   `"device_local"` (it installs on the member's own computer) and `"mcp_ids"`
   (the built-in MCP definitions it binds).
   """
@@ -112,6 +113,7 @@ defmodule SalixAgent.PluginCatalog do
       "id" => id,
       "name" => text(entry["name"], id),
       "summary" => text(entry["summary"], ""),
+      "install_when" => text(entry["install_when"], ""),
       "device_local" => entry["device_local"] == true,
       "mcp_ids" => entry["mcp_ids"] |> List.wrap() |> Enum.filter(&text?/1)
     }

@@ -1,0 +1,421 @@
+// A coding Task's sandbox's screen over its conversation (CodingScreenInline.test.tsx, ConversationView.test.tsx "the
+// sandbox's screen", screenDeck.ts) over the port computer_use_screen_test.pion scripts: when its card shows, whose it is
+// and where, what ends its view, the side panel, the whole display, and the deck of several.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+struct CsRig {
+  t : ui::Tester
+  m : comma_app_state::AppModel
+  cp : CuPort
+}
+
+fn cs_msg(id : String, from : String, words : String) -> comma_app_state::Message {
+  comma_app_state::Message::{ id, from, at_ms: 1788564963000L, parts: [if from == "" { comma_app_state::Part::Said(words) } else { comma_app_state::Part::Markdown(words) }] }
+}
+
+let cs_started : Array[(String, String, String)] = [("m1", "Worker", "Task started")]
+
+fn cs_thread(id : String, rows : Array[(String, String, String)]) -> (String, Array[comma_app_state::Message]) {
+  let ms : Array[comma_app_state::Message] = []
+  for r in rows { ms.push(cs_msg(r.0, r.1, r.2)) }
+  (id, ms)
+}
+
+fn cs_coding(id : String, state~ : String = "ready", active~ : Bool = true, owner~ : String = "u_lin", device~ : String = "dev_sbx", turn_end~ : String = "") -> comma_app_state::CodingTask {
+  comma_app_state::CodingTask::{ ..tcm_coding(id, comma_app_state::SandboxView::{ ..tcm_sandbox(state), screen_owner: owner, screen_device: device, screen_active: active }), turn_end }
+}
+
+fn CsRig::says(self : CsRig, cs : Array[comma_app_state::CodingTask]) -> Unit {
+  tcm_work(self.m, comma_app_state::WorkFeed::Coding(cs))
+  self.t.run_for(800.0)
+}
+
+fn CsRig::shown(self : CsRig) -> Bool {
+  self.t.query(view::Role::Group, label=msg("coding_screen_live")) is Some(_)
+}
+
+fn CsRig::rect(self : CsRig) -> (Double, Double, Double, Double) {
+  match self.t.query(view::Role::Group, label=msg("coding_screen_live")) { Some(n) => n.rect; None => abort("no card") }
+}
+
+// (how many views are open now)
+fn CsRig::open(self : CsRig) -> Int {
+  self.cp.looks.length() - self.cp.gone
+}
+
+fn CsRig::press(self : CsRig, label : String) -> Unit {
+  let r = self.rect()
+  self.t.move_to(r.0 + r.2 * 0.5, r.1 + r.3 * 0.5)
+  self.t.run_for(400.0)
+  match self.t.query(view::Role::Button, label~) {
+    Some(b) => self.t.tap(b.rect.0 + b.rect.2 * 0.5, b.rect.1 + b.rect.3 * 0.5)
+    None => abort("no " + label)
+  }
+  self.t.run_for(600.0)
+}
+
+fn CsRig::end(self : CsRig) -> Unit {
+  self.t.dispose()
+  debug_assert(self.open() == 0, "every view let go of with the window")
+  set_screen_view(None)
+}
+
+fn cs_rig(live~ : Bool = true, rows~ : Array[(String, String, String)] = cs_started, w~ : Double = 1920.0) -> CsRig {
+  let cp = cu_port()
+  if live { cp.now.set(ScreenNow::ScreenLive) }
+  set_screen_view(Some(cp.port()))
+  let m = comma_app_state::AppModel::new(
+    route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-q4")),
+    threads=[cs_thread("t-q4", rows), cs_thread("t-trip", cs_started)], w~, h=900.0)
+  m.user_id.set("u_lin")
+  let t = page(m, w~)
+  tcm_work(m, comma_app_state::WorkFeed::Me("u_lin"))
+  t.run_for(400.0)
+  CsRig::{ t, m, cp }
+}
+
+test "sandbox screen: shown to the Task's owner in the conversation's corner once it plays; not while connecting, nothing on it, or stopped" {
+  let r = cs_rig(live=false)
+  tcm_sandbox_run(r.m, "t-q4", "ready")
+  r.t.run_for(400.0)
+  debug_assert(r.cp.looks.length() == 0, "nothing said: nothing asked")
+  r.says([cs_coding("t-q4", active=false)])
+  debug_assert(r.cp.looks.length() == 0, "nothing on it: nothing asked")
+  r.says([cs_coding("t-q4", owner="u_mia")])
+  debug_assert(r.cp.looks.length() == 0, "another's Task: nothing asked")
+  r.says([cs_coding("t-q4", device="")])
+  debug_assert(r.cp.looks.length() == 0, "no Device said: nothing asked")
+  r.says([cs_coding("t-q4")])
+  debug_assert(r.cp.looks == [("dev_sbx", "display", [])] && r.cp.tasks == ["t-q4"], "its display looked at, as its Task's")
+  debug_assert(!r.shown() && r.t.query(view::Role::Button, label=msg("remote_screen_close")) is None, "connecting: not there")
+  r.cp.now.set(ScreenNow::ScreenLive)
+  r.t.run_for(800.0)
+  let c = r.rect()
+  // (xl in from the page's end and under its header; the details docked there make it no narrower)
+  debug_assert(r.t.query(view::Role::Group, label=msg("task_panel_region")) is Some(_), "the details docked")
+  debug_assert((c.0 + c.2 - (1920.0 - comma_tokens::space_xs - comma_tokens::space_xl)).abs() < 1.0 && (c.1 - (comma_app_state::window_bar_height + comma_ui::tw(11.0) + comma_tokens::space_xl)).abs() < 2.0, "in its corner: \{c.0} \{c.1}")
+  debug_assert(c.2 == comma_tokens::width_xs && (c.3 - c.2 / 1.6).abs() < 1.0, "its picture's shape: \{c.2} \{c.3}")
+  debug_assert(cu_card(r.t, msg("coding_screen_live")) is None, "its name said, not drawn")
+  r.says([cs_coding("t-q4", state="stopped")])
+  debug_assert(!r.shown() && r.open() == 0, "stopped: gone, its view let go")
+  r.says([cs_coding("t-q4")])
+  debug_assert(r.shown() && r.open() == 1, "running again")
+  r.says([cs_coding("t-q4", active=false)])
+  debug_assert(!r.shown() && r.open() == 0, "nothing on it: gone")
+  debug_assert(r.cp.chosen.length() == 0, "never driven")
+  r.end()
+}
+
+test "sandbox screen: the Worker's result ends it before the station does; the Router's words do not bring it back, a person's or the station's do" {
+  let r = cs_rig()
+  r.says([cs_coding("t-q4")])
+  debug_assert(r.shown(), "shown")
+  let told = fn(more : Array[(String, String, String)], cs : comma_app_state::CodingTask) {
+    let rows = cs_started.copy()
+    for x in more { rows.push(x) }
+    r.m.threads.set([cs_thread("t-q4", rows), cs_thread("t-trip", cs_started)])
+    r.says([cs])
+  }
+  let result = ("m2", "Worker", "All three pages pass.")
+  let words = ("m3", "Comma", "The Worker checked all three pages.")
+  let next = ("m4", "", "Now check the fourth page.")
+  told([result], cs_coding("t-q4", turn_end="m2"))
+  debug_assert(!r.shown() && r.open() == 0, "the result: gone at once")
+  told([result, words], cs_coding("t-q4", turn_end="m2"))
+  debug_assert(!r.shown() && r.open() == 0, "the Router speaks: still gone")
+  let (id, before) = cs_thread("t-q4", [("m1", "Worker", "Task started"), result, words])
+  before.push(comma_app_state::Message::{ ..cs_msg("m3b", "", ""), parts: [comma_app_state::Part::MemberChange("left", "u-kai")] })
+  r.m.threads.set([(id, before), cs_thread("t-trip", cs_started)])
+  r.t.run_for(800.0)
+  debug_assert(!r.shown() && r.open() == 0, "a person left the Task: nobody wrote")
+  told([result, words, next], cs_coding("t-q4", turn_end="m2"))
+  debug_assert(r.shown() && r.open() == 1, "a person writes: shown")
+  told([result, words, next, ("m5", "Worker", "Looking.")], cs_coding("t-q4", turn_end="m2"))
+  debug_assert(r.shown() && r.cp.looks.length() == 2, "the Worker goes on: the same view")
+  told([result, words, next, ("m6", "Worker", "Done.")], cs_coding("t-q4", turn_end="m6"))
+  told([result, words, next, ("m6", "Worker", "Done."), ("m7", "Comma", "It is.")], cs_coding("t-q4", turn_end="m6"))
+  debug_assert(!r.shown(), "the next result: gone")
+  told([result, words, next, ("m6", "Worker", "Done."), ("m7", "Comma", "It is.")], cs_coding("t-q4", active=false))
+  told([result, words, next, ("m6", "Worker", "Done."), ("m7", "Comma", "It is.")], cs_coding("t-q4", turn_end="m6"))
+  debug_assert(r.shown(), "the station said it ended, and began again: shown")
+  r.end()
+}
+
+test "sandbox screen: another Task, signing out, or the switch off ends its view at once; back at its Task it shows" {
+  let r = cs_rig()
+  r.says([cs_coding("t-q4"), cs_coding("t-trip", active=false)])
+  debug_assert(r.open() == 1, "shown")
+  r.m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-trip"))))
+  r.t.run_for(100.0)
+  debug_assert(r.open() == 0 && !r.shown(), "another Task: its view let go")
+  r.m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-q4"))))
+  r.t.run_for(800.0)
+  debug_assert(r.open() == 1 && r.shown(), "back: shown")
+  r.m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  r.t.run_for(100.0)
+  debug_assert(r.open() == 0 && !r.shown(), "another page: let go")
+  r.m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-q4"))))
+  r.t.run_for(800.0)
+  debug_assert(r.open() == 1, "back again")
+  tcm_work(r.m, comma_app_state::WorkFeed::Me(""))
+  r.t.run_for(100.0)
+  debug_assert(r.open() == 0 && !r.shown(), "signed out: let go")
+  tcm_work(r.m, comma_app_state::WorkFeed::Me("u_lin"))
+  r.t.run_for(800.0)
+  debug_assert(r.open() == 1, "signed in")
+  let _ = r.m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("computerMesh", "off"))))
+  r.t.run_for(100.0)
+  debug_assert(r.open() == 0, "the mesh off: let go")
+  r.end()
+}
+
+test "sandbox screen: nothing asked while its conversation is still read" {
+  let r = cs_rig(rows=[])
+  r.m.chat_loading.set(true)
+  r.says([cs_coding("t-q4")])
+  debug_assert(r.cp.looks.length() == 0, "still read: nothing asked")
+  r.m.chat_loading.set(false)
+  r.t.run_for(800.0)
+  debug_assert(r.shown() && r.open() == 1, "read: shown")
+  r.end()
+}
+
+test "sandbox screen: a hidden window keeps its view a moment, then lets it go; shown again, it opens one" {
+  let r = cs_rig()
+  r.says([cs_coding("t-q4")])
+  r.t.set_window_state(0, false, false)
+  r.t.run_for(1000.0)
+  debug_assert(r.open() == 1, "a moment: kept")
+  r.t.set_window_state(0, true, true)
+  r.t.run_for(2000.0)
+  debug_assert(r.open() == 1 && r.cp.looks.length() == 1, "back within it: the same view")
+  r.t.set_window_state(0, false, false)
+  r.t.run_for(1700.0)
+  debug_assert(r.open() == 0, "hidden for good: let go")
+  r.t.set_window_state(0, true, true)
+  r.t.run_for(800.0)
+  debug_assert(r.open() == 1 && r.shown(), "shown again")
+  r.end()
+}
+
+test "sandbox screen: opened in the side panel its card goes, and comes back with the tab closed; closed, it stays closed till the next showing" {
+  let r = cs_rig()
+  r.says([cs_coding("t-q4")])
+  r.press(msg("remote_screen_expand"))
+  debug_assert(r.m.sidebar_view().active() == "screen:dev_sbx" && !r.shown() && r.open() == 0, "its tab, no card: \{r.m.sidebar_view().active()}")
+  let mut task = ""
+  for x in r.m.sidebar.tabs.untracked() { match x { comma_app_state::SideTab::Screen(s) => task = s.task; _ => () } }
+  debug_assert(task == "t-q4", "as its Task's sandbox")
+  r.m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::CloseTab("screen:dev_sbx")))
+  r.t.run_for(800.0)
+  debug_assert(r.shown() && r.open() == 1, "the tab closed: the card back")
+  r.press(msg("remote_screen_close"))
+  debug_assert(!r.shown() && r.open() == 0, "closed")
+  let more = cs_started.copy()
+  more.push(("m2", "Worker", "Looking."))
+  r.m.threads.set([cs_thread("t-q4", more)])
+  r.t.run_for(800.0)
+  debug_assert(!r.shown(), "still closed")
+  r.says([cs_coding("t-q4", active=false)])
+  r.says([cs_coding("t-q4")])
+  debug_assert(r.shown() && r.open() == 1, "the next showing")
+  r.end()
+}
+
+test "sandbox screen: it only looks, over the whole display and back on the one view; Escape and the window's hiding leave it so" {
+  let r = cs_rig()
+  let d = sf_display()
+  sf_can(r.m, true)
+  r.says([cs_coding("t-q4")])
+  let c = r.rect()
+  r.press(msg("remote_screen_fullscreen"))
+  let w = r.rect()
+  debug_assert(d.full && w.0 == 0.0 && w.1 == 0.0 && w.2 == 1920.0 && w.3 == 900.0, "the whole window, the window the display: \{w.0} \{w.1} \{w.2} \{w.3}")
+  for b in [msg("remote_screen_control"), msg("remote_screen_desktop"), msg("remote_screen_expand"), msg("remote_screen_close")] {
+    debug_assert(r.t.query(view::Role::Button, label=b) is None, "not offered: " + b)
+  }
+  r.t.set_window_state(0, false, false)
+  r.t.run_for(3000.0)
+  debug_assert(r.open() == 1, "on its way to its own Space: kept")
+  r.t.set_window_state(0, true, true)
+  r.t.run_for(300.0)
+  r.t.key(ui::key_escape)
+  r.t.run_for(800.0)
+  let back = r.rect()
+  debug_assert(!d.full && (back.0 - c.0).abs() < 1.0 && (back.1 - c.1).abs() < 1.0 && back.2 == comma_tokens::width_xs, "back in its corner: \{back.0} \{back.1}")
+  debug_assert(r.cp.looks.length() == 1 && r.cp.gone == 0 && r.cp.chosen.length() == 0, "one view all along, never driven")
+  // (it ends over the display: the window put back)
+  r.press(msg("remote_screen_fullscreen"))
+  debug_assert(d.full, "in again")
+  r.says([cs_coding("t-q4", active=false)])
+  debug_assert(!d.full && r.open() == 0, "ended: out")
+  r.end()
+}
+
+test "sandbox screen: where the window cannot fill the display it fills the page, and Escape leaves that too" {
+  let r = cs_rig()
+  let d = sf_display()
+  sf_can(r.m, false)
+  r.says([cs_coding("t-q4")])
+  let c = r.rect()
+  r.press(msg("remote_screen_fullscreen"))
+  let w = r.rect()
+  debug_assert(!d.full && w.2 > c.2 * 2.0 && w.1 == comma_app_state::window_bar_height, "over the page, under the window bar: \{w.1} \{w.2}")
+  r.t.key(ui::key_escape)
+  r.t.run_for(800.0)
+  let back = r.rect()
+  debug_assert((back.0 - c.0).abs() < 1.0 && back.2 == c.2 && r.cp.looks.length() == 1, "back in its corner, the one view: \{back.0} \{back.2}")
+  r.end()
+}
+
+test "sandbox screen: a Task beside the page's shows its own in its pane; something modal hides the card and keeps its view" {
+  let r = cs_rig()
+  r.m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  r.m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenTask("t-trip")))
+  r.t.run_for(600.0)
+  r.says([cs_coding("t-trip", device="dev_two")])
+  let c = r.rect()
+  let left = 1920.0 - r.m.clamped_sidebar_width()
+  debug_assert(c.0 >= left - 8.0 && c.0 + c.2 <= 1920.0 && r.cp.tasks == ["t-trip"], "in the side panel: \{c.0} \{left}")
+  r.m.act(comma_app_state::AppAction::OpenPalette)
+  r.t.run_for(400.0)
+  debug_assert(!r.shown() && r.open() == 1, "the palette over it: hidden, its view kept")
+  r.m.act(comma_app_state::AppAction::ClosePalette)
+  r.t.run_for(400.0)
+  debug_assert(r.shown() && r.cp.looks.length() == 1, "there again")
+  r.m.act(comma_app_state::AppAction::ToggleRightSidebar)
+  r.t.run_for(600.0)
+  debug_assert(r.open() == 0 && !r.shown(), "the side panel closed: let go")
+  r.end()
+}
+
+test "screen deck: the last to play stands in front and alone streams; an edge pressed brings its card forward; the front one closed gives way" {
+  let r = cs_rig()
+  r.m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenTask("t-trip")))
+  r.t.run_for(600.0)
+  r.says([cs_coding("t-q4")])
+  debug_assert(r.open() == 1, "one")
+  r.says([cs_coding("t-q4"), cs_coding("t-trip", device="dev_two")])
+  debug_assert(r.open() == 1 && r.cp.looks[r.cp.looks.length() - 1].0 == "dev_two", "the second in front, the first's view let go: \{r.open()}")
+  // (one brought back opens its view anew: the card is there meanwhile)
+  r.cp.now.set(ScreenNow::ScreenConnecting)
+  let edge = fn() { r.t.query(view::Role::Button, label=msg("coding_screen_live")) }
+  match edge() {
+    Some(b) => r.t.tap(b.rect.0 + b.rect.2 * 0.5, b.rect.1 + 4.0)
+    None => abort("no edge")
+  }
+  r.t.run_for(800.0)
+  debug_assert(r.open() == 1 && r.cp.looks[r.cp.looks.length() - 1].0 == "dev_sbx" && edge() is Some(_), "brought to the front, the other its edge")
+  debug_assert(r.shown(), "there while its picture is on its way")
+  r.press(msg("remote_screen_close"))
+  debug_assert(r.open() == 1 && r.cp.looks[r.cp.looks.length() - 1].0 == "dev_two" && edge() is None, "closed: the other in front, alone")
+  r.end()
+}
+
+test "screen deck: dragged, the next showing rests where the last was left" {
+  let r = cs_rig()
+  r.says([cs_coding("t-q4")])
+  let c = r.rect()
+  r.t.drag(c.0 + 150.0, c.1 + 100.0, c.0 - 50.0, c.1 + 220.0)
+  r.t.run_for(800.0)
+  let at = r.rect()
+  debug_assert((at.0 - (c.0 - 200.0)).abs() < 2.0 && (at.1 - (c.1 + 120.0)).abs() < 2.0, "where it was let go: \{at.0} \{at.1}")
+  r.says([cs_coding("t-q4", active=false)])
+  r.says([cs_coding("t-q4")])
+  let again = r.rect()
+  debug_assert((again.0 - at.0).abs() < 1.0 && (again.1 - at.1).abs() < 1.0, "there again: \{again.0} \{again.1}")
+  r.end()
+}
+
+test "screen deck: a card whose Device is gone leaves no edge behind it, and comes back once it plays again" {
+  let r = cs_rig()
+  r.m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenTask("t-trip")))
+  r.t.run_for(600.0)
+  r.says([cs_coding("t-q4")])
+  r.says([cs_coding("t-q4"), cs_coding("t-trip", device="dev_two")])
+  let edge = fn() { r.t.query(view::Role::Button, label=msg("coding_screen_live")) is Some(_) }
+  debug_assert(edge() && r.shown(), "one in front of the other")
+  r.cp.gone_now.set(true)
+  r.t.run_for(600.0)
+  debug_assert(!edge() && !r.shown(), "neither there: no card, no edge of one")
+  r.cp.gone_now.set(false)
+  r.t.run_for(600.0)
+  debug_assert(r.shown(), "listed again: a card")
+  r.end()
+}
+
+// (the app never opens one Task's conversation twice at once: two of them made here by hand)
+test "sandbox screen: two conversations of one Task show its screen once, in the first" {
+  let cp = cu_port()
+  cp.now.set(ScreenNow::ScreenLive)
+  set_screen_view(Some(cp.port()))
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, w=1920.0, h=900.0)
+  m.user_id.set("u_lin")
+  tcm_work(m, comma_app_state::WorkFeed::Me("u_lin"))
+  tcm_work(m, comma_app_state::WorkFeed::Coding([cs_coding("t-q4")]))
+  let said = cs_thread("t-q4", cs_started).1
+  let t = ui::Tester::tree(fn(root) {
+    let layer = comma_ui::Layer::new()
+    comma_ui::layer_node(root, layer)
+    let f = Frame::{ layer, model: m }
+    let _ = root.box(fn(row) {
+      let _ = row.fill().row(view::Live::Is(true))
+      for _i in 0..<2 {
+        let _ = row.box(fn(pane) {
+          let _ = pane.width(view::Live::Is(Some(960.0))).height(view::Live::Is(Some(900.0)))
+          coding_screen_inline(pane, pane, f, "t-q4", fn() { said }, fn() { false })
+        })
+      }
+    })
+    coding_screens(f)
+  }, w=1920.0, h=900.0)
+  t.run_for(1200.0)
+  let cards = t.all(view::Role::Group, label=msg("coding_screen_live"))
+  debug_assert(cards.length() == 1 && cp.looks.length() - cp.gone == 1 && cp.looks.length() == 1, "one card, one view: \{cards.length()} \{cp.looks.length()}")
+  debug_assert(cards[0].rect.0 >= 0.0 && cards[0].rect.0 + cards[0].rect.2 <= 960.0, "in the first: \{cards[0].rect.0}")
+  t.dispose()
+  set_screen_view(None)
+}
+
+test "sandbox screen: a drag over the whole window leaves the card's corner where it was" {
+  let r = cs_rig()
+  let _d = sf_display()
+  sf_can(r.m, true)
+  r.says([cs_coding("t-q4")])
+  let c = r.rect()
+  r.press(msg("remote_screen_fullscreen"))
+  r.t.drag(900.0, 500.0, 500.0, 700.0)
+  r.t.run_for(800.0)
+  debug_assert(r.rect().2 == 1920.0, "it fills the window still")
+  r.press(msg("remote_screen_exit_fullscreen"))
+  let back = r.rect()
+  debug_assert((back.0 - c.0).abs() < 1.0 && (back.1 - c.1).abs() < 1.0, "back in its corner: \{back.0} \{back.1}")
+  r.end()
+}
+
+test "sandbox screen: dragged to the far edge, a narrower window keeps it inside; wide again, it is back where it was left" {
+  let r = cs_rig()
+  r.says([cs_coding("t-q4")])
+  let c = r.rect()
+  r.t.drag(c.0 + 150.0, c.1 + 100.0, c.0 - 1800.0, c.1 + 100.0)
+  r.t.run_for(1200.0)
+  let left = r.rect()
+  debug_assert(left.0 < c.0 - 400.0, "at the far edge: \{left.0}")
+  r.t.resize(1440.0, 900.0)
+  let _ = r.m.dispatch(comma_app_state::AppAction::Resized(1440.0, 900.0, 0.0))
+  r.t.run_for(800.0)
+  let near = r.rect()
+  debug_assert((near.0 - left.0).abs() < 2.0, "still inside the page's edge: \{near.0} \{left.0}")
+  r.t.resize(1920.0, 900.0)
+  let _ = r.m.dispatch(comma_app_state::AppAction::Resized(1920.0, 900.0, 0.0))
+  r.t.run_for(800.0)
+  debug_assert((r.rect().0 - left.0).abs() < 1.0, "where it was left: \{r.rect().0}")
+  r.end()
+}

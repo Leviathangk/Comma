@@ -1,0 +1,165 @@
+// The ends of keeping a recording (meeting_save.pion) that a disk seldom gives: told to stop as its file gets its name, a
+// Drive on another volume than the recordings; and MoreHost with the saving thread gone, or a Drive that never starts.
+
+import "comma_app_state"
+import "comma_bridge"
+import "fs"
+import "signals"
+import "ui"
+
+let SE_OTHER_VOLUME : Int = 2
+
+fn se_none() -> RecordingEncoder {
+  RecordingEncoder::{ here: false, run: fn(_a : String, _b : String, _g : () -> Bool) -> Result[Unit, String] { abort("no encoder here") } }
+}
+
+fn se_save(w : World, ask : MeetingSaveAsk, stop : AtomicInt, link : (String, String) -> Int) -> String {
+  let out : Array[String] = []
+  meeting_save_step(w, MeetingSaveCmd::Save(ask, stop), fn(ev : MeetingSaveEv) { out.push(sv_said(ev)) }, encoder=se_none(), now_ms=sv_still, link~)
+  debug_assert(out.length() == 1, "one answer: " + out.join(", "))
+  out[0]
+}
+
+// (hidden files too, by name; "." and ".." never)
+fn se_ls(w : World, dir : String) -> String {
+  let xs : Array[String] = []
+  for f in fs_list_dir(w, dir) {
+    if f != "." && f != ".." {
+      xs.push(f)
+    }
+  }
+  xs.sort()
+  xs.join("|")
+}
+
+test "meeting save: told to stop just as its file got its name, the file is removed and the WAV stays" (w : World) {
+  let d = sv_dir(w)
+  let ask = sv_ask(d)
+  let _ = fs_write(w, ask.wav, "RIFF sound")
+  let stop = AtomicInt::new(0)
+  let named : Array[Bool] = []
+  let said = se_save(w, ask, stop, fn(from : String, to : String) {
+    let rc = system_recording_link(from, to)
+    named.push(fs_exists(w, to))
+    stop.store(1)
+    rc
+  })
+  debug_assert(said == "stopped 7" && named == [true], said)
+  debug_assert(se_ls(w, d + "/drive/recording/2026-10-09") == "", "its file gone: " + se_ls(w, d + "/drive/recording/2026-10-09"))
+  debug_assert(fs_read(w, ask.wav).unwrap_or("") == "RIFF sound", "the WAV where it was")
+  sv_done(w, d)
+}
+
+test "meeting save: a day or a name that is no file's in the Drive is refused before a folder is made for it, the WAV kept" (w : World) {
+  for bad in [("..", "Zoom"), ("a/b", "Zoom"), ("2026-10-09", "../Zoom"), ("2026-10-09", "Zoom\\notes")] {
+    let d = sv_dir(w)
+    let ask = MeetingSaveAsk::{ ..sv_ask(d), day: bad.0, stem: bad.1 }
+    let _ = fs_write(w, ask.wav, "RIFF sound")
+    let before = se_ls(w, d + "/drive")
+    let said = se_save(w, ask, AtomicInt::new(0), system_recording_link)
+    debug_assert(said == "failed 7", bad.0 + " " + bad.1 + ": " + said)
+    debug_assert(se_ls(w, d + "/drive") == before && !fs_exists(w, d + "/drive/recording"), "no folder made: " + se_ls(w, d + "/drive"))
+    debug_assert(fs_read(w, ask.wav).unwrap_or("") == "RIFF sound", "the WAV where it was")
+    sv_done(w, d)
+  }
+}
+
+test "meeting save: a Drive on another volume gets a whole copy under its name, nothing hidden left; a taken name is passed" (w : World) {
+  // (the volume takes a second name for its own files, or for none)
+  for links in [true, false] {
+    let d = sv_dir(w)
+    let folder = sv_folder(d)
+    let ask = sv_ask(d)
+    let _ = fs_mkdir_p(w, folder)
+    let _ = fs_write(w, ask.wav, "RIFF sound")
+    let hidden = folder + px_sep() + ".recording-1-1.wav.partial"
+    let _ = fs_write(w, hidden, "of a run killed, longer than this one")
+    let froms : Array[String] = []
+    let said = se_save(w, ask, AtomicInt::new(0), fn(from : String, to : String) {
+      froms.push(from)
+      if froms.length() == 2 {
+        // (someone's file takes the name meanwhile)
+        let _ = fs_write(w, to, "theirs")
+      }
+      if from == ask.wav || !links { SE_OTHER_VOLUME } else { system_recording_link(from, to) }
+    })
+    let name = SV_STEM + " (2).wav"
+    debug_assert(said.starts_with("kept 7 \{folder}\{px_sep()}\{name} \{name} 10 wav"), "links=\{links}: " + said)
+    debug_assert(froms[0] == ask.wav && froms[1] == hidden, "copied beside it first, links=\{links}: " + froms.join(" "))
+    debug_assert(fs_read(w, folder + "/" + name).unwrap_or("") == "RIFF sound" && fs_read(w, folder + "/" + SV_STEM + ".wav").unwrap_or("") == "theirs", "whole, the other's untouched, links=\{links}")
+    debug_assert(se_ls(w, folder) == SV_STEM + " (2).wav|" + SV_STEM + ".wav", "nothing hidden left, links=\{links}: " + se_ls(w, folder))
+    debug_assert(fs_read(w, ask.wav).unwrap_or("") == "RIFF sound", "the WAV left for the journal")
+    sv_done(w, d)
+  }
+}
+
+test "meeting save: a copy to another volume told to stop, or that cannot be written, leaves nothing there" (w : World) {
+  for way in ["stopped", "refused"] {
+    let d = sv_dir(w)
+    let folder = sv_folder(d)
+    let ask = sv_ask(d)
+    let _ = fs_mkdir_p(w, folder)
+    let _ = fs_write(w, ask.wav, "RIFF sound")
+    let stop = AtomicInt::new(0)
+    let mut asked = 0
+    let said = se_save(w, ask, stop, fn(_from : String, _to : String) {
+      asked = asked + 1
+      if way == "stopped" {
+        stop.store(1)
+        SE_OTHER_VOLUME
+      } else if asked == 1 {
+        SE_OTHER_VOLUME
+      } else {
+        -1
+      }
+    })
+    debug_assert(said == (if way == "stopped" { "stopped 7" } else { "failed 7" }), way + ": " + said)
+    debug_assert(asked == (if way == "stopped" { 1 } else { 2 }), way + ": asked \{asked} times")
+    debug_assert(se_ls(w, folder) == "", way + ": " + se_ls(w, folder))
+    debug_assert(fs_read(w, ask.wav).unwrap_or("") == "RIFF sound", way + ": the WAV where it was")
+    sv_done(w, d)
+  }
+}
+
+test "app reset: a recording half encoded goes with the recordings, what is no recording stays" (w : World) {
+  let d = sv_dir(w)
+  for f in ["recording-1-1.wav", "recording-1-1.wav.partial.m4a", "notes.partial.m4a"] {
+    let _ = fs_write(w, d + "/" + f, "x")
+  }
+  desk_step(w, DeskCmd::Reset(d), fn(_e : DeskEv) { () })
+  debug_assert(!fs_exists(w, d + "/recording-1-1.wav") && !fs_exists(w, d + "/recording-1-1.wav.partial.m4a"), "gone")
+  debug_assert(fs_exists(w, d + "/notes.partial.m4a"), "not a recording's")
+  sv_done(w, d)
+}
+
+test "MoreHost: a recording is sent as its WAV where the saving thread is gone" {
+  let r = sv_rig()
+  let (gone, ctx) : (ui::Worker[MeetingSaveCmd, MeetingSaveEv], ui::WorkerCtx[MeetingSaveCmd, MeetingSaveEv]) = ui::Worker::pair()
+  gone.close()
+  r.mh.saver = Some(gone)
+  let _ = lane_record(r.app, r.b, r.audio, r.mh, SV_WAV, r.t)
+  debug_assert(r.mh.keeping.length() == 0, "waited on no more")
+  match r.entry().final_ {
+    Some(f) => debug_assert(f.source_path == SV_WAV && f.recording.space == "local:ws_demo", "the WAV on this device: " + f.source_path)
+    None => debug_assert(false, "never sent: " + lane_debug(r.app, r.b, r.mh))
+  }
+  let _ = ctx
+  r.t.dispose()
+}
+
+test "MoreHost: a starting Drive is looked at on each frame, and a frame is woken as its 20 s end, beside the probe's own" {
+  let r = sv_rig(at=RecordingDriveAt::DriveStarting)
+  let _ = lane_record(r.app, r.b, r.audio, r.mh, SV_WAV, r.t)
+  let clock = WakeClock::new()
+  r.mh.keep_wake = Some(clock)
+  r.mh.follow_frame(100000L)
+  match clock.hub.ch.recv_timeout(0L) {
+    Ok(Some(WakeHubIn::WakeArm(_, at))) => debug_assert(at == 100000L + RECORDING_DRIVE_WAIT_MS, "woken as its wait ends: \{at}")
+    _ => panic("no frame asked of the clock")
+  }
+  r.mh.follow_frame(110000L)
+  debug_assert(clock.hub.ch.recv_timeout(0L) is Err(_) && r.asks.length() == 0, "asked once, still waiting")
+  r.mh.follow_frame(100000L + RECORDING_DRIVE_WAIT_MS)
+  debug_assert(r.asks.length() == 1 && r.asks[0].0.root == "/data/recordings", "kept on this device in that frame")
+  r.t.dispose()
+}

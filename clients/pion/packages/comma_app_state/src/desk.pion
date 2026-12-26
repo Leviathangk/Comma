@@ -439,6 +439,8 @@ pub enum SurfaceFx {
   PickFilesFor(String, PickFor)
   // Files picked to go into Drive at (space, folder): their transfers' ids, in the order picked.
   UploadFiles(String, Array[String], Array[Int])
+  // A Drive upload that failed, sent again: its transfer's id. The host kept its bytes and where they were to go.
+  RetryUpload(Int)
   // A Drive file to save where the system keeps downloads: the transfer, the file's id and name.
   SaveFile(Int, String, String)
   // Picked files to upload as attachments: their ids, in the order picked.
@@ -745,6 +747,13 @@ pub fn AppModel::say(self : AppModel, title : String, detail~ : String = "", det
 }
 
 ///|
+/// The toast that says camera photos were left out, once however many times it is raised (ConversationView.tsx and
+/// useTaskAttachments.ts `heicToastId`).
+pub fn AppModel::say_photos_unsupported(self : AppModel) -> Unit {
+  self.say("", said="chat_heic_unsupported_browser", tone=NoticeTone::NoticeFailed, key="chat-heic-unsupported")
+}
+
+///|
 /// The toast key of the shown conversation's sync warning.
 pub let chat_sync_warning_key : String = "chat-sync-warning"
 
@@ -922,7 +931,7 @@ fn AppModel::admit_picked(self : AppModel, thread : String, p : PickFor, files :
   match p {
     PickFor::PickCardImages(_) | PickFor::PickNewTask | PickFor::PickAvatar | PickFor::PickRebindAttachment(_, _, _) => []
     PickFor::PickAttach => {
-      let used = self.attachment_count(thread)
+      let used = self.uploads_count(thread)
       let room = if used >= ATTACHMENTS_MAX { 0 } else { ATTACHMENTS_MAX - used }
       let now = signals::untracked(fn() { ui.attachments.get() }).copy()
       let ids : Array[Int] = []
@@ -1199,8 +1208,7 @@ fn AppModel::surface(self : AppModel, a : SurfaceAct) -> Array[Effect] {
               if t.way == TransferWay::Download {
                 [Effect::Surface(SurfaceFx::SaveFile(id, t.file, t.name))]
               } else {
-                let at = signals::untracked(fn() { self.drive.get() })
-                [Effect::Surface(SurfaceFx::UploadFiles(at.space, at.path, [id]))]
+                [Effect::Surface(SurfaceFx::RetryUpload(id))]
               }
             }
             _ => none
@@ -1367,11 +1375,10 @@ fn AppModel::surface(self : AppModel, a : SurfaceAct) -> Array[Effect] {
         VoiceState::VoiceUnavailable(why) => {
           ui.voice.set(VoiceState::VoiceIdle)
           // VoiceIdle alone would tell the bridge that capture ended successfully.
+          // (the words heard live, if any, go into the composer)
           let before = self.more.dictation.untracked()
-          let (next, _) = dictation_step(before, DictationEvent::Error(why))
-          if next != before {
-            self.more.dictation.set(next)
-            return none
+          if dictation_step(before, DictationEvent::Error(why)).0 != before {
+            return self.more_life(MoreAct::Dictate(DictationEvent::Error(why)))
           }
           self.say("Voice input isn't available", detail=why, tone=NoticeTone::NoticeFailed, title_zh="无法使用语音输入")
         }

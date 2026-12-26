@@ -212,6 +212,7 @@ test "session: email resend, retryable vs terminal verify errors, and conflict w
   h.cmd(CoreCmd::RequestEmailCode("lin@example.com"))
   let _ = h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\"}")
   // Resending to same email (case/whitespace variant) reuses attempt without dropping authenticating.
+  h.advance(EMAIL_RESEND_DELAY_MS)
   h.cmd(CoreCmd::ResendEmailCode("  LIN@EXAMPLE.COM "))
   debug_assert(phase(h) == "authenticating", "stays authenticating on resend")
   let _ = h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_2\"}")
@@ -666,4 +667,116 @@ test "web cookie recovery: 409 session_changed revokes old lease and probes unkn
   }
   debug_assert(h5.respond("GET", "/v1/comma/auth/session", 200, "{\"expires_at\":2000000000,\"session_id\":\"77777777-7777-4777-8777-777777777777\",\"user\":{\"id\":\"g_m\",\"email\":\"guest@example.com\",\"kind\":\"guest\"}}"), "reconcile syncs guest session")
   debug_assert(phase(h5) == "signed_in", "recovered guest session after malformed 200")
+}
+
+fn sa_cred(n : String, user_id~ : String = "", audience~ : String = "https://api.example.com") -> BookCred {
+  BookCred::{ ref_: n, bearer: "bearer-" + n, session_id: "s-" + n, user_id: if user_id == "" { "u-" + n } else { user_id }, email: "lin@example.com", expires_at: 2000000000L, audience }
+}
+
+// (a book with `n` credentials waiting for revocation, p0 the oldest)
+fn sa_waiting(n : Int, audience~ : String = "https://api.example.com") -> VaultBook {
+  let b = VaultBook::new()
+  for i in 0..<n {
+    b.pending.push(sa_cred("p" + i.to_string(), audience~))
+  }
+  b
+}
+
+fn sa_issue(b : VaultBook, user_id : String) -> String {
+  let ref_ = "cred_" + b.next_ref.to_string()
+  let _ = b.strip_issued("https://api.example.com", sa_session_json("s_" + ref_, "tok-" + ref_, user_id, "lin@example.com"))
+  ref_
+}
+
+fn sa_whole(b : VaultBook) -> Bool {
+  b.pending.length() == 32 && b.pending[0].ref_ == "p0" && b.pending[31].ref_ == "p31"
+}
+
+test "P-539 vault_book: a full queue lets none go; signing out and forgetting still take the credential off this device" {
+  let b = sa_waiting(31)
+  b.active = Some(sa_cred("a"))
+  debug_assert(b.change(VaultChange::SignOut) is BookMove::Wrote && b.pending.length() == 32 && b.pending[31].ref_ == "a", "room for the 32nd, last in line")
+  let c = sa_waiting(32)
+  c.active = Some(sa_cred("a"))
+  c.kept = [sa_cred("k"), sa_cred("other")]
+  debug_assert(c.change(VaultChange::SignOut) is BookMove::Wrote && c.active is None, "signed out all the same")
+  debug_assert(c.change(VaultChange::Forget("k")) is BookMove::Wrote && c.kept.length() == 1 && c.kept[0].ref_ == "other", "forgotten all the same")
+  debug_assert(sa_whole(c) && c.bearer_of("a") is None && c.bearer_of("k") is None, "the 32 waiting as they were, neither added")
+}
+
+test "P-539 vault_book: a sign-in that would need room in a full queue changes nothing; room made, it goes" {
+  // (no one signed in; one replacing the active; one replacing a kept one of its account)
+  for way in ["none", "active", "kept"] {
+    let b = sa_waiting(32)
+    if way == "active" { b.active = Some(sa_cred("a")) }
+    if way == "kept" { b.kept = [sa_cred("k", user_id="u1")] }
+    let before = b.to_document()
+    let ref_ = sa_issue(b, "u1")
+    debug_assert(b.change(VaultChange::Commit(ref_)) is BookMove::Unchanged, way + ": refused")
+    let after = match VaultBook::from_document(b.to_document()) { Some(x) => { x.next_ref = 1L; x.to_document() }; None => "" }
+    debug_assert(after == before, way + ": nothing of it changed")
+    debug_assert(b.bearer_of(ref_) == Some("tok-" + ref_), "still there to be ended")
+    let _ = b.change(VaultChange::Revoked("p0"))
+    debug_assert(b.change(VaultChange::Commit(ref_)) is BookMove::Wrote && b.bearer_of(ref_) is Some(_), way + ": goes with room")
+    debug_assert(b.active is Some(a) && a.ref_ == ref_ && b.pending.length() == (if way == "none" { 31 } else { 32 }), way + ": active")
+  }
+  // (two to retire and room for one: neither)
+  let b = sa_waiting(31)
+  b.active = Some(sa_cred("a"))
+  b.kept = [sa_cred("k", user_id="u1")]
+  let ref_ = sa_issue(b, "u1")
+  debug_assert(b.change(VaultChange::Commit(ref_)) is BookMove::Unchanged && b.pending.length() == 31 && b.kept.length() == 1 && b.active is Some(_), "all or nothing")
+}
+
+test "P-539 vault_book: a credential to quarantine is not queued when the queue is full, and keeps its bearer to be ended at the server" {
+  let b = sa_waiting(32)
+  let ref_ = sa_issue(b, "u1")
+  debug_assert(b.change(VaultChange::Quarantine(ref_)) is BookMove::NotQueued && sa_whole(b) && b.bearer_of(ref_) is Some(_), "an issued one")
+  debug_assert(b.change(VaultChange::Quarantine("p3")) is BookMove::Queued && sa_whole(b), "one waiting already is")
+  b.active = Some(sa_cred("a"))
+  debug_assert(b.change(VaultChange::Quarantine("a")) is BookMove::NotQueued && b.active is None && b.bearer_of("a") == Some("bearer-a"), "the active one is no one's session any more")
+  // (tried again with room: queued)
+  let _ = b.change(VaultChange::Revoked("p0"))
+  debug_assert(b.change(VaultChange::Quarantine("a")) is BookMove::Queued && b.pending[31].ref_ == "a", "queued last")
+  let _ = b.change(VaultChange::Revoked(ref_))
+  debug_assert(b.bearer_of(ref_) is None, "ended: let go")
+}
+
+test "P-539 vault_book: a longer queue an earlier build left is read whole, and takes no more till it is short enough" {
+  let b = match VaultBook::from_document(sa_waiting(40).to_document()) { Some(b) => b; None => panic("unreadable") }
+  debug_assert(b.pending.length() == 40, "none lost, no one signed out by it")
+  b.active = Some(sa_cred("a"))
+  let _ = b.change(VaultChange::SignOut)
+  debug_assert(b.pending.length() == 40, "no more")
+  for i in 0..<9 { let _ = b.change(VaultChange::Revoked("p" + i.to_string())) }
+  b.active = Some(sa_cred("b"))
+  let _ = b.change(VaultChange::SignOut)
+  debug_assert(b.pending.length() == 32 && b.pending[31].ref_ == "b", "room again")
+}
+
+test "P-539 e2e: with 32 sign-outs the server never took, a new sign-in is refused and ended at the server; once they go, signing in works" {
+  let h = FakeHost::new(test_host_info())
+  h.book.pending = sa_waiting(32, audience=h.core.config().api_base_url).pending
+  let out = "/v1/comma/auth/logout"
+  let fail_all = fn() { while h.respond("POST", out, 503, "{}") { () } }
+  h.start()
+  fail_all()
+  debug_assert(phase(h) == "signed_out" && h.pending_revocations() == 32, "all still waiting")
+  let sign_in = fn() {
+    h.cmd(CoreCmd::RequestEmailCode("lin@example.com"))
+    debug_assert(h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\"}"), "login asked")
+    h.cmd(CoreCmd::VerifyEmailCode("123456"))
+    debug_assert(h.respond("POST", "/v1/comma/auth/email/verify", 200, sa_session_json("s_new", "bearer-new", "u_1", "lin@example.com")), "verify asked")
+  }
+  sign_in()
+  debug_assert(phase(h) != "signed_in" && h.active_bearer() is None && h.pending_revocations() == 32, "refused: " + phase(h))
+  let ended = match h.find("POST", out) { Some(r) => r.req.credential.unwrap_or(""); None => "" }
+  debug_assert(h.book.bearer_of(ended) == Some("bearer-new"), "the new session is ended at the server: " + ended)
+  debug_assert(h.respond("POST", out, 200, "{\"signed_out\":true}") && h.book.bearer_of(ended) is None, "and let go")
+  // (the server takes sign-outs again)
+  h.cmd(CoreCmd::RetrySession)
+  while h.respond("POST", out, 200, "{\"signed_out\":true}") { () }
+  debug_assert(h.pending_revocations() == 0 && phase(h) == "signed_out", "all went: " + phase(h))
+  sign_in()
+  debug_assert(phase(h) == "signed_in" && h.active_bearer() == Some("bearer-new"), "signed in")
 }

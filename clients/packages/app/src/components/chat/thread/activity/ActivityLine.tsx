@@ -14,7 +14,6 @@ import {
   type ReactNode,
 } from "react";
 import type { ChatActivity, ChatParticipantStatus } from "@comma/core/chat";
-import { FocusComputerUseScreen } from "../../../remote-screen/WorkerComputerUseScreen";
 import { useRouterDisplayName } from "../../../router-identity/RouterIdentityProvider";
 import { routerDisplayName } from "../../../router-identity/routerDisplayName";
 import { useIsTeamWorkspace, useWorkspaces } from "../../../activeWorkspace";
@@ -429,8 +428,6 @@ export const ParticipantStatusSlot = memo(function ParticipantStatusSlot({
     commaWorkerMark(workerVendor) && commaAvatar ? [commaAvatar] : presentations;
   const routerMark = markedFocus?.mode !== "working";
   const bubbleWorkers = focusWorkers(markedFocus, routerMark);
-  // A Worker at work may drive a computer; each one's screen shows beside the chat.
-  const screenTasks = focus?.tasks.filter((task) => task.worker) ?? [];
   const detail = cardFocus
     ? ""
     : taskSlot && errors.length === 0 && (taskLiveExecution || taskLiveMilestone)
@@ -439,7 +436,7 @@ export const ParticipantStatusSlot = memo(function ParticipantStatusSlot({
           .map((item) => (item.name ? `${item.name} · ${item.label}` : item.label))
           .join("\n");
 
-  return (
+  const status = (
     <div
       className="comma-chat-activity-slot"
       data-active={visible ? "true" : "false"}
@@ -574,18 +571,9 @@ export const ParticipantStatusSlot = memo(function ParticipantStatusSlot({
           />
         </ActivityBubble>
       </div>
-      {focus
-        ? screenTasks.map((task) => (
-            <FocusComputerUseScreen
-              conversationId={task.conversationId}
-              groupId={focus.groupId}
-              key={task.conversationId}
-              participantId={task.worker!.participantId}
-            />
-          ))
-        : null}
     </div>
   );
+  return status;
 });
 
 /**

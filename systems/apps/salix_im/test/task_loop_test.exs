@@ -85,10 +85,18 @@ defmodule SalixIM.TaskLoopTest do
   defp restore(app, key, nil), do: SystemsRuntime.delete_env(app, key)
   defp restore(app, key, value), do: SystemsRuntime.put_env(app, key, value)
 
-  defp create_task(ctx, request_id, loop) do
+  defp create_task(ctx, request_id, loop, preset \\ false) do
     content = "Check PR #12 for new review comments and summarize them."
     attrs = %{"content" => content, "client_request_id" => request_id}
     attrs = if loop, do: Map.put(attrs, "loop", loop), else: attrs
+
+    attrs =
+      if preset,
+        do:
+          Map.put(attrs, "conversation_metadata", %{
+            "proactive_reflection" => %{"preset" => true, "cadence" => "2h"}
+          }),
+        else: attrs
 
     {:ok, id} =
       ConversationServer.reserve_task_conversation_id(ctx.group_id, ctx.router, ctx.worker, attrs)
@@ -108,7 +116,8 @@ defmodule SalixIM.TaskLoopTest do
           "content" => content,
           "metadata" => %{"message_type" => "task_command"},
           "client_request_id" => "delegate-" <> id
-        })
+        }),
+        initial_delivery: if(preset, do: :context, else: :command)
       )
 
     id
@@ -374,5 +383,141 @@ defmodule SalixIM.TaskLoopTest do
 
     TaskLoops.put_views(%{id => %{"status" => "ended", "trigger" => %{"every_minutes" => 15}}})
     assert {:ok, %{"status" => "ready_for_review"}} = update.(%{"status" => "ready_for_review"})
+  end
+
+  test "a stopped or expired wake no longer blocks the next run" do
+    now = SystemsClock.system_time(:millisecond)
+
+    wake = %{
+      "seq" => 1,
+      "actor_type" => "system",
+      "source_message_id" => "loop:id:1",
+      "metadata" => %{"message_type" => "task_loop_wake"},
+      "created_at" => now
+    }
+
+    stopped = %{"seq" => 2, "metadata" => %{"message_type" => "task_worker_stopped"}}
+    assert SalixIM.TaskWorkerWatch.pending_loop_wake?(%{}, [wake], "worker")
+    refute SalixIM.TaskWorkerWatch.pending_loop_wake?(%{}, [wake, stopped], "worker")
+
+    assert SalixIM.TaskWorkerWatch.pending_loop_wake?(
+             %{},
+             [%{wake | "created_at" => now - 6_899_000}],
+             "worker"
+           )
+
+    refute SalixIM.TaskWorkerWatch.pending_loop_wake?(
+             %{},
+             [%{wake | "created_at" => now - 6_900_000}],
+             "worker"
+           )
+  end
+
+  defmodule BrokenGate do
+    def wake(_, _), do: raise("unavailable")
+  end
+
+  test "ordinary wakes bypass the preset gate and preserve worker errors", ctx do
+    old = SystemsRuntime.get_env(:salix_im, :proactive_reflection_wake_gate)
+    on_exit(fn -> restore(:salix_im, :proactive_reflection_wake_gate, old) end)
+    SystemsRuntime.put_env(:salix_im, :proactive_reflection_wake_gate, BrokenGate)
+    id = create_task(ctx, "ordinary", %{"cadence" => %{"every_minutes" => 120}})
+    assert {:ok, :created} = wake(ctx, id, "loop:ordinary:1", "ordinary")
+
+    assert {:error, :task_worker_missing} =
+             ConversationServer.task_loop_wake(
+               ctx.group_id,
+               id,
+               %{"agent_id" => ctx.router},
+               %{content: "ordinary"},
+               "loop:ordinary:2"
+             )
+  end
+
+  defmodule Gate do
+    def wake(_, "2h"), do: {:deliver, "current window"}
+  end
+
+  test "context and skipped ticks do not delegate, quiet settles just one wake", ctx do
+    previous = SystemsRuntime.get_env(:salix_im, :proactive_reflection_wake_gate)
+    on_exit(fn -> restore(:salix_im, :proactive_reflection_wake_gate, previous) end)
+    SystemsRuntime.put_env(:salix_im, :proactive_reflection_wake_gate, nil)
+    id = create_task(ctx, "preset", %{"cadence" => %{"every_minutes" => 120}}, true)
+    assert {:ok, :skipped} = wake(ctx, id, "loop:lop:0", "unused")
+
+    assert {:ok, [initial]} =
+             Conversations.list_group_conversation_messages(ctx.group_id, id, limit: 50)
+
+    refute_received {:delivered, _, _}
+    assert initial["delivery_filter"]["participant_ids"] == []
+    refute initial["task_loop_request"]
+    SystemsRuntime.put_env(:salix_im, :proactive_reflection_wake_gate, BrokenGate)
+    assert {:ok, :skipped} = wake(ctx, id, "loop:lop:error", "unused")
+    SystemsRuntime.put_env(:salix_im, :proactive_reflection_wake_gate, Gate)
+    assert {:ok, :created} = wake(ctx, id, "loop:lop:1", "unused")
+    assert {:ok, :skipped} = wake(ctx, id, "loop:lop:2", "unused")
+
+    assert {:ok, seq} =
+             ConversationServer.task_loop_quiet(
+               ctx.group_id,
+               id,
+               ctx.worker,
+               worker_session(ctx, id),
+               ["loop:lop:1"]
+             )
+
+    record = task(ctx, id)
+    assert record["status"] == "active"
+    [worker] = Map.keys(record["metadata"]["task_loop_quiet"])
+
+    assert {:ok, messages} =
+             Conversations.list_group_conversation_messages(ctx.group_id, id, limit: 50)
+
+    assert length(messages) == 2
+
+    ids = %{
+      worker_agent_id: ctx.worker,
+      worker_participant_id: worker,
+      loop_router_agent_id: ctx.router,
+      router_agent_id: ctx.router,
+      quiet_seq: seq
+    }
+
+    assert :none = SalixIM.TaskWorkerWatch.decide(messages, ids, :stopped, nil, "quiet")
+
+    for pending <- [nil, %{epoch: seq}] do
+      state = Map.put(ids, :pending, pending)
+      assert %{pending: nil} = SalixIM.StationTaskWatch.settle(state, messages, record)
+      assert :quiet = SalixIM.StationTaskWatch.decide_check(messages, state, record)
+
+      for actor <- ["user", "agent"] do
+        ordinary = %{
+          "seq" => seq - 1,
+          "actor_type" => actor,
+          "agent_id" => ctx.router,
+          "metadata" => %{"message_type" => "task_command"},
+          "delivery_filter" => %{"participant_ids" => [worker]},
+          "created_at" => SystemsClock.system_time(:millisecond)
+        }
+
+        assert {:unanswered, ^seq, _, _} =
+                 SalixIM.StationTaskWatch.decide_check(
+                   [ordinary, List.last(messages)],
+                   state,
+                   record
+                 )
+
+        next = seq + 1
+
+        assert {:unanswered, ^next, _, _} =
+                 SalixIM.StationTaskWatch.decide_check(
+                   messages ++ [%{ordinary | "seq" => next}],
+                   state,
+                   record
+                 )
+      end
+    end
+
+    assert {:ok, :created} = wake(ctx, id, "loop:lop:3", "unused")
   end
 end

@@ -13,6 +13,16 @@ defmodule Salix.Control do
     Tenants
   }
 
+  @doc "Place and create a preset on a node that supports context-only installation."
+  def create_preset_reflection_task(%{"group_id" => group, "router_id" => router, "task" => task}) do
+    SalixIM.TaskPlacement.create_preset_reflection_task(
+      group,
+      router,
+      task,
+      &SalixCluster.TaskSchedules.create_preset_reflection_task/4
+    )
+  end
+
   defdelegate list_tenants, to: Tenants, as: :list
   defdelegate get_tenant(id), to: Tenants, as: :get
   defdelegate create_tenant(attrs), to: Tenants, as: :create

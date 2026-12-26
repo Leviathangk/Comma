@@ -338,6 +338,72 @@ defmodule SalixAgent.Loops do
     end
   end
 
+  @doc "Bind the built-in reflection program only while the requested Loop is pending."
+  def install_preset_task_loop(group, task, cadence, name) when cadence in ["2h", "daily"] do
+    with {:ok, [%{"status" => "pending"} = row]} <- Store.list_by_tasks(group, [task]),
+         :ok <- preset_capacity(row),
+         {:ok, session} <- TaskOwner.worker_session(row),
+         ctx = %{
+           agent_id: row["agent_id"],
+           group_id: group,
+           tenant_id: row["tenant_id"],
+           session_id: session
+         },
+         path = "/loops/cft-preset-reflection-#{cadence}.elf",
+         {:ok, %{"state" => "succeeded"} = report, event} <-
+           build(ctx, %{"main.c" => SalixAgent.Loops.Reflection.program()}, "main.c", path),
+         {:ok, committed} <-
+           SalixAgent.AgentActor.commit_workspace_operation(
+             ctx.agent_id,
+             "reflection:" <> row["id"],
+             report,
+             [event],
+             billing_context: %{},
+             actor_type: "system"
+           ),
+         program = %{
+           "session_id" => session,
+           "name" => name,
+           "elf_path" => path,
+           "elf_sha256" => committed["artifact_sha256"],
+           "config" => %{"preset" => true, "cadence" => cadence},
+           "ifc" => %{"creator" => SalixAgent.Principal.encode!(:system), "read_only" => true}
+         },
+         {:ok, _} <-
+           admit(
+             row,
+             {:update, row["id"],
+              fn
+                %{"status" => "pending"} = current ->
+                  put_task_program(current, ctx.agent_id, nil, program, %{}, now_ms())
+
+                _ ->
+                  {:error, :already_bound}
+              end}
+           ) do
+      wake_owner(ctx.agent_id)
+      {:ok, :installed}
+    else
+      {:ok, rows} when is_list(rows) -> {:ok, :unchanged}
+      {:error, :already_bound} -> {:ok, :unchanged}
+      {:ok, _, _} -> {:error, :build_failed}
+      error -> error
+    end
+  end
+
+  # Admission checks again under the Group lock after compilation.
+  defp preset_capacity(row) do
+    with {:ok, {agent, group}} <- Store.active_counts(row["agent_id"], row["group_id"]) do
+      if agent >= max_active_per_agent() or group >= max_active_per_group() do
+        require Logger
+        Logger.warning("preset reflection install deferred reason=quota")
+        {:error, :quota}
+      else
+        :ok
+      end
+    end
+  end
+
   # The round's Task's Loop, or nil. A Task has one Loop (the Store's unique
   # Task index).
   defp task_loop(_agent, nil), do: {:ok, nil}

@@ -15,6 +15,9 @@ pub let STREAM_STEADY_MS : Int64 = 30000L
 // A connection's recovery (lifecycle.ts): its tries, each this long after the one before had its answer.
 pub let CONNECTION_RECOVERY_MS : FixedArray[Int64] = [0L, 1000L, 3000L, 10000L, 30000L]
 pub let BACKGROUND_RECONCILE_MS : FixedArray[Int64] = [1000L, 3000L, 10000L, 30000L]
+
+// How soon another code may be asked for where the server does not say (lifecycle.ts `EMAIL_RESEND_DELAY_MS`).
+pub let EMAIL_RESEND_DELAY_MS : Int64 = 60000L
 pub let BOOTSTRAP_MAX_RETRY_S : Int64 = 10L
 pub let HISTORY_PAGE : Int = 50
 pub let MAX_REVOCATION_PASSES : Int = 4
@@ -42,6 +45,8 @@ enum Pending {
   LinkVerify(Int)
   TelegramLogin(Int)
   Revoke(String)
+  // An issued credential the store would not queue, signed out at the server (session.pion `settle_issued`).
+  RevokeIssued(String)
   CookieSignOut(Int)
   GuestAvailability
   GuestChallenge(Int, Int)
@@ -56,6 +61,8 @@ enum Pending {
   // A joined Task's conversation read again after it changed (conversationChannel.ts `pollDetail`).
   AheadList(Int, String, String, String)
   Ahead(Int, comma_protocol::TaskConversation)
+  // A kept conversation not shown read again (kept_follow.pion): its Group.
+  KeptRead(Int, String)
   Detail(Int, String, Int)
   // A page that fills a gap between two ranges read (conversationChannel.ts `fillGaps`): (gen, conv, round, pages, after, next_range_start).
   GapPage(Int, String, Int, Int, Int64, Option[Int64])
@@ -68,7 +75,11 @@ enum Pending {
   SendMsg(Int, String, String)
   TaskList(Int, String, Int)
   TaskSummaries(Int, Int, String, Array[String])
+  // A mentioned Task's preview (ref_previews.pion): when it was asked, its key.
+  TaskRefPreview(RequestMark, String)
   StationTaskList(Int, String, Int, Bool)
+  // Another workspace's Task list (background_tasks.pion): (generation, its follow).
+  BackgroundTaskList(Int, Int)
   // The requests of this wave's areas (live.pion).
   Live(Int, LiveReq)
   // Stations' control-plane requests (stations.pion).
@@ -166,10 +177,14 @@ enum Timer {
   // instance.
   ChatRelease(String, Int)
   TasksReconnect(String, Int)
+  KeptFollow
   // A failed task-list read retried with backoff while the list's stream may stay up: (lease_gen, workspace, seq).
   TaskListRetry(Int, String, Int)
   // A failed station-tasks read retried with backoff: (lease_gen, workspace, ws_gen, seq).
   StationTaskListRetry(Int, String, Int, Int)
+  // Another workspace's Task list read again, and its stream opened again (background_tasks.pion): (its follow).
+  BackgroundTasksRead(Int)
+  BackgroundTasksStream(Int)
   // A failed visible non-streamed Task Feed read retried with backoff (task_feed.pion): (retry_epoch).
   FeedRetry(Int)
   CaptchaTimeout(Int)
@@ -186,8 +201,10 @@ enum Timer {
   PaletteSearch(Int, Int)
   // A watched pull request's status read again (task_work.pion): (generation, Task).
   PullWatch(Int, String)
-  // Session history live SSE stream reconnect (session_history.pion): (lease_gen, stream_gen, slot: 0=panel, 1=cu, 2=preview).
-  HistoryReconnect(Int, Int, Int)
+  // A Session history's next connection, and one open its longest (session_history.pion): (lease_gen, its
+  // entry); (its entry).
+  HistoryReconnect(Int, Int)
+  HistoryConnection(Int)
   // Cooperative non-blocking Web Guest PoW batch: (epoch, round, challenge, next_nonce).
   GuestPowStep(Int, Int, comma_protocol::GuestPowChallenge, Int)
   // Subscription OAuth device-code poll (workspace_extra.pion): (extra_epoch, sign_in_gen, attempt_id).
@@ -215,11 +232,15 @@ enum Timer {
   VoiceCall(VoiceCallTimer)
   // A loopback sign-in's wait for its browser (sign_in_loopback.pion): its flow.
   Loopback(Int)
+  // The desktop's Google sign-in's wait for its browser (session.pion): its window.
+  GoogleWait(Int)
   // A Comma device setup's armed timer (setup, timer, generation) and its watch's next read (setup, try).
   DeviceSetup(Int, SetupTimer, Int)
   DeviceSetupWatch(Int, Int)
   // Settings › Compute's next read while something prepares (compute.pion): (lease_gen, visit).
   Compute(Int, Int)
+  // A batch whose answer is wanted has had none for `KEEP_ANSWER_MS` (`keep_batch`): its id.
+  KeepAnswer(Int)
 }
 
 enum AttemptKind {
@@ -236,7 +257,15 @@ struct Attempt {
   mut challenge_id : Option[String]
   mut in_flight : Bool
   mut google_window : Option[Int]
+  // How long that window may wait for the browser; -1: not waiting.
+  mut google_timer : Int
   mut google : Option[comma_protocol::GoogleAttempt]
+  // When the emailed code stops working (None: not said), and when another may be asked for: the core's clock.
+  mut expires_at : Option[Int64]
+  mut resend_at : Int64
+  // The code being checked, and those the server refused for `challenge_id`: never sent for it again.
+  mut checking : String
+  mut refused : Array[String]
 }
 
 pub enum SendStatus {
@@ -389,6 +418,13 @@ pub struct ChatState {
   unverified_question_ids : Map[String, Bool]
   mut q_cur : Int
   mut qp_cur : Int
+  // The person's words a Task was delegated for, and the conversation they were said in (`TaskOrigin`,
+  // conversationChannel.ts `originMessages`, `originConversationId`; "" and none: not said, or no Task). `origin_said`:
+  // an answer that says them wherever there are any was taken (one read on from a message never does), or they were
+  // kept with the Task.
+  mut origin_conversation : String
+  mut origin_messages : Array[comma_protocol::SalixMessage]
+  mut origin_said : Bool
 }
 
 ///|
@@ -498,13 +534,19 @@ pub struct Core {
   mut last_auth_error : Option[String]
   // Moves on every sign-in error told (the same code twice is two refusals) and every code asked for or gone back to.
   mut auth_error_rev : Int
+  // The last error is a code's check that got no answer: the same code may be sent again (`retrySameCode`).
+  mut auth_error_same_code : Bool
   mut challenge_rev : Int
   // An address the server said to wait on (429 `retry-after`) and until when, on the core's clock (lifecycle.ts
   // `#cooldown`).
   mut email_cooldown : Option[(String, Int64)]
   // The language the pages speak (a BCP 47 tag): the Google sign-in's browser return page is in it.
   mut page_locale : String
+  // Issued credentials neither in use nor queued for revocation yet; those of them being settled now; and the epoch
+  // of the start that waits on them (session.pion `settle_issued`).
   mut issued_unresolved : Array[String]
+  mut settling : Array[String]
+  mut settle_epoch : Int
   mut draining : Bool
   mut drain_pass : Int
   mut drain_attempted : Array[String]
@@ -545,6 +587,8 @@ pub struct Core {
   mut store_whole : Bool
   mut keep_last : Int
   batch_kept : Map[Int, Option[Bool]]
+  // (the deadline of each batch sent and not answered yet: its timer, by the batch)
+  keep_deadlines : Map[Int, Int]
   // (batches asked between steps, sent at the start of the next: a step begins with no effects of its own; whether a
   // step is under way, when one asked goes out with it)
   keep_waiting : Array[Effect]
@@ -559,6 +603,7 @@ pub struct Core {
   mut account_open : Int
   mut recent_tasks : Array[String]
   ahead : ReadAhead
+  kept_follow : KeptFollow
   chats : Map[String, ChatState]
   // Stream id -> conversation id.
   chat_streams : Map[Int, String]
@@ -590,6 +635,12 @@ pub struct Core {
   // Telegram Mini App sign-in outcome (web-lifecycle.ts `telegram`).
   mut telegram_auth : TelegramAuthStatus
   mut reprobe_idx : Int
+  // The epoch of the probe under way for a session told changed (409) or asked again in the background: one at a time
+  // (lifecycle.ts `#peerKey`). -1: none.
+  mut peer_probe : Int
+  // Whether the stored session is shown signed in before the server's answer: at the app's start only, never on a
+  // retry of a session found in doubt.
+  mut restore_at_start : Bool
   // The connection's recovery (lifecycle.ts `#recovery`): the try under way or waited for (-1: none needed), its timer,
   // and whether every try is spent.
   mut recovery_step : Int
@@ -639,6 +690,9 @@ pub struct Core {
   // Sharing, Team Workspaces, a Task's sandbox and System Files (team.pion).
   mut team : TeamState
   // The Task Feed (task_feed.pion).
+  ref_previews : RefPreviews
+  // The Tasks asked to be archived since this account opened, and how each went (`task_archive`).
+  task_archives : Map[String, TaskArchiving]
   mut feed : TaskFeedState
   // Router Chat Threads engine (router_threads.pion).
   mut rt : RouterThreadsState
@@ -646,6 +700,7 @@ pub struct Core {
   mut work : TaskWorkState
   // The Workers of running Tasks followed for their cards (worker_steps.pion).
   mut steps : WorkerStepsState
+  background : BackgroundTasksState
   // Each listed workspace's kind and organization, and the workspace worked in lost (workspace_lost.pion).
   mut ws_meta : Map[String, (String, String, String)]
   // Each listed workspace's organization role (`org_role`: owner | admin | member, "" none said) and whether the server
@@ -680,9 +735,6 @@ pub struct Core {
   mut direct_sends : Array[DirectSend]
   // Latest device coordinates reported by the host when Share location is enabled (P1-267).
   mut client_location : Option[comma_protocol::ClientLocation]
-  // Optional IANA timezone offset resolver `(timezone, instant_ms) -> offset_seconds` (positive east of UTC),
-  // supplied by the platform host for scheduled daily recommendations delivery (`recommendations.pion`).
-  mut tz_offset_sec : Option[(String, Int64) -> Option[Int]]
   // Per-workspace SettingsPatch sequence so predated GET/Dismiss receipts never clobber confirmed settings
   // even after switching workspaces.
   mut rec_settings_seq : Map[String, Int]
@@ -772,10 +824,13 @@ pub fn Core::new(info : HostInfo, direct_media~ : Bool = true) -> Core {
     activity: Activity::new(),
     last_auth_error: None,
     auth_error_rev: 0,
+    auth_error_same_code: false,
     challenge_rev: 0,
     email_cooldown: None,
     page_locale: "en",
     issued_unresolved: [],
+    settling: [],
+    settle_epoch: -1,
     draining: false,
     drain_pass: 0,
     drain_attempted: [],
@@ -808,6 +863,7 @@ pub fn Core::new(info : HostInfo, direct_media~ : Bool = true) -> Core {
     store_whole: false,
     keep_last: 0,
     batch_kept: Map::new(),
+    keep_deadlines: Map::new(),
     keep_waiting: [],
     stepping: false,
     legacy_keep: None,
@@ -816,6 +872,7 @@ pub fn Core::new(info : HostInfo, direct_media~ : Bool = true) -> Core {
     account_open: 0,
     recent_tasks: [],
     ahead: new_read_ahead(),
+    kept_follow: new_kept_follow(),
     chats: Map::new(),
     chat_streams: Map::new(),
     run_memory: [],
@@ -837,6 +894,8 @@ pub fn Core::new(info : HostInfo, direct_media~ : Bool = true) -> Core {
     google_grant: Map::new(),
     telegram_auth: TelegramAuthStatus::TelegramNone,
     reprobe_idx: 0,
+    peer_probe: -1,
+    restore_at_start: true,
     recovery_step: -1,
     recovery_timer: None,
     recovery_exhausted: false,
@@ -863,10 +922,13 @@ pub fn Core::new(info : HostInfo, direct_media~ : Bool = true) -> Core {
     conn: new_conn_state(),
     chatx: new_chatx_state(),
     team: new_team_state(),
+    ref_previews: new_ref_previews(),
+    task_archives: Map::new(),
     feed: new_task_feed(),
     rt: new_router_threads(),
     work: new_task_work(),
     steps: new_worker_steps(),
+    background: new_background_tasks(),
     ws_meta: Map::new(),
     ws_roles: Map::new(),
     team_creatable: false,
@@ -886,7 +948,6 @@ pub fn Core::new(info : HostInfo, direct_media~ : Bool = true) -> Core {
     sent_ids: Map::new(),
     direct_sends: [],
     client_location: None,
-    tz_offset_sec: None,
     rec_settings_seq: Map::new(),
   }
   core.snapshot = comma_protocol::SessionSnapshot::{ ..core.snapshot, authority_instance_id: core.random_id("auth") }
@@ -1140,6 +1201,7 @@ pub fn Core::step(self : Core, now : Int64, input : Input) -> Array[Effect] {
   self.out = []
   for e in self.keep_waiting {
     self.out.push(e)
+    if e is Effect::StoreKeep(id, _) { self.keep_deadline(id) }
   }
   self.keep_waiting.clear()
   self.stepping = true
@@ -1169,7 +1231,10 @@ pub fn Core::step(self : Core, now : Int64, input : Input) -> Array[Effect] {
     Input::StoreKept(id, ok) =>
       // (only a batch asked and not answered yet: an answer to none, or a second one, is left alone)
       match self.batch_kept.get(id) {
-        Some(prev) => if prev.is_none() { self.batch_kept.set(id, Some(ok)) }
+        Some(prev) => if prev.is_none() {
+          self.batch_kept.set(id, Some(ok))
+          self.keep_deadline_off(id)
+        }
         None => ()
       }
     Input::MeshHead(id, status, headers) => self.on_mesh_head(id, status, headers)
@@ -1188,10 +1253,12 @@ pub fn Core::step(self : Core, now : Int64, input : Input) -> Array[Effect] {
   self.legacy_core_settle()
   self.compute_settle()
   self.meeting_persist_settle()
+  self.quick_chat_drain()
   // (the shown suggestions follow their conversation's tail and busy state, whatever moved it)
   self.observe_suggestions()
   // (the shown Task Feed follows the workspace's Tasks)
   self.observe_task_feed()
+  self.settle_open_feed_replies()
   self.observe_location_sharing()
   // (where the host stays on, the account's workspaces follow the stations hosting their unfinished Tasks)
   self.keep_stations_linked()
@@ -1269,6 +1336,8 @@ fn Core::on_cmd(self : Core, cmd : CoreCmd) -> Unit {
     CoreCmd::ReleaseWorkspaceKeepalive(ws) => self.release_workspace_keepalive(ws)
     CoreCmd::Meeting(m) => self.on_meeting_cmd(m)
     CoreCmd::ReadTaskSummaries(group, ids) => self.ask_task_summaries(group, ids.to_array())
+    CoreCmd::ShowTaskRef(group, id) => self.show_task_ref(group, id)
+    CoreCmd::LeaveTaskRef(group, id) => self.leave_task_ref(group, id)
     CoreCmd::VoiceCall(x) => self.on_voice_call_cmd(x)
     CoreCmd::LiveControl(x) => self.on_live_control_cmd(x)
     CoreCmd::HostRpc(x) => self.on_host_rpc_cmd(x)
@@ -1323,10 +1392,13 @@ fn Core::on_timer(self : Core, id : Int) -> Unit {
       self.bump_mini()
     }
     Timer::Ahead => self.ahead_timer(id)
+    Timer::KeptFollow => self.on_kept_timer(id)
     Timer::ChatRelease(conv, inst) => self.on_chat_release(conv, inst, id)
     Timer::TasksReconnect(group, retry) => self.on_tasks_reconnect(group, retry)
     Timer::TaskListRetry(gen, ws, seq) => self.on_task_list_retry(gen, ws, seq)
     Timer::StationTaskListRetry(gen, ws, ws_gen, seq) => self.on_station_task_list_retry(gen, ws, ws_gen, seq)
+    Timer::BackgroundTasksRead(gen) => self.on_background_read_timer(gen)
+    Timer::BackgroundTasksStream(gen) => self.on_background_stream_timer(gen)
     Timer::FeedRetry(epoch) => self.on_feed_retry(epoch)
     Timer::CaptchaTimeout(epoch) => self.on_captcha_timeout(epoch)
     Timer::Live(t) => self.on_live_timer(t)
@@ -1345,7 +1417,8 @@ fn Core::on_timer(self : Core, id : Int) -> Unit {
     Timer::DraftFlush => self.flush_drafts()
     Timer::PaletteSearch(epoch, gen) => self.on_palette_wait(epoch, gen)
     Timer::PullWatch(gen, task) => self.on_pull_watch(gen, task)
-    Timer::HistoryReconnect(gen, sgen, slot) => self.on_history_reconnect(gen, sgen, slot)
+    Timer::HistoryReconnect(gen, id) => self.on_history_reconnect(gen, id)
+    Timer::HistoryConnection(id) => self.on_history_connection(id)
     Timer::GuestPowStep(epoch, round, pow, next_nonce) => self.on_guest_pow_step(epoch, round, pow, next_nonce)
     Timer::SignInPoll(epoch, gen, id) => self.on_sign_in_poll(epoch, gen, id)
     Timer::RequestsRetry(gen, prefer, seq) => self.on_requests_retry(gen, prefer, seq)
@@ -1355,9 +1428,11 @@ fn Core::on_timer(self : Core, id : Int) -> Unit {
     Timer::DevicesPoll(gen, visit) => self.on_devices_poll(gen, visit)
     Timer::DevicesExpiry(gen, visit) => self.on_devices_expiry(gen, visit)
     Timer::Compute(gen, visit) => self.on_compute_timer(gen, visit)
+    Timer::KeepAnswer(id) => self.on_keep_deadline(id)
     Timer::Meeting(t) => self.on_meeting_timer(t)
     Timer::VoiceCall(t) => self.on_voice_call_timer(t)
     Timer::Loopback(n) => self.loop_waited(n)
+    Timer::GoogleWait(window) => self.on_google_wait(window)
     Timer::DeviceSetup(n, t, gen) => self.on_device_setup_timer(n, t, gen)
     Timer::DeviceSetupWatch(n, tries) => self.on_device_setup_watch_timer(n, tries)
   }
@@ -1402,6 +1477,7 @@ fn Core::on_http_result(self : Core, id : Int, r : HttpResult, timed_out : Bool)
     }
     Pending::TelegramLogin(epoch) => self.on_telegram_login(epoch, r)
     Pending::Revoke(ref_) => self.on_revoke(ref_, r)
+    Pending::RevokeIssued(ref_) => self.on_revoke_issued(ref_, r)
     Pending::CookieSignOut(epoch) => self.on_cookie_sign_out(epoch, r)
     Pending::GuestAvailability => self.on_guest_availability(r)
     Pending::GuestChallenge(epoch, round) => self.on_guest_challenge(epoch, round, r)
@@ -1426,6 +1502,7 @@ fn Core::on_http_result(self : Core, id : Int, r : HttpResult, timed_out : Bool)
     Pending::Bootstrap(gen) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_bootstrap(v) }, fn(e : comma_protocol::ApiError) { self.on_bootstrap_error(e) })
     Pending::AheadList(gen, ws, group, kind) => self.ahead_list_done(id, gen, ws, group, kind, r, timed_out)
     Pending::Ahead(gen, t) => self.ahead_done(id, gen, t, r, timed_out)
+    Pending::KeptRead(gen, group) => self.kept_read_done(id, gen, group, r, timed_out)
     Pending::Detail(gen, conv, round) => self.on_detail(gen, conv, round, id, r, timed_out)
     Pending::GapPage(gen, conv, round, pages, after, next_range_start) => self.on_gap_page(gen, conv, round, id, pages, after, next_range_start, r, timed_out)
     Pending::Messages(gen, conv, older) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_messages(conv, older, v) }, fn(e : comma_protocol::ApiError) { self.on_messages_error(conv, older, e) })
@@ -1436,7 +1513,9 @@ fn Core::on_http_result(self : Core, id : Int, r : HttpResult, timed_out : Bool)
     Pending::TaskSummaries(gen, serial, group, ids) => self.on_product(gen, r, timed_out,
       fn(v) { self.finish_task_summaries(serial, group, ids, v.get_array("data")) },
       fn(_) { self.finish_task_summaries(serial, group, ids, None) })
+    Pending::TaskRefPreview(mark, key) => self.task_ref_answered(id, mark, key, r, timed_out)
     Pending::TaskList(gen, ws, req_gen) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_task_list(ws, req_gen, v) }, fn(e : comma_protocol::ApiError) { self.on_task_list_error(ws, req_gen, e) })
+    Pending::BackgroundTaskList(gen, b) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_background_list(b, v) }, fn(_e : comma_protocol::ApiError) { self.on_background_list_error(b) })
     Pending::StationTaskList(gen, ws, ws_gen, had_etag) => self.on_station_task_list_http(gen, ws, ws_gen, had_etag, r, timed_out)
     Pending::Live(gen, req) => self.on_live_http(gen, req, r, timed_out)
     Pending::Stations(gen, req) => self.on_stations_http(gen, req, r, timed_out)
@@ -1517,6 +1596,7 @@ fn Core::on_product(
 
 ///|
 /// When a request was sent: the generation of the lease it went out under, and the Account instance open then.
+#derive(Eq)
 struct RequestMark {
   gen : Int
   account : Int
@@ -1799,7 +1879,15 @@ pub fn Core::store_whole(self : Core) -> Bool {
 }
 
 ///|
-/// Writes `ops` as one batch whose own answer is wanted (`Effect::StoreKeep`): the id to take it by (`take_kept`).
+/// How long a batch's answer is waited for. A store answers in milliseconds; one that has not by then never will, and
+/// what waits on it (the meeting lane, a Compute change, an import) goes on as if it was not kept.
+pub let KEEP_ANSWER_MS : Int64 = 30000L
+
+///|
+/// Writes `ops` as one batch whose own answer is wanted (`Effect::StoreKeep`): the id to take it by (`take_kept`). It is
+/// always answered: by the store, or with false once `KEEP_ANSWER_MS` passed since it was sent. An answer after that is
+/// left alone; the batch may then be on the device all the same, so a caller told false writes its keys again.
+/// Bound: one timer for each batch out, gone with its answer.
 pub fn Core::keep_batch(self : Core, ops : Array[StoreOp]) -> Int {
   self.keep_last = self.keep_last + 1
   let id = self.keep_last
@@ -1808,6 +1896,7 @@ pub fn Core::keep_batch(self : Core, ops : Array[StoreOp]) -> Int {
   let e = Effect::StoreKeep(id, ops.to_imm())
   if self.stepping {
     self.emit(e)
+    self.keep_deadline(id)
   } else {
     self.keep_waiting.push(e)
   }
@@ -1825,4 +1914,34 @@ pub fn Core::take_kept(self : Core, id : Int) -> Option[Bool] {
     }
     _ => None
   }
+}
+
+// The batch `id`, just sent, has till then to be answered.
+fn Core::keep_deadline(self : Core, id : Int) -> Unit {
+  self.keep_deadlines.set(id, self.set_timer(Timer::KeepAnswer(id), KEEP_ANSWER_MS))
+}
+
+fn Core::keep_deadline_off(self : Core, id : Int) -> Unit {
+  match self.keep_deadlines.get(id) {
+    Some(timer) => {
+      self.keep_deadlines.remove(id)
+      self.cancel_timer(timer)
+    }
+    None => ()
+  }
+}
+
+// (no answer in time: not kept. Each caller takes it after this step, as any other answer)
+fn Core::on_keep_deadline(self : Core, id : Int) -> Unit {
+  self.keep_deadlines.remove(id)
+  match self.batch_kept.get(id) {
+    Some(None) => self.batch_kept.set(id, Some(false))
+    _ => ()
+  }
+}
+
+// The answer to the batch `id` is wanted no more.
+fn Core::drop_keep(self : Core, id : Int) -> Unit {
+  self.batch_kept.remove(id)
+  self.keep_deadline_off(id)
 }

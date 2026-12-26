@@ -53,6 +53,81 @@ test "context menu: opens at the pointer, its first row takes the keys, a row ac
   t.dispose()
 }
 
+test "context menu: closed, what had the focus has it again, unless what was picked took it" {
+  let cm = ContextMenu::new()
+  let other : signals::Ref[Option[view::View]] = signals::ref_new(None)
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let a = button_node(p, fn() { "Image" }, fn() { () }, hierarchy=Hierarchy::SecondaryGray)
+    other.v = Some(button_node(p, fn() { "Other" }, fn() { () }, hierarchy=Hierarchy::SecondaryGray))
+    let _ = context_menu_on(a, cm)
+    context_menu_node(layer, a, cm, fn() {
+      [context_row(menu_item("Copy", fn() { () })), context_row(menu_item("Go to Other", fn() { match other.v { Some(o) => { let _ = o.ask_focus() }; None => () } }))]
+    }, label="Media")
+  })
+  let on = fn() { match t.focused() { Some(n) => n.label; None => "" } }
+  let open = fn() {
+    t.key(ui::key_code_f10, mods=ui::mod_shift_key)
+    t.run_shown(400.0)
+    debug_assert(cm.is_open() && on() == "Copy", "open, its first row has the keys: \{on()}")
+  }
+  t.tab()
+  t.run_shown(100.0)
+  open()
+  t.key(ui::key_escape)
+  t.run_shown(400.0)
+  debug_assert(on() == "Image", "Escape: \{on()}")
+  open()
+  t.key(ui::key_enter)
+  t.run_shown(400.0)
+  debug_assert(on() == "Image", "a row picked: \{on()}")
+  open()
+  t.key(ui::key_code_down)
+  t.key(ui::key_enter)
+  t.run_shown(800.0)
+  debug_assert(!cm.is_open() && on() == "Other", "what was picked took it: \{on()}")
+  t.dispose()
+}
+
+test "context menu: opened under a box it stands xs under it, level with its start; a row that waits keeps it open, takes no second press, and may act again after" {
+  let cm = ContextMenu::new()
+  let asked = ui::ref_new(0)
+  let waiting = signals::signal(false)
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let _ = p.box(fn(a : view::View) -> Unit {
+      let _ = a.width(view::Live::Is(Some(400.0))).height(view::Live::Is(Some(200.0))).says(view::Live::Is(Some(view::said(view::Role::Region, label="Message"))))
+      context_menu_node(layer, a, cm, fn() {
+        [context_row(menu_item("Open", fn() { () })), context_row(menu_item("Archive", fn() { asked.v += 1; waiting.set(true) }, waits=fn() { waiting.get() }))]
+      }, label="Task", compact=false)
+    })
+  })
+  let (ax, ay, _, _) = rect_of(t, view::Role::Region, "Message")
+  cm.open_under((40.0, 30.0, 120.0, 22.0))
+  t.run_shown(400.0)
+  let (mx, my, mw, _) = rect_of(t, view::Role::Menu, "Task")
+  debug_assert((mx - (ax + 40.0)).abs() < 1.0 && (my - (ay + 52.0 + comma_tokens::space_xs)).abs() < 1.0 && (mw - tw(60.0)).abs() < 1.0, "bottom start of its box, w-60: \{mx},\{my} \{mw}")
+  let press = fn() {
+    let (x, y, w, h) = rect_of(t, view::Role::MenuItem, "Archive")
+    t.tap(x + w / 2.0, y + h / 2.0)
+    t.run_shown(300.0)
+  }
+  press()
+  debug_assert(cm.open.get() && t.get(view::Role::MenuItem, label="Archive").disabled, "asked: still open, the row dimmed")
+  press()
+  debug_assert(asked.v == 1, "no second press while it waits")
+  waiting.set(false)
+  t.run_shown(300.0)
+  press()
+  debug_assert(asked.v == 2, "answered: it may be pressed again")
+  // (asked for at a point after: beside it again)
+  cm.close()
+  t.run_shown(400.0)
+  cm.open_at(100.0, 50.0)
+  t.run_shown(400.0)
+  let (px, py, _, _) = rect_of(t, view::Role::Menu, "Task")
+  debug_assert((px - (ax + 100.0 + comma_tokens::space_xs)).abs() < 1.0 && (py - (ay + 50.0)).abs() < 1.0, "at a point: right of it")
+  t.dispose()
+}
+
 test "context menu: flips to the pointer's left and moves up to stay in the window near its corner" {
   let cm = ContextMenu::new()
   let t = layered(fn(p : view::View, layer : Layer) {
@@ -85,8 +160,10 @@ test "context menu: Shift+F10 opens it from the keys; disabled preset rows do no
       all
     }, label="Media")
   })
-  let (bx, by, bw, bh) = rect_of(t, view::Role::Button, "Image")
-  t.tap(bx + bw / 2.0, by + bh / 2.0)
+  t.key(ui::key_code_f10, mods=ui::mod_shift_key)
+  t.run_shown(400.0)
+  debug_assert(!cm.is_open(), "not without the keyboard in it")
+  t.tab()
   t.run_shown(100.0)
   t.key(ui::key_code_f10, mods=ui::mod_shift_key)
   t.run_shown(400.0)
@@ -382,6 +459,56 @@ test "in-window notice: its words centred, both buttons call back" {
   t.dispose()
 }
 
+test "hover card: what comes under the pointer where a menu was asked for opens none till the pointer goes and is back" {
+  let open = signals::signal(false)
+  let on = ui::ref_new([])
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let a = button_node(p, fn() { "Quote" }, fn() { () }, hierarchy=Hierarchy::SecondaryGray)
+    hover_card_node(layer, a, fn(c : view::View) { let _ = text_node(c, fn() { "Body" }) }, label="Quote preview", open=open)
+    on.v = [a]
+  })
+  let (ax, ay, aw, ah) = rect_of(t, view::Role::Button, "Quote")
+  let (x, y) = (ax + aw / 2.0, ay + ah / 2.0)
+  hover_cards_wait(on.v[0], ContextMenu::new(), x, y)
+  t.move_to(x, y)
+  t.run_shown(400.0)
+  debug_assert(!open.get(), "none where the menu was")
+  t.move_to(850.0, 650.0)
+  t.run_shown(300.0)
+  t.move_to(x, y)
+  t.run_shown(400.0)
+  debug_assert(open.get(), "gone and back: its card")
+  t.dispose()
+}
+
+test "hover card: a menu asked for from the keys and closed, no pointer in the window: the focus back on what it hung by opens its card, and the next one's" {
+  let cm = ContextMenu::new()
+  let on = ui::ref_new([])
+  let (first, second) = (signals::signal(false), signals::signal(false))
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let a = button_node(p, fn() { "Quote" }, fn() { () }, hierarchy=Hierarchy::SecondaryGray)
+    hover_card_node(layer, a, fn(c : view::View) { let _ = text_node(c, fn() { "Body" }) }, label="Quote preview", open=first)
+    let b = button_node(p, fn() { "Other" }, fn() { () }, hierarchy=Hierarchy::SecondaryGray)
+    hover_card_node(layer, b, fn(c : view::View) { let _ = text_node(c, fn() { "Other body" }) }, label="Other preview", open=second)
+    context_menu_node(layer, a, cm, fn() { [context_row(menu_item("Copy", fn() { () }))] }, label="Quote")
+    on.v = [a]
+  })
+  t.tab()
+  t.run_shown(400.0)
+  debug_assert(first.get(), "the focus: its card")
+  hover_cards_wait(on.v[0], cm, -1.0, -1.0)
+  cm.open_at(0.0, 0.0)
+  t.run_shown(400.0)
+  debug_assert(cm.is_open() && !first.get(), "the menu, no card")
+  t.key(ui::key_escape)
+  t.run_shown(400.0)
+  debug_assert(!cm.is_open() && first.get(), "the focus back: its card")
+  t.tab()
+  t.run_shown(400.0)
+  debug_assert(second.get() && !first.get(), "the next one's")
+  t.dispose()
+}
+
 test "hover card: closing, it lets a press through at once; let go, it hands nothing to the next card" {
   let open = signals::signal(false)
   let shown = signals::signal(true)
@@ -579,5 +706,69 @@ test "context menu: opened again before the last has left, only the one opened l
   cm.open_at(2.0, 2.0)
   t.run_shown(16.0)
   debug_assert(stands.length() == 2 && !(stands[0])() && (stands[1])(), "the leaving one goes on leaving")
+  t.dispose()
+}
+
+test "live menu: rows made again leave the keys on the row that had them, the menu's own where it went; closing, they go as they stand" {
+  let layer = Layer::new()
+  let open = signals::signal(false)
+  let rows = signals::signal(["One", "Two"])
+  let acted = ui::ref_new("")
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    layer_node(root, layer)
+    let _ = root.box(fn(b : view::View) {
+      let _ = b.width(view::Live::Is(Some(40.0))).height(view::Live::Is(Some(20.0)))
+      menu_node(layer, b, open, fn() {
+        let out : Array[MenuRow] = []
+        for l in rows.get() { out.push(menu_item(l, fn() { acted.v = l })) }
+        out
+      }, label="Top", live=true)
+    })
+  }, w=900.0, h=600.0, theme=ui_theme)
+  let has = fn(l : String) { t.query(view::Role::MenuItem, label=l) is Some(_) }
+  t.run_for(50.0)
+  cause(fn() { open.set(true) })
+  t.run_for(300.0)
+  t.key(ui::key_code_down)
+  t.key(ui::key_code_down)
+  debug_assert(t.focus_said().contains("Two"), "on the second: \{t.focus_said()}")
+  rows.set(["Zero", "One", "Two", "Three"])
+  t.run_for(100.0)
+  debug_assert(has("Zero") && has("Three") && t.focus_said().contains("Two"), "still on it: \{t.focus_said()}")
+  t.key(ui::key_code_down)
+  debug_assert(t.focus_said().contains("Three"), "and on from there: \{t.focus_said()}")
+  rows.set(["Zero", "One"])
+  t.run_for(100.0)
+  t.key(ui::key_code_down)
+  debug_assert(t.focus_said().contains("Zero"), "gone: the menu has the keys: \{t.focus_said()}")
+  cause(fn() { open.set(false) })
+  rows.set(["Other"])
+  t.advance(16.0)
+  let leaving : Array[String] = []
+  for d in t.drawn() { if d.words != "" { leaving.push(d.words) } }
+  debug_assert(leaving == ["Zero", "One"], "on its way out: as it stood: \{leaving.join("|")}")
+  t.run_for(400.0)
+  cause(fn() { open.set(true) })
+  t.run_for(300.0)
+  debug_assert(has("Other") && !has("Zero"), "open again: as it is now")
+  t.dispose()
+}
+
+test "menu headings: one of its own starts a section though the one before says the same; rows of a section share its heading" {
+  let layer = Layer::new()
+  let open = signals::signal(true)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    layer_node(root, layer)
+    let _ = root.box(fn(b : view::View) {
+      let _ = b.width(view::Live::Is(Some(40.0))).height(view::Live::Is(Some(20.0)))
+      menu_node(layer, b, open, fn() { [menu_heading("Mac"), menu_item("A", fn() { () }, section="Mac"), menu_item("B", fn() { () }, section="Mac"), menu_heading("Mac"), menu_item("C", fn() { () }, section="Mac"), menu_item("D", fn() { () }, section="PC")] }, label="Top")
+    })
+  }, w=900.0, h=600.0, theme=ui_theme)
+  t.run_for(300.0)
+  let said : Array[String] = []
+  for d in t.drawn() { if d.words != "" { said.push(d.words) } }
+  debug_assert(said == ["Mac", "A", "B", "Mac", "C", "PC", "D"], said.join("|"))
   t.dispose()
 }

@@ -52,7 +52,7 @@ export const menuSectionHeaderClasses =
  * a hairline, with no box of its own.
  */
 export const menuFilterFieldClasses =
-  "rounded-none border-0 border-b-[length:var(--border-width-0-5)] border-primary bg-transparent shadow-none ring-0";
+  "min-h-9 rounded-none border-0 border-b-[length:var(--border-width-0-5)] border-primary bg-transparent shadow-none ring-0";
 
 export const menuSeparatorClasses =
   "my-xs border-t-[length:var(--border-width-0-5)] border-primary";

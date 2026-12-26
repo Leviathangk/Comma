@@ -1,0 +1,1640 @@
+// A spreadsheet cell's number, date or text as its number format shows it (`0.00%`, `#,##0`, `yyyy-mm-dd`): what
+// SheetFilePreview.tsx shows is SheetJS's text (`cell.w`, xlsx 0.20.3), so this is its formatter (SSF) step by step, the
+// numbers it writes with JavaScript's `toFixed`, `toPrecision` and `toExponential` among them. Its own quirks are kept:
+// a format it does not take (None here) leaves the value as JavaScript writes it (`number_words`).
+
+import "dmath"
+
+// ---- JavaScript's numbers as text
+
+fn zero_run(n : Int) -> String {
+  let sb = StringBuilder()
+  for _i in 0..<n {
+    sb.write_string("0")
+  }
+  sb.to_string()
+}
+
+fn blank_run(n : Int) -> String {
+  let sb = StringBuilder()
+  for _i in 0..<n {
+    sb.write_string(" ")
+  }
+  sb.to_string()
+}
+
+// (`String.substr`: what there is of `len` from `from`)
+fn substr(s : String, from : Int, len : Int) -> String {
+  let a = if from < 0 { 0 } else if from > s.length() { s.length() } else { from }
+  let b = if len <= 0 { a } else if len > s.length() - a { s.length() } else { a + len }
+  s.slice(a, b)
+}
+
+fn substr_from(s : String, from : Int) -> String {
+  substr(s, from, s.length())
+}
+
+// (the byte at `i`; -1 past the end)
+fn unit_at(s : String, i : Int) -> Int {
+  if i >= 0 && i < s.length() { s.code_unit_at(i) } else { -1 }
+}
+
+// (`v`, not negative, whole and in its decimal digits: them and where their point falls (12.5: "125", 2; 0.05: "5", -1))
+fn exact_digits(v : Double) -> (String, Int) {
+  if v == 0.0 {
+    return ("0", 1)
+  }
+  let bits = v.to_bits()
+  let biased = ((bits >> 52) & 0x7FFL).to_int()
+  let mut m = bits & 0xFFFFFFFFFFFFFL
+  let mut e = -1074
+  if biased > 0 {
+    m = m | 0x10000000000000L
+    e = biased - 1075
+  }
+  while e < 0 && (m & 1L) == 0L {
+    m = m >> 1
+    e = e + 1
+  }
+  // (m * 2^e, or m * 5^-e with the point -e digits from its end; in limbs of nine digits, the least first)
+  let limbs : Array[Int64] = [m % 1000000000L, m / 1000000000L]
+  let (by, step, each) = if e >= 0 { (2L, 28, 268435456L) } else { (5L, 12, 244140625L) }
+  let mut left = if e >= 0 { e } else { -e }
+  while left > 0 {
+    let mut k = each
+    if left < step {
+      k = 1L
+      for _i in 0..<left {
+        k = k * by
+      }
+    }
+    left = left - step
+    let mut carry = 0L
+    for i in 0..<limbs.length() {
+      let n = limbs[i] * k + carry
+      limbs[i] = n % 1000000000L
+      carry = n / 1000000000L
+    }
+    if carry > 0L {
+      limbs.push(carry)
+    }
+  }
+  let sb = StringBuilder()
+  let mut i = limbs.length() - 1
+  while i >= 0 {
+    let s = "\{limbs[i]}"
+    if sb.length() > 0 {
+      sb.write_string(zero_run(9 - s.length()))
+      sb.write_string(s)
+    } else if limbs[i] != 0L {
+      sb.write_string(s)
+    }
+    i = i - 1
+  }
+  let s = sb.to_string()
+  (s, if e >= 0 { s.length() } else { s.length() + e })
+}
+
+// (the first `n` of `digits`, the rest rounded into them, a half up; whether that made one digit more)
+fn rounded_digits(digits : String, n : Int) -> (String, Bool) {
+  if n < 0 {
+    return ("", false)
+  }
+  if n >= digits.length() {
+    return (digits + zero_run(n - digits.length()), false)
+  }
+  if digits.code_unit_at(n) < 0x35 {
+    return (digits.slice(0, n), false)
+  }
+  let mut i = n - 1
+  while i >= 0 && digits.code_unit_at(i) == 0x39 {
+    i = i - 1
+  }
+  if i < 0 {
+    ("1" + zero_run(n), true)
+  } else {
+    (digits.slice(0, i) + "\{digits.code_unit_at(i) - 0x30 + 1}" + zero_run(n - 1 - i), false)
+  }
+}
+
+///|
+/// `v` as JavaScript writes it (`String(v)`).
+pub fn number_words(v : Double) -> String {
+  if v.is_nan() {
+    return "NaN"
+  }
+  if v.is_inf() {
+    return if v > 0.0 { "Infinity" } else { "-Infinity" }
+  }
+  let a = v.abs()
+  let sign = if v < 0.0 { "-" } else { "" }
+  if a < 1000000000000000.0 && a == a.floor() {
+    return sign + "\{a.to_int64()}"
+  }
+  // (the fewest digits that are it, and where their point falls)
+  let s = dmath::format_double_shortest(a)
+  let mut e = 0
+  let mut end = s.length()
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c == 0x65 || c == 0x45 {
+      end = i
+      let back = unit_at(s, i + 1) == 0x2D
+      let x = int_of(s.slice(if back || unit_at(s, i + 1) == 0x2B { i + 2 } else { i + 1 }, s.length())).unwrap_or(0)
+      e = if back { -x } else { x }
+      break
+    }
+  }
+  let m = s.slice(0, end)
+  let point = m.index_of(".")
+  let all = if point >= 0 { m.slice(0, point) + m.slice(point + 1, m.length()) } else { m }
+  let mut lead = 0
+  while lead < all.length() - 1 && all.code_unit_at(lead) == 0x30 {
+    lead = lead + 1
+  }
+  let mut tail = all.length()
+  while tail > lead + 1 && all.code_unit_at(tail - 1) == 0x30 {
+    tail = tail - 1
+  }
+  let d = all.slice(lead, tail)
+  let k = d.length()
+  let n = (if point >= 0 { point } else { m.length() }) - lead + e
+  sign + (if k <= n && n <= 21 {
+    d + zero_run(n - k)
+  } else if n > 0 && n <= 21 {
+    d.slice(0, n) + "." + d.slice(n, k)
+  } else if n > -6 && n <= 0 {
+    "0." + zero_run(-n) + d
+  } else {
+    (if k == 1 { d } else { d.slice(0, 1) + "." + d.slice(1, k) }) + exponent_words(n - 1)
+  })
+}
+
+fn exponent_words(e : Int) -> String {
+  if e < 0 { "e-\{-e}" } else { "e+\{e}" }
+}
+
+// (`v.toFixed(d)`)
+fn to_fixed(v : Double, d : Int) -> String {
+  if !v.is_finite() || v.abs() >= 1e21 {
+    return number_words(v)
+  }
+  let (digits, point) = exact_digits(v.abs())
+  let (r, _more) = rounded_digits(digits, point + d)
+  let n = if r.length() < d + 1 { zero_run(d + 1 - r.length()) + r } else { r }
+  (if v < 0.0 { "-" } else { "" }) + n.slice(0, n.length() - d) + (if d > 0 { "." + n.slice(n.length() - d, n.length()) } else { "" })
+}
+
+// (`v` in `p` digits (1 at least) and its exponent)
+fn in_digits(v : Double, p : Int) -> (String, Int) {
+  if v == 0.0 {
+    return (zero_run(p), 0)
+  }
+  let (digits, point) = exact_digits(v.abs())
+  let (r, more) = rounded_digits(digits, p)
+  if more { (r.slice(0, p), point) } else { (r, point - 1) }
+}
+
+fn mantissa_words(r : String) -> String {
+  if r.length() == 1 { r } else { r.slice(0, 1) + "." + r.slice(1, r.length()) }
+}
+
+// (`v.toPrecision(p)`)
+fn to_precision(v : Double, p : Int) -> String {
+  if !v.is_finite() {
+    return number_words(v)
+  }
+  let (r, e) = in_digits(v, p)
+  (if v < 0.0 { "-" } else { "" }) + (if e < -6 || e >= p {
+    mantissa_words(r) + exponent_words(e)
+  } else if e == p - 1 {
+    r
+  } else if e >= 0 {
+    r.slice(0, e + 1) + "." + r.slice(e + 1, p)
+  } else {
+    "0." + zero_run(-e - 1) + r
+  })
+}
+
+// (`v.toExponential(d)`)
+fn to_exponential(v : Double, d : Int) -> String {
+  if !v.is_finite() {
+    return number_words(v)
+  }
+  let (r, e) = in_digits(v, d + 1)
+  (if v < 0.0 { "-" } else { "" }) + mantissa_words(r) + exponent_words(e)
+}
+
+fn ten_to(n : Int) -> Double {
+  if n > 22 {
+    return dmath::pow(10.0, n.to_double())
+  }
+  let mut v = 1.0
+  for _i in 0..<n {
+    v = v * 10.0
+  }
+  v
+}
+
+// (`parseFloat(s)`: the number `s` begins with; None where it begins with none)
+fn leading_number(text : String) -> Option[Double] {
+  let s = text.trim()
+  let n = s.length()
+  let mut i = 0
+  if unit_at(s, i) == 0x2D || unit_at(s, i) == 0x2B {
+    i = i + 1
+  }
+  if substr(s, i, 8) == "Infinity" {
+    return Some(if unit_at(s, 0) == 0x2D { dmath::neg_inf() } else { dmath::inf() })
+  }
+  let mut digits = 0
+  let mut whole = 0L
+  let mut places = 0
+  let mut past = false
+  while i < n {
+    let c = s.code_unit_at(i)
+    if c >= 0x30 && c <= 0x39 {
+      digits = digits + 1
+      if digits <= 15 {
+        whole = whole * 10L + (c - 0x30).to_int64()
+      }
+      if past {
+        places = places + 1
+      }
+    } else if c == 0x2E && !past {
+      past = true
+    } else {
+      break
+    }
+    i = i + 1
+  }
+  if digits == 0 {
+    return None
+  }
+  let mut end = i
+  let mut e = 0
+  if unit_at(s, i) == 0x65 || unit_at(s, i) == 0x45 {
+    let back = unit_at(s, i + 1) == 0x2D
+    let first = if back || unit_at(s, i + 1) == 0x2B { i + 2 } else { i + 1 }
+    let mut j = first
+    while unit_at(s, j) >= 0x30 && unit_at(s, j) <= 0x39 {
+      j = j + 1
+    }
+    if j > first {
+      end = j
+      let x = int_of(s.slice(first, j)).unwrap_or(99999)
+      e = if back { -x } else { x }
+    }
+  }
+  // (few enough digits and powers of ten that one division or product is exact)
+  let by = e - places
+  if digits <= 15 && by >= -22 && by <= 22 {
+    let v = if by < 0 { whole.to_double() / ten_to(-by) } else { whole.to_double() * ten_to(by) }
+    return Some(if unit_at(s, 0) == 0x2D { -v } else { v })
+  }
+  dmath::parse_double(s.slice(if unit_at(s, 0) == 0x2B { 1 } else { 0 }, end))
+}
+
+// ---- General
+
+// (the end of the run of `set`'s bytes in `s` from `i`)
+fn run_end(s : String, i : Int, set : String) -> Int {
+  let mut j = i
+  while j < s.length() && has_unit(set, s.code_unit_at(j)) {
+    j = j + 1
+  }
+  j
+}
+
+fn has_unit(set : String, c : Int) -> Bool {
+  for i in 0..<set.length() {
+    if set.code_unit_at(i) == c {
+      return true
+    }
+  }
+  false
+}
+
+// (`s` written in `set`'s bytes only, one at least)
+fn all_units(s : String, set : String) -> Bool {
+  s.length() > 0 && run_end(s, 0, set) == s.length()
+}
+
+// (SSF_strip_decimal: the zeros that end a fraction left out, and its point with nothing after it)
+fn strip_decimal(s : String) -> String {
+  let p = s.index_of(".")
+  if p < 0 || run_end(s, p + 1, "0123456789") < s.length() {
+    return s
+  }
+  let mut end = s.length()
+  while unit_at(s, end - 1) == 0x30 {
+    end = end - 1
+  }
+  s.slice(0, if end == p + 1 { p } else { end })
+}
+
+fn upper_e(s : String) -> String {
+  let i = s.index_of("e")
+  if i < 0 { s } else { s.slice(0, i) + "E" + s.slice(i + 1, s.length()) }
+}
+
+fn log_floor(v : Double) -> Int {
+  // (`Math.LOG10E`)
+  (dmath::ln(v) * 0.4342944819032518).floor().to_int()
+}
+
+// (SSF_general_num)
+fn general_number(v : Double) -> String {
+  if v.is_nan() {
+    return "#NUM!"
+  }
+  if v.is_inf() {
+    return "#DIV/0!"
+  }
+  let e = if v == 0.0 { 0 } else { log_floor(v.abs()) }
+  let wide = if v < 0.0 { 12 } else { 11 }
+  let s = if e >= -4 && e <= -1 {
+    to_precision(v, 10 + e)
+  } else if e >= -9 && e <= 9 {
+    let f = strip_decimal(to_fixed(v, 12))
+    if f.length() <= wide {
+      f
+    } else {
+      let p = to_precision(v, 10)
+      if p.length() <= wide { p } else { to_exponential(v, 5) }
+    }
+  } else if e == 10 {
+    substr(to_fixed(v, 10), 0, 12)
+  } else {
+    let f = strip_decimal(to_fixed(v, 11))
+    if f.length() > wide || f == "0" || f == "-0" { to_precision(v, 6) } else { f }
+  }
+  let i = s.index_of("e")
+  if i < 0 {
+    return strip_decimal(s)
+  }
+  let x = s.slice(i + 1, s.length())
+  strip_decimal(s.slice(0, i)) + "E" + (if x.length() == 2 { x.slice(0, 1) + "0" + x.slice(1, 2) } else { x })
+}
+
+fn is_int32(v : Double) -> Bool {
+  v >= -2147483648.0 && v <= 2147483647.0 && v == v.floor()
+}
+
+fn general_words(v : Double) -> String {
+  if is_int32(v) { number_words(v) } else { general_number(v) }
+}
+
+fn is_general(s : String, i : Int) -> Bool {
+  s.length() >= 7 + i && lower_ascii(s.slice(i, i + 7)) == "general"
+}
+
+// ---- Dates
+
+// (a serial number's day and time (SSF_parse_date_code): `days` the serial, `part` what is left of its second)
+struct DateCode {
+  mut days : Int
+  mut part : Double
+  mut year : Int
+  mut month : Int
+  mut day : Int
+  mut hour : Int
+  mut minute : Int
+  mut second : Int
+  mut weekday : Int
+}
+
+// (SSF_normalize_xl_unsafe: to the fifteen digits a spreadsheet keeps)
+fn fifteen_digits(v : Double) -> Double {
+  let s = to_precision(v, 16)
+  let i = s.index_of("e")
+  let m = if i < 0 { s } else { s.slice(0, i) }
+  let short = if m.index_of(".") >= 0 { substr(m, 0, if m.starts_with("0.") { 17 } else { 16 }) } else { substr(m, 0, 15) + zero_run(m.length() - 15) }
+  leading_number(short + (if i < 0 { "" } else { s.slice(i, s.length()) })).unwrap_or(0.0)
+}
+
+// (the year, month and day `n` days after 1970-01-01)
+fn civil_day(n : Int) -> (Int, Int, Int) {
+  let z = n + 719468
+  let era = (if z >= 0 { z } else { z - 146096 }) / 146097
+  let doe = z - era * 146097
+  let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+  let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+  let mp = (5 * doy + 2) / 153
+  let m = if mp < 10 { mp + 3 } else { mp - 9 }
+  (yoe + era * 400 + (if m <= 2 { 1 } else { 0 }), m, doy - (153 * mp + 2) / 5 + 1)
+}
+
+fn date_code(serial : Double, from_1904 : Bool, hijri : Bool) -> Option[DateCode] {
+  if serial.is_nan() || serial > 2958465.0 || serial < 0.0 {
+    return None
+  }
+  let v = fifteen_digits(serial)
+  let mut date = v.to_int()
+  let mut time = (86400.0 * (v - date.to_double())).floor().to_int()
+  let mut part = 86400.0 * (v - date.to_double()) - time.to_double()
+  let mut days = date
+  if part.abs() < 1e-6 {
+    part = 0.0
+  }
+  if from_1904 {
+    date = date + 1462
+  }
+  if part > 0.9999 {
+    part = 0.0
+    time = time + 1
+    if time == 86400 {
+      time = 0
+      date = date + 1
+      days = days + 1
+    }
+  }
+  let mut y = 1900
+  let mut m = 2
+  let mut d = 29
+  let mut week = 3
+  if date == 60 {
+    if hijri {
+      y = 1317
+      m = 10
+    }
+  } else if date == 0 {
+    week = 6
+    if hijri {
+      y = 1317
+      m = 8
+    } else {
+      m = 1
+      d = 0
+    }
+  } else {
+    if date > 60 {
+      date = date - 1
+    }
+    // (1 is 1900-01-01, a Monday, 25567 days before 1970)
+    let n = date - 1 - 25567
+    let (yy, mm, dd) = civil_day(n)
+    y = yy
+    m = mm
+    d = dd
+    let dow = date % 7
+    week = if date < 60 { (dow + 6) % 7 } else { dow }
+    if hijri {
+      y = y - 581
+      week = if n <= 0 { (dow + 6) % 7 } else { dow }
+    }
+  }
+  Some(DateCode::{ days, part, year: y, month: m, day: d, hour: time / 3600, minute: time / 60 % 60, second: time % 60, weekday: week })
+}
+
+let day_names : Array[String] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+
+let month_names : Array[String] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+
+fn zero_padded(n : String, to : Int) -> String {
+  if n.length() >= to { n } else { zero_run(to - n.length()) + n }
+}
+
+// (SSF_write_date: the part `kind` of `d` written as `f`; `parts` the digits of a second the format shows)
+fn date_part(kind : Int, f : String, d : DateCode, parts : Int) -> Option[String] {
+  let n = f.length()
+  let short = fn(v : Int) -> Option[String] { if n <= 2 { Some(zero_padded("\{v}", n)) } else { None } }
+  match kind {
+    // y, b (the Buddhist year)
+    0x79 | 0x62 => {
+      let y = if kind == 0x62 { d.year + 543 } else { d.year }
+      Some(if n <= 2 { zero_padded("\{y % 100}", 2) } else { zero_padded("\{y % 10000}", 4) })
+    }
+    // e
+    0x65 => Some("\{d.year}")
+    // m, d
+    0x6D => {
+      let name = month_names[d.month - 1]
+      if n <= 2 { short(d.month) } else { Some(if n == 3 { name.slice(0, 3) } else if n == 5 { name.slice(0, 1) } else { name }) }
+    }
+    0x64 => {
+      let name = day_names[d.weekday]
+      if n <= 2 { short(d.day) } else { Some(if n == 3 { name.slice(0, 3) } else { name }) }
+    }
+    // h, H, M
+    0x68 => short(1 + (d.hour + 11) % 12)
+    0x48 => short(d.hour)
+    0x4D => short(d.minute)
+    // s
+    0x73 => {
+      if f != "s" && f != "ss" && f != ".0" && f != ".00" && f != ".000" {
+        return None
+      }
+      if d.part == 0.0 && unit_at(f, 0) != 0x2E {
+        return Some(zero_padded("\{d.second}", n))
+      }
+      let by = if parts >= 2 { if parts == 3 { 1000 } else { 100 } } else if parts == 1 { 10 } else { 1 }
+      let mut s = dmath::round_half_up(by.to_double() * (d.second.to_double() + d.part)).to_int()
+      if s >= 60 * by {
+        s = 0
+      }
+      if f == "s" {
+        return Some(number_words(s.to_double() / by.to_double()))
+      }
+      let o = zero_padded("\{s}", 2 + parts)
+      Some(if f == "ss" { substr(o, 0, 2) } else { "." + substr(o, 2, n - 1) })
+    }
+    // Z: the time since the start (`[h]`, `[mm]`, `[s]`)
+    _ => {
+      let hours = d.days.to_int64() * 24L + d.hour.to_int64()
+      let minutes = hours * 60L + d.minute.to_int64()
+      let seconds = if parts == 0 { dmath::round_half_up(d.second.to_double() + d.part).to_int() } else { d.second }
+      let v = match f {
+        "[h]" | "[hh]" => hours
+        "[m]" | "[mm]" => minutes
+        "[s]" | "[ss]" => minutes * 60L + seconds.to_int64()
+        _ => return None
+      }
+      Some(zero_padded("\{v}", n - 2))
+    }
+  }
+}
+
+// ---- Numbers
+
+// (commaify)
+fn comma_groups(s : String) -> String {
+  if s.length() <= 3 {
+    return s
+  }
+  let sb = StringBuilder()
+  let mut j = s.length() % 3
+  sb.write_string(s.slice(0, j))
+  while j < s.length() {
+    if j > 0 {
+      sb.write_string(",")
+    }
+    sb.write_string(substr(s, j, 3))
+    j = j + 3
+  }
+  sb.to_string()
+}
+
+// (hashq: a format's places with no digit: `?` a space, `#` nothing)
+fn no_digits(f : String) -> String {
+  let sb = StringBuilder()
+  for i in 0..<f.length() {
+    match f.code_unit_at(i) {
+      0x23 => ()
+      0x3F => sb.write_string(" ")
+      _ => sb.write_string(f.slice(i, i + 1))
+    }
+  }
+  sb.to_string()
+}
+
+fn without_units(s : String, set : String) -> String {
+  let sb = StringBuilder()
+  for i in 0..<s.length() {
+    if !has_unit(set, s.code_unit_at(i)) {
+      sb.write_string(s.slice(i, i + 1))
+    }
+  }
+  sb.to_string()
+}
+
+fn reversed_words(s : String) -> String {
+  let sb = StringBuilder()
+  let mut i = s.length() - 1
+  while i >= 0 {
+    sb.write_string(s.slice(i, i + 1))
+    i = i - 1
+  }
+  sb.to_string()
+}
+
+fn count_unit(s : String, c : Int) -> Int {
+  let mut n = 0
+  for i in 0..<s.length() {
+    if s.code_unit_at(i) == c {
+      n = n + 1
+    }
+  }
+  n
+}
+
+fn whole_words(v : Double) -> String {
+  number_words(dmath::round_half_up(v))
+}
+
+// (rnd)
+fn at_most(v : Double, places : Int) -> String {
+  let by = ten_to(places)
+  number_words(dmath::round_half_up(v * by) / by)
+}
+
+// (SSF_frac: `x` as the nearest fraction whose denominator is at most `most`: its numerator and denominator)
+fn nearest_fraction(x : Double, most : Double) -> (Double, Double) {
+  let mut b = x
+  let mut p2 = 0.0
+  let mut p1 = 1.0
+  let mut p = 0.0
+  let mut q2 = 1.0
+  let mut q1 = 0.0
+  let mut q = 0.0
+  while q1 < most {
+    let a = b.floor()
+    p = a * p1 + p2
+    q = a * q1 + q2
+    if b - a < 0.00000005 {
+      break
+    }
+    b = 1.0 / (b - a)
+    p2 = p1
+    p1 = p
+    q2 = q1
+    q1 = q
+  }
+  if q > most {
+    if q1 > most { (p2, q2) } else { (p1, q1) }
+  } else {
+    (p, q)
+  }
+}
+
+// (a fraction's parts in a format from `i`: its numerator's places, a space or none, `/`, a space or none, then its
+// denominator's `set`: where each begins and ends)
+fn fraction_parts(f : String, i : Int, over : String, under : String) -> Option[(String, String, String, String)] {
+  let a = run_end(f, i, over)
+  if a == i {
+    return None
+  }
+  let b = if unit_at(f, a) == 0x20 { a + 1 } else { a }
+  if unit_at(f, b) != 0x2F {
+    return None
+  }
+  let c = if unit_at(f, b + 1) == 0x20 { b + 2 } else { b + 1 }
+  let d = run_end(f, c, under)
+  if d == c {
+    return None
+  }
+  Some((f.slice(i, a), f.slice(a, b), f.slice(b + 1, c), f.slice(c, d)))
+}
+
+// (write_num_exp, of a whole number write_num_exp2)
+fn exponent_number(f : String, v : Double, int : Bool) -> Option[String] {
+  let e_at = f.index_of("E")
+  let point = f.index_of(".")
+  let idx = e_at - point - 1
+  let mut o = ""
+  let hashes = run_end(f, 0, "#")
+  // (`^#+0.0E\+0$`)
+  if hashes > 0 && f.length() == hashes + 6 && unit_at(f, hashes) == 0x30 && substr_from(f, hashes + 2) == "0E+0" {
+    if v == 0.0 {
+      return Some("0.0E+0")
+    }
+    if v < 0.0 {
+      return Some("-" + exponent_number(f, -v, int)?)
+    }
+    let period = if point < 0 { e_at } else { point }
+    let mut ee = log_floor(v) % period
+    if ee < 0 {
+      ee = ee + period
+    }
+    o = to_precision(v / ten_to(ee), idx + 1 + ee)
+    if o.index_of("e") < 0 {
+      let fake = log_floor(v)
+      let p = o.index_of(".")
+      o = if p < 0 { substr(o, 0, 1) + "." + substr_from(o, 1) + "E+\{fake - o.length() + ee}" } else { o + "E+\{fake - ee}" }
+      while !int && o.starts_with("0.") {
+        o = "0" + substr(o, 2, period) + "." + substr_from(o, 2 + period)
+        // (`/^0+([1-9])/`, then `/^0+\./`)
+        let z = run_end(o, 0, "0")
+        if unit_at(o, z) >= 0x31 && unit_at(o, z) <= 0x39 {
+          o = substr_from(o, z)
+        } else if unit_at(o, z) == 0x2E {
+          o = "0" + substr_from(o, z)
+        }
+      }
+      let bad = o.index_of("+-")
+      if bad >= 0 {
+        o = o.slice(0, bad) + substr_from(o, bad + 1)
+      }
+    }
+    // (`/^([+-]?)(\d*)\.(\d*)[Ee]/`: the point moved to a multiple of the format's places)
+    let s0 = if unit_at(o, 0) == 0x2D || unit_at(o, 0) == 0x2B { 1 } else { 0 }
+    let a = run_end(o, s0, "0123456789")
+    if unit_at(o, a) == 0x2E {
+      let b = run_end(o, a + 1, "0123456789")
+      if unit_at(o, b) == 0x45 || unit_at(o, b) == 0x65 {
+        let frac = o.slice(a + 1, b)
+        o = o.slice(0, a) + substr(frac, 0, ee) + "." + substr_from(frac, ee) + "E" + substr_from(o, b + 1)
+      }
+    }
+  } else {
+    if idx < 0 || idx > 100 {
+      return None
+    }
+    o = to_exponential(v, idx)
+  }
+  let n = o.length()
+  if f.ends_with("E+00") && unit_at(o, n - 3) == 0x65 && has_unit("+-", unit_at(o, n - 2)) {
+    o = o.slice(0, n - 1) + "0" + o.slice(n - 1, n)
+  }
+  if f.index_of("E-") >= 0 {
+    let i = o.index_of("e+")
+    if i >= 0 {
+      o = o.slice(0, i + 1) + substr_from(o, i + 2)
+    }
+  }
+  Some(upper_e(o))
+}
+
+// (dec: the first `d` places of `v`'s fraction as a whole number; 0 where they round to one)
+fn fraction_places(v : Double, d : Int) -> (Double, Bool) {
+  let r = dmath::round_half_up((v - v.floor()) * ten_to(d))
+  if d < number_words(r).length() { (0.0, true) } else { (r, false) }
+}
+
+fn tail_after_zero_point(s : String) -> String {
+  if s.starts_with("0.") { s.slice(1, s.length()) } else { s }
+}
+
+// (write_num: `v` in the places `fmt` gives it: write_num_int's way where it is a whole number of 32 bits, else
+// write_num_flt's; None where neither takes the format)
+fn number_in(fmt : String, v : Double) -> Option[String] {
+  let int = is_int32(v)
+  let last = fmt.length() - 1
+  if unit_at(fmt, last) == 0x2C {
+    let mut i = last
+    while unit_at(fmt, i - 1) == 0x2C {
+      i = i - 1
+    }
+    return number_in(substr(fmt, 0, i), v / ten_to(3 * (fmt.length() - i)))
+  }
+  let cents = count_unit(fmt, 0x25)
+  if cents > 0 {
+    let sb = StringBuilder()
+    sb.write_string(number_in(without_units(fmt, "%"), v * ten_to(2 * cents))?)
+    for _i in 0..<cents {
+      sb.write_string("%")
+    }
+    return Some(sb.to_string())
+  }
+  if fmt.index_of("E") >= 0 {
+    return exponent_number(fmt, v, int)
+  }
+  let a = v.abs()
+  let sign = if v < 0.0 { "-" } else { "" }
+  // (a whole number as it is; else rounded to one)
+  let near = fn(x : Double) -> String { if int { number_words(x) } else { whole_words(x) } }
+  let hashes = run_end(fmt, 0, "#")
+  // (`^00+$`)
+  if fmt.length() > 1 && all_units(fmt, "0") {
+    return Some(sign + zero_padded(near(a), fmt.length()))
+  }
+  if all_units(fmt, "#?") {
+    let s = near(v)
+    let o = if s == "0" { "" } else { s }
+    return Some(if o.length() > fmt.length() { o } else { no_digits(substr(fmt, 0, fmt.length() - o.length())) + o })
+  }
+  // (`# (\?+)( ?)\/( ?)(\d+)`: a denominator given)
+  for i in 0..<fmt.length() {
+    if unit_at(fmt, i) == 0x23 && unit_at(fmt, i + 1) == 0x20 {
+      match fraction_parts(fmt, i + 2, "?", "0123456789") {
+        Some((over, before, after, under)) => {
+          if int {
+            return Some(sign + (if a == 0.0 { "" } else { number_words(a) }) + blank_run(over.length() + 2 + under.length()))
+          }
+          let den = leading_number(under).unwrap_or(1.0)
+          let all = dmath::round_half_up(a * den)
+          let base = (all / den).floor()
+          let num = all - base * den
+          return Some(sign + (if base == 0.0 { "" } else { number_words(base) }) + " " + (if num == 0.0 { blank_run(over.length() + 1 + under.length()) } else {
+            let ns = number_words(num)
+            blank_run(over.length() - ns.length()) + ns + before + "/" + after + zero_padded(number_words(den), under.length())
+          }))
+        }
+        None => ()
+      }
+    }
+  }
+  // (`^#+0+$`)
+  if hashes > 0 && hashes < fmt.length() && run_end(fmt, hashes, "0") == fmt.length() {
+    return Some(sign + zero_padded(near(a), fmt.length() - hashes))
+  }
+  // (`^#*0*\.([0#]+)`)
+  let zero_end = run_end(fmt, hashes, "0")
+  if unit_at(fmt, zero_end) == 0x2E {
+    let end = run_end(fmt, zero_end + 1, "0#")
+    if end > zero_end + 1 {
+      let least = no_digits(fmt.slice(zero_end + 1, end))
+      let mut o = if int { number_words(v) } else { at_most(v, end - zero_end - 1) }
+      if o.index_of(".") < 0 {
+        o = o + "." + least
+      }
+      if o.ends_with(".") {
+        o = o + least
+      }
+      let p = o.index_of(".")
+      if run_end(o, p + 1, "0123456789") == o.length() {
+        o = o + zero_run(least.length() - (o.length() - p - 1))
+      }
+      return Some(if fmt.index_of("0.") >= 0 { o } else { tail_after_zero_point(o) })
+    }
+  }
+  // (`^#+([0.])`)
+  let f = if hashes > 0 && (unit_at(fmt, hashes) == 0x30 || unit_at(fmt, hashes) == 0x2E) { substr_from(fmt, hashes) } else { fmt }
+  let lead = run_end(f, 0, "0")
+  // (`^(0*)\.(#*)$`: no `#` is left after it, taken above)
+  if unit_at(f, lead) == 0x2E && lead == f.length() - 1 {
+    let s = if int { number_words(a) } else { at_most(a, 0) }
+    let o = if all_units(s, "0123456789") { s + "." } else { s }
+    return Some(sign + (if lead > 0 { o } else { tail_after_zero_point(o) }))
+  }
+  let fh = run_end(f, 0, "#")
+  // (`^#{1,3},##0(\.?)$`)
+  if fh >= 1 && fh <= 3 && (substr_from(f, fh) == ",##0" || substr_from(f, fh) == ",##0.") {
+    return Some(sign + comma_groups(near(a)))
+  }
+  // (`^#,##0\.([#0]*0)$`)
+  if f.starts_with("#,##0.") && all_units(substr_from(f, 6), "#0") && f.ends_with("0") {
+    let n = f.length() - 6
+    if v < 0.0 {
+      return Some("-" + number_in(f, -v)?)
+    }
+    if int {
+      return Some(comma_groups(number_words(v)) + "." + zero_run(n))
+    }
+    let (r, more) = fraction_places(v, n)
+    return Some(comma_groups(number_words(v.floor() + (if more { 1.0 } else { 0.0 }))) + "." + zero_padded(number_words(r), n))
+  }
+  // (`^#,#*,#0`)
+  if f.starts_with("#,") {
+    let j = run_end(f, 2, "#")
+    if substr(f, j, 3) == ",#0" {
+      return number_in(substr_from(f, j + 1), v)
+    }
+  }
+  // (`^([0#]+)(-([0#]+))+$`: a number cut by dashes)
+  if f.index_of("-") > 0 && all_units(f, "0#-") && !f.ends_with("-") && f.index_of("--") < 0 {
+    let o = reversed_words(number_in(without_units(f, "-"), v)?)
+    let back = reversed_words(f)
+    let sb = StringBuilder()
+    let mut k = 0
+    for i in 0..<back.length() {
+      let c = back.code_unit_at(i)
+      if c == 0x2D {
+        sb.write_string("-")
+      } else if k < o.length() {
+        sb.write_string(o.slice(k, k + 1))
+        k = k + 1
+      } else if c == 0x30 {
+        sb.write_string("0")
+      }
+    }
+    return Some(reversed_words(sb.to_string()))
+  }
+  match fraction_parts(f, 0, "#0?", "#0?") {
+    Some((over, before, after, under)) => {
+      let n = if under.length() < 7 { under.length() } else { 7 }
+      let (p, q) = nearest_fraction(a, ten_to(n) - 1.0)
+      let top = number_in(over, p)?
+      let qs = number_words(q)
+      let foot = qs + blank_run(n - qs.length())
+      return Some(sign + (if top.ends_with(" ") { top.slice(0, top.length() - 1) + "0" } else { top }) + before + "/" + after + (if foot.length() < under.length() { no_digits(substr_from(under, under.length() - foot.length())) } else { "" }) + foot)
+    }
+    None => ()
+  }
+  if f.starts_with("# ") {
+    match fraction_parts(f, 2, "#0?", "#0?") {
+      Some((over, before, after, under)) => {
+        let most = if over.length() > under.length() { over.length() } else { under.length() }
+        let n = if most < 7 { most } else { 7 }
+        let (p, q) = nearest_fraction(a, ten_to(n) - 1.0)
+        let base = (p / q).floor()
+        let num = p - base * q
+        let ns = number_words(num)
+        let qs = number_words(q)
+        return Some(sign + (if base != 0.0 { number_words(base) } else if num != 0.0 { "" } else { "0" }) + " " + (if num != 0.0 {
+          blank_run(n - ns.length()) + ns + before + "/" + after + qs + blank_run(n - qs.length())
+        } else {
+          blank_run(2 * n + 1 + before.length() + after.length())
+        }))
+      }
+      None => ()
+    }
+  }
+  if all_units(f, "#0?") {
+    let o = near(v)
+    return Some(if f.length() <= o.length() { o } else { no_digits(substr(f, 0, f.length() - o.length())) + o })
+  }
+  // (`^([#0?]+)\.([#0]+)$`, of a whole number `^([#0]+)\.([#0]+)$`)
+  let point = f.index_of(".")
+  if point > 0 && all_units(f.slice(0, point), if int { "#0" } else { "#0?" }) && all_units(substr_from(f, point + 1), "#0") {
+    let n = f.length() - point - 1
+    let mut o = to_fixed(v, if n < 10 { n } else { 10 })
+    // (`/([^0])0+$/`)
+    let mut end = o.length()
+    while end > 1 && o.code_unit_at(end - 1) == 0x30 {
+      end = end - 1
+    }
+    o = o.slice(0, end)
+    let left = point - o.index_of(".")
+    let right = f.length() - o.length() - left
+    return Some(no_digits(substr(f, 0, left) + o + (if right > 0 { substr_from(f, f.length() - right) } else { "" })))
+  }
+  // (`^00,000\.([#0]*0)$`)
+  if f.starts_with("00,000.") && all_units(substr_from(f, 7), "#0") && f.ends_with("0") {
+    let n = f.length() - 7
+    if v < 0.0 {
+      return Some("-" + number_in(f, -v)?)
+    }
+    let s = comma_groups(number_words(v.floor()))
+    let shown = if s.length() == 5 && unit_at(s, 1) == 0x2C { "0" + s } else if s.index_of(",") < 0 { "00," + zero_run(3 - s.length()) + s } else { s }
+    return Some(shown + "." + zero_padded(if int { "0" } else { number_words(fraction_places(v, n).0) }, n))
+  }
+  if f == "###,###" || f == "##,###" || f == "#,###" {
+    let s = comma_groups(near(a))
+    return Some(if s == "0" { "" } else { sign + s })
+  }
+  if int {
+    // (`\.[0#?]*$`)
+    let mut p = f.length() - 1
+    while p >= 0 && has_unit("0#?", f.code_unit_at(p)) {
+      p = p - 1
+    }
+    if unit_at(f, p) == 0x2E {
+      return Some(number_in(f.slice(0, p), v)? + no_digits(substr_from(f, p)))
+    }
+    return None
+  }
+  match f {
+    "###,##0.00" => number_in("#,##0.00", v)
+    "###,###.00" | "#,###.00" => Some(tail_after_zero_point(number_in("#,##0.00", v)?))
+    _ => None
+  }
+}
+
+// ---- A format's section
+
+// (SSF_split_fmt; None where a quoted text has no end)
+fn format_sections(f : String) -> Option[Array[String]] {
+  let out : Array[String] = []
+  let mut quoted = false
+  let mut from = 0
+  let mut i = 0
+  while i < f.length() {
+    let c = f.code_unit_at(i)
+    if c == 0x22 {
+      quoted = !quoted
+    } else if c == 0x5F || c == 0x2A || c == 0x5C {
+      i = i + 1
+    } else if c == 0x3B {
+      out.push(f.slice(from, i))
+      from = i + 1
+    }
+    i = i + 1
+  }
+  out.push(substr_from(f, from))
+  if quoted { None } else { Some(out) }
+}
+
+// (a section's condition (`[>=100]`): whether `v` meets it; None where it has none)
+fn section_condition(s : String, v : Double) -> Option[Bool] {
+  for i in 0..<s.length() {
+    if unit_at(s, i) != 0x5B || !has_unit("=<>", unit_at(s, i + 1)) {
+      continue
+    }
+    let two = substr(s, i + 1, 2)
+    let op = if two == ">=" || two == "<=" || two == "<>" { two } else { substr(s, i + 1, 1) }
+    let from = i + 1 + op.length()
+    let mut j = run_end(s, if unit_at(s, from) == 0x2D { from + 1 } else { from }, "0123456789")
+    if unit_at(s, j) == 0x2E && has_unit("0123456789", unit_at(s, j - 1)) {
+      j = run_end(s, j + 1, "0123456789")
+    }
+    if unit_at(s, j) != 0x5D {
+      continue
+    }
+    match leading_number(s.slice(from, j)) {
+      Some(than) =>
+        return Some(match op {
+          "=" => v == than
+          ">" => v > than
+          "<" => v < than
+          "<>" => v != than
+          ">=" => v >= than
+          _ => v <= than
+        })
+      None => ()
+    }
+  }
+  None
+}
+
+fn has_condition(s : String) -> Bool {
+  s.index_of("[=") >= 0 || s.index_of("[<") >= 0 || s.index_of("[>") >= 0
+}
+
+// (choose_fmt: how many sections there are for numbers, and the one a number takes)
+fn number_section(parts : Array[String], v : Double) -> (Int, String) {
+  let n = parts.length()
+  let text = parts[n - 1].index_of("@") >= 0
+  let l = if n < 4 && text { n - 1 } else { n }
+  let (over, under, zero) = match n {
+    1 => if text { ("General", "General", "General") } else { (parts[0], parts[0], parts[0]) }
+    2 => (parts[0], if text { parts[0] } else { parts[1] }, parts[0])
+    3 => (parts[0], parts[1], if text { parts[0] } else { parts[2] })
+    _ => (parts[0], parts[1], parts[2])
+  }
+  if has_condition(over) || has_condition(under) {
+    let first = section_condition(over, v)
+    let second = section_condition(under, v)
+    return (l, if first == Some(true) { over } else if second == Some(true) { under } else if first != None && second != None { zero } else { under })
+  }
+  (l, if v > 0.0 { over } else if v < 0.0 { under } else { zero })
+}
+
+// (`[h]`, `[mm]`, a `[` and the `]` after it with only such letters between)
+fn is_elapsed(block : String) -> Bool {
+  let mut i = block.length() - 2
+  while i >= 0 && has_unit("HhMmSs", block.code_unit_at(i)) {
+    i = i - 1
+  }
+  unit_at(block, i) == 0x5B
+}
+
+// (the bracketed block that opens at `i`, its `]` with it; None where it is not closed)
+fn bracketed(f : String, i : Int) -> Option[String] {
+  let mut j = i
+  while j < f.length() {
+    if f.code_unit_at(j) == 0x5D {
+      return Some(f.slice(i, j + 1))
+    }
+    j = j + 1
+  }
+  None
+}
+
+// (how many bytes the character at `i` takes)
+fn wide_at(s : String, i : Int) -> Int {
+  let c = unit_at(s, i)
+  let n = if c < 0xC0 { 1 } else if c < 0xE0 { 2 } else if c < 0xF0 { 3 } else { 4 }
+  if i + n > s.length() { s.length() - i } else { n }
+}
+
+// (the marks of morning and afternoon at `i`: them and how long they are)
+fn half_day(f : String, i : Int) -> Option[(String, String, Int)] {
+  let five = lower_ascii(substr(f, i, 5))
+  if five.starts_with("a/p") {
+    Some((substr(f, i, 1), substr(f, i + 2, 1), 3))
+  } else if five == "am/pm" {
+    Some(("AM", "PM", 5))
+  } else if substr_from(f, i).starts_with("上午/下午") {
+    Some(("上午", "下午", 13))
+  } else {
+    None
+  }
+}
+
+// (fmt_is_date)
+fn shows_date(f : String) -> Bool {
+  let mut i = 0
+  while i < f.length() {
+    let c = f.code_unit_at(i)
+    if c == 0x47 {
+      i = i + (if is_general(f, i) { 7 } else { 1 })
+    } else if c == 0x22 {
+      i = i + 1
+      while i < f.length() && f.code_unit_at(i) != 0x22 {
+        i = i + 1
+      }
+      i = i + 1
+    } else if c == 0x5C || c == 0x5F {
+      i = i + 1 + wide_at(f, i + 1)
+    } else if has_unit("BbMDYHSEmdyhseg", c) {
+      return true
+    } else if half_day(f, i) != None {
+      return true
+    } else if c == 0x5B {
+      match bracketed(f, i) {
+        Some(b) => {
+          if is_elapsed(b) {
+            return true
+          }
+          i = i + b.length()
+        }
+        None => return false
+      }
+    } else if c == 0x2E || c == 0x30 || c == 0x23 {
+      i = i + 1
+      while i < f.length() && (has_unit("0#?.,E+-%", f.code_unit_at(i)) || f.code_unit_at(i) == 0x5C && unit_at(f, i + 1) == 0x2D && has_unit("0#", unit_at(f, i + 2))) {
+        i = i + 1
+      }
+    } else if c == 0x2A {
+      i = i + (if unit_at(f, i + 1) == 0x20 || unit_at(f, i + 1) == 0x2A { 2 } else { 1 })
+    } else {
+      i = i + 1
+    }
+  }
+  false
+}
+
+// (a piece of a section: what it is, `t` text, `T` a cell's text or morning's mark, `n` and `?` places for digits, `D`
+// digits, a date's part by its letter; and its words)
+struct Piece {
+  mut kind : Int
+  mut words : String
+}
+
+// (eval_fmt: `v` as the section `f` shows it, one of `count` for numbers; `text` a cell's words where it is no number)
+fn section_words(f : String, v : Double, text : Option[String], from_1904 : Bool, count : Int) -> Option[String] {
+  let out : Array[Piece] = []
+  let mut date : Option[DateCode] = None
+  let mut last = 0x74
+  let mut hour = 0x48
+  let mut i = 0
+  let put = fn(kind : Int, words : String) { out.push(Piece::{ kind, words }) }
+  while i < f.length() {
+    let c = f.code_unit_at(i)
+    if c == 0x47 {
+      if !is_general(f, i) {
+        return None
+      }
+      match text {
+        Some(t) => put(0x74, t)
+        None => put(0x47, "")
+      }
+      i = i + 7
+    } else if c == 0x22 {
+      let from = i + 1
+      i = from
+      while i < f.length() && f.code_unit_at(i) != 0x22 {
+        i = i + 1
+      }
+      put(0x74, f.slice(from, i))
+      i = i + 1
+    } else if c == 0x5C {
+      let n = if i + 1 < f.length() { wide_at(f, i + 1) } else { 0 }
+      let w = substr(f, i + 1, n)
+      put(if w == "(" || w == ")" { w.code_unit_at(0) } else { 0x74 }, w)
+      i = i + 1 + n
+    } else if c == 0x5F {
+      put(0x74, " ")
+      i = i + 1 + (if i + 1 < f.length() { wide_at(f, i + 1) } else { 0 })
+    } else if c == 0x40 {
+      match text {
+        Some(t) => put(0x54, t)
+        None => put(0x40, number_words(v))
+      }
+      i = i + 1
+    } else if (c == 0x42 || c == 0x62) && (unit_at(f, i + 1) == 0x31 || unit_at(f, i + 1) == 0x32) {
+      if date is None {
+        if text != None {
+          return None
+        }
+        date = date_code(v, from_1904, unit_at(f, i + 1) == 0x32)
+        if date is None {
+          return Some("")
+        }
+      }
+      put(0x58, "")
+      last = c
+      i = i + 2
+    } else if has_unit("MDYHSEmdyhseBbg", c) {
+      if text != None {
+        return None
+      }
+      if v < 0.0 {
+        return Some("")
+      }
+      if date is None {
+        date = date_code(v, from_1904, false)
+        if date is None {
+          return Some("")
+        }
+      }
+      let small = c | 0x20
+      let from = i
+      while i < f.length() && (f.code_unit_at(i) | 0x20) == small {
+        i = i + 1
+      }
+      let kind = if small == 0x6D && (last | 0x20) == 0x68 { 0x4D } else if small == 0x68 { hour } else { small }
+      put(kind, lower_ascii(f.slice(from, i)))
+      last = kind
+    } else if c == 0x41 || c == 0x61 || substr_from(f, i).starts_with("上") {
+      if text != None {
+        return None
+      }
+      if date is None {
+        date = date_code(v, from_1904, false)
+      }
+      match half_day(f, i) {
+        Some((am, pm, n)) =>
+          match date {
+            Some(d) => {
+              put(0x54, if d.hour >= 12 { pm } else { am })
+              hour = 0x68
+              i = i + n
+            }
+            None => return Some("")
+          }
+        None => {
+          let n = wide_at(f, i)
+          put(0x74, substr(f, i, n))
+          i = i + n
+        }
+      }
+      last = c
+    } else if c == 0x5B {
+      let b = bracketed(f, i)?
+      i = i + b.length()
+      if is_elapsed(b) {
+        if text != None {
+          return None
+        }
+        if date is None {
+          date = date_code(v, from_1904, false)
+          if date is None {
+            return Some("")
+          }
+        }
+        put(0x5A, lower_ascii(b))
+        last = unit_at(b, 1)
+      } else {
+        // (a currency: `[$€-407]`)
+        let p = b.index_of("$")
+        if p >= 0 && !shows_date(f) {
+          let mut j = p + 1
+          while !has_unit("-[]", unit_at(b, j)) {
+            j = j + 1
+          }
+          put(0x74, if j > p + 1 { b.slice(p + 1, j) } else { "$" })
+        }
+      }
+    } else if c == 0x2E && date is Some(_) {
+      let from = i
+      i = run_end(f, i + 1, "0")
+      put(0x73, f.slice(from, i))
+    } else if c == 0x2E || c == 0x30 || c == 0x23 {
+      let from = i
+      i = run_end(f, i + 1, "0#?.,E+-%")
+      put(0x6E, f.slice(from, i))
+    } else if c == 0x3F {
+      let from = i
+      i = run_end(f, i, "?")
+      put(0x3F, f.slice(from, i))
+      last = c
+    } else if c == 0x2A {
+      i = i + (if unit_at(f, i + 1) == 0x20 || unit_at(f, i + 1) == 0x2A { 2 } else { 1 })
+    } else if c == 0x28 || c == 0x29 {
+      put(if count == 1 { 0x74 } else { c }, f.slice(i, i + 1))
+      i = i + 1
+    } else if c >= 0x31 && c <= 0x39 {
+      let from = i
+      i = run_end(f, i, "0123456789")
+      put(0x44, f.slice(from, i))
+    } else if c == 0x20 {
+      put(0x20, " ")
+      i = i + 1
+    } else if has_unit(",$-+/():!^&'~{}<>=acfijklopqrtuvwxzP", c) {
+      put(0x74, f.slice(i, i + 1))
+      i = i + 1
+    } else if substr_from(f, i).starts_with("€") {
+      put(0x74, "€")
+      i = i + 3
+    } else {
+      return None
+    }
+  }
+  match date {
+    Some(d) => date_pieces(out, d, hour)?
+    None => ()
+  }
+  if text is None {
+    number_pieces(out, v, count)?
+  }
+  let sb = StringBuilder()
+  for p in out {
+    // (places for digits in what a cell's text takes: the formatter takes no such format)
+    if takes_digits(p) {
+      return None
+    }
+    // (a cell's text, put in at each `@`: no more than a cell keeps)
+    if sb.length() <= sheet_words_max {
+      sb.write_string(p.words)
+    }
+  }
+  Some(sb.to_string())
+}
+
+// (the date's parts among `out` written from `d`, `hour` how its hours go; a `m` before seconds is minutes, and the time
+// rounded to the last of its parts that shows)
+fn date_pieces(out : Array[Piece], d : DateCode, hour : Int) -> Option[Unit] {
+  // (the finest part: 1 hours, 2 minutes, 3 seconds, 4 a second's fraction, of `parts` digits)
+  let mut finest = 0
+  let mut parts = 0
+  let mut next = 0x74
+  let mut i = out.length() - 1
+  while i >= 0 {
+    let p = out[i]
+    let least = match p.kind {
+      0x68 | 0x48 => {
+        p.kind = hour
+        next = 0x68
+        1
+      }
+      0x73 => {
+        next = 0x73
+        if unit_at(p.words, 0) == 0x2E && p.words.length() > 1 {
+          let n = p.words.length() - 1
+          parts = if n > parts { n } else { parts }
+          4
+        } else {
+          3
+        }
+      }
+      0x64 | 0x79 | 0x65 => {
+        next = p.kind
+        0
+      }
+      0x4D => {
+        next = p.kind
+        2
+      }
+      0x6D =>
+        if next == 0x73 {
+          p.kind = 0x4D
+          2
+        } else {
+          0
+        }
+      0x5A => if p.words.index_of("s") >= 0 { 3 } else if p.words.index_of("m") >= 0 { 2 } else if p.words.index_of("h") >= 0 { 1 } else { 0 }
+      _ => 0
+    }
+    finest = if least > finest { least } else { finest }
+    i = i - 1
+  }
+  if finest > 0 {
+    if finest == 4 {
+      if parts >= 1 && parts <= 3 {
+        let by = ten_to(parts)
+        d.part = dmath::round_half_up(d.part * by) / by
+      }
+      if d.part >= 1.0 {
+        d.part = 0.0
+        d.second = d.second + 1
+      }
+    } else if d.part >= 0.5 {
+      d.part = 0.0
+      d.second = d.second + 1
+    }
+    if d.second >= 60 {
+      d.second = 0
+      d.minute = d.minute + 1
+    }
+    if d.minute >= 60 {
+      d.minute = 0
+      d.hour = d.hour + 1
+    }
+    if d.hour >= 24 {
+      let next_day = date_code((d.days + 1).to_double(), false, false)?
+      d.hour = 0
+      d.days = next_day.days
+      d.year = next_day.year
+      d.month = next_day.month
+      d.day = next_day.day
+      d.weekday = next_day.weekday
+    }
+  }
+  for p in out {
+    if has_unit("dmyhHMsebZ", p.kind) {
+      p.words = date_part(p.kind, p.words, d, parts)?
+      p.kind = 0x74
+    }
+  }
+  Some(())
+}
+
+fn takes_digits(p : Piece) -> Bool {
+  p.kind == 0x6E || p.kind == 0x3F
+}
+
+// (the places for digits among `out` filled with `v`: all of them one number, laid back over them about its point)
+fn number_pieces(out : Array[Piece], v : Double, count : Int) -> Option[Unit] {
+  let n = out.length()
+  let all = StringBuilder()
+  let mut i = 0
+  while i < n {
+    let p = out[i]
+    if p.kind == 0x47 {
+      p.kind = 0x74
+      p.words = general_words(v)
+    } else if takes_digits(p) {
+      // (a fraction's parts are one number: `# ??/??`)
+      let mut j = i + 1
+      while j < n {
+        let q = out[j]
+        let more = j + 1 < n
+        let joins = q.kind == 0x3F || q.kind == 0x44 ||
+          (q.kind == 0x20 || q.kind == 0x74) && more && (out[j + 1].kind == 0x3F || out[j + 1].kind == 0x74 && out[j + 1].words == "/") ||
+          q.kind == 0x74 && (q.words == "/" || q.words == " " && more && out[j + 1].kind == 0x3F)
+        if !joins {
+          break
+        }
+        p.words = p.words + q.words
+        q.words = ""
+        q.kind = 0x3B
+        j = j + 1
+      }
+      all.write_string(p.words)
+      i = j - 1
+    }
+    i = i + 1
+  }
+  if all.length() > 0 {
+    let mine = if v < 0.0 && count > 1 { -v } else { v }
+    let mut o = number_in(all.to_string(), mine)?
+    // (a number's sign goes before the text before it: `-$5`)
+    if mine < 0.0 && n > 0 && out[0].kind == 0x74 {
+      o = substr_from(o, 1)
+      out[0].words = "-" + out[0].words
+    }
+    let mut point = n
+    for k in 0..<n {
+      // (a number where a cell's text goes: the formatter takes no such format)
+      if out[k].kind == 0x40 {
+        return None
+      }
+      if out[k].kind != 0x74 && out[k].words.index_of(".") >= 0 {
+        point = k
+        break
+      }
+    }
+    if o.index_of("E") < 0 {
+      let mut first = n
+      let mut j = o.length() - 1
+      if point == n {
+        let mut k = n - 1
+        while k >= 0 {
+          let p = out[k]
+          if takes_digits(p) {
+            let w = p.words.length()
+            if j >= w - 1 {
+              j = j - w
+              p.words = substr(o, j + 1, w)
+            } else if j < 0 {
+              p.words = ""
+            } else {
+              p.words = substr(o, 0, j + 1)
+              j = -1
+            }
+            p.kind = 0x74
+            first = k
+          }
+          k = k - 1
+        }
+        if j >= 0 && first < n {
+          out[first].words = substr(o, 0, j + 1) + out[first].words
+        }
+      } else {
+        let o_point = o.index_of(".")
+        j = o_point - 1
+        let kept = out[point].words
+        let kept_point = kept.index_of(".")
+        let mut k = point
+        while k >= 0 {
+          let p = out[k]
+          if takes_digits(p) {
+            let mut at_place = if k == point { kept_point - 1 } else { p.words.length() - 1 }
+            let mut done = substr_from(p.words, at_place + 1)
+            while at_place >= 0 {
+              if j >= 0 && has_unit("0#", p.words.code_unit_at(at_place)) {
+                done = o.slice(j, j + 1) + done
+                j = j - 1
+              }
+              at_place = at_place - 1
+            }
+            p.words = done
+            p.kind = 0x74
+            first = k
+          }
+          k = k - 1
+        }
+        if j >= 0 && first < n {
+          out[first].words = substr(o, 0, j + 1) + out[first].words
+        }
+        // (then the places after the point, where the piece that holds it is by now the number's whole part and its own
+        // places)
+        j = o_point + 1
+        for k in point..<n {
+          let p = out[k]
+          if k == point || takes_digits(p) || p.kind == 0x28 {
+            let head = if k == point { p.words.index_of(".") + 1 } else { 0 }
+            let done = StringBuilder()
+            done.write_string(substr(p.words, 0, head))
+            for _q in head..<p.words.length() {
+              if j < o.length() {
+                done.write_string(substr(o, j, 1))
+                j = j + 1
+              }
+            }
+            p.words = done.to_string()
+            p.kind = 0x74
+          }
+        }
+      }
+    }
+  }
+  for k in 0..<n {
+    if takes_digits(out[k]) {
+      let mine = if count > 1 && v < 0.0 && k > 0 && out[k - 1].words == "-" { -v } else { v }
+      out[k].words = number_in(out[k].words, mine)?
+      out[k].kind = 0x74
+    }
+  }
+  Some(())
+}
+
+///|
+/// The number `v` as the format `format` shows it (dates counted from 1904 where `from_1904`); None where the format is
+/// not one the formatter takes. How long `format` is is held by what reads the workbook (`format_held`), not here.
+pub fn format_number(format : String, v : Double, from_1904~ : Bool = false) -> Option[String] {
+  if is_general(format, 0) {
+    return Some(general_words(v))
+  }
+  let parts = format_sections(format)?
+  if parts.length() > 4 {
+    return None
+  }
+  let (count, f) = number_section(parts, if v.is_finite() { v } else { 0.0 })
+  if is_general(f, 0) {
+    return Some(general_words(v))
+  }
+  if !v.is_finite() && f.index_of("0") >= 0 {
+    return Some(if v.is_nan() { "#NUM!" } else { "#DIV/0!" })
+  }
+  section_words(f, v, None, from_1904, count)
+}
+
+///|
+/// The words `s` of a text cell as the format `format` shows them (its fourth section, or the one with an `@`); None where
+/// the format is not one the formatter takes. How long `format` is is held by what reads the workbook, as for a number's.
+pub fn format_text(format : String, s : String) -> Option[String] {
+  if is_general(format, 0) {
+    return Some(s)
+  }
+  let parts = format_sections(format)?
+  if parts.length() > 4 {
+    return None
+  }
+  let end = parts[parts.length() - 1]
+  let f = if parts.length() == 4 || end.index_of("@") >= 0 { end } else { "@" }
+  if is_general(f, 0) || s == "" {
+    return Some(s)
+  }
+  if f.index_of("0") >= 0 && dmath::parse_double(s.trim()) is None {
+    return Some("#NUM!")
+  }
+  section_words(f, 0.0, Some(s), false, 4)
+}
+
+///|
+/// The format a workbook means by the built-in number `id` (`numFmtId`), one it does not write out; "General" for the rest.
+pub fn built_in_format(id : Int) -> String {
+  match id {
+    1 | 59 => "0"
+    2 | 60 => "0.00"
+    3 | 61 => "#,##0"
+    4 | 62 => "#,##0.00"
+    5 | 63 => "\"$\"#,##0_);\\(\"$\"#,##0\\)"
+    6 | 64 => "\"$\"#,##0_);[Red]\\(\"$\"#,##0\\)"
+    7 | 65 => "\"$\"#,##0.00_);\\(\"$\"#,##0.00\\)"
+    8 | 66 => "\"$\"#,##0.00_);[Red]\\(\"$\"#,##0.00\\)"
+    9 | 67 => "0%"
+    10 | 68 => "0.00%"
+    11 => "0.00E+00"
+    12 | 69 => "# ?/?"
+    13 | 70 => "# ??/??"
+    14 | 27 | 28 | 29 | 30 | 31 | 36 | 50 | 51 | 52 | 53 | 54 | 55 | 57 | 58 | 71 | 72 => "m/d/yy"
+    56 => "\"上午/下午 \"hh\"時\"mm\"分\"ss\"秒 \""
+    15 | 73 => "d-mmm-yy"
+    16 | 74 => "d-mmm"
+    17 | 75 => "mmm-yy"
+    18 => "h:mm AM/PM"
+    19 => "h:mm:ss AM/PM"
+    20 | 76 => "h:mm"
+    21 | 32 | 33 | 34 | 35 | 77 => "h:mm:ss"
+    22 | 78 => "m/d/yy h:mm"
+    37 => "#,##0 ;(#,##0)"
+    38 => "#,##0 ;[Red](#,##0)"
+    39 => "#,##0.00;(#,##0.00)"
+    40 => "#,##0.00;[Red](#,##0.00)"
+    // (as the implied table writes them: the backslashes of `\(` lost)
+    41 => "_(* #,##0_);_(* (#,##0);_(* \"-\"_);_(@_)"
+    42 => "_(\"$\"* #,##0_);_(\"$\"* (#,##0);_(\"$\"* \"-\"_);_(@_)"
+    43 => "_(* #,##0.00_);_(* (#,##0.00);_(* \"-\"??_);_(@_)"
+    44 => "_(\"$\"* #,##0.00_);_(\"$\"* (#,##0.00);_(\"$\"* \"-\"??_);_(@_)"
+    45 | 79 => "mm:ss"
+    46 | 80 => "[h]:mm:ss"
+    47 | 81 => "mmss.0"
+    48 => "##0.0E+0"
+    49 => "@"
+    _ => "General"
+  }
+}

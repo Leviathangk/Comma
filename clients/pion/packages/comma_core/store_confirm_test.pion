@@ -34,3 +34,54 @@ fn flush(h : FakeHost) -> Unit {
   h.pump()
 }
 
+fn sc_deadlines(h : FakeHost) -> Int {
+  h.core.keep_deadlines.length()
+}
+
+// Old: a host that never answered left the batch unanswered for the rest of the run.
+test "P-540 store: a batch not answered in 30 s is answered not kept, once; what the store says later changes nothing" {
+  let h = FakeHost::new(test_host_info())
+  h.start()
+  h.store_keep_held = true
+  let timers = h.timer_count()
+  h.advance(100000L)
+  let a = h.core.keep_batch([StoreOp::Put("a", "1")])
+  // (asked between steps and sent with the next one: counted from there)
+  h.advance(3600000L)
+  flush(h)
+  debug_assert(h.timer_count() == timers + 1 && sc_deadlines(h) == 1, "one timer for it")
+  h.advance(KEEP_ANSWER_MS - 1L)
+  debug_assert(h.core.take_kept(a) is None, "waited for till then")
+  h.advance(1L)
+  debug_assert(h.core.take_kept(a) == Some(false) && h.core.take_kept(a) is None, "not kept, taken once")
+  h.answer_kept()
+  debug_assert(h.core.take_kept(a) is None && sc_deadlines(h) == 0, "the late answer left alone")
+  // (not taken yet when the late answer comes: the first one stands)
+  h.store_keep_held = true
+  let b = h.core.keep_batch([StoreOp::Put("b", "1")])
+  flush(h)
+  h.advance(KEEP_ANSWER_MS)
+  h.answer_kept()
+  debug_assert(h.core.take_kept(b) == Some(false), "the first answer stands")
+  debug_assert(h.timer_count() == timers, "no timer left")
+}
+
+test "P-540 store: an answered batch leaves no timer, and stays kept past the deadline; each batch has its own" {
+  let h = FakeHost::new(test_host_info())
+  h.start()
+  let timers = h.timer_count()
+  let a = h.core.keep_batch([StoreOp::Put("a", "1")])
+  flush(h)
+  debug_assert(h.timer_count() == timers && sc_deadlines(h) == 0, "gone with its answer")
+  h.store_keep_held = true
+  let b = h.core.keep_batch([StoreOp::Put("b", "1")])
+  flush(h)
+  h.advance(KEEP_ANSWER_MS - 1000L)
+  let c = h.core.keep_batch([StoreOp::Put("c", "1")])
+  flush(h)
+  h.advance(1000L)
+  debug_assert(h.core.take_kept(b) == Some(false) && h.core.take_kept(c) is None, "b's time is up, c's is not")
+  h.answer_kept()
+  h.advance(KEEP_ANSWER_MS)
+  debug_assert(h.core.take_kept(c) == Some(true) && h.core.take_kept(a) == Some(true), "what the store said stands")
+}

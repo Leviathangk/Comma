@@ -1,11 +1,13 @@
 // A PDF reader (PdfFilePreview.tsx): the pages in one scrolling column at a zoom (the zoom menu: Fit width, 50% to
 // 200%; 100% is a point at 4/3 px, the page at its printed size), a thumbnail rail (`w-11xl`, open where the reader has
 // room for it), the page pill (`cur / total`) where the rail is closed, the keys (PageUp / PageDown / Left / Right a
-// page, Home / End the first and the last) while the reader has the focus, and, where `ask` is given, an area of a
-// page chosen and sent with a request. Only the pages near the view and the one being read are made: a long document
+// page, Home / End the first and the last) while the reader has the focus, and, where `edits` is given, an area of a
+// page chosen and sent with a request (pdf_region.pion). Its controls stand in the panel's toolbar where the panel
+// has one for them (`PdfTools`), else in a bar over its pages. Only the pages near the view and the one being read are made: a long document
 // costs what its view shows (`mountedIndices`). The pages are the host's (`ui::Pdf`, `PdfDoc::of_pdf`) or any images
 // of known sizes (`PdfDoc`), so the native apps and the browser's share page draw the same reader.
 
+import "comma_app_state"
 import "comma_tokens"
 import "comma_ui"
 import "signals"
@@ -34,15 +36,39 @@ pub fn PdfDoc::of_pdf(pdf : ui::Pdf) -> PdfDoc {
 }
 
 ///|
-/// What a person asked about one area of a page (pdfRegionEdit.ts PdfRegionEdit): the request, the page (from 1) of
-/// how many, the page's size and the area on it in points from its top-left corner as it shows.
-#derive(Eq)
-pub struct PdfAsk {
-  prompt : String
-  page : Int
-  page_count : Int
-  page_size : (Double, Double)
-  region : (Double, Double, Double, Double)
+/// Where the areas chosen in a reader go: the PDF's own bytes (what the host reads an area's text from), who sends a
+/// request, what says one could not be read, and whose dictation its composer uses (None: none).
+pub struct PdfEdits {
+  bytes : Bytes
+  send : (PdfRegionEdit) -> Unit
+  failed : () -> Unit
+  dictates : Option[comma_app_state::AppModel]
+}
+
+///|
+/// The room a panel's toolbar keeps for the controls of the PDF reader under it (FilePreviewToolbar's `viewerActions`):
+/// empty until a reader stands there and once it goes.
+pub struct PdfTools {
+  shown : signals::Signal[Option[PdfBar]]
+}
+
+///|
+pub fn PdfTools::new() -> PdfTools {
+  PdfTools::{ shown: signals::signal(None) }
+}
+
+// (a reader's controls: its zoom, and Request edits where it has it; `escape` leaves what is being chosen)
+struct PdfBar {
+  zoom : signals::Signal[PdfZoom]
+  scale : () -> Double
+  zoom_to : (PdfZoom) -> Unit
+  editing : Option[(() -> Bool, () -> Unit)]
+  escape : () -> Bool
+}
+
+// (a reader's controls are that reader's alone)
+impl Eq for PdfBar {
+  fn equal(self : PdfBar, other : PdfBar) -> Bool { physical_equal(self, other) }
 }
 
 ///|
@@ -198,6 +224,17 @@ pub fn pdf_key_target(code : Int, current : Int, count : Int, in_rail~ : Bool = 
 }
 
 ///|
+/// The ways a wheel turned both across and down at once goes (across, down), `turned` how much it has turned each way of
+/// late: one way alone where it goes at least twice as far that way, else both (Chromium's MouseWheelRailsFilterMac, what
+/// the reader's `overflow: auto` view is turned by).
+pub fn pdf_wheel_ways(turned : (Double, Double)) -> (Bool, Bool) {
+  (turned.1 < 2.0 * turned.0, turned.0 < 2.0 * turned.1)
+}
+
+// (how much of what it had turned before a turn still counts: that filter's `kDecayConstant`)
+let pdf_wheel_kept : Double = 0.8
+
+///|
 /// The zoom as the menu's button says it: its percent of the printed size.
 pub fn pdf_percent(scale : Double) -> Int {
   (scale / pdf_px_per_point * 100.0 + 0.5).to_int()
@@ -237,10 +274,11 @@ fn clamp_to(v : Double, most : Double) -> Double {
 }
 
 ///|
-/// The reader of `doc` in `parent`, filling it. `ask`: the areas mode (Request edits) and where a request goes; `layer`:
-/// where the zoom menu floats (else a layer of the reader's own); `rail`: whether the rail starts open (by
-/// default where the reader is at least `width-lg` wide).
-pub fn pdf_reader_node(parent : view::View, doc : PdfDoc, ask? : (PdfAsk) -> Unit, layer? : comma_ui::Layer, rail? : Bool, label~ : String = "") -> PdfReader {
+/// The reader of `doc` in `parent`, filling it. `edits`: the areas mode (Request edits) and where a request goes, where
+/// the host can read an area (`set_pdf_region_reader`); `tools`: the panel's toolbar its controls stand in (else a bar
+/// of its own); `layer`: where the zoom menu floats (else a layer of the reader's own); `rail`: whether the rail starts
+/// open (by default where the reader is at least `width-lg` wide).
+pub fn pdf_reader_node(parent : view::View, doc : PdfDoc, edits? : PdfEdits, tools? : PdfTools, layer? : comma_ui::Layer, rail? : Bool, label~ : String = "") -> PdfReader {
   let count = doc.pages
   let sizes : Array[(Double, Double)] = []
   for i in 0..<count {
@@ -260,14 +298,20 @@ pub fn pdf_reader_node(parent : view::View, doc : PdfDoc, ask? : (PdfAsk) -> Uni
   let editing = signals::signal(false)
   let pick : signals::Signal[Option[PdfPick]] = signals::signal(None)
   let dragging = signals::signal(false)
+  // (a request on its way: its area and its words, while the area is read)
+  let asked : signals::Signal[Option[(PdfPick, String)]] = signals::signal(None)
+  let sending = fn() { asked.get() is Some(_) }
   let mounted : signals::Signal[Array[Int]] = signals::signal([])
   let pages_scroll = view::Scroll::new()
+  // (pages wider than the view go sideways, as its ScrollArea's `orientation="both"` has it)
+  let pages_across = view::Scroll::across()
   let rail_scroll = view::Scroll::new()
   // (a page the person went to stays the one being read while all of it is in view)
   let chosen : signals::Ref[Option[Int]] = signals::ref_new(None)
   // (where the view is: the page being read, how far into it, and the scale that was read at)
   let anchor : signals::Ref[(Int, Double, Double)] = signals::ref_new((0, 0.0, 0.0))
   let reader_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
+  let rail_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
   // (the pages' view's size as last laid out: what the bar, the rail and the pages read, made before the view is)
   let area_seen : signals::Signal[(Double, Double)] = signals::signal((0.0, 0.0))
   let area_size = fn() -> (Double, Double) { area_seen.get() }
@@ -299,6 +343,13 @@ pub fn pdf_reader_node(parent : view::View, doc : PdfDoc, ask? : (PdfAsk) -> Uni
     anchor.v = (p, 0.0, signals::untracked(scale))
     comma_ui::cause(fn() { current.set(p) })
   }
+  // (Left and Right go sideways by a line, as a browser's keys do, from where the one before is still taking it)
+  let aside : signals::Ref[Double] = signals::ref_new(0.0)
+  let go_aside = fn(d : Double) {
+    let from = if pages_across.glides_till() is Some(_) { aside.v } else { signals::untracked(fn() { pages_across.drawn_now() }) }
+    aside.v = clamp_to(from + d, pages_across.most())
+    pages_across.spring_to(aside.v)
+  }
   // (a zoom keeps the page being read at the top, from as far into it as the view was: the view's place kept by
   // `anchor` as it moves, put again as the scale changes, the rail opening or closing included)
   let zoom_to = fn(z : PdfZoom) { comma_ui::cause(fn() { zoom.set(z) }) }
@@ -309,21 +360,49 @@ pub fn pdf_reader_node(parent : view::View, doc : PdfDoc, ask? : (PdfAsk) -> Uni
       dragging.set(false)
     })
   }
+  let cancel_pick = fn() {
+    comma_ui::cause(fn() { pick.set(None) })
+    match reader_ref.v { Some(rd) => { let _ = rd.ask_focus() }; None => () }
+  }
+  // (Escape, in the reader or on its controls, leaves the mode. An area goes before it: one being drawn with its drag,
+  // one let go by its composer's own Escape)
+  let escape = fn() -> Bool {
+    if !editing.untracked() {
+      return false
+    }
+    stop_editing()
+    true
+  }
+  let reads = match edits { Some(_) => pdf_region_reader.v; None => None }
+  let bar = PdfBar::{
+    zoom,
+    scale,
+    zoom_to,
+    editing: if reads is Some(_) { Some((fn() { editing.get() }, fn() { if editing.untracked() { stop_editing() } else { comma_ui::cause(fn() { editing.set(true) }) } })) } else { None },
+    escape,
+  }
+  let send = fn(words : String) {
+    match pick.untracked() {
+      Some(pk) if words.trim(" \t\r\n").to_string() != "" => asked.set(Some((pk, words)))
+      _ => ()
+    }
+  }
   let reader_box = parent.box(fn(rd : view::View) -> Unit {
     reader_ref.v = Some(rd)
     let _ = rd.fill().row(view::Live::Is(true)).focusable(view::Live::Is(true)).says(view::Live::Is(Some(view::said(view::Role::Group, label=if label != "" { label } else { msg("file_preview_pdf_navigation") }))))
     let _ = rd.on_focused_key(fn(k : view::Key) -> Bool {
-      if k.code == ui::key_escape && !ui::field_has_focus() && signals::untracked(fn() { editing.get() }) {
-        if signals::untracked(fn() { pick.get() }) != None {
-          comma_ui::cause(fn() { pick.set(None) })
-        } else {
-          stop_editing()
-        }
+      if k.code == ui::key_escape && !ui::field_has_focus() && escape() {
         return true
       }
       // (a request being written keeps its keys)
       if k.mods != 0 || signals::untracked(fn() { pick.get() }) != None {
         return false
+      }
+      // (pages wider than the view: Left and Right move them sideways, but in the rail)
+      let in_rail = match rail_ref.v { Some(r) => r.has_focus_within(); None => false }
+      if !in_rail && (k.code == ui::key_code_left || k.code == ui::key_code_right) && pages_across.most() > 0.5 {
+        go_aside(if k.code == ui::key_code_left { -view::scroll_key_line } else { view::scroll_key_line })
+        return true
       }
       match pdf_key_target(k.code, signals::untracked(fn() { current.get() }), count) {
         Some(t) => {
@@ -333,6 +412,35 @@ pub fn pdf_reader_node(parent : view::View, doc : PdfDoc, ask? : (PdfAsk) -> Uni
         None => false
       }
     })
+    // (a request sent: its area's text and picture read, then it goes and the mode is left; not read, it is said, the
+    // area and the words kept for another try)
+    match (edits, reads) {
+      (Some(e), Some(read)) =>
+        rd.switch_by(fn() { asked.get() }, fn(at : view::View, now : Option[(PdfPick, String)]) -> Unit {
+          let _ = at.over(view::Live::Is(true)).points(view::Live::Is(false))
+          match now {
+            Some((pk, words)) => {
+              let region = pick_rect(pk)
+              read(at, PdfRegionAsk::{ doc, bytes: e.bytes, page: pk.page, region }, fn(got : Option[PdfRegionRead]) {
+                if asked.untracked() != now {
+                  return
+                }
+                asked.set(None)
+                match got {
+                  Some(g) => {
+                    (e.send)(PdfRegionEdit::{ prompt: words, page: pk.page + 1, page_count: count, page_size: sizes[pk.page], region, text: g.text, png: g.png })
+                    stop_editing()
+                    let _ = rd.ask_focus()
+                  }
+                  None => (e.failed)()
+                }
+              })
+            }
+            None => ()
+          }
+        })
+      _ => ()
+    }
     // (the rail opens by default where the reader has room for it beside a readable page)
     rd.reacts(fn() { rd.laid_size_told() }, fn(s : Option[(Double, Double)]) {
       match (s, signals::untracked(fn() { rail_open.get() })) {
@@ -349,6 +457,8 @@ pub fn pdf_reader_node(parent : view::View, doc : PdfDoc, ask? : (PdfAsk) -> Uni
       // (in the rail Up and Down step through the pages, as in a source list: a thumbnail pressed gives the rail the keys)
       let _ = rl.focusable(view::Live::Is(true), tab=false)
       let rail_node = rl
+      rail_ref.v = Some(rl)
+      let _ = rl.owns(fn() { rail_ref.v = None })
       let _ = rl.on_focused_key(fn(k : view::Key) -> Bool {
         if k.mods != 0 || (k.code != ui::key_code_up && k.code != ui::key_code_down) {
           return false
@@ -428,46 +538,38 @@ pub fn pdf_reader_node(parent : view::View, doc : PdfDoc, ask? : (PdfAsk) -> Uni
     // ---- the pages (`bg-secondary`), the zoom's bar over them
     let _ = rd.box(fn(main : view::View) -> Unit {
       let _ = main.fill().ground(view::Live::By(fn() { comma_ui::colors().bg_secondary }))
-      // (the file toolbar's controls: the zoom menu and Request edits, at the end)
-      let _ = main.box(fn(bar : view::View) -> Unit {
-        let _ = bar.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_xs, comma_tokens::space_lg, comma_tokens::space_xs))).ground(view::Live::By(fn() { comma_ui::colors().bg_primary }))
-        let _ = spring_node(bar)
-        let open = signals::signal(false)
-        let percent = fn() { pdf_percent(scale()) }
-        let zb = comma_ui::button_node(bar, fn() { percent().to_string() + "%" }, fn() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Small, trailing=ic("ChevronDownSmallIcon"))
-        let _ = zb.says(view::Live::By(fn() { Some(view::said(view::Role::Button, label=msg("file_preview_pdf_zoom", args=[("percent", percent().to_string())]))) }))
-        let items = fn() -> Array[comma_ui::MenuRow] {
-          let z = zoom.get()
-          let rows = [comma_ui::menu_item(msg("file_preview_pdf_zoom_fit"), fn() { zoom_to(PdfZoom::ZoomFit) }, mark=comma_ui::MenuMark::MarkCheck, checked=z == PdfZoom::ZoomFit)]
-          for s in pdf_zoom_steps {
-            let step = s
-            rows.push(comma_ui::menu_item(pdf_percent(step * pdf_px_per_point).to_string() + "%", fn() { zoom_to(PdfZoom::ZoomStep(step)) }, mark=comma_ui::MenuMark::MarkCheck, checked=z == PdfZoom::ZoomStep(step)))
-          }
-          rows
+      match tools {
+        Some(t) => {
+          t.shown.set(Some(bar))
+          let _ = main.owns(fn() {
+            match t.shown.untracked() {
+              Some(b) if physical_equal(b, bar) => t.shown.set(None)
+              _ => ()
+            }
+          })
         }
-        // (the app's layer where one is given; else the reader's own, so a reader in a window of its own floats its
-        // menu in that window)
-        match layer {
-          Some(l) => comma_ui::menu_node(l, zb, open, items, label=msg("file_preview_pdf_zoom", args=[("percent", "")]), width=comma_ui::tw(40.0))
-          None => {
-            let own = comma_ui::Layer::new()
-            comma_ui::layer_node(rd, own)
-            comma_ui::menu_node(own, zb, open, items, label=msg("file_preview_pdf_zoom", args=[("percent", "")]), width=comma_ui::tw(40.0))
-          }
+        // (the file toolbar's controls at the end)
+        None => {
+          let _ = main.box(fn(h : view::View) -> Unit {
+            let _ = h.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_xs, comma_tokens::space_lg, comma_tokens::space_xs))).ground(view::Live::By(fn() { comma_ui::colors().bg_primary }))
+            let _ = spring_node(h)
+            // (the app's layer where one is given; else the reader's own, so a reader in a window of its own floats its
+            // menu in that window)
+            let floats = match layer {
+              Some(l) => l
+              None => {
+                let own = comma_ui::Layer::new()
+                comma_ui::layer_node(rd, own)
+                own
+              }
+            }
+            pdf_bar_node(h, bar, floats)
+          })
+          let _ = main.box(fn(line : view::View) -> Unit {
+            let _ = line.height(view::Live::Is(Some(comma_tokens::border_width_0_5))).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
+          })
         }
-        match ask {
-          Some(_) => {
-            let eb = comma_ui::icon_button_node(bar, ic("SquareCursorIcon"), fn() { msg("file_preview_pdf_request_edits") }, fn() {
-              if signals::untracked(fn() { editing.get() }) { stop_editing() } else { comma_ui::cause(fn() { editing.set(true) }) }
-            }, size=comma_ui::Size::Small)
-            let _ = eb.ink(view::Live::By(fn() { let cl = comma_ui::colors(); if editing.get() { cl.fg_brand_primary } else { cl.button_tertiary_fg } }))
-          }
-          None => ()
-        }
-      })
-      let _ = main.box(fn(line : view::View) -> Unit {
-        let _ = line.height(view::Live::Is(Some(comma_tokens::border_width_0_5))).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
-      })
+      }
       let _ = main.box(fn(area : view::View) -> Unit {
         area.reacts(fn() { area.laid_size_told() }, fn(sz : Option[(Double, Double)]) {
           match sz {
@@ -519,93 +621,151 @@ pub fn pdf_reader_node(parent : view::View, doc : PdfDoc, ask? : (PdfAsk) -> Uni
           let tops = tops_at(s)
           pages_scroll.put(tops[page] - pdf_gutter + into * (sizes[page].1 * s + pdf_gap))
         })
+        area.reacts(fn() {
+          let tops = tops_at(scale())
+          let (_, vh) = area_size()
+          let view_h = if vh > 0.0 { vh } else { 800.0 }
+          let y = pages_scroll.drawn_now()
+          let kept = [current.get()]
+          match pick.get() {
+            Some(pk) => kept.push(pk.page)
+            None => ()
+          }
+          pdf_mounted(count, pdf_page_at(tops, y - view_h), pdf_page_at(tops, y + 2.0 * view_h), kept)
+        }, fn(shown : Array[Int]) { mounted.set(shown) })
+        // (the pages' room: as wide as the view or the widest page and its gutters, each page in the middle of it)
+        let across = fn() -> Double {
+          let w = widest * scale() + 2.0 * pdf_gutter
+          let (vw, _) = area_size()
+          if vw > w { vw } else { w }
+        }
+        let down = fn() -> Double {
+          if count == 0 { return 0.0 }
+          let s = scale()
+          tops_at(s)[count - 1] + sizes[count - 1].1 * s + pdf_gutter
+        }
+        let page_at = fn(i : Int) -> (Double, Double) {
+          let s = scale()
+          ((across() - sizes[i].0 * s) / 2.0, tops_at(s)[i])
+        }
+        // (two scrollers, one in the other: the outer goes down, its bar along the view's right; the inner, as tall as the
+        // view and held in it (moved back by as much as the outer is gone), goes sideways, its bar along the view's foot,
+        // and what it holds is moved by the outer. This way round, the pointer along either edge brings that edge's bar
+        // out: an across scroller holding a column has its bar hidden by it, View::bar_near)
+        let gone = fn() -> Double { pages_scroll.drawn_now() }
+        // (`edgeEffect="none"`)
         let _ = area.scrolls(pages_scroll, fn(col : view::View) {
-          let _ = col.lines_up(view::Live::Is(Some(view::Along::Middle)))
-          col.switch_by(fn() {
-            let s = scale()
-            let tops = tops_at(s)
-            let (_, vh) = area_size()
-            let view_h = if vh > 0.0 { vh } else { 800.0 }
-            let y = pages_scroll.drawn_now()
-            let kept = [current.get()]
-            match pick.get() {
-              Some(pk) => kept.push(pk.page)
-              None => ()
-            }
-            (pdf_mounted(count, pdf_page_at(tops, y - view_h), pdf_page_at(tops, y + 2.0 * view_h), kept), s)
-          }, fn(c : view::View, k : (Array[Int], Double)) -> Unit {
-            let (shown, s) = k
-            mounted.set(shown)
-            let tops = tops_at(s)
-            let total = if count > 0 { tops[count - 1] + sizes[count - 1].1 * s + pdf_gutter } else { 0.0 }
-            let _ = c.height(view::Live::Is(Some(total))).min_width(view::Live::Is(Some(widest * s + 2.0 * pdf_gutter)))
-            if shown.length() == 0 {
-              return
-            }
-            let mut at = 0.0
-            for i in shown {
-              if tops[i] > at {
-                let h = tops[i] - at
-                let _ = c.box(fn(sp : view::View) -> Unit { let _ = sp.height(view::Live::Is(Some(h))).shrink(view::Live::Is(0.0)) })
-              }
-              let index = i
-              let (pw, ph) = sizes[i]
-              let _ = c.box(fn(pg : view::View) -> Unit {
-                let _ = pg.width(view::Live::Is(Some(pw * s))).height(view::Live::Is(Some(ph * s))).shrink(view::Live::Is(0.0))
-                .says(view::Live::Is(Some(view::said(view::Role::Image, label=msg("file_preview_pdf_page", args=[("page", (index + 1).to_string())])))))
-                .cursor(view::Live::By(fn() { if editing.get() { Some(view::Cursor::Crosshair) } else { None } }))
-                comma_ui::face(pg, fn() { 0.0 }, fn() { 0xFFFFFFFFL }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
-                let _ = pg.box(fn(img : view::View) -> Unit {
-                  let _ = img.over(view::Live::Is(true)).image(view::Live::Is(Some(((doc.src)(index), "", 0)))).image_contains(view::Live::Is(true)).image_fades(view::Live::Is(false))
-                })
-                // (an area chosen while Request edits is on: from where the pointer went down to where it is let go)
-                let _ = pg.on_drag(fn(d : view::Drag) {
-                  if !signals::untracked(fn() { editing.get() }) {
-                    if d.kind == view::DragIs::Down {
-                      let _ = rd.ask_focus()
+          let _ = col.box(fn(hold : view::View) -> Unit {
+            let _ = hold.height(view::Live::By(fn() { let d = down(); let (_, vh) = area_size(); Some(if vh > d { vh } else { d }) })).shrink(view::Live::Is(0.0))
+            let _ = hold.box(fn(port : view::View) -> Unit {
+              let _ = port.height(view::Live::By(fn() { let (_, vh) = area_size(); if vh > 0.0 { Some(vh) } else { None } })).offset(view::Live::By(fn() { (0.0, gone()) }))
+              let _ = port.scrolls(pages_across, fn(side : view::View) {
+                let _ = side.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Start)))
+                let _ = side.box(fn(room : view::View) -> Unit {
+                  let _ = room.width(view::Live::By(fn() { Some(across()) })).height(view::Live::By(fn() { Some(down()) })).shrink(view::Live::Is(0.0)).offset(view::Live::By(fn() { (0.0, -gone()) }))
+                  // (a wheel turned both ways at once, as a trackpad's fingers do: each scroller takes its own way of it)
+                  let turned = [0.0, 0.0]
+                  let parted = [false]
+                  let _ = room.on_wheel_moves(fn(w : view::Wheel) -> Bool {
+                    if parted[0] {
+                      return false
                     }
-                    return
-                  }
-                  let pt = (clamp_to(d.x / s, pw), clamp_to(d.y / s, ph))
-                  match d.kind {
-                    view::DragIs::Down =>
-                      comma_ui::cause(fn() {
-                        pick.set(Some(PdfPick::{ page: index, from: pt, to: pt }))
-                        dragging.set(true)
-                      })
-                    view::DragIs::Moved =>
-                      match signals::untracked(fn() { pick.get() }) {
-                        Some(pk) if pk.page == index => pick.set(Some(PdfPick::{ ..pk, to: pt }))
-                        _ => ()
+                    // (a pinch, said as a wheel, is no turn of it)
+                    if (w.mods & ui::wheel_mod_pinch) != 0 {
+                      return false
+                    }
+                    // (fingers set down anew: nothing of the turn before counts, that filter's `kPhaseBegan`)
+                    if (w.mods & view::wheel_touch) != 0 {
+                      turned[0] = 0.0
+                      turned[1] = 0.0
+                    }
+                    // (fingers resting or lifted turn nothing)
+                    if w.dx == 0.0 && w.dy == 0.0 {
+                      return false
+                    }
+                    turned[0] = turned[0] * pdf_wheel_kept + w.dx.abs()
+                    turned[1] = turned[1] * pdf_wheel_kept + w.dy.abs()
+                    if w.dx == 0.0 || w.dy == 0.0 {
+                      return false
+                    }
+                    parted[0] = true
+                    let (sideways, along) = pdf_wheel_ways((turned[0], turned[1]))
+                    if sideways {
+                      let _ = room.tree.wheel_at(w.wx, w.wy, w.dx, 0.0, w.mods, w.at)
+                    }
+                    if along {
+                      let _ = room.tree.wheel_at(w.wx, w.wy, 0.0, w.dy, w.mods, w.at)
+                    }
+                    parted[0] = false
+                    true
+                  })
+                  // (each page a node of its own while it is near the view: a page made or let go of leaves the others, and an
+                  // area being drawn on one, as they are)
+                  room.each(fn() { mounted.get() }, fn(i : Int) { i }, at_once=true, fn(pg : view::View, now : signals::Signal[Int]) -> Unit {
+                    let index = now.untracked()
+                    let (pw, ph) = sizes[index]
+                    let _ = pg.over_at(view::Live::By(fn() { let (x, y) = page_at(index); (Some(x), Some(y), None, None) }))
+                    .width(view::Live::By(fn() { Some(pw * scale()) })).height(view::Live::By(fn() { Some(ph * scale()) }))
+                    .says(view::Live::Is(Some(view::said(view::Role::Image, label=msg("file_preview_pdf_page", args=[("page", (index + 1).to_string())])))))
+                    .cursor(view::Live::By(fn() { if editing.get() { Some(view::Cursor::Crosshair) } else { None } }))
+                    comma_ui::face(pg, fn() { 0.0 }, fn() { 0xFFFFFFFFL }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
+                    let _ = pg.box(fn(img : view::View) -> Unit {
+                      let _ = img.over(view::Live::Is(true)).image(view::Live::Is(Some(((doc.src)(index), "", 0)))).image_contains(view::Live::Is(true)).image_fades(view::Live::Is(false))
+                    })
+                    // (an area chosen while Request edits is on: from where the pointer went down to where it is let go)
+                    let _ = pg.on_drag(fn(d : view::Drag) {
+                      if !editing.untracked() {
+                        if d.kind == view::DragIs::Down {
+                          let _ = rd.ask_focus()
+                        }
+                        return
                       }
-                    view::DragIs::Up => {
-                      dragging.set(false)
-                      match signals::untracked(fn() { pick.get() }) {
-                        Some(pk) => {
-                          let (_, _, w, h) = pick_rect(pk)
-                          if w < pdf_min_region || h < pdf_min_region {
-                            pick.set(None)
+                      let s = signals::untracked(scale)
+                      let pt = (clamp_to(d.x / s, pw), clamp_to(d.y / s, ph))
+                      match d.kind {
+                        view::DragIs::Down =>
+                          comma_ui::cause(fn() {
+                            pick.set(Some(PdfPick::{ page: index, from: pt, to: pt }))
+                            dragging.set(true)
+                          })
+                        view::DragIs::Moved =>
+                          match pick.untracked() {
+                            Some(pk) if pk.page == index => pick.set(Some(PdfPick::{ ..pk, to: pt }))
+                            _ => ()
+                          }
+                        view::DragIs::Up => {
+                          dragging.set(false)
+                          match pick.untracked() {
+                            Some(pk) => {
+                              let (_, _, w, h) = pick_rect(pk)
+                              if w < pdf_min_region || h < pdf_min_region {
+                                pick.set(None)
+                              }
+                            }
+                            None => ()
                           }
                         }
-                        None => ()
+                        view::DragIs::Off => comma_ui::cause(fn() { dragging.set(false); pick.set(None) })
                       }
-                    }
-                    view::DragIs::Off => comma_ui::cause(fn() { dragging.set(false); pick.set(None) })
+                    })
+                  })
+                  // (the area over every page (its page's `z-[1]`); its composer goes as another is drawn: that one's has no words)
+                  match (edits, reads) {
+                    (Some(e), Some(_)) =>
+                      room.switch_by(fn() { match pick.get() { Some(pk) => Some(pk.page); None => None } }, fn(ov : view::View, k : Option[Int]) -> Unit {
+                        let _ = ov.over(view::Live::Is(true)).points(view::Live::Is(false))
+                        match k {
+                          Some(page) => pdf_pick_node(ov, page, sizes[page], fn() { page_at(page) }, down, scale, pick, dragging, sending, e.dictates, send, cancel_pick)
+                          None => ()
+                        }
+                      })
+                    _ => ()
                   }
                 })
-                pg.show(fn() { match pick.get() { Some(pk) => pk.page == index; None => false } }, fn(ov : view::View) -> Unit {
-                  pdf_pick_node(ov, index, count, (pw, ph), s, pick, dragging, ask, fn() { comma_ui::cause(fn() { pick.set(None) }); let _ = rd.ask_focus() }, stop_editing)
-                })
-              })
-              at = tops[i] + ph * s
-              if i < count - 1 {
-                let gap_h = pdf_gap
-                let _ = c.box(fn(sp : view::View) -> Unit { let _ = sp.height(view::Live::Is(Some(gap_h))).shrink(view::Live::Is(0.0)) })
-                at = at + pdf_gap
-              }
-            }
+              }, slop=ui::touch_slop(), bar=comma_ui::scroll_bar(), fades=false)
+            })
           })
-        }, slop=ui::touch_slop(), bar=comma_ui::scroll_bar())
+        }, slop=ui::touch_slop(), bar=comma_ui::scroll_bar(), fades=false)
         // (the page pill where the rail is closed: `absolute top-sm left-sm rounded-lg bg-primary py-xxs pr-md pl-xxs
         // text-sm text-secondary tabular-nums shadow-xs ring-[0.5px] ring-primary`; the whole pill opens the rail)
         area.show(fn() { !rail_now.get() && count > 0 }, fn(o : view::View) -> Unit {
@@ -640,47 +800,118 @@ pub fn pdf_reader_node(parent : view::View, doc : PdfDoc, ask? : (PdfAsk) -> Uni
   PdfReader::{ current, zoom, rail: rail_now, editing, mounted, scale, go, zoom_to, view: match reader_ref.v { Some(r) => r; None => parent } }
 }
 
-// (the area being chosen or asked about on its page (`border-2 border-dashed border-brand-solid bg-brand-solid/10`),
-// and, once it is let go, where the request is written under it (the compact Composer: at most `width-xxs + 4xl`,
-// its words, Close and Send))
-fn pdf_pick_node(ov : view::View, index : Int, count : Int, size : (Double, Double), s : Double, pick : signals::Signal[Option[PdfPick]], dragging : signals::Signal[Bool], ask : Option[(PdfAsk) -> Unit], cancel : () -> Unit, done : () -> Unit) -> Unit {
-  let _ = ov.over(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Start)))
-  let rect = fn() { match pick.get() { Some(pk) => pick_rect(pk); None => (0.0, 0.0, 0.0, 0.0) } }
-  let _ = ov.box(fn(r : view::View) -> Unit {
-    let _ = r.margin(view::Live::By(fn() { let (x, y, _, _) = rect(); (x * s, y * s, 0.0, 0.0) })).width(view::Live::By(fn() { Some(rect().2 * s) })).height(view::Live::By(fn() { Some(rect().3 * s) })).shrink(view::Live::Is(0.0)).points(view::Live::Is(false))
-    .says(view::Live::Is(Some(view::said(view::Role::Group, label="pdf-area:" + (index + 1).to_string()))))
-    comma_ui::face(r, fn() { 0.0 }, fn() { comma_ui::alpha(comma_ui::colors().bg_brand_solid, 0.1) }, edge=fn() { (2.0, comma_ui::colors().border_brand_solid) })
-  })
-  ov.show(fn() { !dragging.get() }, fn(cw : view::View) -> Unit {
-    let pw = size.0 * s
-    let width = if comma_tokens::width_xxs + comma_tokens::space_4xl < pw { comma_tokens::width_xxs + comma_tokens::space_4xl } else { pw }
-    let _ = cw.margin(view::Live::By(fn() {
-      let (x, _, _, _) = rect()
-      let left = if x * s > pw - width { pw - width } else { x * s }
-      (if left < 0.0 { 0.0 } else { left }, comma_tokens::space_md, 0.0, 0.0)
-    })).width(view::Live::Is(Some(width))).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).padding(view::Live::Is((comma_tokens::space_xs, comma_tokens::space_xs, comma_tokens::space_xs, comma_tokens::space_xs)))
-    comma_ui::face(cw, fn() { comma_tokens::radius_xl }, fn() { comma_ui::colors().bg_primary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_sm, comma_tokens::shadow_dark_sm) })
-    let _ = comma_ui::icon_button_node(cw, ic("CrossLargeIcon"), fn() { msg("common_close") }, cancel, size=comma_ui::Size::Small)
-    let field = ui::Field::new()
-    let _ = cw.on_focused_key_first(fn(k : view::Key) -> Bool {
-      if k.code == ui::key_escape && !field.composing() { cancel(); true } else { false }
-    })
-    let send = fn(words : String) {
-      if field.composing() { return }
-      let w = words.trim(" \n\t").to_string()
-      match (ask, signals::untracked(fn() { pick.get() })) {
-        (Some(f), Some(pk)) if w != "" => {
-          f(PdfAsk::{ prompt: w, page: pk.page + 1, page_count: count, page_size: size, region: pick_rect(pk) })
-          done()
-        }
-        _ => ()
-      }
+///|
+/// The controls of the PDF reader under it in a panel's toolbar (`viewerActions`): the zoom menu and, where it has it,
+/// Request edits; nothing while no reader stands there. Escape on them leaves the area being chosen, then the mode.
+pub fn pdf_tools_node(parent : view::View, tools : PdfTools, layer : comma_ui::Layer) -> Unit {
+  parent.show(fn() { tools.shown.get() is Some(_) }, at_once=true, fn(slot : view::View) -> Unit {
+    let _ = slot.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).shrink(view::Live::Is(0.0))
+    match tools.shown.untracked() {
+      Some(b) => pdf_bar_node(slot, b, layer)
+      None => ()
     }
-    let _ = cw.box(fn(fb : view::View) -> Unit {
-      let _ = fb.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-      let input = comma_ui::input_node(fb, field, placeholder=msg("file_preview_pdf_edit_placeholder"), label=msg("file_preview_pdf_edit_placeholder"), size=comma_ui::ControlSize::ControlSm, submitted=send)
-      let _ = input.ask_focus()
+  })
+}
+
+fn pdf_bar_node(parent : view::View, b : PdfBar, layer : comma_ui::Layer) -> Unit {
+  let open = signals::signal(false)
+  let percent = fn() { pdf_percent((b.scale)()) }
+  let leaves = fn(v : view::View) {
+    let _ = v.on_focused_key(fn(k : view::Key) -> Bool { k.code == ui::key_escape && k.mods == 0 && (b.escape)() })
+  }
+  let zb = comma_ui::button_node(parent, fn() { percent().to_string() + "%" }, fn() { comma_ui::cause(fn() { open.set(!open.untracked()) }) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Small, trailing=ic("ChevronDownSmallIcon"))
+  let _ = zb.says(view::Live::By(fn() { Some(view::said(view::Role::Button, label=msg("file_preview_pdf_zoom", args=[("percent", percent().to_string())]))) }))
+  leaves(zb)
+  let items = fn() -> Array[comma_ui::MenuRow] {
+    let z = b.zoom.get()
+    let rows = [comma_ui::menu_item(msg("file_preview_pdf_zoom_fit"), fn() { (b.zoom_to)(PdfZoom::ZoomFit) }, mark=comma_ui::MenuMark::MarkCheck, checked=z == PdfZoom::ZoomFit)]
+    for s in pdf_zoom_steps {
+      let step = s
+      rows.push(comma_ui::menu_item(pdf_percent(step * pdf_px_per_point).to_string() + "%", fn() { (b.zoom_to)(PdfZoom::ZoomStep(step)) }, mark=comma_ui::MenuMark::MarkCheck, checked=z == PdfZoom::ZoomStep(step)))
+    }
+    rows
+  }
+  comma_ui::menu_node(layer, zb, open, items, label=msg("file_preview_pdf_zoom", args=[("percent", "")]), width=comma_ui::tw(40.0))
+  match b.editing {
+    Some((on, toggle)) => {
+      let label = fn() { msg("file_preview_pdf_request_edits") }
+      // (`editing && "bg-button-tertiary-bg-hover text-fg-brand-primary"`)
+      let eb = comma_ui::shell_icon_button_node_toggle(parent, ic("SquareCursorIcon"), ic("SquareCursorIcon"), on, label, toggle, on_ink=Some(fn() { comma_ui::colors().fg_brand_primary }), on_ground=Some(fn() { comma_ui::colors().button_tertiary_bg_hover }))
+      let _ = eb.says(view::Live::By(fn() { Some(view::said(view::Role::Button, label=label(), pressed=on())) }))
+      leaves(eb)
+      comma_ui::tooltip_node(layer, eb, label, side=view::Side::Bottom)
+    }
+    None => ()
+  }
+}
+
+// (`-top-lg -right-lg size-3xl`: the area's corner mark, half out of it, its corner toward the area square)
+let pdf_mark : Double = comma_tokens::space_3xl
+
+let pdf_mark_out : Double = comma_tokens::space_lg
+
+// (`border-2`, and the mark's `ring-2`)
+let pdf_area_edge : Double = 2.0
+
+// (the area being chosen or asked about on its page (`border-2 border-dashed border-brand-solid`; Tailwind makes no rule of its `bg-brand-solid/10`, so no ground) with
+// its mark, and, once it is let go, the compact Composer the request is written in (PdfRegionEditor): at most
+// `width-xxs + spacing-4xl` wide, over the area where the page has `spacing-7xl` above it, else under it. `at`: where
+// its page lies in `ov`, `down` how tall that is)
+fn pdf_pick_node(ov : view::View, page : Int, size : (Double, Double), at : () -> (Double, Double), down : () -> Double, scale : () -> Double, pick : signals::Signal[Option[PdfPick]], dragging : signals::Signal[Bool], sending : () -> Bool, dictates : Option[comma_app_state::AppModel], send : (String) -> Unit, cancel : () -> Unit) -> Unit {
+  // (the area in the room's points: left, top, wide, tall)
+  let area = fn() -> (Double, Double, Double, Double) {
+    let s = scale()
+    let (px, py) = at()
+    let (x, y, w, h) = match pick.get() { Some(pk) => pick_rect(pk); None => (0.0, 0.0, 0.0, 0.0) }
+    (px + x * s, py + y * s, w * s, h * s)
+  }
+  let brand = fn() { comma_ui::colors().bg_brand_solid }
+  let _ = ov.box(fn(r : view::View) -> Unit {
+    let _ = r.over_at(view::Live::By(fn() { let (x, y, _, _) = area(); (Some(x), Some(y), None, None) })).width(view::Live::By(fn() { Some(area().2) })).height(view::Live::By(fn() { Some(area().3) })).points(view::Live::Is(false))
+    .says(view::Live::Is(Some(view::said(view::Role::Group, label="pdf-area:" + (page + 1).to_string()))))
+    comma_ui::face(r, fn() { 0.0 }, fn() { 0L }, edge=fn() { (pdf_area_edge, comma_ui::colors().border_brand_solid) })
+    let _ = r.edge_dashed(view::Live::Is(true))
+  })
+  // (from the area's inner edge: `-top-lg -right-lg` count from inside its border)
+  let mark = fn(out : Double, ground : () -> Int64, shadow : () -> Array[comma_tokens::ShadowLayer]) {
+    let side = pdf_mark + 2.0 * out
+    let _ = ov.box(fn(d : view::View) -> Unit {
+      let _ = d.over_at(view::Live::By(fn() {
+        let (x, y, w, _) = area()
+        (Some(x + w - pdf_area_edge + pdf_mark_out - pdf_mark - out), Some(y + pdf_area_edge - pdf_mark_out - out), None, None)
+      })).width(view::Live::Is(Some(side))).height(view::Live::Is(Some(side))).points(view::Live::Is(false))
+      comma_ui::face(d, fn() { side / 2.0 }, ground, shadow~)
+      let _ = d.corners(view::Live::Is(Some((side / 2.0, side / 2.0, side / 2.0, 0.0))))
     })
-    let _ = comma_ui::icon_button_node(cw, ic("ArrowUpIcon"), fn() { msg("file_preview_pdf_request_edits") }, fn() { send(field.text()) }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Small)
+  }
+  // (`shadow-sm ring-2 ring-white`: the mark's own shadow, under its ring. The class carries the light theme's in both)
+  mark(0.0, brand, comma_tokens::shadow_sm)
+  mark(pdf_area_edge, fn() { 0xFFFFFFFFL }, fn() { [] })
+  mark(0.0, brand, fn() { [] })
+  ov.show(fn() { !dragging.get() }, at_once=true, fn(cw : view::View) -> Unit {
+    let wide = fn() -> Double {
+      let most = comma_tokens::width_xxs + comma_tokens::space_4xl
+      let pw = size.0 * scale()
+      if most < pw { most } else { pw }
+    }
+    let _ = cw.over_at(view::Live::By(fn() {
+      let (px, py) = at()
+      let (x, y, _, h) = area()
+      let room = size.0 * scale() - wide()
+      let left = px + (if x - px > room { room } else { x - px })
+      if y - py >= comma_tokens::space_7xl {
+        (Some(left), None, None, Some(down() - y + comma_tokens::space_md))
+      } else {
+        (Some(left), Some(y + h + comma_tokens::space_md), None, None)
+      }
+    })).width(view::Live::By(fn() { Some(wide()) }))
+    .says(view::Live::Is(Some(view::said(view::Role::Group, label="pdf-edit-composer"))))
+    comma_ui::escape_closes(cw, fn() { true }, cancel)
+    let field = ui::Field::new()
+    let _ = compact_composer(cw, field, send, placeholder=msg("file_preview_pdf_edit_placeholder"), keeps_draft=false, voice=dictates is Some(_), clears_on_send=false, dictates?=dictates, pending=sending, lead=fn(lead : view::View, layer : () -> Option[comma_ui::Layer]) {
+      // (`size-[30px] rounded-full bg-quaternary`, fg-senary under the pointer, ai-input-panel-icon-primary)
+      let _ = round_button(lead, ic("CrossLargeIcon"), fn() { msg("common_close") }, cancel, fn() { comma_ui::colors().bg_quaternary }, fn() { comma_ui::colors().fg_senary }, fn() { comma_ui::colors().ai_input_panel_icon_primary }, layer~)
+    })
+    field.focus()
   })
 }

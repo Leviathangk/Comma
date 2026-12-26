@@ -445,7 +445,7 @@ test "router threads e2e: the window's keys on an open thread: M, K and R taken,
   r.b.assert_current()
 }
 
-test "router threads e2e: a thread read ahead for its question, hovered and then another hovered, is read once and its question is in the dock" {
+test "router threads e2e: a thread read ahead for its question, hovered and then another hovered, is read once, its question left to it" {
   let sum = rtb_sum("u-1", 1, "a-2", 2, unread=true, pending=true)
   let root = rtb_msg("u-1", 1, "user", "Plan the offsite", summary=sum)
   let other = rtb_msg("u-3", 3, "user", "Budget", summary=rtb_sum("u-3", 1, "a-4", 4))
@@ -458,53 +458,30 @@ test "router threads e2e: a thread read ahead for its question, hovered and then
   debug_assert(asked(r, "GET", RTB_THREADS + "/u-1/messages") == 1, "u-1 read once: \{asked(r, "GET", RTB_THREADS + "/u-1/messages")}")
   debug_assert(r.app.host.respond("GET", RTB_THREADS + "/u-1/messages", 200, "{\"root\":" + root + ",\"thread_summary\":" + sum + ",\"data\":[" + question + "],\"has_older\":false,\"has_newer\":false}"), "its read answered")
   r.app.settle()
-  let docked : Array[String] = []
-  for x in m.rt.folded_cards.get() {
-    for p in x.parts {
-      match p {
-        comma_app_state::Part::Card(comma_app_state::Card::Question(id, _, _, _)) => docked.push(id)
-        _ => ()
-      }
-    }
-  }
-  debug_assert(docked == ["a-2"], "its question in the dock: " + docked.join(","))
+  debug_assert(r.app.host.core.router_thread_questions(r.b.rt.target("u-1")).length() == 1, "its question held")
+  debug_assert(m.rt.folded_cards.get().length() == 0, "and not the dock's")
   r.b.assert_current()
 }
 
-test "router threads e2e: a folded thread's question answered in words, or replaced by another, leaves the dock" {
+test "router threads e2e: an open thread's question answered in words, or replaced by another, says so on its card, never in the dock" {
   let sum = rtb_sum("u-1", 1, "a-2", 2, unread=true, pending=true)
   let root = rtb_msg("u-1", 1, "user", "Plan the offsite", summary=sum)
   let q = fn(id : String, seq : Int, prompt : String) { rtb_msg(id, seq, "agent", "Pick", root="u-1", more=",{\"type\":\"question\",\"prompt\":\"" + prompt + "\",\"choices\":[{\"id\":\"w1\",\"label\":\"Week 1\"}]}") }
-  let docked = fn(m : comma_app_state::AppModel) -> Array[String] {
-    let out : Array[String] = []
-    for x in m.rt.folded_cards.get() {
-      for p in x.parts {
-        match p {
-          comma_app_state::Part::Card(comma_app_state::Card::Question(id, _, _, _)) => out.push(id)
-          _ => ()
-        }
-      }
-    }
-    out
-  }
-  for case in ["replied", "replaced", "settled"] {
+  let answer = fn(m : comma_app_state::AppModel, id : String) { m.card_state(comma_app_state::Card::Question(id, "", [], comma_app_state::question_plain)).answer }
+  for case in ["replied", "replaced"] {
     let r = rtb_home([root])
     let m = r.b.model
-    let _ = r.app.host.respond("GET", RTB_THREADS + "/u-1/messages", 200, "{\"root\":" + root + ",\"thread_summary\":" + sum + ",\"data\":[" + q("a-2", 2, "Which week?") + "],\"has_older\":false,\"has_newer\":false}")
-    r.app.settle()
-    debug_assert(docked(m) == ["a-2"], "Q1 in the dock")
+    rtb_open(r, "u-1", root, [q("a-2", 2, "Which week?")], sum)
+    debug_assert(answer(m, "a-2") == comma_app_state::CardAnswer::Open && m.rt.folded_cards.get().length() == 0, "Q1 open, its thread's alone")
     if case == "replied" {
       rtb_push(r, "message", "{\"type\":\"message\",\"message\":" + rtb_msg("u-3", 3, "user", "Week 2 please", root="u-1") + ",\"thread_summary\":" + rtb_sum("u-1", 2, "u-3", 3, pending=true) + "}")
-      debug_assert(docked(m).length() == 0, "answered in words: gone: " + docked(m).join(","))
-    } else if case == "replaced" {
-      rtb_push(r, "message", "{\"type\":\"message\",\"message\":" + q("a-3", 3, "Which day?") + ",\"thread_summary\":" + rtb_sum("u-1", 2, "a-3", 3, pending=true) + "}")
-      let _ = r.app.host.respond("GET", RTB_THREADS + "/u-1/messages", 200, "{\"root\":" + root + ",\"thread_summary\":" + rtb_sum("u-1", 2, "a-3", 3, pending=true) + ",\"data\":[" + q("a-2", 2, "Which week?") + "," + q("a-3", 3, "Which day?") + "],\"has_older\":false,\"has_newer\":false}")
-      r.app.settle()
-      debug_assert(docked(m) == ["a-3"], "replaced: Q2 alone: " + docked(m).join(","))
+      debug_assert(answer(m, "a-2") == comma_app_state::CardAnswer::Replied, "answered in words")
     } else {
-      rtb_push(r, "message", "{\"type\":\"message\",\"message\":" + rtb_msg("a-3", 3, "agent", "Done", root="u-1") + ",\"thread_summary\":" + rtb_sum("u-1", 2, "a-3", 3, pending=false) + "}")
-      debug_assert(docked(m).length() == 0, "no card waiting by its summary: gone")
+      rtb_push(r, "message", "{\"type\":\"message\",\"message\":" + q("a-3", 3, "Which day?") + ",\"thread_summary\":" + rtb_sum("u-1", 2, "a-3", 3, pending=true) + "}")
+      debug_assert(answer(m, "a-2") == comma_app_state::CardAnswer::Replaced && answer(m, "a-3") == comma_app_state::CardAnswer::Open, "replaced: Q2 alone open")
     }
+    debug_assert(m.rt.folded_cards.get().length() == 0, "still not the dock's")
+    r.b.assert_current()
   }
 }
 
@@ -530,28 +507,18 @@ test "router threads e2e: a request on an older reply of a folded thread is that
   r.b.assert_current()
 }
 
-test "router threads e2e: a folded thread's open question is in the dock; answered in the thread, the card says so" {
+test "router threads e2e: a folded thread's open question is not in the dock; answered in its open thread, the card says so" {
   let sum = rtb_sum("u-1", 1, "a-2", 2, unread=true, pending=true)
   let root = rtb_msg("u-1", 1, "user", "Plan the offsite", summary=sum)
   let question = rtb_msg("a-2", 2, "agent", "Pick a week", root="u-1", more=",{\"type\":\"question\",\"prompt\":\"Which week?\",\"choices\":[{\"id\":\"w1\",\"label\":\"Week 1\"}]}")
   let r = rtb_home([root])
   let m = r.b.model
-  let _ = r.app.host.respond("GET", RTB_THREADS + "/u-1/messages", 200, "{\"root\":" + root + ",\"thread_summary\":" + sum + ",\"data\":[" + question + "],\"has_older\":false,\"has_newer\":false}")
-  r.app.settle()
-  let mut in_dock = false
-  for x in m.rt.folded_cards.get() {
-    for p in x.parts {
-      match p {
-        comma_app_state::Part::Card(comma_app_state::Card::Question(id, _, _, _)) => if id == "a-2" && x.id == "a-2" { in_dock = true }
-        _ => ()
-      }
-    }
-  }
-  debug_assert(in_dock && m.rt_reveal_card("a-2") && m.rt_open_root() == "u-1", "in the dock, opening its thread")
+  rtb_open(r, "u-1", root, [question], sum)
+  debug_assert(m.rt.folded_cards.get().length() == 0 && !m.rt_reveal_card("a-2"), "not the dock's")
   // (answered in the thread: the answer arrives on the stream)
   rtb_push(r, "message", "{\"type\":\"message\",\"message\":" + rtb_msg("u-3", 3, "user", "Week 1", root="u-1", more=",{\"type\":\"question_answer\",\"question_message_id\":\"a-2\",\"choice_ids\":[\"w1\"],\"summary\":\"Week 1\"}") + ",\"thread_summary\":" + rtb_sum("u-1", 2, "u-3", 3) + "}")
   let card = comma_app_state::Card::Question("a-2", "Which week?", [], comma_app_state::QuestionMeta::{ multi: false, allow_other: false, dismiss: false })
-  debug_assert(m.card_state(card).answer != comma_app_state::CardAnswer::Open, "answered")
+  debug_assert(m.card_state(card).answer == comma_app_state::CardAnswer::Picked("w1"), "answered")
   r.b.assert_current()
 }
 

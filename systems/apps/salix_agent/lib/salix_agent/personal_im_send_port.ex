@@ -1,7 +1,8 @@
 defmodule SalixAgent.PersonalIMSendPort do
   @moduledoc """
   Port from `salix_agent` to `comma_web` / `comma_core` / `salix_im` for
-  sole-owner personal IM message sending (`personal_im.send_message`).
+  sole-owner personal IM actions (`personal_im.send_message` and
+  `personal_im.join_chat`).
 
   `salix_agent` has zero compile-time dependency on `comma_core`, `comma_web`,
   or `salix_im`. The concrete adapter is injected via
@@ -20,6 +21,13 @@ defmodule SalixAgent.PersonalIMSendPort do
               group_id :: String.t(),
               actor_principal :: String.t(),
               send_spec :: map()
+            ) :: {:ok, map()} | {:error, term()}
+
+  @callback join_chat(
+              tenant_id :: String.t(),
+              group_id :: String.t(),
+              actor_principal :: String.t(),
+              params :: map()
             ) :: {:ok, map()} | {:error, term()}
 
   @callback disclosed?(tenant_id :: String.t(), group_id :: String.t()) :: boolean()
@@ -48,6 +56,7 @@ defmodule SalixAgent.PersonalIMSendPort do
             ) :: boolean()
 
   @optional_callbacks [
+    join_chat: 4,
     disclosed?: 2,
     sole_owner_workspace?: 2,
     sole_owner_principal: 2,
@@ -71,6 +80,9 @@ defmodule SalixAgent.PersonalIMSendPort do
 
   def execute_send(tenant_id, group_id, actor_principal, send_spec),
     do: dispatch(:execute_send, [tenant_id, group_id, actor_principal, send_spec])
+
+  def join_chat(tenant_id, group_id, actor_principal, params),
+    do: dispatch(:join_chat, [tenant_id, group_id, actor_principal, params])
 
   @doc "Whether `personal_im.send_message` should be disclosed for `(tenant_id, group_id)`."
   @spec disclosed?(String.t(), String.t()) :: boolean()

@@ -1,0 +1,188 @@
+// A Drive file whose picked version is another device's, read for the composer as Electron's core reads it
+// (packages/core/src/drive/index.ts `#read`): from the node, range by range, through `synch mcp`'s `synch_read`, never
+// from this device's folder, whose file at the same path may be another version. Each range is held to the first one's
+// content root and size, so a file replaced while it is read fails instead of arriving mixed.
+// It always ends: a range that is not the last one holds at least one byte, so the offset only rises and stays under
+// the file's size (`SYNCH_READ_MAX` at most); a call has `SYNCH_MCP_CALL_TIMEOUT_MS`, the whole read
+// `SYNCH_READ_TIMEOUT_MS`; and a read given up (`SynchLink::reads_dropped`) or whose `synch mcp` ended stops at once.
+// Nothing is logged: a path here is the person's.
+
+import "base64"
+import "comma_protocol"
+import "json"
+
+///|
+/// The largest file read (drive/index.ts `READ_MAX`).
+pub let SYNCH_READ_MAX : Int64 = 268435456L
+
+///|
+/// The most one range asks for (drive/index.ts `RANGE`). As text escaped to the full in JSON it stays under
+/// `SYNCH_MCP_MAX_LINE`.
+pub let SYNCH_READ_RANGE : Int64 = 10000000L
+
+// (one file's whole read, however small its ranges)
+let SYNCH_READ_TIMEOUT_MS : Int64 = 900000L
+
+///|
+/// One range the node gave: `bytes` from `offset` on of a file of `size` bytes and content root `root` ("" none).
+pub struct SynchRange {
+  pub offset : Int64
+  pub size : Int64
+  pub eof : Bool
+  pub root : String
+  pub bytes : Bytes
+}
+
+///|
+/// A `synch_read` result as its range: UTF-8 as a text item, any other bytes as a resource's base64. "bad_response" where
+/// a field is missing or the bytes are not as many as it says.
+pub fn parse_synch_range(result : json::Json) -> Result[SynchRange, String] {
+  let said = match result.get("structuredContent") {
+    Some(c) => c
+    None => return Err("bad_response")
+  }
+  let item = match result.get_array("content") {
+    Some(xs) if xs.length() == 1 => xs[0]
+    _ => return Err("bad_response")
+  }
+  let bytes = match said.get_str("encoding") {
+    Some("text") =>
+      match item.get_str("text") {
+        Some(t) => t.to_bytes()
+        None => return Err("bad_response")
+      }
+    Some("base64") =>
+      match item.get("resource") {
+        Some(r) =>
+          match base64::decode(r.get_str("blob").unwrap_or("?")) {
+            Ok(b) => b
+            Err(_) => return Err("bad_response")
+          }
+        None => return Err("bad_response")
+      }
+    _ => return Err("bad_response")
+  }
+  match (said.get_i64("offset"), said.get_i64("length"), said.get_i64("size"), said.get_bool("eof")) {
+    (Some(offset), Some(length), Some(size), Some(eof)) if length == bytes.length().to_int64() =>
+      Ok(SynchRange::{ offset, size, eof, root: said.get_str("content_root").unwrap_or(""), bytes })
+    _ => Err("bad_response")
+  }
+}
+
+///|
+/// The whole file at `path` of `space` as `origin` published it ("" the newest version), `call` reading one range (a
+/// `synch_read`'s arguments to its answer). `listed` is its size as last listed (0 not known). "too_large" past
+/// `SYNCH_READ_MAX`, by the listing before anything is read and by the node's own size; "bad_response" for a range that
+/// is not the one asked for, is of another version than the first, or is empty or short of what it claims.
+pub fn read_node_file(
+  space : String,
+  path : String,
+  origin : String,
+  listed : Int64,
+  call : (json::Json) -> Result[SynchRange, String],
+) -> Result[ImmBytes, String] {
+  let policy = if origin != "" { "origin=" + origin } else { "newest" }
+  let mut size = if listed > 0L { listed } else { SYNCH_READ_RANGE }
+  let mut root = ""
+  let mut out = Bytes::new(0)
+  let mut at = 0L
+  while at < SYNCH_READ_MAX {
+    if size > SYNCH_READ_MAX {
+      return Err("too_large")
+    }
+    let left = size - at
+    let r = match call(comma_protocol::jobj([
+      ("space", comma_protocol::jstr(space)),
+      ("path", comma_protocol::jstr(path)),
+      ("policy", comma_protocol::jstr(policy)),
+      ("offset", json::Json::Int(at)),
+      ("length", json::Json::Int(if left < SYNCH_READ_RANGE { left } else { SYNCH_READ_RANGE })),
+    ])) {
+      Ok(r) => r
+      Err(e) => return Err(e)
+    }
+    if root == "" {
+      if r.size > SYNCH_READ_MAX {
+        return Err("too_large")
+      }
+      if r.root == "" || r.size < 0L {
+        return Err("bad_response")
+      }
+      root = r.root
+      size = r.size
+      out = Bytes::new(size.to_int())
+    }
+    let end = at + r.bytes.length().to_int64()
+    if r.offset != at || r.root != root || r.size != size || end > size || r.eof != (end == size) || (!r.eof && end == at) {
+      return Err("bad_response")
+    }
+    r.bytes.blit_to(out, 0, at.to_int(), r.bytes.length())
+    if r.eof {
+      return Ok(out.to_imm())
+    }
+    at = end
+  }
+  Err("too_large")
+}
+
+///|
+/// One attachment to be read through the node: what its thread needs of the worker's state, taken when it was asked.
+pub struct SynchAttachRead {
+  pub req_id : Int
+  bin : String
+  dir : String
+  pub space : String
+  pub path : String
+  pub origin : String
+  listed : Int64
+}
+
+///|
+/// The read done through a `synch mcp` child of its own, on the calling thread: its bytes, or why not ("cancelled" once
+/// `dropped` says so, "timed_out", "not_found", "too_large", "bad_response", else "unavailable").
+fn SynchAttachRead::run(self : SynchAttachRead, w : World, dropped : () -> Bool, timeout_ms~ : Int64 = SYNCH_READ_TIMEOUT_MS) -> Result[ImmBytes, String] {
+  if dropped() {
+    return Err("cancelled")
+  }
+  if verify_synch_control_transport(w, self.dir, desktop_os()) is Err(_) {
+    return Err("unavailable")
+  }
+  let began = clock_now_ms(w)
+  // (what a call may still take: its own deadline, or what is left of the read's)
+  let left = fn() -> Int64 {
+    let rest = timeout_ms - (clock_now_ms(w) - began)
+    if rest < SYNCH_MCP_CALL_TIMEOUT_MS { rest } else { SYNCH_MCP_CALL_TIMEOUT_MS }
+  }
+  // (its default is 64 KB a read)
+  let mcp = match SynchMcp::open(w, self.bin, self.dir, left(), dropped, flags=["--max-read-bytes", SYNCH_READ_RANGE.to_string()]) {
+    Ok(m) => m
+    Err(e) => return Err(synch_read_why(e))
+  }
+  let r = read_node_file(self.space, self.path, self.origin, self.listed, fn(args : json::Json) {
+    let rest = left()
+    if rest <= 0L {
+      return Err("timed out")
+    }
+    match mcp.tool_result(w, "synch_read", args, rest, dropped) {
+      Ok(v) => parse_synch_range(v)
+      Err(e) => Err(e)
+    }
+  })
+  mcp.close(w, r is Ok(_) && !dropped())
+  match r {
+    Ok(_) if dropped() => Err("cancelled")
+    Ok(b) => Ok(b)
+    Err(e) => Err(synch_read_why(e))
+  }
+}
+
+// (the MCP client's reasons in the words an attachment's failure is said with)
+fn synch_read_why(e : String) -> String {
+  match e {
+    "too_large" | "bad_response" => e
+    "closed" => "cancelled"
+    "timed out" => "timed_out"
+    "tool error not-found" => "not_found"
+    _ => "unavailable"
+  }
+}

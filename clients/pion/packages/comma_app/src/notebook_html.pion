@@ -1,0 +1,883 @@
+// A notebook output's HTML (notebook.ts `sanitizeNotebookHtml`, documentPreview.css `.comma-notebook-html`): a pandas
+// table, mostly. What Electron's sanitizer leaves of it, read into parts drawn by the app: only the elements on its list
+// (another's words stay, a script's, a style's and an embed's do not), no style or class of its own, no picture but one
+// it carries, no link but to the web or mail. Electron's page resets every margin, list mark and heading size, so blocks
+// are lines one under another; its sanitizer drops `colspan`, `rowspan` and `align` too, so a cell takes one column.
+
+import "base64"
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "headless"
+import "html"
+import "signals"
+import "text"
+import "ui"
+import "ui_svg"
+import "view"
+
+///|
+/// A part of an output's HTML, each a block under the one before it.
+pub enum HtmlPart {
+  // (inline words of one block, its line breaks as "\n"; whether they keep to their lines (`<pre>`))
+  HtmlWords(Array[text::Run], Bool)
+  // (`<hr>`)
+  HtmlRule
+  // (`<img>` of the bytes it carries; where they are no picture, its `alt`)
+  HtmlPicture(Bytes, String)
+  // (`<details>`: its summary, what it opens, whether it is open at first)
+  HtmlDetails(Array[HtmlPart], Array[HtmlPart], Bool)
+  HtmlGrid(HtmlTable)
+  // (the rest of the output, left out)
+  HtmlMore
+}
+
+///|
+/// A `<table>`: its caption, its rows (the head's, the body's, the foot's), at most `csv_rows_max` of
+/// `csv_columns_max` cells and as many as `HtmlRoom` has; whether rows or columns were left out.
+pub struct HtmlTable {
+  caption : Array[HtmlPart]
+  rows : Array[HtmlRow]
+  columns : Int
+  rows_cut : Bool
+  columns_cut : Bool
+}
+
+///|
+/// A table's row: the section it is in, whether it is that section's last.
+pub struct HtmlRow {
+  section : HtmlSection
+  last : Bool
+  cells : Array[HtmlCell]
+}
+
+///|
+#derive(Eq)
+pub enum HtmlSection {
+  HtmlHead
+  HtmlBody
+  HtmlFoot
+}
+
+///|
+/// A cell: whether a `<th>`, what it holds.
+pub struct HtmlCell {
+  head : Bool
+  parts : Array[HtmlPart]
+}
+
+// (what a run's colour says where it is a link that opens nothing: `& a { color }`, whatever its `href`)
+let html_link_ink : Int64 = -1L
+
+// (Chrome's own look of `<mark>`: black on yellow in either theme)
+let html_mark_ink : Int64 = 0x000000FFL
+
+let html_mark_ground : Int64 = 0xFFFF00FFL
+
+// (the elements the sanitizer keeps: notebook.ts `allowedNotebookHtmlTags`)
+let html_kept : Map[String, Bool] = html_set(["a", "abbr", "b", "blockquote", "br", "caption", "code", "col", "colgroup", "dd", "del", "details", "div", "dl", "dt", "em", "figcaption", "figure", "h1", "h2", "h3", "h4", "h5", "h6", "hr", "i", "img", "ins", "li", "mark", "ol", "p", "pre", "s", "small", "span", "strong", "sub", "summary", "sup", "table", "tbody", "td", "tfoot", "th", "thead", "tr", "u", "ul"])
+
+// (the elements dropped with what they hold: DOMPurify's `FORBID_CONTENTS`)
+let html_dropped : Map[String, Bool] = html_set(["annotation-xml", "audio", "desc", "foreignobject", "head", "iframe", "math", "mi", "mn", "mo", "ms", "mtext", "noembed", "noframes", "noscript", "plaintext", "script", "style", "svg", "template", "title", "video", "xmp"])
+
+// (of those kept, the ones that stand in a line of words; the rest are blocks)
+let html_inline : Map[String, Bool] = html_set(["a", "abbr", "b", "code", "del", "em", "i", "ins", "mark", "s", "small", "span", "strong", "sub", "sup", "u"])
+
+fn html_set(names : Array[String]) -> Map[String, Bool] {
+  let out : Map[String, Bool] = Map::new()
+  for n in names {
+    out.set(n, true)
+  }
+  out
+}
+
+// (how deep an output's elements may go, how many there may be: past either it is not read, and what else the output
+// carries is shown)
+let html_depth_max : Int = 256
+
+let html_nodes_max : Int = 200000
+
+///|
+/// The most table cells a whole notebook's HTML outputs draw, and the most lines and blocks out of tables: what is drawn
+/// is made in one go, so all of a notebook's outputs share them.
+pub let html_room_max : Int = 3000
+
+///|
+/// What is left of `html_room_max`; `more`: something was left out that no table says of itself.
+pub struct HtmlRoom {
+  mut cells : Int
+  mut blocks : Int
+  mut more : Bool
+}
+
+///|
+pub fn HtmlRoom::new() -> HtmlRoom {
+  HtmlRoom::{ cells: html_room_max, blocks: html_room_max, more: false }
+}
+
+// (a row of `n` cells fits; the first that does not ends every table)
+fn HtmlRoom::row(self : HtmlRoom, n : Int) -> Bool {
+  if n > self.cells {
+    self.cells = 0
+    return false
+  }
+  self.cells -= n
+  true
+}
+
+///|
+/// What is left of `src` once cleaned, as parts, as much as `room` has room for; None where nothing is (a script alone),
+/// or where it is past what is read.
+pub fn html_read(src : String, room~ : HtmlRoom = HtmlRoom::new()) -> Option[Array[HtmlPart]] {
+  let limits = html::Limits::{ ..html::Limits::default(), max_depth: html_depth_max, max_nodes: html_nodes_max }
+  match html::Document::parse_fragment_with_options(src, html::ParseOptions::{ limits, }) {
+    Ok(doc) => {
+      let b = HtmlReader::new(room, cell=false, free=false)
+      room.more = false
+      b.children(doc.root(), text::plain(""), false)
+      b.flush()
+      if room.more {
+        b.parts.push(HtmlPart::HtmlMore)
+      }
+      if b.any { Some(b.parts) } else { None }
+    }
+    Err(_) => None
+  }
+}
+
+// (what is read so far: its parts, the words of the block being read; `fresh`: at a line's start or after a space, where
+// another space is none; `any`: an element or a word was kept; `kept`: the block is a `<pre>`; `cell`: in a table's cell;
+// `free`: its first line is not counted, the cell it is in was)
+struct HtmlReader {
+  parts : Array[HtmlPart]
+  mut words : Array[text::Run]
+  mut fresh : Bool
+  mut any : Bool
+  mut kept : Bool
+  room : HtmlRoom
+  cell : Bool
+  mut free : Bool
+}
+
+fn HtmlReader::new(room : HtmlRoom, cell~ : Bool, free~ : Bool) -> HtmlReader {
+  HtmlReader::{ parts: [], words: [], fresh: true, any: false, kept: false, room, cell, free }
+}
+
+// (whether there is room for another line or block)
+fn HtmlReader::fits(self : HtmlReader) -> Bool {
+  if self.free {
+    self.free = false
+    return true
+  }
+  if self.room.blocks <= 0 {
+    self.room.more = true
+    return false
+  }
+  self.room.blocks -= 1
+  true
+}
+
+fn HtmlReader::put(self : HtmlReader, part : HtmlPart) -> Unit {
+  if self.fits() {
+    self.parts.push(part)
+  }
+}
+
+// (as many of `words`' lines as there is room for, where each is drawn on its own)
+fn HtmlReader::lines_kept(self : HtmlReader, words : Array[text::Run]) -> Unit {
+  for i, r in words {
+    for at in 0..<r.text.length() {
+      if r.text.code_unit_at(at) == 0x0A && !self.fits() {
+        words[i] = text::Run::{ ..r, text: r.text.slice(0, at).to_string() }
+        words.truncate(i + 1)
+        return
+      }
+    }
+  }
+}
+
+fn html_space(c : Int) -> Bool {
+  c == 0x20 || c == 0x09 || c == 0x0A || c == 0x0C || c == 0x0D
+}
+
+// (the block's words done with: a space or a break at its end takes no room)
+fn HtmlReader::flush(self : HtmlReader) -> Unit {
+  let words = self.words
+  self.words = []
+  let was_fresh = self.fresh
+  self.fresh = true
+  let n = words.length()
+  if n == 0 {
+    return
+  }
+  let last = words[n - 1]
+  if last.text.ends_with("\n") || (was_fresh && last.text.ends_with(" ")) {
+    words[n - 1] = text::Run::{ ..last, text: last.text.slice(0, last.text.length() - 1).to_string() }
+    if words[n - 1].text == "" {
+      words.truncate(n - 1)
+    }
+  }
+  if words.length() > 0 && self.fits() {
+    if self.kept || self.cell {
+      self.lines_kept(words)
+    }
+    self.parts.push(HtmlPart::HtmlWords(words, self.kept))
+  }
+}
+
+fn HtmlReader::say(self : HtmlReader, words : String, style : text::Run, pre : Bool) -> Unit {
+  let mut said = words
+  if pre {
+    if words != "" {
+      self.fresh = false
+    }
+  } else {
+    let sb = StringBuilder::new()
+    let mut from = 0
+    let n = words.length()
+    let mut i = 0
+    while i < n {
+      if html_space(words.code_unit_at(i)) {
+        if i > from {
+          sb.write_string(words.slice(from, i))
+        }
+        if !self.fresh {
+          sb.write_string(" ")
+          self.fresh = true
+        }
+        from = i + 1
+      } else {
+        self.fresh = false
+      }
+      i += 1
+    }
+    if n > from {
+      sb.write_string(words.slice(from, n))
+    }
+    said = sb.to_string()
+  }
+  if said != "" {
+    self.words.push(text::Run::{ ..style, text: said })
+  }
+}
+
+fn HtmlReader::children(self : HtmlReader, node : html::Node, style : text::Run, pre : Bool) -> Unit {
+  for c in node.children() {
+    self.node(c, style, pre)
+  }
+}
+
+fn HtmlReader::node(self : HtmlReader, node : html::Node, style : text::Run, pre : Bool) -> Unit {
+  if node.is_text() {
+    let words = node.text().unwrap_or("")
+    let mut i = 0
+    while i < words.length() && !self.any {
+      if !html_space(words.code_unit_at(i)) {
+        self.any = true
+      }
+      i += 1
+    }
+    self.say(words, style, pre)
+    return
+  }
+  if !node.is_element() {
+    return
+  }
+  let tag = node.tag_name()
+  if html_dropped.contains(tag) {
+    return
+  }
+  if !html_kept.contains(tag) {
+    self.children(node, style, pre)
+    return
+  }
+  match tag {
+    "img" =>
+      match html_picture(node.attr("src").unwrap_or("")) {
+        Some(b) => {
+          self.any = true
+          self.flush()
+          self.put(HtmlPart::HtmlPicture(b, node.attr("alt").unwrap_or("")))
+        }
+        None => ()
+      }
+    "br" => {
+      self.any = true
+      self.words.push(text::Run::{ ..style, text: "\n" })
+      self.fresh = true
+    }
+    "hr" => {
+      self.any = true
+      self.flush()
+      self.put(HtmlPart::HtmlRule)
+    }
+    "table" => {
+      self.any = true
+      self.flush()
+      // (its own place first: what it holds may take the rest)
+      if self.fits() {
+        let t = html_table(node, self.room)
+        if t.rows_cut && t.rows.length() == 0 {
+          self.room.more = true
+        } else {
+          self.parts.push(HtmlPart::HtmlGrid(t))
+        }
+      }
+    }
+    "details" => {
+      self.any = true
+      self.flush()
+      if self.fits() {
+        self.parts.push(html_details(node, style, self.room, self.cell))
+      }
+    }
+    _ => {
+      self.any = true
+      if html_inline.contains(tag) {
+        self.children(node, html_styled(node, tag, style), pre)
+      } else {
+        self.flush()
+        let kept = self.kept
+        self.kept = kept || tag == "pre"
+        self.children(node, if tag == "pre" { text::Run::{ ..style, mono: true } } else { style }, self.kept)
+        self.flush()
+        self.kept = kept
+      }
+    }
+  }
+}
+
+fn html_styled(node : html::Node, tag : String, s : text::Run) -> text::Run {
+  match tag {
+    // (`font-weight: bolder`)
+    "b" | "strong" => text::Run::{ ..s, weight: comma_tokens::weight_bold }
+    "i" | "em" => text::Run::{ ..s, italic: true }
+    "u" | "ins" => text::Run::{ ..s, underline: true }
+    "abbr" if node.has_attr("title") => text::Run::{ ..s, underline: true }
+    "s" | "del" => text::Run::{ ..s, strike: true }
+    "code" => text::Run::{ ..s, mono: true }
+    // (Tailwind's reset: `small` 80%, `sub` and `sup` 75%)
+    "small" => text::Run::{ ..s, scale: s.scale * 0.8 }
+    "sub" | "sup" => text::Run::{ ..s, scale: s.scale * 0.75 }
+    "mark" => text::Run::{ ..s, color: html_mark_ink, bg: html_mark_ground }
+    "a" => {
+      let href = node.attr("href").unwrap_or("").trim(" \t\r\n").to_string()
+      if html_link_ok(href) { text::Run::{ ..s, link: href, color: 0L } } else { text::Run::{ ..s, link: "", color: html_link_ink } }
+    }
+    _ => s
+  }
+}
+
+// (notebook.ts `safeNotebookHref`)
+fn html_link_ok(href : String) -> Bool {
+  let l = ascii_lower(href.slice(0, if href.length() < 7 { href.length() } else { 7 }).to_string())
+  l.starts_with("http:") || l.starts_with("https:") || l.starts_with("mailto:")
+}
+
+// (the bytes of a picture an `<img>` carries itself (`safeNotebookImageSrc`); None for any other source)
+fn html_picture(src : String) -> Option[Bytes] {
+  let s = src.trim(" \t\r\n").to_string()
+  let comma = s.index_of(",")
+  if comma < 0 {
+    return None
+  }
+  match ascii_lower(s.slice(0, comma).to_string()) {
+    "data:image/png;base64" | "data:image/gif;base64" | "data:image/jpeg;base64" | "data:image/jpg;base64" | "data:image/webp;base64" => {
+      let code = s.slice(comma + 1, s.length()).to_string()
+      if base64_only(code) { Some(base64::decode_loose(code).unwrap_or(Bytes::new(0))) } else { None }
+    }
+    _ => None
+  }
+}
+
+///|
+/// Whether `s` is base64 and spaces alone, and not empty (notebook.ts `base64Only`).
+pub fn base64_only(s : String) -> Bool {
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if !((c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || (c >= 0x30 && c <= 0x39) || c == 0x2B || c == 0x2F || c == 0x3D || html_space(c) || c == 0x0B) {
+      return false
+    }
+  }
+  s != ""
+}
+
+// (what `node` holds, read apart)
+fn html_inside(nodes : Array[html::Node], style : text::Run, room : HtmlRoom, cell~ : Bool = false, free~ : Bool = false) -> Array[HtmlPart] {
+  let b = HtmlReader::new(room, cell~, free~)
+  for n in nodes {
+    b.node(n, style, false)
+  }
+  b.flush()
+  b.parts
+}
+
+// (its first `<summary>` is what it is opened by; without one, the browser's own word)
+fn html_details(node : html::Node, style : text::Run, room : HtmlRoom, cell : Bool) -> HtmlPart {
+  let mut head : Option[html::Node] = None
+  let rest : Array[html::Node] = []
+  for c in node.children() {
+    if head is None && c.is_element() && c.tag_name() == "summary" {
+      head = Some(c)
+    } else {
+      rest.push(c)
+    }
+  }
+  let words = match head {
+    Some(h) => html_inside(h.children(), style, room, cell~)
+    None => [HtmlPart::HtmlWords([text::Run::{ ..style, text: msg("home_review_task_details") }], false)]
+  }
+  // (DOMPurify keeps `open` alone, never `open="open"`)
+  HtmlPart::HtmlDetails(words, html_inside(rest, style, room, cell~), node.attr("open") == Some(""))
+}
+
+// (how many cells a row draws)
+fn html_row_wide(row : html::Node) -> Int {
+  let mut n = 0
+  for c in row.element_children() {
+    if n < csv_columns_max && (c.tag_name() == "th" || c.tag_name() == "td") {
+      n += 1
+    }
+  }
+  if n > 0 { n } else { 1 }
+}
+
+fn html_table(node : html::Node, room : HtmlRoom) -> HtmlTable {
+  let mut caption : Array[HtmlPart] = []
+  let rows : Array[HtmlRow] = []
+  let mut columns = 0
+  let mut rows_cut = false
+  let mut columns_cut = false
+  for want in [HtmlSection::HtmlHead, HtmlSection::HtmlBody, HtmlSection::HtmlFoot] {
+    for part in node.element_children() {
+      let tag = part.tag_name()
+      if want == HtmlSection::HtmlHead && tag == "caption" {
+        caption = html_inside(part.children(), text::plain(""), room)
+      }
+      let section = match tag { "thead" => HtmlSection::HtmlHead; "tbody" => HtmlSection::HtmlBody; "tfoot" => HtmlSection::HtmlFoot; _ => continue }
+      if section != want {
+        continue
+      }
+      let trs : Array[html::Node] = []
+      for r in part.element_children() {
+        if r.tag_name() == "tr" {
+          trs.push(r)
+        }
+      }
+      for i, r in trs {
+        if rows.length() >= csv_rows_max || !room.row(html_row_wide(r)) {
+          rows_cut = true
+          break
+        }
+        let cells : Array[HtmlCell] = []
+        for c in r.element_children() {
+          let head = c.tag_name() == "th"
+          if !head && c.tag_name() != "td" {
+            continue
+          }
+          if cells.length() >= csv_columns_max {
+            columns_cut = true
+            break
+          }
+          cells.push(HtmlCell::{ head, parts: html_inside(c.children(), text::plain(""), room, cell=true, free=true) })
+        }
+        if cells.length() > columns {
+          columns = cells.length()
+        }
+        rows.push(HtmlRow::{ section, last: i == trs.length() - 1, cells })
+      }
+    }
+  }
+  HtmlTable::{ caption, rows, columns, rows_cut, columns_cut }
+}
+
+///|
+/// The words of `parts`, a line each block, a table's cells apart by a tab: what a reader hears of them.
+pub fn html_words_of(parts : Array[HtmlPart]) -> String {
+  let lines : Array[String] = []
+  for p in parts {
+    match p {
+      HtmlPart::HtmlWords(rs, _) => {
+        let sb = StringBuilder::new()
+        for r in rs {
+          sb.write_string(r.text)
+        }
+        lines.push(sb.to_string())
+      }
+      HtmlPart::HtmlRule | HtmlPart::HtmlMore => ()
+      HtmlPart::HtmlPicture(_, alt) => if alt != "" { lines.push(alt) }
+      HtmlPart::HtmlDetails(head, body, _) => {
+        lines.push(html_words_of(head))
+        lines.push(html_words_of(body))
+      }
+      HtmlPart::HtmlGrid(t) => {
+        if t.caption.length() > 0 {
+          lines.push(html_words_of(t.caption))
+        }
+        for r in t.rows {
+          lines.push(html_row_words(r))
+        }
+      }
+    }
+  }
+  lines.join("\n")
+}
+
+fn html_row_words(r : HtmlRow) -> String {
+  let cells : Array[String] = []
+  for c in r.cells {
+    cells.push(html_words_of(c.parts))
+  }
+  cells.join("\t")
+}
+
+// --- Drawn -------------------------------------------------------------------------------------------------------
+
+// (`text-xs`; a cell's words keep to their lines and set their digits alike)
+fn html_look(weight : Int, cell : Bool) -> view::WordsLook {
+  if cell { comma_ui::words_in(comma_tokens::type_mini, weight~, tabular=true) } else { comma_ui::words_in(comma_tokens::type_mini, weight~, wrap=true) }
+}
+
+// (a `<pre>`'s, which never wrap)
+let html_pre_look : view::WordsLook = comma_ui::words_in(comma_tokens::type_mini)
+
+// (as links and code are drawn in it: a link in markdown-text-link with no line under it, code in its own ink)
+fn html_runs_look() -> view::RunsLook {
+  let link = comma_ui::colors().markdown_text_link
+  view::RunsLook::{ link, pressed: link, code_ink: 0L, code_ground: 0L, code_scale: 1.0, words: false, cjk: None, code_cjk: None }
+}
+
+// (what a cell is measured by: no colour says how wide words are)
+let html_track_look : view::RunsLook = view::RunsLook::{ link: 0L, pressed: 0L, code_ink: 0L, code_ground: 0L, code_scale: 1.0, words: false, cjk: None, code_cjk: None }
+
+fn html_words_node(parent : view::View, m : comma_app_state::AppModel, runs : Array[text::Run], look : view::WordsLook, ink : () -> Int64) -> view::View {
+  parent.box(fn(w : view::View) -> Unit {
+    let _ = w.min_width(view::Live::Is(Some(0.0))).words_runs(view::Live::By(fn() {
+      let link = comma_ui::colors().markdown_text_link
+      let out : Array[text::Run] = []
+      for r in runs {
+        out.push(if r.color == html_link_ink { text::Run::{ ..r, color: link } } else { r })
+      }
+      out
+    }), look~).ink(view::Live::By(ink)).runs_look(view::Live::By(html_runs_look))
+    if runs_have_links(runs) {
+      let _ = message_links(w, fn() { runs }, fn(href : String) { open_link_url(Some(m), href) })
+    }
+  })
+}
+
+///|
+/// An output's HTML `parts` in `parent`, as wide as it; a table or a `<pre>` wider than it scrolls sideways, what is
+/// around it with it (`.comma-notebook-html min-w-0 overflow-x-auto`).
+pub fn notebook_html_node(parent : view::View, m : comma_app_state::AppModel, parts : Array[HtmlPart]) -> Unit {
+  let ink = fn() { comma_ui::colors().text_primary }
+  let look = html_look(comma_tokens::weight_regular, false)
+  if !html_goes_past(parts) {
+    let _ = parent.box(fn(col : view::View) -> Unit {
+      let _ = col.min_width(view::Live::Is(Some(0.0)))
+      html_parts_node(col, m, parts, look, ink)
+    })
+    return
+  }
+  let _ = parent.by_room(fn(held : view::View, room : view::Room) {
+    let _ = held.row(view::Live::Is(true))
+    let _ = held.box(fn(sx : view::View) -> Unit {
+      let _ = sx.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).scrolls(view::Scroll::across(), fn(inner : view::View) {
+        let _ = inner.box(fn(col : view::View) -> Unit {
+          let _ = col.lines_up(view::Live::Is(Some(view::Along::Start)))
+          html_parts_node(col, m, parts, look, ink, wide=fn() { room.width() })
+        })
+      }, slop=ui::touch_slop(), bar=comma_ui::scroll_bar(), fades=false)
+    })
+  })
+}
+
+// (whether anything in `parts` may be wider than its room)
+fn html_goes_past(parts : Array[HtmlPart]) -> Bool {
+  for p in parts {
+    match p {
+      HtmlPart::HtmlGrid(_) | HtmlPart::HtmlWords(_, true) => return true
+      HtmlPart::HtmlDetails(a, b, _) => if html_goes_past(a) || html_goes_past(b) { return true }
+      _ => ()
+    }
+  }
+  false
+}
+
+// (`parts` one under another; `wide`: how wide a block is, where what holds it is as wide as what it holds; `cell`: in a
+// table's cell, each line of words on its own so that it stands at the cell's side)
+fn html_parts_node(col : view::View, m : comma_app_state::AppModel, parts : Array[HtmlPart], look : view::WordsLook, ink : () -> Int64, wide? : () -> Double, cell~ : Bool = false) -> Unit {
+  let spans = fn(v : view::View) {
+    match wide {
+      Some(w) => { let _ = v.width(view::Live::By(fn() { Some(w()) })) }
+      None => ()
+    }
+  }
+  for p in parts {
+    match p {
+      HtmlPart::HtmlWords(runs, kept) =>
+        if cell || kept {
+          // (a line that never wraps breaks nowhere: each on its own)
+          for line in html_lines(runs) {
+            let _ = html_words_node(col, m, line, if cell { look } else { html_pre_look }, ink)
+          }
+        } else {
+          spans(html_words_node(col, m, runs, look, ink))
+        }
+      HtmlPart::HtmlRule => {
+        // (`border-top-width: 1px` of the words' own colour)
+        let line = col.box(fn(r : view::View) -> Unit {
+          let _ = r.height(view::Live::Is(Some(comma_tokens::border_width_default))).ground(view::Live::By(ink)).says(view::Live::Is(Some(view::said(view::Role::Separator))))
+        })
+        spans(line)
+      }
+      HtmlPart::HtmlPicture(b, alt) =>
+        match picture_sides(b) {
+          Some((w, h)) if w > 0 && h > 0 => {
+            // (`display: block; max-width: 100%; height: auto`)
+            let lane = col.box(fn(lane : view::View) -> Unit {
+              let _ = lane.row(view::Live::Is(true)).min_width(view::Live::Is(Some(0.0)))
+              notebook_picture(lane, b, w.to_double(), h.to_double(), w.to_double(), alt)
+            })
+            if !cell {
+              spans(lane)
+            }
+          }
+          _ => if alt != "" { let _ = html_words_node(col, m, [text::plain(alt)], look, ink) }
+        }
+      HtmlPart::HtmlDetails(head, body, at_first) => html_details_node(col, m, head, body, at_first, look, ink, wide?=wide, cell~)
+      HtmlPart::HtmlGrid(t) => html_table_node(col, m, t)
+      HtmlPart::HtmlMore => spans(col.box(fn(note : view::View) -> Unit { text_cut_note(note, words=msg("file_preview_notebook_output_truncated")) }))
+    }
+  }
+}
+
+// (`runs` cut at their line breaks; an empty line a space)
+fn html_lines(runs : Array[text::Run]) -> Array[Array[text::Run]] {
+  let out : Array[Array[text::Run]] = []
+  let mut line : Array[text::Run] = []
+  let end = fn() {
+    if line.length() == 0 {
+      line.push(text::plain(" "))
+    }
+    out.push(line)
+    line = []
+  }
+  for r in runs {
+    for i, piece in r.text.split("\n") {
+      if i > 0 {
+        end()
+      }
+      let words = piece.to_string()
+      if words != "" {
+        line.push(text::Run::{ ..r, text: words })
+      }
+    }
+  }
+  end()
+  out
+}
+
+///|
+/// A notebook's picture of the bytes `b`, `wide` points across where there is room, else as wide as there is, its own
+/// shape kept (`w` by `h`).
+pub fn notebook_picture(parent : view::View, b : Bytes, w : Double, h : Double, wide : Double, alt : String) -> Unit {
+  let key = "mem:notebook:" + ui_svg::content_key(b)
+  let _ = parent.box(fn(pic : view::View) -> Unit {
+    hold_drive_image(pic, key, b)
+    let _ = pic.width(view::Live::Is(Some(wide))).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).aspect(view::Live::Is(w / h)).image(view::Live::Is(Some((key, "", 0)))).image_contains(view::Live::Is(true)).image_fades(view::Live::Is(false)).says(view::Live::Is(Some(view::said(view::Role::Image, label=alt))))
+  })
+}
+
+// (the room Chrome's `disclosure-closed` and `disclosure-open` take before a summary's words)
+let html_mark_side : Double = comma_ui::tw(3.5)
+
+// (`<details>`: its summary beside the browser's own mark, pressed to open or close what is under it)
+fn html_details_node(col : view::View, m : comma_app_state::AppModel, head : Array[HtmlPart], body : Array[HtmlPart], at_first : Bool, look : view::WordsLook, ink : () -> Int64, wide? : () -> Double, cell~ : Bool) -> Unit {
+  let open = signals::signal(at_first)
+  let _ = col.box(fn(d : view::View) -> Unit {
+    let _ = headless::disclosure(d, fn() { html_words_of(head) }, fn() { open.get() }, fn(_v : view::View) { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) }, fn(row : view::View, _d : headless::Disclosure) -> Unit {
+      let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Start)))
+      let _ = row.box(fn(mark : view::View) -> Unit {
+        // (a filled triangle about two thirds of the words' size)
+        let _ = mark.width(view::Live::Is(Some(html_mark_side))).height(view::Live::Is(Some(look.line))).shrink(view::Live::Is(0.0)).lies_along(view::Live::Is(view::Lies::Middle))
+        let shape = fn() -> String {
+          "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 8 8\"><path d=\"" + (if open.get() { "M0 1h8L4 8z" } else { "M0 0l7 4-7 4z" }) + "\"/></svg>"
+        }
+        let _ = ui_svg::svg_node(mark, view::Live::By(shape), size=comma_ui::tw(2.0), tint=view::Live::By(ink))
+      })
+      let _ = row.box(fn(w : view::View) -> Unit {
+        let _ = w.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+        html_parts_node(w, m, head, look, ink, cell~)
+      })
+    })
+    d.show(fn() { open.get() }, fn(b : view::View) -> Unit { html_parts_node(b, m, body, look, ink, wide?=wide, cell~) })
+  })
+}
+
+// (a cell's sides: `padding: var(--spacing-sm) var(--spacing-md)` and the rule at its end)
+fn html_cell_sides() -> Double {
+  2.0 * comma_tokens::space_md + comma_tokens::border_width_0_5
+}
+
+fn html_cell_weight(r : HtmlRow, c : HtmlCell) -> Int {
+  if !c.head {
+    return comma_tokens::weight_regular
+  }
+  match r.section {
+    HtmlSection::HtmlHead => comma_tokens::weight_medium
+    HtmlSection::HtmlBody => comma_tokens::weight_regular
+    HtmlSection::HtmlFoot => comma_tokens::weight_bold
+  }
+}
+
+// (each column of `t` as wide as its widest cell's words, which never wrap, measured in `v`; and all of them)
+fn html_widths(v : view::View, t : HtmlTable) -> () -> (Array[Double], Double) {
+  // (what is measured, a row each: its column, what stands beside it)
+  let said : Array[() -> view::TrackCell] = []
+  let places : Array[(Int, Double)] = []
+  for r in t.rows {
+    for at, c in r.cells {
+      let look = html_look(html_cell_weight(r, c), true)
+      html_measured(v, c.parts, look, fn(cell : () -> view::TrackCell, more : Double) {
+        said.push(cell)
+        places.push((at, more))
+      })
+    }
+  }
+  let sides = html_cell_sides()
+  let columns = t.columns
+  let cells = fn() {
+    let out : Array[Array[view::TrackCell]] = []
+    for c in said {
+      out.push([c()])
+    }
+    out
+  }
+  v.tracks(cells, fn() { -1.0 }, fn(extents : Array[Array[view::TrackExtent]], _room : Double) -> (Array[Double], Double) {
+    let widths : Array[Double] = Array::make(columns, sides)
+    for i, r in extents {
+      let (at, more) = places[i]
+      let w = r[0].whole + more + sides
+      if w > widths[at] {
+        widths[at] = w
+      }
+    }
+    let mut all = 0.0
+    for w in widths {
+      all += w
+    }
+    (widths, all)
+  }).widths
+}
+
+// (each thing in a cell that says how wide it must be, and what stands beside it)
+fn html_measured(v : view::View, parts : Array[HtmlPart], look : view::WordsLook, put : (() -> view::TrackCell, Double) -> Unit) -> Unit {
+  for p in parts {
+    match p {
+      HtmlPart::HtmlWords(runs, _) => {
+        for line in html_lines(runs) {
+          let said = view::TrackCell::Said(line, look, html_track_look)
+          put(fn() { said }, 0.0)
+        }
+      }
+      HtmlPart::HtmlRule | HtmlPart::HtmlMore => ()
+      HtmlPart::HtmlPicture(b, alt) =>
+        match picture_sides(b) {
+          Some((w, h)) if w > 0 && h > 0 => put(fn() { view::TrackCell::Wide(w.to_double()) }, 0.0)
+          _ => { let said = view::TrackCell::Said([text::plain(alt)], look, html_track_look); put(fn() { said }, 0.0) }
+        }
+      HtmlPart::HtmlDetails(head, body, _) => {
+        html_measured(v, head, look, fn(cell : () -> view::TrackCell, more : Double) { put(cell, more + html_mark_side) })
+        html_measured(v, body, look, put)
+      }
+      HtmlPart::HtmlGrid(t) => {
+        let widths = html_widths(v, t)
+        put(fn() { view::TrackCell::Wide(widths().1) }, comma_tokens::border_width_0_5)
+      }
+    }
+  }
+}
+
+fn html_rule(parent : view::View, foot : Bool, ink : () -> Int64) -> Unit {
+  let _ = parent.box(fn(b : view::View) -> Unit {
+    let _ = b.over(view::Live::Is(true), edges=if foot { (Some(0.0), None, Some(0.0), Some(0.0)) } else { (None, Some(0.0), Some(0.0), Some(0.0)) }).points(view::Live::Is(false)).ground(view::Live::By(ink))
+    let thick = view::Live::Is(Some(comma_tokens::border_width_0_5))
+    let _ = if foot { b.height(thick) } else { b.width(thick) }
+  })
+}
+
+fn html_table_node(parent : view::View, m : comma_app_state::AppModel, t : HtmlTable) -> Unit {
+  let line = comma_tokens::border_width_0_5
+  let regular = html_look(comma_tokens::weight_regular, false)
+  let primary = fn() { comma_ui::colors().text_primary }
+  let _ = parent.box(fn(tv : view::View) -> Unit {
+    let widths = html_widths(tv, t)
+    let col_w : Array[() -> Double] = []
+    for i in 0..<t.columns {
+      let at = i
+      col_w.push(tv.memo(fn() { widths().0[at] }))
+    }
+    let total = tv.memo(fn() { widths().1 + line })
+    let _ = tv.width(view::Live::By(fn() { Some(total()) })).shrink(view::Live::Is(0.0)).says(view::Live::Is(Some(view::said(view::Role::Table, label=html_words_of(t.caption)))))
+    if t.caption.length() > 0 {
+      let _ = tv.box(fn(c : view::View) -> Unit {
+        let _ = c.lines_up(view::Live::Is(Some(view::Along::Middle)))
+        html_parts_node(c, m, t.caption, regular, primary)
+      })
+    }
+    let _ = tv.box(fn(grid : view::View) -> Unit {
+      let _ = grid.padding(view::Live::Is((line, line, 0.0, 0.0)))
+      for r in t.rows {
+        let row = r
+        let _ = grid.box(fn(rv : view::View) -> Unit {
+          let _ = rv.row(view::Live::Is(true)).says(view::Live::Is(Some(view::said(view::Role::Row, label=html_row_words(row)))))
+          let hov = if row.section == HtmlSection::HtmlBody { row_hovered(rv) } else { fn() { false } }
+          for i, c in row.cells {
+            html_cell_node(rv, m, row, c, i, col_w[i], hov)
+          }
+        })
+      }
+      // (the table's own edges, at its top and its start; the rest are its cells')
+      let _ = grid.box(fn(b : view::View) -> Unit {
+        let _ = b.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), None)).height(view::Live::Is(Some(line))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
+      })
+      let _ = grid.box(fn(b : view::View) -> Unit {
+        let _ = b.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, Some(0.0))).width(view::Live::Is(Some(line))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
+      })
+    })
+  })
+  match table_cut_words(t.rows_cut, t.columns_cut, t.rows.length(), t.columns) {
+    Some(words) => text_cut_note(parent, words~)
+    None => ()
+  }
+}
+
+fn html_cell_node(rv : view::View, m : comma_app_state::AppModel, r : HtmlRow, c : HtmlCell, at : Int, wide : () -> Double, hov : () -> Bool) -> Unit {
+  let end = at == r.cells.length() - 1
+  // (the index column's words and the head over it read from the left)
+  let left = c.head && (r.section == HtmlSection::HtmlBody || (r.section == HtmlSection::HtmlHead && at == 0))
+  let ink = fn() {
+    let k = comma_ui::colors()
+    match r.section {
+      HtmlSection::HtmlHead if c.head => k.text_secondary
+      HtmlSection::HtmlBody if c.head => k.text_tertiary
+      _ => k.text_primary
+    }
+  }
+  let _ = rv.box(fn(v : view::View) -> Unit {
+    let line = comma_tokens::border_width_0_5
+    let _ = v.width(view::Live::By(fn() { Some(wide()) })).shrink(view::Live::Is(0.0)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_md + line, comma_tokens::space_sm + line))).lines_up(view::Live::Is(Some(if left { view::Along::Start } else { view::Along::End }))).lies_along(view::Live::Is(view::Lies::Middle))
+    .ground(view::Live::By(fn() {
+      let k = comma_ui::colors()
+      match r.section {
+        HtmlSection::HtmlHead => if c.head { k.bg_secondary } else { 0L }
+        HtmlSection::HtmlBody => if c.head { k.bg_secondary } else if hov() { k.bg_secondary_hover } else { k.bg_primary }
+        HtmlSection::HtmlFoot => 0L
+      }
+    }))
+    html_parts_node(v, m, c.parts, html_look(html_cell_weight(r, c), true), ink, cell=true)
+    html_rule(v, false, fn() { let k = comma_ui::colors(); if end { k.border_primary } else { k.border_secondary } })
+    html_rule(v, true, fn() { let k = comma_ui::colors(); if r.last || (r.section == HtmlSection::HtmlHead && c.head) { k.border_primary } else { k.border_secondary } })
+  })
+}

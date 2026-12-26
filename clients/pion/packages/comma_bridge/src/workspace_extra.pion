@@ -252,8 +252,8 @@ fn Bridge::settings_effect(self : Bridge, c : comma_app_state::SettingsCmd) -> U
     comma_app_state::SettingsCmd::DeclineTaskRequest(id, reason) => send(extra(comma_core::ExtraCmd::DeclineTaskRequest(id, reason)))
     comma_app_state::SettingsCmd::AcceptTaskRequestOn(id, place) =>
     send(extra(comma_core::ExtraCmd::AcceptTaskRequestOn(id, match place {
-      comma_app_state::RequestPlace::RequestDefault => comma_protocol::AcceptPlace::PlaceDefault
       comma_app_state::RequestPlace::RequestStation(d, p, model, effort) => comma_protocol::AcceptPlace::PlaceStation(d, p, model, effort)
+      comma_app_state::RequestPlace::RequestSandbox(o, n, base, runtime, model, effort, account) => comma_protocol::AcceptPlace::PlaceSandbox(o, n, base, runtime, model, effort, account)
       comma_app_state::RequestPlace::RequestCloudImplicit => comma_protocol::AcceptPlace::PlaceCloudImplicit
       comma_app_state::RequestPlace::RequestCloud(model, effort) => comma_protocol::AcceptPlace::PlaceCloud(model, effort)
     })))
@@ -615,10 +615,40 @@ fn choice_of(c : comma_protocol::ModelChoice) -> (String, String, String, Bool) 
 // A quota window as the pages show it (model-view.ts `windowKind`): 5h, week or the provider's own period, what is
 // left in whole percent (-1 unknown).
 fn quota_row(w : comma_protocol::QuotaWindow) -> comma_app_state::QuotaRow {
-  let p = comma_protocol::ascii_lower(w.period.trim(" ").to_string())
-  let period = if ["5h", "five_hour", "short", "primary", "session"].contains(p) { "5h" } else if ["week", "weekly", "7d", "seven_day", "secondary"].contains(p) { "week" } else { w.period }
+  let named = comma_protocol::trim_es_whitespace(w.period)
+  let p = comma_protocol::ascii_lower(named)
+  let period = if ["5h", "five_hour", "short", "primary", "session"].contains(p) { "5h" } else if ["week", "weekly", "7d", "seven_day", "secondary"].contains(p) { "week" } else { named }
   let percent = match w.remaining { Some(r) => if r <= 0.0 { 0 } else if r >= 100.0 { 100 } else { r.round().to_int() }; None => -1 }
-  comma_app_state::QuotaRow::{ period, model: w.model.unwrap_or(""), percent, reset_at: w.reset_at.unwrap_or("") }
+  comma_app_state::QuotaRow::{ period, model: comma_protocol::trim_es_whitespace(w.model.unwrap_or("")), percent, reset_at: w.reset_at.unwrap_or("") }
+}
+
+// (a source as the catalog names it (useModelsCategory.tsx `sourceName`), one retired from it by its own name)
+fn source_named(names : Array[(String, String)], source : String) -> String {
+  for n in names {
+    if n.0 == source {
+      return n.1
+    }
+  }
+  if source == "gemini" { "Gemini" } else { source }
+}
+
+// (a tile's name (useModelsCategory.tsx `presetName`): "" for Custom, the page's own word; else its own, or its source's)
+fn preset_named(names : Array[(String, String)], e : comma_protocol::ProviderPreset) -> String {
+  if e.id == "custom" { "" } else if e.name != "" { e.name } else { source_named(names, if e.key_source != "" { e.key_source } else { e.subscription_source }) }
+}
+
+// (a profile's name or email as it is shown (useModelsCategory.tsx `shown`): "" where blank, or a raw `id:<subject>`)
+fn account_shown(said : String) -> String {
+  if said.starts_with("id:") { "" } else { comma_protocol::trim_es_whitespace(said) }
+}
+
+fn first_said(among : Array[String]) -> String {
+  for s in among {
+    if s != "" {
+      return s
+    }
+  }
+  ""
 }
 
 fn profile_rows_of(v : comma_core::ExtraView, chosen~ : Array[String] = []) -> Array[comma_app_state::ProfileRow] {
@@ -626,11 +656,11 @@ fn profile_rows_of(v : comma_core::ExtraView, chosen~ : Array[String] = []) -> A
   let presets = match v.catalog { Some(c) => comma_protocol::catalog_presets(c); None => [] }
   let all = match v.catalog { Some(c) => comma_protocol::choosable(c, v.profiles); None => [] }
   for p in v.profiles {
-    let mut provider = p.source
-    match v.catalog {
-      Some(c) => { for n in c.names { if n.0 == p.source { provider = n.1 } } }
-      None => ()
-    }
+    let names = match v.catalog { Some(c) => c.names; None => [] }
+    let source_name = source_named(names, p.source)
+    let preset = comma_protocol::preset_for_source(presets, p.source)
+    let mut provider = source_name
+    for e in presets { if e.id == preset { provider = preset_named(names, e) } }
     let windows : Array[comma_app_state::QuotaRow] = []
     for w in p.windows {
       windows.push(quota_row(w))
@@ -660,9 +690,12 @@ fn profile_rows_of(v : comma_core::ExtraView, chosen~ : Array[String] = []) -> A
     }
     profiles.push(comma_app_state::ProfileRow::{
       id: p.id,
-      name: p.name,
+      name: first_said([account_shown(p.name), account_shown(p.email)]),
+      // (status-tray-usage.ts `accountUsage`)
+      account: first_said([comma_protocol::trim_es_whitespace(p.name), comma_protocol::trim_es_whitespace(p.email), p.id]),
       source: p.source,
       provider: if comma_protocol::is_token_dance(p) { "TokenDance" } else { provider },
+      source_name,
       models: if p.disabled { [] } else { p.models },
       subscription: p.subscription,
       disabled: p.disabled,
@@ -671,7 +704,7 @@ fn profile_rows_of(v : comma_core::ExtraView, chosen~ : Array[String] = []) -> A
       plan: p.plan,
       observed_at: p.observed_at,
       windows,
-      preset: comma_protocol::preset_for_source(presets, p.source),
+      preset,
       token_dance: comma_protocol::is_token_dance(p),
       use_credits: p.use_credits,
       credits: p.credits,
@@ -687,14 +720,6 @@ fn profile_rows_of(v : comma_core::ExtraView, chosen~ : Array[String] = []) -> A
 // The Add profile page's tiles for the catalog (model-view.ts `catalogPresets`), each with its source's protocols.
 fn preset_rows_of(c : comma_protocol::ModelCatalog) -> Array[comma_app_state::PresetRow] {
   let out : Array[comma_app_state::PresetRow] = []
-  let named = fn(source : String) -> String {
-    for n in c.names {
-      if n.0 == source {
-        return n.1
-      }
-    }
-    if source == "gemini" { "Gemini" } else { source }
-  }
   for e in comma_protocol::catalog_presets(c) {
     let mut protocols : Array[String] = []
     for src in c.sources {
@@ -702,13 +727,12 @@ fn preset_rows_of(c : comma_protocol::ModelCatalog) -> Array[comma_app_state::Pr
         protocols = src.protocols
       }
     }
-    let plan = if e.subscription_source != "" { named(e.subscription_source) } else { "" }
+    let plan = if e.subscription_source != "" { source_named(c.names, e.subscription_source) } else { "" }
     out.push(comma_app_state::PresetRow::{
       id: e.id,
       group: e.group,
       brand: e.brand,
-      // (useModelsCategory.tsx `presetName`: Custom is the page's own word; else its own name, its source's)
-      name: if e.id == "custom" { "" } else if e.name != "" { e.name } else { named(if e.key_source != "" { e.key_source } else { e.subscription_source }) },
+      name: preset_named(c.names, e),
       key_source: e.key_source,
       subscription_source: e.subscription_source,
       base_url: e.base_url,
@@ -872,8 +896,10 @@ pub fn settings_feed_of(v : comma_core::ExtraView, tasks~ : Array[comma_protocol
   let swarm_targets : Array[comma_app_state::SwarmOrg] = []
   let swarm_sent : Array[comma_app_state::SwarmRow] = []
   let mut swarm_cursor = ""
+  let mut targets_read = false
   for pair in v.requests_pages {
     let (prefer, page) = pair
+    if prefer == "" { targets_read = page.targets is Some(_) }
     if prefer == "" && page.workspace == Some(v.workspace) {
       for org in page.swarm_targets.unwrap_or([]) {
         if org.swarms.length() > 0 {
@@ -1147,6 +1173,7 @@ pub fn settings_feed_of(v : comma_core::ExtraView, tasks~ : Array[comma_protocol
     swarm_sent,
     swarm_cursor,
     targets: targets_of(v.targets),
+    targets_read,
     collabs: match v.collabs {
       Some(cs) => Some(collabs_of(cs))
       None => None
@@ -1393,7 +1420,7 @@ fn Bridge::extra_from_core(self : Bridge) -> Unit {
   x.tasks_ver = self.tasks_ver
   let v = core.extra()
   self.voice_sample_from_core(v)
-  self.archives_told(v)
+  self.archives_told()
   self.meeting_bot_failed_told(v)
   if !x.prefs_given {
     x.prefs_given = true
@@ -1520,42 +1547,25 @@ fn Bridge::meeting_bot_failed_told(self : Bridge, v : comma_core::ExtraView) -> 
   }
 }
 
-// Each Task asked to be archived, once the core is done with it, said in a notice: refused (the core's failed change is
-// its `archive:<id>`) Could not update task; gone from the Tasks, Task archived. One still in flight, or not yet taken
-// by the core, waits.
-fn Bridge::archives_told(self : Bridge, v : comma_core::ExtraView) -> Unit {
+// Each Task asked to be archived, once the core is done with it (`Core::task_archive`), said in a notice: Task archived,
+// or refused (or let go of, never answered) Could not update task. One still in flight waits.
+fn Bridge::archives_told(self : Bridge) -> Unit {
   let x = self.extra
   if x.archiving.length() == 0 {
     return
   }
-  let tasks = self.ports.core.tasks_in(None)
-  let left : Array[String] = []
-  for id in x.archiving {
-    let key = "archive:" + id
-    let failed = match v.failed {
-      Some((k, _)) => k == key
-      None => false
-    }
-    let mut known = false
-    for t in tasks {
-      if t.id == id {
-        known = true
+  let asked = x.archiving.copy()
+  x.archiving.clear()
+  for id in asked {
+    match self.ports.core.task_archive(id) {
+      Some(comma_core::TaskArchiving::Asked) => x.archiving.push(id)
+      how => {
+        let done = how == Some(comma_core::TaskArchiving::Done)
+        self.fed(comma_app_state::MoreFeed::TaskArchiveEnded(id))
+        self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(comma_app::msg(if done { "tasks_archive_success" } else { "tasks_archive_failed" }), "", if done { comma_app_state::NoticeTone::NoticeDone } else { comma_app_state::NoticeTone::NoticeFailed })))
+        if done { self.model_do(comma_app_state::AppAction::TaskArchived(id)) }
       }
     }
-    if v.busy.contains(key) {
-      left.push(id)
-    } else if failed {
-      self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(comma_app::msg("tasks_archive_failed"), "", comma_app_state::NoticeTone::NoticeFailed)))
-    } else if !known {
-      self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(comma_app::msg("tasks_archive_success"), "", comma_app_state::NoticeTone::NoticeDone)))
-      self.model_do(comma_app_state::AppAction::TaskArchived(id))
-    } else {
-      left.push(id)
-    }
-  }
-  x.archiving.clear()
-  for id in left {
-    x.archiving.push(id)
   }
 }
 

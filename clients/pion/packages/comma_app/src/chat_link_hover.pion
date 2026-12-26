@@ -2,10 +2,11 @@
 // pointer rests on a link of a message's words (its runs' links, `ui::runs_links`), a card under the link's line (`bottom
 // start`, `md` under it, kept inside the window) says where it goes; it closes 180ms after the pointer left both the link
 // and the card, at once on a press on the link (which still opens it), a menu opened, or Escape; another link pointed while it is open
-// takes it over at once. A link the core can read (an email, a still.fail chat: `link_tab_kind`) is read only once its
-// card first opens, its card a skeleton till then, then the rich card; any other link, or one that could not be read,
+// takes it over at once. A link the server can preview (`link_previews`) is read only once its card first opens, its card
+// a skeleton till then, then the rich card (`link_preview_cards.pion`); any other link, or one that could not be read,
 // shows the destination tile: the provider's mark (`providerFromHref`, else the puzzle), the link's words, and
-// `App · host/path` where that says more than the words. The card keeps what it showed through its way out.
+// `App · host/path` where that says more than the words. The card keeps what it showed through its way out, and goes at
+// once as the page it is on is left.
 
 import "comma_app_state"
 import "comma_tokens"
@@ -165,7 +166,7 @@ pub fn link_tile_url(href : String, label : String) -> String {
 }
 
 ///|
-/// What a link's card shows: the tile, the skeleton while the core reads it, or the read email or chat.
+/// What a link's card shows: the tile, the skeleton while the core reads it, or what was read.
 #derive(Eq)
 pub enum LinkCardFace {
   LinkTile
@@ -174,10 +175,10 @@ pub enum LinkCardFace {
 }
 
 ///|
-/// What link `href` shows now in `m`: the core reads emails and still.fail chats alone (`link_tab_kind`); any other link,
-/// or one read as gone, shows its tile.
+/// What link `href` shows now in `m`: a link with no preview to ask for (`link_previews`), or one read as gone, shows its
+/// tile.
 pub fn link_card_face(m : comma_app_state::AppModel, href : String) -> LinkCardFace {
-  if comma_app_state::link_tab_kind(href) == "" {
+  if !comma_app_state::link_previews(href) {
     return LinkCardFace::LinkTile
   }
   match m.link_view(href) {
@@ -203,32 +204,6 @@ fn link_words(rs : Array[text::Run], k : Int) -> String {
   if w != "" { w } else { let h = link_host(href); if h != "" { h } else { href } }
 }
 
-// (the card open now in any message, for the handoff: one opening while another is open takes over at once)
-let link_card_open : signals::Ref[Option[(Int, () -> Unit)]] = signals::ref_new(None)
-
-let link_card_ids : signals::Ref[Int] = signals::ref_new(0)
-
-// (the menu opened last in a conversation, on which view, and where it was asked for: HoverCard.tsx `suspendHoverCards`)
-let link_card_menu : signals::Ref[Option[(view::View, comma_ui::ContextMenu, Double, Double)]] = signals::ref_new(None)
-
-// The card open now shut, and none opened while `menu`, about to open on `v` at (`x`, `y`) of the window, is open.
-fn link_cards_wait(v : view::View, menu : comma_ui::ContextMenu, x : Double, y : Double) -> Unit {
-  link_card_menu.v = Some((v, menu, x, y))
-  match link_card_open.v {
-    Some((_, close)) => close()
-    None => ()
-  }
-}
-
-// (whether no card opens now: a menu is open, or one closed and left the pointer where it was asked for, on the link still
-// under it)
-fn link_cards_waiting(v : view::View) -> Bool {
-  match link_card_menu.v {
-    Some((on, menu, x, y)) if on.alive() => signals::untracked(fn() { menu.is_open() }) || v.tree.pointer_said() == (x, y)
-    _ => false
-  }
-}
-
 ///|
 /// The previews of the links of `words` (a node of words in pieces, its links pressed through `links`), `runs` its runs
 /// as they are now, floating in the conversation's layer; the rich ones read through `model`.
@@ -249,6 +224,7 @@ pub fn link_hover_card_node(layer : comma_ui::Layer, anchor : view::View, m : co
   link_hover_attach(layer, anchor, fn() { if anchor.pointed() { (0, href) } else { (-1, "") } }, fn(_k : Int) { label }, fn(_k : Int, _href : String) { None }, Some(m))
 }
 
+// The cards of the web links of `anchor`: see `run_card_attach`.
 fn link_hover_attach(
   layer : comma_ui::Layer,
   anchor : view::View,
@@ -257,75 +233,119 @@ fn link_hover_attach(
   piece_of : (Int, String) -> Option[(Double, Double) -> Option[(Double, Double, Double, Double)]],
   model : Option[comma_app_state::AppModel],
 ) -> Unit {
-  link_card_ids.v = link_card_ids.v + 1
-  let id = link_card_ids.v
+  let ask = fn(href : String, c : comma_app_state::WorkCmd) {
+    match model {
+      Some(m) if comma_app_state::link_previews(href) => m.ask_work(c)
+      _ => ()
+    }
+  }
+  run_card_attach(layer, anchor, pointed_link, piece_of, RunCard::{
+    open_ms: link_hover_open_ms,
+    close_ms: link_hover_close_ms,
+    boundary: None,
+    opened: fn(href : String) { ask(href, comma_app_state::WorkCmd::HoverLink(href, "")) },
+    closed: fn(href : String) { ask(href, comma_app_state::WorkCmd::CloseLink(href, "")) },
+    label: label_of,
+    body: fn(c : view::View, k : Int, href : String, open : () -> Bool) -> () -> Double {
+      let label = label_of(k)
+      // (what it shows, held as it was from the moment it goes: a read let go then is not a card to be read again)
+      let held : signals::Ref[LinkCardFace] = signals::ref_new(LinkCardFace::LinkTile)
+      let face = c.memo_by(fn() -> LinkCardFace {
+        if open() {
+          held.v = match model { Some(m) => link_card_face(m, href); None => LinkCardFace::LinkTile }
+        }
+        held.v
+      }, fn(a, b) { a == b })
+      // (a rich card settles as it comes in; read again while it stands, it is there)
+      let settled = signals::ref_new(false)
+      c.switch_by(face, fn(body : view::View, now : LinkCardFace) -> Unit {
+        link_card_body(body, layer, model, now, href, label)
+        let rich = now is LinkCardFace::LinkRich(_)
+        if rich && !settled.v {
+          link_settles(body)
+        }
+        settled.v = rich
+      })
+      fn() { if face() != LinkCardFace::LinkTile { link_card_wide } else { comma_ui::tw(80.0) } }
+    },
+  })
+}
+
+// What the cards over runs of words are: their delays, the box they stay inside (the window for none), what is done as
+// one opens and as it closes, what each is read out as (by its run), and what `body` makes in it, answering how wide it
+// would be.
+struct RunCard {
+  open_ms : Double
+  close_ms : Double
+  boundary : Option[view::View]
+  opened : (String) -> Unit
+  closed : (String) -> Unit
+  label : (Int) -> String
+  body : (view::View, Int, String, () -> Bool) -> () -> Double
+}
+
+// The hover cards of what in `anchor` the pointer is on, as `pointed_link` says it (its run and where it leads; -1 for
+// none), each beside its own piece of `anchor` (HoverCard.tsx, its trigger a run of words).
+fn run_card_attach(
+  layer : comma_ui::Layer,
+  anchor : view::View,
+  pointed_link : () -> (Int, String),
+  piece_of : (Int, String) -> Option[(Double, Double) -> Option[(Double, Double, Double, Double)]],
+  kind : RunCard,
+) -> Unit {
+  let turn = comma_ui::HoverTurn::new()
   let of_link : signals::Signal[(Int, String)] = signals::signal((-1, ""))
   let open : signals::Signal[Bool] = signals::signal(false)
   let instant : signals::Signal[Bool] = signals::signal(false)
   let timer : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
   let stop_timer = fn() { (timer.v)(); timer.v = fn() { () } }
-  let forget = fn() {
-    match link_card_open.v {
-      Some((other, _)) if other == id => link_card_open.v = None
-      _ => ()
-    }
-  }
+  let forget = fn() { turn.leave() }
   let active_href : signals::Ref[String] = signals::ref_new("")
   let close_active = fn() {
     let prev = active_href.v
     if prev != "" {
       active_href.v = ""
-      match model {
-        Some(m) => m.ask_work(comma_app_state::WorkCmd::CloseLink(prev, ""))
-        None => ()
-      }
+      (kind.closed)(prev)
     }
   }
   let shut = fn() {
     stop_timer()
     forget()
-    close_active()
     instant.set(true)
     open.set(false)
+    close_active()
   }
   anchor.owns(fn() {
     stop_timer()
     forget()
     close_active()
   })
+  // (the page left (another route's, another conversation's): it keeps its views, the pointer never seen to leave them)
+  let _ = anchor.when_active(while_covered=true, fn() { shut })
   let show_link = fn(k : Int, href : String, at_once : Bool) {
     let prev = active_href.v
     if prev != "" && prev != href {
       close_active()
     }
     of_link.set((k, href))
-    match link_card_open.v {
-      Some((other, close)) if other != id => {
-        close()
-        instant.set(true)
-      }
-      _ => instant.set(at_once)
-    }
-    link_card_open.v = Some((id, shut))
-    match model {
-      Some(m) if comma_app_state::link_tab_kind(href) != "" => {
-        active_href.v = href
-        m.ask_work(comma_app_state::WorkCmd::HoverLink(href, ""))
-      }
-      _ => ()
+    let took = turn.take(shut)
+    instant.set(took || at_once)
+    if active_href.v != href {
+      active_href.v = href
+      (kind.opened)(href)
     }
     comma_ui::cause(fn() { open.set(true) })
   }
   let card_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
-  let in_card = fn() { match card_ref.v { Some(c) => c.pointed(); None => false } }
+  let in_card = fn() { match card_ref.v { Some(c) => c.pointed_in(); None => false } }
   let close_later = fn() {
     stop_timer()
-    timer.v = ui::after(anchor, link_hover_close_ms, fn() {
+    timer.v = ui::after(anchor, kind.close_ms, fn() {
       timer.v = fn() { () }
       if !in_card() {
         forget()
-        close_active()
         comma_ui::cause(fn() { open.set(false) })
+        close_active()
       }
     })
   }
@@ -333,20 +353,22 @@ fn link_hover_attach(
     stop_timer()
     let (k, href) = on
     if k < 0 {
+      comma_ui::hover_cards_left()
       if signals::untracked(fn() { open.get() }) { close_later() }
       return
     }
-    if link_cards_waiting(anchor) {
+    if comma_ui::hover_cards_waiting(anchor) {
       return
     }
     let now_open = signals::untracked(fn() { open.get() })
-    let other_open = match link_card_open.v { Some((other, _)) => other != id; None => false }
-    if now_open || other_open {
+    if now_open || turn.other_open() {
       show_link(k, href, true)
+    } else if kind.open_ms <= 0.0 {
+      show_link(k, href, false)
     } else {
-      timer.v = ui::after(anchor, link_hover_open_ms, fn() {
+      timer.v = ui::after(anchor, kind.open_ms, fn() {
         timer.v = fn() { () }
-        if signals::untracked(pointed_link) == (k, href) && !link_cards_waiting(anchor) { show_link(k, href, false) }
+        if signals::untracked(pointed_link) == (k, href) && !comma_ui::hover_cards_waiting(anchor) { show_link(k, href, false) }
       })
     }
   }, at_start=false)
@@ -367,16 +389,29 @@ fn link_hover_attach(
         slot.switch_by(fn() { of_link.get() }, fn(s : view::View, key : (Int, String)) -> Unit {
           let (k, href) = key
           if k < 0 { return }
-          let label = label_of(k)
+          let label = (kind.label)(k)
           let c = s.box(fn(c : view::View) -> Unit {
             let e = comma_ui::opening(c, fn() { open.get() }, comma_tokens::ms_hover_card_enter, comma_tokens::ms_hover_card_exit)
+            let want = (kind.body)(c, k, href, fn() { open.get() })
             let room = fn() {
-              let ww = ui::window_size_now().0
-              let rich = match model { Some(m) => link_card_face(m, href) != LinkCardFace::LinkTile; None => false }
-              let want = if rich { 384.0 } else { comma_ui::tw(80.0) }
-              if ww > 0.0 { comma_ui::hover_card_width(want, ww) } else { want }
+              let bw = match kind.boundary {
+                Some(b) => match b.laid_size_told() { Some((w, _)) => w; None => 0.0 }
+                None => ui::window_size_now().0
+              }
+              if bw > 0.0 { comma_ui::hover_card_width(want(), bw) } else { want() }
             }
-            let _ = c.beside(anchor.id(), side=view::Side::Bottom, along=view::Along::Start, offset=comma_tokens::space_md, padding=comma_ui::hover_card_boundary_padding, piece?=piece_of(k, href))
+            // (inside its box: moved along its line where that is short of room)
+            let piece = match (kind.boundary, piece_of(k, href)) {
+              (Some(b), Some(at)) => Some(fn(aw : Double, ah : Double) -> Option[(Double, Double, Double, Double)] {
+                let (px, py, pw, ph) = at(aw, ah)?
+                let ax = anchor.rect().0
+                let (bx, _, bw, _) = b.rect()
+                if bw <= 0.0 { return Some((px, py, pw, ph)) }
+                Some((comma_ui::hover_card_x(ax + px, pw, signals::untracked(room), bx, bw) - ax, py, pw, ph))
+              })
+              (_, at) => at
+            }
+            let _ = c.beside(anchor.id(), side=view::Side::Bottom, along=view::Along::Start, offset=comma_tokens::space_md, padding=comma_ui::hover_card_boundary_padding, piece?=piece)
             let _ = c
             .width(view::Live::By(fn() { Some(room()) }))
             .min_width(view::Live::Is(Some(0.0)))
@@ -389,12 +424,9 @@ fn link_hover_attach(
             let _ = c
             .scale(view::Live::By(fn() { if open.get() { from + (1.0 - from) * shown() } else { 1.0 } }))
             .alpha(view::Live::By(fn() { let v = shown(); if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v } }))
-            c.switch_by(fn() { match model { Some(m) => link_card_face(m, href); None => LinkCardFace::LinkTile } }, fn(body : view::View, face : LinkCardFace) -> Unit {
-              link_card_body(body, face, href, label)
-            })
           })
           card_ref.v = Some(c)
-          c.reacts(fn() { c.pointed() }, fn(on : Bool) {
+          c.reacts(fn() { c.pointed_in() }, fn(on : Bool) {
             if on {
               stop_timer()
             } else if signals::untracked(fn() { open.get() }) && signals::untracked(pointed_link).0 < 0 {
@@ -410,13 +442,23 @@ fn link_hover_attach(
   })
 }
 
+// (`.comma-recommendation-link-card[data-kind]` `@starting-style`: from opacity 0, xxs lower and an xxs blur, over
+// state-change on smooth-out)
+fn link_settles(body : view::View) -> Unit {
+  let e = comma_ui::opening(body, fn() { true }, comma_tokens::ms_state_change, comma_tokens::ms_state_change, in_ease=comma_tokens::ease_smooth_out)
+  let _ = body
+  .alpha(view::Live::By(fn() { e.shown(body) }))
+  .offset(view::Live::By(fn() { (0.0, comma_tokens::space_xxs * (1.0 - e.shown(body))) }))
+  .blur(view::Live::By(fn() { comma_tokens::space_xxs * (1.0 - e.shown(body)) }))
+}
+
 ///|
-/// What a link's card holds for `face` in `body`: the tile for `href` worded `label`, the skeleton, or the email or chat.
-pub fn link_card_body(body : view::View, face : LinkCardFace, href : String, label : String) -> Unit {
-  match face {
-    LinkCardFace::LinkTile => link_tile(body, href, label)
-    LinkCardFace::LinkSkeleton => link_skeleton(body)
-    LinkCardFace::LinkRich(v) => link_rich(body, v, href, label)
+/// What a link's card holds for `face` in `body`: the tile for `href` worded `label`, the skeleton, or what was read.
+pub fn link_card_body(body : view::View, layer : comma_ui::Layer, model : Option[comma_app_state::AppModel], face : LinkCardFace, href : String, label : String) -> Unit {
+  match (face, model) {
+    (LinkCardFace::LinkSkeleton, _) => link_skeleton(body)
+    (LinkCardFace::LinkRich(v), Some(m)) => link_rich_card(body, layer, m, v, href)
+    _ => link_tile(body, href, label)
   }
 }
 
@@ -446,76 +488,6 @@ fn link_thumb(parent : view::View, href : String) -> Unit {
     }
     if !drawn {
       let _ = comma_ui::icon_node(th, ic("PuzzleIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().text_tertiary })
-    }
-  })
-}
-
-// (LinkPreviewSkeleton (`.comma-recommendation-link-card-skeleton`, the rich card's `md`): its rows with a 16-high bar
-// (radius-xs, bg-quaternary) where each line lands: state and time 19% at either end, the title, the detail 74%, the
-// person 24% and a chip 21% at the end; `md` apart, the body's `lg`)
-fn link_skeleton(body : view::View) -> Unit {
-  let p = comma_tokens::space_md
-  let _ = body.gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((p, p, p, p))).min_width(view::Live::Is(Some(0.0))).says(view::Live::Is(Some(view::said(view::Role::Status, label=msg("common_loading")))))
-  let bar = fn(row : view::View, share : Double) {
-    let _ = row.box(fn(b : view::View) -> Unit {
-      let _ = b.height(view::Live::Is(Some(comma_tokens::space_xl))).radius(view::Live::Is(comma_tokens::radius_xs)).ground(view::Live::By(fn() { comma_ui::colors().bg_quaternary }))
-      if share >= 1.0 {
-        let _ = b.fills_across(view::Live::Is(true)).grow(view::Live::Is(1.0))
-      } else {
-        let _ = b.width(view::Live::By(fn() { match row.laid_size_told() { Some((w, _)) => Some(w * share); None => Some(0.0) } })).shrink(view::Live::Is(0.0))
-      }
-    })
-  }
-  let ends = fn(a : Double, b : Double) {
-    let _ = body.box(fn(r : view::View) -> Unit {
-      let _ = r.row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::Between)).fills_across(view::Live::Is(true))
-      bar(r, a)
-      bar(r, b)
-    })
-  }
-  ends(0.19, 0.19)
-  let _ = body.box(fn(r : view::View) -> Unit {
-    let _ = r.gap(view::Live::Is(comma_tokens::space_lg)).fills_across(view::Live::Is(true))
-    let _ = r.box(fn(t : view::View) -> Unit {
-      let _ = t.row(view::Live::Is(true)).fills_across(view::Live::Is(true))
-      bar(t, 1.0)
-    })
-    let _ = r.box(fn(t : view::View) -> Unit {
-      let _ = t.row(view::Live::Is(true)).fills_across(view::Live::Is(true))
-      bar(t, 0.74)
-    })
-    let _ = r.box(fn(t : view::View) -> Unit {
-      let _ = t.row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::Between)).fills_across(view::Live::Is(true))
-      bar(t, 0.24)
-      bar(t, 0.21)
-    })
-  })
-}
-
-// (a read email or still.fail chat as the rich card's rows (`.comma-recommendation-link-card`, `md` round, `md` apart): the
-// provider's mark and its name over the title (one line), the sender or status after it in text-tertiary)
-fn link_rich(body : view::View, v : comma_app_state::LinkView, href : String, label : String) -> Unit {
-  let (title, detail) = match v {
-    comma_app_state::LinkView::LinkMail(x) => (x.title, x.sender)
-    comma_app_state::LinkView::LinkStillfail(x) => (x.title, if x.station != "" { x.station } else { x.status })
-    _ => ("", "")
-  }
-  let p = comma_tokens::space_md
-  let _ = body.gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((p, p, p, p))).min_width(view::Live::Is(Some(0.0)))
-  let app = match link_provider(href) { Some((_, a)) => a; None => link_host(href) }
-  let _ = body.box(fn(meta : view::View) -> Unit {
-    let _ = meta.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).min_width(view::Live::Is(Some(0.0)))
-    match link_provider(href) {
-      Some((id, _)) => { let _ = comma_ui::brand_logo_node(meta, id, comma_tokens::space_xl) }
-      None => ()
-    }
-    let _ = words_node(meta, fn() { app }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, max_lines=1)
-  })
-  let _ = body.box(fn(st : view::View) -> Unit {
-    let _ = st.gap(view::Live::Is(comma_tokens::space_xxs)).min_width(view::Live::Is(Some(0.0)))
-    let _ = words_node(st, fn() { if title != "" { title } else { label } }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
-    if detail != "" {
-      let _ = words_node(st, fn() { detail }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, max_lines=1)
     }
   })
 }

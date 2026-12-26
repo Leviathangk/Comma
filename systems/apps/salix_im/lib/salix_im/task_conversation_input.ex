@@ -56,7 +56,7 @@ defmodule SalixIM.TaskConversationInput do
          :ok <- validate_parent_refs(group_id, source_refs),
          :ok <- admit_teams_task(published, group, initial, source_refs),
          :ok <- request_loop(group, conversation_id, worker_agent_id, attrs["loop"]),
-         initial = loop_command(initial, attrs["loop"]),
+         initial = loop_command(initial, attrs),
          {:ok, owner_user_id} <- owner_user_id(group_id, attrs, source_refs),
          attrs <- sandbox_place(attrs, group, conversation_id, source_refs),
          now <-
@@ -226,6 +226,20 @@ defmodule SalixIM.TaskConversationInput do
   end
 
   defp apply_cua_default_model(_published, _group, attrs), do: attrs
+
+  # The preset opens with context only. Keep the placed model without routing an empty turn.
+  defp configure_model(
+         %{
+           "initial_delivery" => :context,
+           "conversation" => %{"metadata" => %{"proactive_reflection" => %{"preset" => true}}}
+         } = spec,
+         _,
+         _,
+         _,
+         _,
+         _
+       ),
+       do: {:ok, spec}
 
   defp configure_model(spec, nil, group, attrs, delegator_id, worker),
     do:
@@ -497,7 +511,14 @@ defmodule SalixIM.TaskConversationInput do
   end
 
   # The command carries its Loop request for the Worker's guidance.
-  defp loop_command(initial, %{} = request), do: Map.put(initial, :task_loop_request, request)
+  defp loop_command(initial, %{
+         "conversation_metadata" => %{"proactive_reflection" => %{"preset" => true}}
+       }),
+       do: initial
+
+  defp loop_command(initial, %{"loop" => %{} = request}),
+    do: Map.put(initial, :task_loop_request, request)
+
   defp loop_command(initial, _request), do: initial
 
   # A Task that runs on a station (`runs_on`) is run by a Session of that

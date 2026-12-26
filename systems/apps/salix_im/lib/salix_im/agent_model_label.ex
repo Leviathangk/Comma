@@ -21,15 +21,34 @@ defmodule SalixIM.AgentModelLabel do
   @own_login_runtimes ~w(codex claude agy grok devin hermes kiro dsh pi cursor copilot)
 
   @doc """
+  Formats a runtime/model pair into a bounded Task-card display label.
+  """
+  @spec format_runtime_label(term(), term()) :: String.t()
+  def format_runtime_label(runtime, model) do
+    runtime = trim(runtime)
+    model = trim(model)
+
+    cond do
+      runtime != "" and model != "" -> runtime <> " · " <> model
+      runtime != "" and runtime in @own_login_runtimes -> runtime <> " · runtime default"
+      runtime != "" -> runtime
+      model != "" -> model
+      true -> ""
+    end
+    |> trim()
+    |> String.slice(0, @max_label_length)
+  end
+
+  @doc """
   `session_model` is the Task Session's own model choice
   (`SalixAgent.ModelChoice`), kept on the Worker participant's payload.
   """
-  @spec resolve(term(), term()) :: String.t()
-  def resolve(agent_id, session_model \\ nil) do
+  @spec resolve(term(), term(), keyword()) :: String.t()
+  def resolve(agent_id, session_model \\ nil, opts \\ []) do
     with agent_id when agent_id != "" <- trim(agent_id),
          {:ok, agent} <- GroupDirectory.get_agent(agent_id) do
       agent
-      |> label(agent["station_binding"], session_model)
+      |> label(agent["station_binding"], session_model, opts)
       |> trim()
       |> String.slice(0, @max_label_length)
     else
@@ -40,7 +59,8 @@ defmodule SalixIM.AgentModelLabel do
   defp label(
          _agent,
          %{"runs_on" => %{}, "model" => %{"provider" => provider} = model},
-         session_model
+         session_model,
+         _opts
        ) do
     provider = trim(provider)
 
@@ -50,27 +70,73 @@ defmodule SalixIM.AgentModelLabel do
     ])
   end
 
+  defp label(agent, binding, session_model, opts) do
+    case maybe_cmft_label(agent, opts) do
+      {:ok, label} -> label
+      :passthrough -> non_station_label(agent, binding, session_model)
+    end
+  end
+
   # A Task Session inside Salix runs its own choice: the Router's, or the
   # Group's default Task model (`SalixAgent.TaskModel`).
-  defp label(_agent, _binding, %{"kind" => "catalog", "model" => model}) when is_binary(model),
-    do: trim(model)
+  defp non_station_label(_agent, _binding, %{"kind" => "catalog", "model" => model})
+       when is_binary(model),
+       do: trim(model)
 
-  defp label(_agent, _binding, %{"kind" => "platform"}), do: platform_name()
+  defp non_station_label(_agent, _binding, %{"kind" => "platform"}), do: platform_name()
 
-  defp label(%{"model" => %{"kind" => kind, "model" => model}}, _binding, _session_model)
+  defp non_station_label(
+         %{"model" => %{"kind" => kind, "model" => model}},
+         _binding,
+         _session_model
+       )
        when kind in ["catalog", "runtime"],
        do: trim(model)
 
-  defp label(_agent, _binding, _session_model), do: platform_name()
+  defp non_station_label(_agent, _binding, _session_model), do: platform_name()
+
+  defp maybe_cmft_label(agent, opts) when is_list(opts) do
+    conversation = Keyword.get(opts, :conversation)
+
+    if is_map(conversation) and is_nil(conversation["runs_on"]) and
+         not triage_investigation?(conversation) do
+      cmft_model_label(conversation, agent)
+    else
+      :passthrough
+    end
+  end
+
+  defp maybe_cmft_label(_agent, _opts), do: :passthrough
+
+  defp triage_investigation?(conversation) do
+    get_in(conversation, ["metadata", "triage_investigation"]) == true or
+      is_map(get_in(conversation, ["source_refs", "triage_investigation"]))
+  end
+
+  defp cmft_model_label(conversation, agent) do
+    mod = SystemsRuntime.get_env(:salix_im, :cmft_model_label_mod)
+
+    if is_atom(mod) and not is_nil(mod) and Code.ensure_loaded?(mod) and
+         function_exported?(mod, :resolve_worker_model_label, 2) do
+      try do
+        case mod.resolve_worker_model_label(conversation, agent) do
+          {:ok, label} when is_binary(label) -> {:ok, label}
+          _ -> :passthrough
+        end
+      rescue
+        _ -> :passthrough
+      catch
+        :exit, _ -> :passthrough
+      end
+    else
+      :passthrough
+    end
+  end
 
   defp runtime_label("", _models), do: ""
 
   defp runtime_label(provider, models) do
-    case Enum.find_value(models, &nonblank(&1.())) do
-      nil when provider in @own_login_runtimes -> provider <> " · runtime default"
-      nil -> provider
-      model -> provider <> " · " <> model
-    end
+    format_runtime_label(provider, Enum.find_value(models, &nonblank(&1.())))
   end
 
   defp runtime_choice_model(%{"kind" => "runtime", "provider" => provider} = choice, provider),

@@ -342,20 +342,33 @@ pub struct Conversation {
   pub updated_at : Option[Double]
   pub archived_at : Option[Double]
   pub accepted_message_id : Option[String]
+  // A Task's own: the conversation it was delegated from, and the person's words there it came of (the last alone in
+  // `parent_message`), as only a read of the whole Task says them (comma/conversations.ex `put_task_origin_message`).
+  pub parent_conversation_id : Option[String]
+  pub parent_message : Option[SalixMessage]
+  pub parent_messages : Array[SalixMessage]
   pub raw : json::Json
+}
+
+fn decode_messages_at(v : json::Json, key : String, path : String) -> Result[Option[Array[SalixMessage]], DecodeError] {
+  match opt_array(v, key, path)? {
+    None => Ok(None)
+    Some(rows) => {
+      let out : Array[SalixMessage] = []
+      for i, r in rows {
+        out.push(decode_message(r, path + "." + key + "[" + i.to_string() + "]")?)
+      }
+      Ok(Some(out))
+    }
+  }
 }
 
 pub fn decode_conversation(v : json::Json, path : String) -> Result[Conversation, DecodeError] {
   let _ = obj_of(v, path)?
-  let messages = match opt_array(v, "messages", path)? {
-    None => None
-    Some(rows) => {
-      let out : Array[SalixMessage] = []
-      for i, r in rows {
-        out.push(decode_message(r, path + ".messages[" + i.to_string() + "]")?)
-      }
-      Some(out)
-    }
+  let messages = decode_messages_at(v, "messages", path)?
+  let parent_message = match v.get("parent_message") {
+    None | Some(json::Json::Null) => None
+    Some(r) => Some(decode_message(r, path + ".parent_message")?)
   }
   Ok(Conversation::{
     group_id: req_str(v, "group_id", path)?,
@@ -375,6 +388,9 @@ pub fn decode_conversation(v : json::Json, path : String) -> Result[Conversation
     updated_at: opt_num(v, "updated_at", path)?,
     archived_at: opt_num(v, "archived_at", path)?,
     accepted_message_id: non_empty_opt(v, "accepted_message_id", path)?,
+    parent_conversation_id: non_empty_opt(v, "parent_conversation_id", path)?,
+    parent_message,
+    parent_messages: decode_messages_at(v, "parent_messages", path)?.unwrap_or([]),
     raw: v,
   })
 }
@@ -483,6 +499,8 @@ pub struct TaskConversation {
   pub together_count : Option[Int]
   // A Loop Task's Loop as `taskLoop` reads it (comma/task-loop.ts:52); one this client cannot read is none.
   pub task_loop : Option[TaskLoop]
+  // The model the Task runs on (`taskModelSummarySchema`, comma/schemas.ts:376); one unreadable is none.
+  pub model : Option[TaskModelSummary]
   // A coding Task's pull request (`taskPullRequestSchema`, comma/schemas.ts:309); one unreadable is none.
   pub pull_request : Option[TaskPullRequest]
   // The Monoid (`still.fail`) station's workspace a Comma-initiated Task runs on (`taskRunsOnSchema`,
@@ -532,14 +550,23 @@ pub struct TaskLoop {
   pub cadence : TaskCadence
   // When it runs next (Unix ms): an active Loop on a schedule alone says it.
   pub next_run_at : Option[Int64]
+  // How many runs it stops after, when it stops (Unix ms), and what it goes on until, in the person's words.
+  pub max_runs : Option[Int64]
+  pub ends_at : Option[Int64]
+  pub until : Option[String]
+  // When it began, how many times it has woken and when last, and when it ended (Unix ms).
+  pub started_at : Int64
+  pub wake_count : Int64
+  pub last_wake_at : Option[Int64]
+  pub ended_at : Option[Int64]
 }
 
 // (`instant`: a whole number not below 0; Ok(None) where the key is not there, Err where it is anything else)
 fn opt_instant(v : json::Json, key : String) -> Result[Option[Int64], Unit] {
   match v.get(key) {
     None => Ok(None)
-    Some(_) =>
-      match v.get_i64(key) {
+    Some(x) =>
+      match safe_integer(x) {
         Some(n) if n >= 0L => Ok(Some(n))
         _ => Err(())
       }
@@ -552,29 +579,39 @@ fn decode_cadence(c : json::Json) -> TaskCadence {
     _ => ()
   }
   match (c.get_str("cron"), c.get_str("timezone")) {
-    (Some(cron), Some(zone)) if cron != "" && cron.length() <= 256 && zone != "" && zone.length() <= 256 => return TaskCadence::Cron(cron, zone)
+    (Some(cron), Some(zone)) if cron != "" && utf16_length(cron) <= 256 && zone != "" && utf16_length(zone) <= 256 => return TaskCadence::Cron(cron, zone)
     _ => ()
   }
   match c.get_str("events") {
-    Some(e) if e != "" && e.length() <= 2048 => TaskCadence::Events(e)
+    Some(e) if e != "" && utf16_length(e) <= 2048 => TaskCadence::Events(e)
     _ => TaskCadence::NoCadence
   }
 }
 
 // `taskLoop` (comma/task-loop.ts:52): none where the Task has no Loop or this client cannot read it. The schema's
-// `started_at` and `wake_count` are asked for as it asks; a cadence or a reason not known leaves only itself unsaid.
+// `started_at` and `wake_count` are asked for as it asks, and any other field said must be as it says (a null is not):
+// one that is not leaves the Loop unread. A cadence or a reason not known leaves only itself unsaid.
 pub fn decode_task_loop(v : json::Json) -> Option[TaskLoop] {
   let state = v.get_str("state")?
   if !["pending", "active", "paused", "ended"].contains(state) {
     return None
   }
-  match (opt_instant(v, "started_at"), opt_instant(v, "wake_count")) {
-    (Ok(Some(_)), Ok(Some(_))) => ()
+  let (started_at, wake_count) = match (opt_instant(v, "started_at"), opt_instant(v, "wake_count")) {
+    (Ok(Some(at)), Ok(Some(n))) => (at, n)
     _ => return None
   }
-  let next_run_at = match opt_instant(v, "next_run_at") {
-    Ok(n) => n
-    Err(_) => return None
+  let (max_runs, ends_at) = match (opt_instant(v, "max_runs"), opt_instant(v, "ends_at")) {
+    (Ok(n), Ok(at)) if n != Some(0L) => (n, at)
+    _ => return None
+  }
+  let (last_wake_at, next_run_at, ended_at) = match (opt_instant(v, "last_wake_at"), opt_instant(v, "next_run_at"), opt_instant(v, "ended_at")) {
+    (Ok(last), Ok(next), Ok(ended)) => (last, next, ended)
+    _ => return None
+  }
+  let until = match v.get("until") {
+    None => None
+    Some(json::Json::Str(s)) if s != "" && utf16_length(s) <= 2048 => Some(s)
+    Some(_) => return None
   }
   let known = if state == "paused" {
     ["waiting", "budget", "exited", "failed", "quota", "undeliverable"]
@@ -591,7 +628,7 @@ pub fn decode_task_loop(v : json::Json) -> Option[TaskLoop] {
     Some(c) => decode_cadence(c)
     None => TaskCadence::NoCadence
   }
-  Some(TaskLoop::{ state, reason, cadence, next_run_at })
+  Some(TaskLoop::{ state, reason, cadence, next_run_at, max_runs, ends_at, until, started_at, wake_count, last_wake_at, ended_at })
 }
 
 // `taskPullRequestSchema` (comma/schemas.ts:309): its number, its state (open | draft | merged | closed) and the
@@ -611,6 +648,33 @@ fn decode_task_pull_request(v : json::Json) -> Option[TaskPullRequest] {
     return None
   }
   Some(TaskPullRequest::{ number: number.to_int(), state, url })
+}
+
+///|
+/// The model a Task runs on, as its list row carries it (`taskModelSummarySchema`): `platform` Comma's own, `catalog` a
+/// catalog model, `runtime` a provider's; its name, provider and maker ("" not said).
+#derive(Eq)
+pub struct TaskModelSummary {
+  pub kind : String
+  pub name : String
+  pub provider : String
+  pub vendor : String
+}
+
+// (it decorates a row: whatever is not as the schema has it leaves the Task without, `.catch(undefined)`)
+fn decode_task_model(v : json::Json) -> Option[TaskModelSummary] {
+  let kind = v.get_str("kind")?
+  if !["platform", "catalog", "runtime"].contains(kind) {
+    return None
+  }
+  let part = fn(key : String, max : Int) -> Option[String] {
+    match v.get(key) {
+      None | Some(json::Json::Null) => Some("")
+      Some(json::Json::Str(s)) if s != "" && utf16_length(s) <= max => Some(s)
+      _ => None
+    }
+  }
+  Some(TaskModelSummary::{ kind, name: part("name", 256)?, provider: part("provider", 128)?, vendor: part("vendor", 128)? })
 }
 
 pub fn decode_task(v : json::Json, path : String) -> Result[TaskConversation, DecodeError] {
@@ -641,16 +705,12 @@ pub fn decode_task(v : json::Json, path : String) -> Result[TaskConversation, De
   }
   let latest_agent_text = match v.get_str("latest_agent_text") {
     Some(s) =>
-      if s.length() <= 2048 {
-        Some(s)
-      } else {
-        // Truncate cleanly at a UTF-8 code-point boundary instead of discarding the summary.
-        let mut cut = 2048
-        while cut > 0 && (s.code_unit_at(cut) & 0xC0) == 0x80 {
-          cut -= 1
-        }
-        Some(s.slice(0, cut).to_string())
-      }
+      // (`.max(2_048)`, UTF-16 units; a longer one is cut there, never inside a character, instead of discarded)
+      Some(utf16_prefix(s, 2048))
+    None => None
+  }
+  let model = match v.get("model") {
+    Some(m) => decode_task_model(m)
     None => None
   }
   let latest_collab_message = match v.get("latest_collab_message") {
@@ -691,6 +751,7 @@ pub fn decode_task(v : json::Json, path : String) -> Result[TaskConversation, De
     together: opt_str_array(v, "together", path)?.unwrap_or([]),
     together_count,
     task_loop,
+    model,
     pull_request,
     runs_on,
     station_host: None,
@@ -700,6 +761,21 @@ pub fn decode_task(v : json::Json, path : String) -> Result[TaskConversation, De
     },
     run_started_at: nullish_num(v, "run_started_at", path)?,
   })
+}
+
+// `commaConversationPreviewSchema` (api-schemas.ts:516): a mentioned Task's facts, read as a Task's own. What the schema
+// requires is required here too; a Loop it might carry is not read (only the summary and the list say a Task's Loop).
+pub fn decode_conversation_preview(v : json::Json, path : String) -> Result[TaskConversation, DecodeError] {
+  let _ = obj_of(v, path)?
+  let _ = req_enum(v, "kind", path, ["agent_task"])?
+  let _ = req_str(v, "activity_status", path)?
+  let _ = req_num(v, "updated_at", path)?
+  match v.get("freshness") {
+    Some(f) => { let _ = req_enum(f, "state", path + ".freshness", ["fresh", "stale", "unknown"])? }
+    None => return Err(DecodeError::new(path + ".freshness", "expected object"))
+  }
+  let t = decode_task(v, path)?
+  Ok(TaskConversation::{ ..t, loop_state: None, task_loop: None })
 }
 
 // `commaConversationListEventSchema` (api-schemas.ts:700), with the hints the Tasks stream also carries for the
@@ -736,6 +812,25 @@ pub fn decode_list_event(v : json::Json, path : String) -> Result[ConversationLi
   } else {
     Ok(ConversationListEvent::ResyncRequired(group, version))
   }
+}
+
+// One event of a Group's change feed (`changeEventSchema`, chat/persist.ts; Elixir `Comma.Conversations.change_frame/3`).
+pub enum ConversationChange {
+  Resync(String)
+  // Group, conversation, and whether it is gone.
+  Changed(String, String, Bool)
+}
+
+pub fn decode_conversation_change(v : json::Json, path : String) -> Result[ConversationChange, DecodeError] {
+  let ty = req_enum(v, "type", path, ["conversation_changes_resync_required", "conversation_changed"])?
+  let group = req_str_bounded(v, "group_id", path, 1, 1000000)?
+  let _ = req_str_bounded(v, "version", path, 1, 128)?
+  if ty == "conversation_changes_resync_required" {
+    return Ok(ConversationChange::Resync(group))
+  }
+  let conv = req_str_bounded(v, "conversation_id", path, 1, 1000000)?
+  let change = req_enum(v, "change", path, ["upsert", "delete", "message"])?
+  Ok(ConversationChange::Changed(group, conv, change == "delete"))
 }
 
 // One row of `GET /v1/comma/groups/:group_id/station-tasks` (`stationTasksSchema`, comma/schemas.ts:670-698;
@@ -923,6 +1018,8 @@ pub fn station_task_to_conversation(group_id : String, row : StationTaskRow) -> 
     together: [],
     together_count: None,
     task_loop: None,
+    // (its model is its host's word: `station_host.model`)
+    model: None,
     pull_request: None,
     runs_on: Some(row.station_id),
     station_host: Some(StationTaskHost::{

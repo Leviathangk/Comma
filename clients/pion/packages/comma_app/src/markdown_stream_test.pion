@@ -3,6 +3,7 @@
 
 import "comma_app_state"
 import "comma_i18n"
+import "comma_protocol"
 import "comma_ui"
 import "markdown"
 import "signals"
@@ -22,6 +23,7 @@ fn mst_inlines(sb : StringBuilder, xs : Array[markdown::Inline]) -> Unit {
       markdown::Inline::Link(u, t, i) => { sb.write_string("a<" + u + "|" + t + ">("); mst_inlines(sb, i); sb.write_string(")") }
       markdown::Inline::Image(u, t, i) => { sb.write_string("img<" + u + "|" + t + ">("); mst_inlines(sb, i); sb.write_string(")") }
       markdown::Inline::HtmlInline(t) => sb.write_string("html<" + t + ">")
+      markdown::Inline::Math(d, t) => sb.write_string((if d { "mm<" } else { "m<" }) + t + ">")
       _ => sb.write_string("?")
     }
   }
@@ -54,29 +56,40 @@ fn mst_block(sb : StringBuilder, b : markdown::Block) -> Unit {
   }
 }
 
-fn mst_said(bs : Array[markdown::Block]) -> String {
+fn mst_chat(sb : StringBuilder, b : comma_protocol::ChatBlock) -> Unit {
+  match b {
+    comma_protocol::ChatBlock::Plain(x) => mst_block(sb, x)
+    comma_protocol::ChatBlock::Boxed(c) => {
+      sb.write_string((if c.admonition { "BOX<" } else { "box<" }) + c.title + ">(")
+      for x in c.blocks { mst_chat(sb, x) }
+      sb.write_string(")")
+    }
+  }
+}
+
+fn mst_said(bs : Array[comma_protocol::ChatBlock]) -> String {
   let sb = StringBuilder()
   for b in bs {
-    mst_block(sb, b)
+    mst_chat(sb, b)
     sb.write_string("\n")
   }
   sb.to_string()
 }
 
 // (the stream's blocks, a list's items put together again)
-fn mst_streamed(bs : Array[StreamBlock]) -> Array[markdown::Block] {
-  let out : Array[markdown::Block] = []
+fn mst_streamed(bs : Array[StreamBlock]) -> Array[comma_protocol::ChatBlock] {
+  let out : Array[comma_protocol::ChatBlock] = []
   for b in bs {
     match (b.joins, b.block, if out.length() > 0 { Some(out[out.length() - 1]) } else { None }) {
-      (true, markdown::Block::List(_, _, more), Some(markdown::Block::List(start, tight, items))) => {
+      (true, comma_protocol::ChatBlock::Plain(markdown::Block::List(_, _, more)), Some(comma_protocol::ChatBlock::Plain(markdown::Block::List(start, tight, items)))) => {
         let all = items.copy()
         // (numbered on from the one before)
         match (start, b.block) {
-          (Some(n), markdown::Block::List(Some(k), _, _)) => debug_assert(k == n + items.length().to_int64(), "numbered on: \{k}")
+          (Some(n), comma_protocol::ChatBlock::Plain(markdown::Block::List(Some(k), _, _))) => debug_assert(k == n + items.length().to_int64(), "numbered on: \{k}")
           _ => ()
         }
         all.extend(more)
-        out[out.length() - 1] = markdown::Block::List(start, tight, all)
+        out[out.length() - 1] = comma_protocol::ChatBlock::Plain(markdown::Block::List(start, tight, all))
       }
       (true, _, _) => debug_assert(false, "an item after none")
       _ => out.push(b.block)
@@ -87,7 +100,7 @@ fn mst_streamed(bs : Array[StreamBlock]) -> Array[markdown::Block] {
 
 // (the whole source read at once, as the stream reads a message: the chat's rules)
 fn mst_whole(src : String) -> String {
-  mst_said(comma_ui::parse_chat_markdown(src).blocks)
+  mst_said(comma_ui::parse_chat_markdown(src))
 }
 
 // (`src` in chunks of `step` bytes: the stream's blocks at each against the whole source's)
@@ -107,7 +120,8 @@ let mst_pieces : Array[String] = [
   "```py\n", "```\n", "~~~\n", "  ```\n", "x = a[1]: 2\n", "> quote\n", "lazy\n", "| a | b |\n", "|---|---|\n", "| 1 | [r] |\n", "---\n", "===\n", "***\n",
   "[r]: https://e.com/a_b \"T \\\" & t\"\n", "see [r] and [R][] and [other]\n", "[other]: <x y>\n", "<div>\n", "</div>\n", "<!-- note\n", "-->\n", "<pre>\n", "</pre>\n",
   "* star\n", "10) ten\n", "- [x] done\n", "> - in quote\n", "\t tab\n", "1\n", "-\n", "text\r\n", "- ```\n", "中文段落\n", "[r]: /second\n",
-  "```\n```\n", "~~~https://example.org/info\n", "> ```\n", "> x = 1\n",
+  "```\n```\n", "~~~https://example.org/info\n", "> ```\n", "> x = 1\n", ":::note\n", "::: tip My title\n", ":::other\n", ":::\n", ":::\n", ":::\n", "  :::\n",
+  "| a | b |\n| c | d |\n", "| e | f |\n", "https://e.com/a\n---\n", "https://e.com/b\n", "one\r", ":::note\r\n", ":::\r\n", "\r\n",
 ]
 
 test "a reply streaming in: at every chunk its blocks are the whole source's, for sources of every kind of line" {
@@ -197,6 +211,33 @@ test "a chunk at the foot of a 60 KB list reads the last of its items alone" {
     }
     debug_assert(s.read - before < 60 * 400, "60 chunks read \{s.read - before} bytes")
   }
+}
+
+test "a chunk at the foot of a reply whose lines end in a carriage return too reads the last of it alone" {
+  let s = MarkdownStream::new()
+  let mut src = ""
+  for i in 0..<120 {
+    src = src + "Paragraph \{i} of a reply that goes on for long.\r\n\r\n"
+    let _ = s.blocks(src)
+  }
+  debug_assert(s.read < 120 * 400, "120 chunks read \{s.read} bytes")
+}
+
+test "a comment left open in a container is waited for over 16 KB, no more: a long reply after it is read by its last" {
+  let sb = StringBuilder()
+  sb.write_string(":::note\n<!-- n\n:::\n\n")
+  for i in 0..<600 { sb.write_string("Paragraph \{i} of a reply that goes on for long.\n\n") }
+  let mut src = sb.to_string()
+  let s = MarkdownStream::new()
+  let _ = s.blocks(src)
+  src = src + "x\n\ny"
+  let _ = s.blocks(src)
+  let before = s.read
+  for k in 0..<60 {
+    src = src + (if k % 4 == 0 { "\n\n" } else { " word\{k}" })
+    let _ = s.blocks(src)
+  }
+  debug_assert(s.read - before < 60 * 400, "60 chunks read \{s.read - before} bytes")
 }
 
 test "a chunk at the foot of a 70 KB reply reads and makes the last of it alone, and the reply ends as one read whole" {
@@ -345,16 +386,64 @@ test "Cycle 17 parity: O(delta) MarkdownStream::feed fast paths for open fences 
 test "markdown: an empty prose group draws its first slot without remounting" {
   let empty = MdGroup::{ id: 0, solo: false, top: 0.0, slots: [] }
   let groups = signals::signal([empty])
-  let blocks : Array[Option[markdown::Block]] = []
+  let blocks : Array[Option[comma_protocol::ChatBlock]] = []
   let t = ui::Tester::tree(fn(root : view::View) {
     markdown_node(root, MdPart::{ groups: fn() { groups.get() }, blocks, live_blocks: [], code: Highlighter::new() })
   }, w=480.0, h=240.0, theme=comma_ui::ui_theme, platform=0)
   t.run_for(50.0)
   let before = mst_shown(t)
-  blocks.push(Some(markdown::Block::Paragraph([markdown::Inline::Text("FirstChunk")])))
+  blocks.push(Some(comma_protocol::ChatBlock::Plain(markdown::Block::Paragraph([markdown::Inline::Text("FirstChunk")]))))
   groups.set([MdGroup::{ ..empty, slots: [MdSlot::{ id: 0, kind: 0, top: 0.0 }] }])
   t.run_for(100.0)
   let after = mst_shown(t)
   t.dispose()
   debug_assert(before.length() == 0 && after.join(" ").contains("FirstChunk"), "the same group must draw its arriving text")
+}
+
+test "a reply streaming in: a fence over which a line ends in a bare carriage return is the parser's" {
+  mst_follows("closed by what looks to open it", "one\r```\n```\n-\nend\n", 2)
+}
+
+test "a reply streaming in: rows with no delimiter row over a `===` are its heading's, however much is under them" {
+  mst_follows("a heading over what were three blocks", "x\n| a | b |\n| c | d |\n10) ten\n===\nend\n", 1)
+  mst_follows("the same in its last chunk", "x\n| a | b |\n| c | d |\n10) ten\n11) more\n===\n", 4)
+  mst_follows("an item under them put by before it", "x\n| a | b |\n| c | d |\n10) ten\n2. two\nlazy\n---\nend\n", 3)
+}
+
+test "a reply streaming in: a container's blocks are one when it closes, however long ago they were written" {
+  let body = StringBuilder()
+  for i in 0..<30 { body.write_string("Line \{i} of it.\n\n- one\n- two\n\n") }
+  mst_follows("a container with blank lines", "Before\n\n::: warning\n" + body.to_string() + ":::\n\nAfter\n\n## More\n\nend", 7)
+  mst_follows("a fence's line closes it", ":::note\n\n```js\nlet a = 1\n:::\nb\n```\n\nend\n", 1)
+  mst_follows("a comment left open in it", ":::note\n<!-- n\n:::\n\nhttps://e.com/a\n---\n\nend\n\nmore\n", 1)
+  mst_follows("code left open in an item over it", "- ```\n\n:::note\nx\n:::\n\nend\n", 1)
+  mst_follows("two and what is left", ":::note\nx\n:::\n:::tip\ny\n:::\ntail\n\n:::info\n\nz\n\n:::\n\nend\n", 1)
+  mst_follows("a definition over it, and one in what is none", "[a]: /up\n:::note\n[a]\n:::\n\nx\n:::tip\n\n[b]: /in\ny\n:::\n\nend\n", 1)
+  mst_follows("its own definitions", "[a] and [b]\n\n:::note\n\n[a]: /in\n\n:::\n\n[b]: /out\n\n[a] and [b]\n\nend\n", 1)
+  // (one chunk closes a container and brings another where one of the same words was)
+  let s = MarkdownStream::new()
+  let first = ":::other\n\n:::note\ny\n:::\n"
+  let _ = s.blocks(first)
+  let then = first + "\n:::\n\n:::tip\ny\n:::\n"
+  debug_assert(mst_said(mst_streamed(s.blocks(then))) == mst_whole(then), mst_said(mst_streamed(s.blocks(then))))
+}
+
+test "a reply whose container is never closed is not read over from its opening line for good" {
+  let sb = StringBuilder()
+  sb.write_string("Before\n\n:::note\n\n")
+  while sb.to_string().length() < 40000 { sb.write_string("The checks ran on every platform and their notes are drafted.\n\n") }
+  let mut src = sb.to_string()
+  let s = MarkdownStream::new()
+  let _ = s.blocks(src)
+  src = src + "x"
+  let _ = s.blocks(src)
+  let before = s.read
+  for k in 0..<40 {
+    src = src + " \"word\{k}\"" + (if k % 4 == 3 { "\n\n" } else { "" })
+    let _ = s.blocks(src)
+  }
+  debug_assert(s.read - before < 40 * 600, "40 chunks read \{s.read - before} bytes")
+  // (its closing line come that late closes nothing here)
+  let n = s.blocks(src).length()
+  debug_assert(s.blocks(src + "\n\n:::\n").length() == n + 1, "a line of words")
 }

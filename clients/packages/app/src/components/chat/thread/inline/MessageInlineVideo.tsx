@@ -22,6 +22,7 @@ import {
 import type { InlineMediaType } from "../../../../runtime-files/inlineMedia";
 import { useFileStream } from "../../../../runtime-files/useFileStream";
 import { MediaMenuContext } from "../../../file-preview/useMediaContextMenu";
+import { WHITEBOARD_MEDIA_DRAG_MIME } from "../../../whiteboard/mediaDrop";
 import { useDriveObjectUrl } from "../../../drive/useDriveObjectUrl";
 import type { ChatRegistryAttempt } from "../../ChatProvider";
 
@@ -164,6 +165,21 @@ export function MessageInlineVideo({
     <div
       className="comma-chat-inline-video-frame"
       data-testid={testId}
+      draggable
+      onDragStart={(event) => {
+        event.dataTransfer?.setData(
+          WHITEBOARD_MEDIA_DRAG_MIME,
+          JSON.stringify({
+            kind: "video",
+            groupId: source.groupId,
+            conversationId: source.conversationId,
+            messageId: source.messageId,
+            attachmentIndex: source.attachmentIndex,
+            fileName: source.fileName,
+            mimeType: source.mimeType,
+          })
+        );
+      }}
       onErrorCapture={handleMediaError}
     >
       {url ? (

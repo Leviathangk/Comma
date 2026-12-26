@@ -89,6 +89,8 @@ pub struct PendingSnapshotBatch {
   pub mut next_idx : Int
   pub mut attempts : Int
   pub mut recycled_once : Bool
+  // Whether the server may hold the current file's route: a request of it went unanswered or was answered unclearly.
+  pub mut unclear : Bool
   pub mut last_run_id : String
   pub mut stale_run_id : String
   pub mut waiting_reconfigure : Bool
@@ -311,9 +313,14 @@ fn StationWorkerState::sync_connected_devices(self : StationWorkerState, emit : 
   }
 }
 
+// (the first file whose snapshot no route can point at, picker.ts: the current one too unless its outcome is ambiguous)
+fn PendingSnapshotBatch::unregistered(self : PendingSnapshotBatch) -> Int {
+  if self.unclear { self.next_idx + 1 } else { self.next_idx }
+}
+
 // (a send's batch ended unsent: each snapshot as its own registration left it (registration.ts, picker.ts:411-430). One
-// whose registration went out may be registered with the server whatever came back, so it is kept, registered or a
-// draft, for its time; only those from `unsent` on, whose registration is known never to have gone out, are released
+// whose registration the server took or may have taken is kept, registered or a draft, for its time; only those from
+// `unsent` on, whose registration never went out or was refused for certain, are released
 // (`release_draft`). None is revoked: the Electron app never revokes one)
 fn StationWorkerState::fail_batch(self : StationWorkerState, req_id : Int, unsent : Int, code : String, emit : (StationEv) -> Unit) -> Unit {
   let batch = match self.batches.get(req_id) {
@@ -359,8 +366,7 @@ fn StationWorkerState::dispatch_next_register(
   let st = match self.connector.read_status(batch.ws) {
     Some(s) if s.state == "connected" && s.local_file_index_version == comma_protocol::LOCAL_FILE_INDEX_VERSION && s.connector_run_id != "" && s.device_id != "" => s
     _ => {
-      // (the current snapshot's registration went out already when this is a retry)
-      self.fail_batch(req_id, if batch.attempts > 0 { batch.next_idx + 1 } else { batch.next_idx }, "connector_not_ready", emit)
+      self.fail_batch(req_id, batch.unregistered(), "connector_not_ready", emit)
       return
     }
   }
@@ -386,7 +392,7 @@ fn StationWorkerState::resume_reconfiguring_batches(self : StationWorkerState, n
           }
           _ =>
             if batch.reconfigure_deadline_ms > 0L && now >= batch.reconfigure_deadline_ms {
-              self.fail_batch(id, batch.next_idx + 1, "connector_reconfigure_timeout", emit)
+              self.fail_batch(id, batch.unregistered(), "connector_reconfigure_timeout", emit)
             }
         }
       _ => ()
@@ -576,6 +582,7 @@ pub fn station_step_at(
         next_idx: 0,
         attempts: 0,
         recycled_once: false,
+        unclear: false,
         last_run_id: "",
         stale_run_id: "",
         waiting_reconfigure: false,
@@ -594,6 +601,7 @@ pub fn station_step_at(
             next_idx: 0,
             attempts: 0,
             recycled_once: false,
+            unclear: false,
             last_run_id: "",
             stale_run_id: "",
             waiting_reconfigure: false,
@@ -622,6 +630,7 @@ pub fn station_step_at(
         }
         batch.next_idx = batch.next_idx + 1
         batch.attempts = 0
+        batch.unclear = false
         state.dispatch_next_register(req_id, now, emit)
         return
       }
@@ -634,11 +643,18 @@ pub fn station_step_at(
         state.request_mint(batch.ws, emit)
         return
       }
+      // (local-files.ts: a definite refusal ends it at once; no answer, a server failure or one that does not read is
+      // asked once more. A lease closed under the request leaves it open too, with no session to ask in)
       batch.attempts = batch.attempts + 1
-      if batch.attempts < LOCAL_FILE_SNAPSHOT_MAX_REGISTER_ATTEMPTS {
+      let closed = code == "session_changed"
+      let refused = !closed && status >= 300 && status < 500
+      if !refused {
+        batch.unclear = true
+      }
+      if !refused && !closed && batch.attempts < LOCAL_FILE_SNAPSHOT_MAX_REGISTER_ATTEMPTS {
         state.dispatch_next_register(req_id, now, emit)
       } else {
-        state.fail_batch(req_id, batch.next_idx + 1, if code != "" { code } else { "register_failed" }, emit)
+        state.fail_batch(req_id, batch.unregistered(), if code != "" { code } else { "register_failed" }, emit)
       }
     }
     // (`chat.follow.onCommitted` -> `markBound`: a registered snapshot bound; one bound already, or not (yet)

@@ -9,6 +9,8 @@ import "comma_app_state"
 import "comma_i18n"
 import "comma_mesh"
 import "comma_protocol"
+import "comma_tokens"
+import "hostapi"
 import "json"
 import "signals"
 import "ui"
@@ -24,6 +26,8 @@ struct RsWay {
   mut ended : (String, String) -> Unit
   // The screen as the station listed it for the view (its clipboard's types).
   mut listed : json::Json
+  // Whether the station answered the view.
+  mut opened : Bool
   // Debug actions asked (their action and query), the last's ends, the writing sides finished.
   debugs : Array[(String, Array[(String, String)])]
   mut dbytes : (Bytes) -> Unit
@@ -40,7 +44,7 @@ struct RsWay {
 }
 
 fn rs_way() -> RsWay {
-  RsWay::{ asks: [], writes: [], closes: [], next: 0, bytes: fn(_b : Bytes) { () }, ended: fn(_c : String, _w : String) { () }, listed: json::Json::Null, debugs: [], dbytes: fn(_b : Bytes) { () }, dended: fn(_c : String, _w : String) { () }, dmoved: fn(_n : Int64) { () }, finishes: [], acks: [], workspace: signals::signal(Some("ws_1")), online: signals::signal(0), station_asks: [] }
+  RsWay::{ asks: [], writes: [], closes: [], next: 0, bytes: fn(_b : Bytes) { () }, ended: fn(_c : String, _w : String) { () }, listed: json::Json::Null, opened: false, debugs: [], dbytes: fn(_b : Bytes) { () }, dended: fn(_c : String, _w : String) { () }, dmoved: fn(_n : Int64) { () }, finishes: [], acks: [], workspace: signals::signal(Some("ws_1")), online: signals::signal(0), station_asks: [] }
 }
 
 fn RsWay::way(self : RsWay) -> ScreenWay {
@@ -62,6 +66,7 @@ fn RsWay::way(self : RsWay) -> ScreenWay {
     screens: fn(_id : Int) { [] },
     shutdown: fn(_id : Int, _instance : String, done : (Bool) -> Unit) { done(false) },
     listed: fn(_id : Int) { self.listed },
+    opened: fn(_id : Int) { self.opened },
     debug: fn(_device : String, _screen : String, action : String, query : Array[(String, String)], bytes : (Bytes) -> Unit, ended : (String, String) -> Unit, moved : (Int64) -> Unit) {
       self.debugs.push((action, query))
       self.dbytes = bytes
@@ -761,7 +766,8 @@ test "remote screen: a device's finger held when it goes to Watch, or when the p
   let _ = rs_live(w, t, port)
   (port.choose)("dev_1", true)
   (w.bytes)(rs_json(comma_mesh::SCREEN_STATE, "{\"control\":true,\"switches\":true}"))
-  t.hold_drag(200.0, 150.0, 300.0, 150.0, steps=3)
+  // (its picture 368 wide from 16 in: three quarters across)
+  t.hold_drag(200.0, 150.0, 292.0, 150.0, steps=3)
   rs_wait(t, 20.0)
   let a = w.writes.length()
   (port.choose)("dev_1", false)
@@ -769,7 +775,7 @@ test "remote screen: a device's finger held when it goes to Watch, or when the p
   let ins = rs_inputs(said)
   debug_assert(rs_t(ins) == ["pointer:up"] && (rs_num(ins[0], "x") - 0.75).abs() < 0.001, "lifted where it was dragged to: \{rs_t(ins).join(",")}")
   debug_assert(said[said.length() - 1] == (comma_mesh::SCREEN_CONTROL, "{\"control\":false}"), "then Watch")
-  t.release(300.0, 150.0)
+  t.release(292.0, 150.0)
   debug_assert(rs_inputs(w.said(a)).length() == 1, "the release while watching sends nothing")
   (w.bytes)(rs_json(comma_mesh::SCREEN_STATE, "{\"control\":false,\"switches\":true}"))
   (port.choose)("dev_1", true)
@@ -1204,7 +1210,7 @@ test "remote screen: a card's look opens an app's view of its own with its apps,
       let _ = stage.width(view::Live::Is(Some(400.0))).height(view::Live::Is(Some(300.0))).shrink(view::Live::Is(0.0))
       stage.show(fn() { card.get() }, fn(v : view::View) {
         let _ = v.fill()
-        looked.v = (port.look)(v, "dev_1", "app", ["Safari", "Notes"])
+        looked.v = (port.look)(v, "dev_1", "", "app", ["Safari", "Notes"], comma_app::ScreenLookOpt::plain())
       })
     })
     let _ = root.box(fn(side : view::View) {
@@ -1284,7 +1290,7 @@ fn rs_look(w : RsWay, screen : String, quality~ : Option[comma_app::ScreenQualit
   let t = ui::Tester::tree(fn(root : view::View) {
     let _ = root.box(fn(stage : view::View) {
       let _ = stage.width(view::Live::Is(Some(400.0))).height(view::Live::Is(Some(300.0))).shrink(view::Live::Is(0.0))
-      looked.v = (port.look)(stage, "dev_1", screen, [])
+      looked.v = (port.look)(stage, "dev_1", "", screen, [], comma_app::ScreenLookOpt::plain())
     })
   }, w=400.0, h=300.0, h264=true)
   (match looked.v { Some(l) => l; None => abort("looked") }, t)
@@ -1417,6 +1423,204 @@ test "remote screen: a card's device driven after it showed, then no longer list
   t.dispose()
 }
 
+test "remote screen: a card's look with ScreenLookOpt room(768, 440) expands without reconnecting, interpolates compact geometry smoothly, and retry reconnects" {
+  let w = rs_way()
+  w.listed = rs_device("i-A")
+  let quality = Some(comma_app::ScreenQuality::{ read: fn() { "auto" }, choose: fn(_q : String) { () } })
+  let stage_w = signals::signal(96.0)
+  let stage_h = signals::signal(56.0)
+  let compact_sig = signals::signal(1.0)
+  comma_app::set_locale(comma_i18n::Locale::En)
+  let port = remote_screen_port(ScreenWay::{ ..w.way(), quality }, codecs=fn() { ["h264"] })
+  let looked : signals::Ref[Option[comma_app::ScreenLook]] = signals::ref_new(None)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.box(fn(stage : view::View) {
+      let _ = stage.width(view::Live::By(fn() { Some(stage_w.get()) })).height(view::Live::By(fn() { Some(stage_h.get()) })).shrink(view::Live::Is(0.0))
+      looked.v = (port.look)(stage, "dev_1", "", "android:emu-1", [], comma_app::ScreenLookOpt::{ room: (768.0, 440.0), compact: fn() { compact_sig.get() } })
+    })
+  }, w=700.0, h=500.0, h264=true)
+  let l = match looked.v { Some(l) => l; None => abort("looked") }
+  debug_assert(w.asks.length() == 1, "opened once with min_room: \{w.asks.length()}")
+  // Portrait phone 1080x2400 with active agent lease in compact 96x56 thumbnail
+  (w.bytes)(rs_json(comma_mesh::SCREEN_STATE, "{\"alive\":true,\"control\":false,\"switches\":true,\"agent\":true,\"agentPointer\":{\"x\":0.5,\"y\":0.5,\"down\":true}}"))
+  (w.bytes)(rs_json(comma_mesh::SCREEN_CONFIG, "{\"codec\":\"h264\",\"width\":1080,\"height\":2400,\"description\":\"" + comma_protocol::base64_encode("avcc".to_bytes()) + "\"}").concat(rs_video(true, 1000L)))
+  t.draw()
+  let ids0 = t.stream_ids()
+  debug_assert(ids0.length() == 1, "single stream node")
+  t.stream_shows(ids0[0], 1000.0, 1080, 2400)
+  t.draw()
+  t.draw()
+  // In compact mode (1.0): zero inset, hidden agent edge/cursor, and top-centered cover (w=96, h=96/(1080/2400)=213.33, x=0, y=0)
+  debug_assert(rs_agent_tip(t) is None, "compact hides agent cursor")
+  debug_assert(t.drawn_shadows().length() == 0, "compact hides agent edge")
+  let mut found_cover = false
+  for d in t.drawn() {
+    if (d.x - 0.0).abs() < 1.0 && (d.y - 0.0).abs() < 1.0 && (d.w - 96.0).abs() < 1.0 && d.h > 200.0 {
+      found_cover = true
+    }
+  }
+  debug_assert(found_cover, "compact portrait cover fills 96pt width at (0,0) with 0 inset and cropped height > 200")
+  // Expand from 96x56 to 600x440 and step compact 0.0 -> 0.25 -> 0.5 -> 0.75 -> 1.0 to verify smooth monotonic interpolation & constant aspect ratio
+  stage_w.set(600.0)
+  stage_h.set(440.0)
+  compact_sig.set(0.0)
+  rs_wait(t, 200.0)
+  rs_agent(w, t, "{\"agentPointer\":{\"x\":0.5,\"y\":0.5,\"down\":true}}")
+  rs_wait(t, 200.0)
+  debug_assert(w.asks.length() == 1, "expanding from 96x56 to 600x440 with room(768, 440) must not reconnect: \{w.asks.length()}")
+  debug_assert(t.stream_ids() == ids0, "same single stream node preserved across compact -> expanded")
+  debug_assert(rs_agent_tip(t) is Some(_), "expanded restores agent cursor")
+  debug_assert(t.drawn_shadows().length() > 0, "expanded restores agent edge")
+  // Measure stream rect across compact steps 0.0, 0.25, 0.5, 0.75, 1.0 in 600x440 stage
+  let stream_rect = fn() -> (Double, Double, Double, Double) {
+    // At k=0.0, stream fills inner area (600-32)x(440-32) = 568x408 at (16,16) with FitContain;
+    // at k>0, stream node has explicit interpolated (x,y,w,h) with aspect ratio 1080/2400 = 0.45.
+    let mut best : Option[(Double, Double, Double, Double)] = None
+    for d in t.drawn() {
+      if d.w > 100.0 && d.h > 300.0 {
+        best = Some((d.x, d.y, d.w, d.h))
+      }
+    }
+    match best { Some(r) => r; None => abort("stream rect not found") }
+  }
+  let steps : Array[Double] = [0.0, 0.25, 0.5, 0.75, 1.0]
+  let rects : Array[(Double, Double, Double, Double)] = []
+  for k in steps {
+    compact_sig.set(k)
+    t.draw()
+    t.draw()
+    let r = stream_rect()
+    // For k > 0, the stream node itself has exact aspect ratio 1080/2400 = 0.45; for k == 0, compute FitContain rect inside it.
+    let eff = if k <= 0.001 {
+      let (fx, fy, fw, fh) = comma_app::screen_fitted(r.2, r.3, 1080, 2400)
+      (r.0 + fx, r.1 + fy, fw, fh)
+    } else {
+      debug_assert((r.2 / r.3 - 1080.0 / 2400.0).abs() < 0.01, "aspect ratio preserved at k=\{k}: \{r.2}/\{r.3}")
+      r
+    }
+    rects.push(eff)
+  }
+  for i in 1..<rects.length() {
+    let prev = rects[i - 1]
+    let cur = rects[i]
+    debug_assert(cur.0 <= prev.0 + 0.5, "x monotonically decreases toward 0: \{prev.0} -> \{cur.0}")
+    debug_assert(cur.1 <= prev.1 + 0.5, "y monotonically decreases toward 0: \{prev.1} -> \{cur.1}")
+    debug_assert(cur.2 >= prev.2 - 0.5, "w monotonically increases toward 600: \{prev.2} -> \{cur.2}")
+    debug_assert(cur.3 >= prev.3 - 0.5, "h monotonically increases: \{prev.3} -> \{cur.3}")
+  }
+  // On failure, l.retry() opens a new view
+  (w.ended)("forbidden", "refused")
+  t.draw()
+  debug_assert((l.now)() == comma_app::ScreenNow::ScreenFailed("forbidden"), "failed state")
+  (l.retry)()
+  t.draw()
+  debug_assert(w.asks.length() == 2, "retry() triggers reconnect: \{w.asks.length()}")
+  t.dispose()
+}
+
+test "remote screen: real computer_use_inline_card with quality=Some and android:emu-1 opens while laid_nowhere and recovers after gone" {
+  let w = rs_way()
+  w.listed = rs_device("i-A")
+  let quality = Some(comma_app::ScreenQuality::{ read: fn() { "auto" }, choose: fn(_q : String) { () } })
+  comma_app::set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let port = remote_screen_port(ScreenWay::{ ..w.way(), quality }, codecs=fn() { ["h264"] })
+  comma_app::set_screen_view(Some(port), quality~)
+  let m = comma_app_state::AppModel::new()
+  m.user_id.set("u_lin")
+  m.ui.workspace_id.set("ws-lin")
+  let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("computerUseScreenEnabled", "true"))))
+  let _ = m.dispatch(comma_app_state::AppAction::Navigate(comma_app_state::Route::Chat("t1")))
+  m.more.participant_status.set(Some(comma_app_state::ParticipantStatusFeed::{ thread: "t1", participant_id: "p1", state: "active", issue: "", trigger: "", source: "", profile_id: "", credits: false, profile_name: "", reset_at_ms: 0L, updated_ms: 0L, exhaustion_scope: "", loop_wake: false, working_provider: "", waiting: false, wait_tool: "", wait_started_ms: 0L, working: [], actor_role: "worker", tool_name: "", tool_goal: "", tool_target: "" }))
+  let args = json::Json::obj([("device_id", json::Json::Str("dev_mac")), ("action", json::Json::Str("start")), ("target", json::Json::Str("android:emu-1"))])
+  let call = json::Json::obj([("kind", json::Json::Str("assistant")), ("content", json::Json::obj([("tool_calls", json::Json::Array([json::Json::obj([("id", json::Json::Str("call_1")), ("name", json::Json::Str("env.android")), ("args", args)])]))]))])
+  let raw = match json::stringify(call) { Ok(s) => s; Err(_) => "{}" }
+  let rec = comma_app_state::SessionHistoryRichRecord::{
+    id: "call_1:call", kind: "assistant", event_kind: "model", summary: "", summary_code: "", input_text: "", input_source: None, timestamp_ms: 1788564963000L, lane: "", duration_ms: 0L, live: false, execution: None,
+    tool_calls: [comma_app_state::SessionHistoryToolCall::{ id: "call_1", name: "env.android", summary: "", operation: "", dest_id: "", dest_name: "", action: "" }],
+    call_id: "", is_tool_event: false, tool_name: "", operation: "", action: "", dest_id: "", dest_name: "", metrics: None, raw_json: raw,
+  }
+  let res = comma_app_state::SessionHistoryRichRecord::{ ..rec, id: "call_1:result", kind: "tool", event_kind: "result", timestamp_ms: 1788564964000L, tool_calls: [], call_id: "call_1", is_tool_event: true, tool_name: "env.android", raw_json: "{}" }
+  m.more.computer_use_history_rich.set(Some(comma_app_state::SessionHistoryRichFeed::{ conversation: "t1", participant: "p1", records: [rec, res], recent_records: [], live_records: [], clock_offset_ms: 0L, stream_status: "live", loading: false, has_more: false, next_before: "", error: "" }))
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.box(fn(col : view::View) {
+      let _ = col.width(view::Live::Is(Some(640.0))).height(view::Live::Is(Some(600.0))).shrink(view::Live::Is(0.0))
+      comma_app::computer_use_inline_card(col, m, "t1")
+    })
+  }, w=640.0, h=600.0, h264=true)
+  t.draw()
+  // While still laid_nowhere (hidden before first frame), quality=Some touch screen must already have opened once!
+  debug_assert(t.query(view::Role::Group, label="Pixel 9") is None, "hidden before first frame")
+  debug_assert(w.asks.length() == 1, "opened immediately while laid_nowhere: \{w.asks.length()}")
+  // Deliver first frame -> card becomes visible with listed name "Pixel 9"
+  rs_look_live(w, t, "{\"alive\":true,\"control\":false,\"switches\":true}")
+  t.run_for(200.0)
+  debug_assert(t.query(view::Role::Group, label="Pixel 9") is Some(_), "card appears once first frame plays")
+  // Simulate v.gone (409 replaced) -> card hides (laid_nowhere again), then reconnects after look_again_ms[0] (1000ms) without deadlock
+  (w.ended)("http_409", "replaced")
+  t.run_for(100.0)
+  debug_assert(t.query(view::Role::Group, label="Pixel 9") is None, "hidden while gone")
+  w.listed = rs_device("i-B")
+  rs_wait(t, 1200.0)
+  debug_assert(w.asks.length() == 2, "reopened after gone while laid_nowhere: \{w.asks.length()}")
+  rs_look_live(w, t, "{\"alive\":true,\"control\":false,\"switches\":true}")
+  t.run_for(200.0)
+  debug_assert(t.query(view::Role::Group, label="Pixel 9") is Some(_), "card reappears after gone recovery")
+  t.dispose()
+  comma_app::set_screen_view(None)
+}
+
+test "remote screen: real computer_use_inline_card in laid_nowhere retries immediately on quality change while waiting" {
+  let w = rs_way()
+  w.listed = rs_device("i-A")
+  let q_sig = signals::signal("auto")
+  let quality = Some(comma_app::ScreenQuality::{ read: fn() { q_sig.get() }, choose: fn(q : String) { q_sig.set(q) } })
+  comma_app::set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let port = remote_screen_port(ScreenWay::{ ..w.way(), quality }, codecs=fn() { ["h264"] })
+  comma_app::set_screen_view(Some(port), quality~)
+  let m = comma_app_state::AppModel::new()
+  m.user_id.set("u_lin")
+  m.ui.workspace_id.set("ws-lin")
+  let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("computerUseScreenEnabled", "true"))))
+  let _ = m.dispatch(comma_app_state::AppAction::Navigate(comma_app_state::Route::Chat("t1")))
+  m.more.participant_status.set(Some(comma_app_state::ParticipantStatusFeed::{ thread: "t1", participant_id: "p1", state: "active", issue: "", trigger: "", source: "", profile_id: "", credits: false, profile_name: "", reset_at_ms: 0L, updated_ms: 0L, exhaustion_scope: "", loop_wake: false, working_provider: "", waiting: false, wait_tool: "", wait_started_ms: 0L, working: [], actor_role: "worker", tool_name: "", tool_goal: "", tool_target: "" }))
+  let args = json::Json::obj([("device_id", json::Json::Str("dev_mac")), ("action", json::Json::Str("start")), ("target", json::Json::Str("android:emu-1"))])
+  let call = json::Json::obj([("kind", json::Json::Str("assistant")), ("content", json::Json::obj([("tool_calls", json::Json::Array([json::Json::obj([("id", json::Json::Str("call_1")), ("name", json::Json::Str("env.android")), ("args", args)])]))]))])
+  let raw = match json::stringify(call) { Ok(s) => s; Err(_) => "{}" }
+  let rec = comma_app_state::SessionHistoryRichRecord::{
+    id: "call_1:call", kind: "assistant", event_kind: "model", summary: "", summary_code: "", input_text: "", input_source: None, timestamp_ms: 1788564963000L, lane: "", duration_ms: 0L, live: false, execution: None,
+    tool_calls: [comma_app_state::SessionHistoryToolCall::{ id: "call_1", name: "env.android", summary: "", operation: "", dest_id: "", dest_name: "", action: "" }],
+    call_id: "", is_tool_event: false, tool_name: "", operation: "", action: "", dest_id: "", dest_name: "", metrics: None, raw_json: raw,
+  }
+  let res = comma_app_state::SessionHistoryRichRecord::{ ..rec, id: "call_1:result", kind: "tool", event_kind: "result", timestamp_ms: 1788564964000L, tool_calls: [], call_id: "call_1", is_tool_event: true, tool_name: "env.android", raw_json: "{}" }
+  m.more.computer_use_history_rich.set(Some(comma_app_state::SessionHistoryRichFeed::{ conversation: "t1", participant: "p1", records: [rec, res], recent_records: [], live_records: [], clock_offset_ms: 0L, stream_status: "live", loading: false, has_more: false, next_before: "", error: "" }))
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.box(fn(col : view::View) {
+      let _ = col.width(view::Live::Is(Some(640.0))).height(view::Live::Is(Some(600.0))).shrink(view::Live::Is(0.0))
+      comma_app::computer_use_inline_card(col, m, "t1")
+    })
+  }, w=640.0, h=600.0, h264=true)
+  t.draw()
+  debug_assert(w.asks.length() == 1, "initial open while laid_nowhere: \{w.asks.length()}")
+  debug_assert(t.query(view::Role::Group, label="Pixel 9") is None, "hidden in laid_nowhere while connecting")
+  // Changing quality while still laid_nowhere must retry immediately rather than stalling on on_layout
+  q_sig.set("high")
+  t.draw()
+  debug_assert(w.asks.length() == 2, "quality change while laid_nowhere retries immediately: \{w.asks.length()}")
+  // Transient failure enters retry wait; changing quality cancels wait and retries immediately
+  (w.ended)("unreachable", "offline")
+  t.draw()
+  q_sig.set("low")
+  t.draw()
+  debug_assert(w.asks.length() == 3, "quality change during retry wait retries immediately: \{w.asks.length()}")
+  rs_look_live(w, t, "{\"alive\":true,\"control\":false,\"switches\":true}")
+  t.run_for(200.0)
+  debug_assert(t.query(view::Role::Group, label="Pixel 9") is Some(_), "card appears after quality-change retry")
+  t.dispose()
+  comma_app::set_screen_view(None)
+}
+
 test "screen device: primary Right is Rotate once and does not leak the key release" {
   let w = rs_way()
   w.listed = json::Json::obj([("instance", json::Json::Str("one")), ("capabilities", json::Json::obj([("buttons", json::Json::Array([json::Json::Str("rotate")]))]))])
@@ -1476,7 +1680,7 @@ test "screen device: retry preserves the pose and the person's takeover of an un
     let _ = root.fill()
     comma_app::follow_device_prefs(root, m)
     let layer = comma_app::own_layer(root, None)
-    comma_app::screen_panel_node(root, comma_app::Frame::{ layer, model: m }, comma_app_state::ScreenTab::{ device: "dev_1", task: "", screen: "simulator:A", apps: [] })
+    comma_app::screen_panel_node(root, comma_app::Frame::{ layer, model: m }, comma_app_state::ScreenTab::{ host: "", device: "dev_1", task: "", screen: "simulator:A", apps: [] })
   }, w=480.0, h=600.0, h264=true)
   let _ = rs_live(w, t, port)
   (w.bytes)(rs_json(comma_mesh::SCREEN_STATE, "{\"agent\":true,\"pose\":\"book\"}"))
@@ -2237,7 +2441,7 @@ test "remote logs: listed instance, state frames, cancellation, late data and un
     let _ = root.fill()
     comma_app::follow_device_prefs(root, m)
     let layer = comma_app::own_layer(root, None)
-    comma_app::screen_panel_node(root, comma_app::Frame::{ layer, model: m }, comma_app_state::ScreenTab::{ device: "dev_1", task: "", screen: "simulator:A1", apps: [] })
+    comma_app::screen_panel_node(root, comma_app::Frame::{ layer, model: m }, comma_app_state::ScreenTab::{ host: "", device: "dev_1", task: "", screen: "simulator:A1", apps: [] })
   }, w=560.0, h=720.0, h264=true)
   // A decoded frame can arrive before the first state frame.
   let _ = rs_live(rw, t, port, state_first=false)
@@ -2292,7 +2496,7 @@ fn rvd(rw : RsWay, f : (ui::Tester, comma_app::ScreenPort) -> Unit) -> Unit {
     let _ = root.fill()
     comma_app::follow_device_prefs(root, m)
     let layer = comma_app::own_layer(root, None)
-    comma_app::screen_panel_node(root, comma_app::Frame::{ layer, model: m }, comma_app_state::ScreenTab::{ device: "dev_1", task: "", screen: "simulator:A1", apps: [] })
+    comma_app::screen_panel_node(root, comma_app::Frame::{ layer, model: m }, comma_app_state::ScreenTab::{ host: "", device: "dev_1", task: "", screen: "simulator:A1", apps: [] })
   }, w=560.0, h=720.0, h264=true)
   let _ = rs_live(rw, t, port)
   t.draw()
@@ -2347,7 +2551,7 @@ test "remote logs over the core: the logs path, its writing side kept open, its 
       let _ = root.fill()
       comma_app::follow_device_prefs(root, m)
       let layer = comma_app::own_layer(root, None)
-      comma_app::screen_panel_node(root, comma_app::Frame::{ layer, model: m }, comma_app_state::ScreenTab::{ device: "dev_1", task: "", screen: "simulator:A", apps: [] })
+      comma_app::screen_panel_node(root, comma_app::Frame::{ layer, model: m }, comma_app_state::ScreenTab::{ host: "", device: "dev_1", task: "", screen: "simulator:A", apps: [] })
     }, w=560.0, h=720.0, h264=true)
     t.draw()
     rs_audio_pump(hooks, t)
@@ -2853,4 +3057,422 @@ test "remote screen: repeated decoder failures enter 30s/online recovery after f
   tu.draw()
   debug_assert(wu.asks.length() == 0, "decoder_unsupported never opens or retries")
   tu.dispose()
+}
+
+fn rs_agent_phone(phone : Bool) -> json::Json {
+  json::Json::obj([("id", json::Json::Str("android:emu-1")), ("instance", json::Json::Str("one")), ("title", json::Json::Str("Pixel 9")), ("phone", json::Json::Bool(phone))])
+}
+
+test "P-638 remote screen: Control under an Agent's lease is a takeover on a computer's screen and a person's phone, not a simulator; it outlasts the lease till handed back" {
+  for one in [("display", false, true), ("android:emu-1", true, true), ("android:emu-1", false, false), ("simulator:A", false, false)] {
+    let (screen, phone, takes) = one
+    let w = rs_way()
+    if screen == "android:emu-1" { w.listed = rs_agent_phone(phone) }
+    let (port, t) = rs_start(w, signals::signal(true), screen~)
+    let _ = rs_live(w, t, port)
+    let state = fn(s : String) { (w.bytes)(rs_json(comma_mesh::SCREEN_STATE, s)) }
+    let took = fn() { (port.facts)("dev_1").takeover }
+    state("{\"agent\":true}")
+    debug_assert(!took(), "the Agent's: " + screen)
+    (port.choose)("dev_1", true)
+    debug_assert(took() == takes, "taken over as it is asked: \{screen} \{phone}")
+    state("{\"control\":true}")
+    state("{\"agent\":false}")
+    debug_assert((port.control)("dev_1") && took() == takes, "past the lease: \{screen} \{phone}")
+    let n = w.writes.length()
+    (port.choose)("dev_1", false)
+    debug_assert(!took() && !(port.control)("dev_1") && rd_controls(w, n) == ["{\"control\":false}"], "handed back: \{screen}")
+    t.dispose()
+  }
+  // (a person driving as an Agent comes is not put off: it is a takeover)
+  let w = rs_way()
+  let (port, t) = rs_start(w, signals::signal(true))
+  let _ = rs_live(w, t, port)
+  (port.choose)("dev_1", true)
+  (w.bytes)(rs_json(comma_mesh::SCREEN_STATE, "{\"control\":true}"))
+  debug_assert(!(port.facts)("dev_1").takeover, "no Agent: Control alone")
+  (w.bytes)(rs_json(comma_mesh::SCREEN_STATE, "{\"agent\":true}"))
+  debug_assert((port.control)("dev_1") && (port.facts)("dev_1").takeover, "an Agent comes: still the person's")
+  t.dispose()
+}
+
+test "P-638 remote screen: a takeover handed back while Control is still asked lets go at once, and the late yes drives nothing" {
+  let w = rs_way()
+  let (port, t) = rs_start(w, signals::signal(true))
+  let _ = rs_live(w, t, port)
+  (w.bytes)(rs_json(comma_mesh::SCREEN_STATE, "{\"agent\":true}"))
+  let n = w.writes.length()
+  (port.choose)("dev_1", true)
+  (port.choose)("dev_1", false)
+  debug_assert(rd_controls(w, n) == ["{\"control\":true}", "{\"control\":false}"], "let go of at once")
+  (w.bytes)(rs_json(comma_mesh::SCREEN_STATE, "{\"control\":true}"))
+  debug_assert(!(port.control)("dev_1") && !(port.facts)("dev_1").takeover, "the late yes")
+  (w.bytes)(rs_json(comma_mesh::SCREEN_STATE, "{\"control\":false}"))
+  debug_assert(!(port.control)("dev_1") && rd_controls(w, n).length() == 2, "said back: watching")
+  t.dispose()
+}
+
+test "P-638 remote screen: a takeover holds through a view that failed, plain Control does not" {
+  for agent in [true, false] {
+    let w = rs_way()
+    let (port, t) = rs_start(w, signals::signal(true))
+    let state = fn(s : String) { (w.bytes)(rs_json(comma_mesh::SCREEN_STATE, s)) }
+    state("{\"alive\":true,\"control\":false,\"switches\":true}")
+    if agent { state("{\"agent\":true}") }
+    (port.choose)("dev_1", true)
+    state("{\"control\":true}")
+    (w.ended)("unreachable", "")
+    debug_assert((port.now)("dev_1") is comma_app::ScreenNow::ScreenFailed(_) && !(port.control)("dev_1") && (port.facts)("dev_1").takeover == agent, "failed: \{agent}")
+    rs_wait(t, 600.0)
+    debug_assert(w.asks.length() == 2 && w.asks[1].contains("\"control\":true") == agent, "opened again as it is wanted: \{agent}")
+    t.dispose()
+  }
+}
+
+test "P-638 remote screen: carried from where it showed before, the new view asks for Control as its station first speaks, the takeover with it" {
+  for screen in ["display", "app", "simulator:A"] {
+    let w = rs_way()
+    let (port, t) = rs_start(w, signals::signal(true), screen~)
+    (port.carry)("dev_1", screen != "simulator:A")
+    debug_assert((port.facts)("dev_1").takeover == (screen != "simulator:A") && !(port.control)("dev_1"), "not driven yet: " + screen)
+    let n = w.writes.length()
+    (w.bytes)(rs_json(comma_mesh::SCREEN_STATE, "{\"alive\":true,\"control\":false,\"switches\":true,\"apps\":[\"Notes\"],\"windows\":1}"))
+    debug_assert(rd_controls(w, n) == ["{\"control\":true}"], "asked: " + screen)
+    (w.bytes)(rs_json(comma_mesh::SCREEN_STATE, "{\"control\":true}"))
+    debug_assert((port.control)("dev_1"), "driving again: " + screen)
+    t.dispose()
+  }
+}
+
+test "P-638 remote screen: no takeover of a phone that is gone; a view that failed takes no Control from where it showed before" {
+  let w = rs_way()
+  w.listed = rs_agent_phone(true)
+  let (port, t) = rs_start(w, signals::signal(true), screen="android:emu-1")
+  let _ = rs_live(w, t, port)
+  (w.bytes)(rs_json(comma_mesh::SCREEN_STATE, "{\"agent\":true}"))
+  (port.choose)("dev_1", true)
+  (w.bytes)(rs_json(comma_mesh::SCREEN_STATE, "{\"control\":true}"))
+  debug_assert((port.facts)("dev_1").takeover, "taken over")
+  (w.ended)("unsupported", "That computer's station shows no such screen over the mesh.")
+  debug_assert((port.now)("dev_1") is comma_app::ScreenNow::ScreenFailed(_) && !(port.facts)("dev_1").takeover, "gone: nothing to hand back")
+  (port.carry)("dev_1", true)
+  debug_assert(!(port.facts)("dev_1").takeover, "failed: not taken over")
+  t.dispose()
+}
+
+test "remote screen over all of the display: watched, Escape leaves and is not sent; driven, it is sent, and held 1.5 s leaves" {
+  let w = rs_way()
+  let port = remote_screen_port(w.way(), codecs=fn() { ["h264"] })
+  let m = comma_app_state::AppModel::new(tasks=[])
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities([comma_app_state::full_screen]))))
+  comma_app::set_locale(comma_i18n::Locale::En)
+  comma_app::set_screen_view(Some(port))
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    comma_app::follow_device_prefs(root, m)
+    comma_app::desktop_screen_page(root, m, comma_app_state::ScreenTab::{ host: "", device: "dev_1", task: "", screen: "display", apps: [] }, fn() { () })
+    let _ = ui::key_catcher_node(root, "elsewhere", fn(_k : ui::KeyIn) { () }, fn(e : view::View) {
+      let _ = e.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0))).height(view::Live::Is(Some(40.0)))
+    })
+  }, w=480.0, h=400.0, h264=true)
+  let _ = rs_live(w, t, port)
+  let full = fn() { hostapi::full_screen() }
+  let enter = fn() {
+    t.click(view::Role::Button, label=comma_app::msg("remote_screen_fullscreen"))
+    t.run_for(300.0)
+    debug_assert(full(), "over all of the display")
+    // (a press on the picture gives it the keyboard)
+    t.tap(240.0, 200.0)
+  }
+  let sent = fn(from : Int) { rs_of(rs_inputs(w.said(from))) }
+  enter()
+  let n = w.writes.length()
+  t.key(ui::key_escape)
+  t.key_release(ui::key_escape)
+  t.run_for(300.0)
+  debug_assert(!full() && sent(n).length() == 0, "watched: out, nothing sent")
+  (port.choose)("dev_1", true)
+  (w.bytes)(rs_json(comma_mesh::SCREEN_STATE, "{\"control\":true,\"switches\":true}"))
+  t.run_for(100.0)
+  enter()
+  let at = w.writes.length()
+  t.key(ui::key_escape)
+  t.run_for(1000.0)
+  t.key_release(ui::key_escape)
+  t.run_for(2000.0)
+  debug_assert(full() && sent(at) == ["keydown", "keyup"], "driven: the screen's, and still full")
+  // (the keyboard gone elsewhere while it is down: not held any more)
+  t.key(ui::key_escape)
+  t.run_for(500.0)
+  t.tap(240.0, 380.0)
+  t.run_for(2000.0)
+  debug_assert(full(), "let go of with the keyboard")
+  t.key_release(ui::key_escape)
+  t.tap(240.0, 200.0)
+  let held = w.writes.length()
+  t.key(ui::key_escape)
+  t.run_for(1000.0)
+  t.key(ui::key_escape)
+  t.run_for(400.0)
+  debug_assert(full(), "not yet")
+  t.run_for(300.0)
+  debug_assert(!full(), "held down, its repeats and all: out")
+  t.key_release(ui::key_escape)
+  debug_assert(sent(held).contains("keydown") && sent(held)[sent(held).length() - 1] == "keyup", "the screen told of it, and that it was let go of")
+  t.dispose()
+  comma_app::set_screen_view(None)
+}
+
+test "P-640 remote screen: Desktop closes the display's view and opens the app's; the toolbar follows the new one, a takeover goes on in it, nothing is left as the panel goes" {
+  let w = rs_way()
+  let screens : Array[String] = []
+  let port = remote_screen_port(ScreenWay::{ ..w.way(), open: fn(d, task, screen, ask, bytes, ended) {
+    screens.push(screen)
+    (w.way().open)(d, task, screen, ask, bytes, ended)
+  } }, codecs=fn() { ["h264"] }, files=Some(rs_probe_files([])))
+  let m = comma_app_state::AppModel::new(tasks=[])
+  comma_app::set_locale(comma_i18n::Locale::En)
+  comma_app::set_screen_view(Some(port))
+  let shown = signals::signal(true)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    comma_app::follow_device_prefs(root, m)
+    let layer = comma_app::own_layer(root, None)
+    root.show(fn() { shown.get() }, fn(p : view::View) {
+      let _ = p.fill()
+      comma_app::screen_panel_node(p, comma_app::Frame::{ layer, model: m }, comma_app_state::ScreenTab::{ host: "", device: "dev_1", task: "", screen: "display", apps: [] })
+    })
+  }, w=720.0, h=600.0, h264=true)
+  t.set_a11y(true)
+  let state = fn(s : String) {
+    (w.bytes)(rs_json(comma_mesh::SCREEN_STATE, s))
+    t.run_for(50.0)
+  }
+  let has = fn(name : String) { t.query(view::Role::Button, label=comma_app::msg(name)) is Some(_) }
+  let press = fn() {
+    t.click(view::Role::Button, label=comma_app::msg("remote_screen_desktop"))
+    t.run_for(100.0)
+  }
+  let _ = rs_live(w, t, port)
+  (w.bytes)(rs_probe_cfg("48000", "2"))
+  state("{\"agent\":true}")
+  debug_assert(has("remote_screen_mute") && has("chat_browser_take_control"), "live, its sound, an Agent's")
+  t.click(view::Role::Button, label=comma_app::msg("chat_browser_take_control"))
+  state("{\"control\":true}")
+  debug_assert((port.control)("dev_1") && has("chat_browser_return_control"), "taken over")
+  let before = w.bytes
+  press()
+  debug_assert(screens == ["display", "app"] && w.closes == [1] && t.stream_ids().length() == 0, "the display's view and its decoder gone: \{screens.join(" ")} \{t.stream_ids().length()}")
+  debug_assert(!(port.control)("dev_1") && has("chat_browser_return_control") && !has("remote_screen_mute"), "not driven yet; the strip stays, the sound of before gone")
+  debug_assert(t.find(comma_app::msg("remote_screen_connecting")).is_some() && t.find(comma_app::msg("remote_screen_reconnecting")).is_none(), "connecting anew")
+  before(rs_json(comma_mesh::SCREEN_STATE, "{\"control\":true}"))
+  t.run_for(50.0)
+  debug_assert(!(port.control)("dev_1"), "what the display's view says late reaches nothing")
+  let n = w.writes.length()
+  state("{\"alive\":true,\"control\":false,\"switches\":true,\"agent\":true,\"apps\":[\"Notes\"],\"windows\":1}")
+  debug_assert(rd_controls(w, n) == ["{\"control\":true}"] && t.find("Notes").is_some(), "Control asked of the app, named")
+  state("{\"control\":true}")
+  let _ = rs_live(w, t, port, state_first=false)
+  (w.bytes)(rs_probe_cfg("48000", "2"))
+  t.run_for(50.0)
+  debug_assert((port.control)("dev_1") && (port.now)("dev_1") == comma_app::ScreenNow::ScreenLive && has("remote_screen_mute"), "driving the app, live, its own sound")
+  // Handed back and switched while the display never answers: watching, and the panel let go leaves nothing waiting.
+  t.click(view::Role::Button, label=comma_app::msg("chat_browser_return_control"))
+  state("{\"control\":false}")
+  press()
+  debug_assert(screens.length() == 3 && screens[2] == "display" && w.closes == [1, 2] && w.asks[2].contains("\"control\":false"), "the display again, watched: \{w.asks[2]}")
+  (w.ended)("unreachable", "")
+  t.run_for(100.0)
+  debug_assert(has("remote_screen_desktop") && t.find(comma_app::msg("remote_screen_failed")).is_some(), "failed: it can still be switched")
+  press()
+  debug_assert(screens.length() == 4 && t.find(comma_app::msg("remote_screen_failed")).is_none(), "the app instead, at once")
+  // (the display never had a sound: the app's is heard of all the same)
+  debug_assert(!has("remote_screen_mute"), "no sound yet")
+  let _ = rs_live(w, t, port)
+  (w.bytes)(rs_probe_cfg("48000", "2"))
+  t.run_for(50.0)
+  debug_assert(has("remote_screen_mute"), "the app's sound")
+  shown.set(false)
+  t.run_for(40000.0)
+  debug_assert(w.closes == [1, 2, 4] && screens.length() == 4 && t.stream_ids().length() == 0, "gone: closed, tried again by nothing: \{w.closes.length()} \{screens.length()}")
+  t.dispose()
+  comma_app::set_screen_view(None)
+}
+
+// The Agent's cursor's tip as drawn (its 22 points; its tip at 17, 13 of 101), None where it does not show.
+fn rs_agent_tip(t : ui::Tester) -> Option[(Double, Double)] {
+  let mut found : Option[(Double, Double)] = None
+  for m in t.drawn_images() {
+    if m[2] > 15.0 && m[2] < 23.0 && m[8] > 0.004 { found = Some((m[0] + m[2] * 17.0 / 101.0, m[1] + m[3] * 13.0 / 101.0)) }
+  }
+  found
+}
+
+fn rs_agent(w : RsWay, t : ui::Tester, body : String) -> Unit {
+  (w.bytes)(rs_json(comma_mesh::SCREEN_STATE, body))
+  t.draw()
+}
+
+fn rs_tip_at(t : ui::Tester, x : Double, y : Double, what : String) -> Unit {
+  match rs_agent_tip(t) {
+    Some((cx, cy)) => debug_assert((cx - x).abs() < 0.3 && (cy - y).abs() < 0.3, "\{what}: \{cx}, \{cy}")
+    None => panic(what + ": no cursor")
+  }
+}
+
+test "P-639 remote screen: an Agent's cursor is where it presses on the letterboxed picture, over a computer's screen without an edge" {
+  let w = rs_way()
+  let shown = signals::signal(true)
+  let (port, t) = rs_start(w, shown)
+  let _ = rs_live(w, t, port)
+  rs_agent(w, t, "{\"agentPointer\":{\"x\":0.5,\"y\":0.5,\"down\":true}}")
+  debug_assert(rs_agent_tip(t) is None, "no lease said: no cursor")
+  rs_agent(w, t, "{\"agent\":true}")
+  // (1600 × 1000 in 400 × 300: 400 × 250 from y 25)
+  rs_agent(w, t, "{\"agentPointer\":{\"x\":0.25,\"y\":0,\"down\":false}}")
+  rs_wait(t, 200.0)
+  rs_tip_at(t, 100.0, 25.0, "its picture's top")
+  debug_assert(t.drawn_shadows().length() == 0, "a computer's screen: no edge")
+  // (a state that says neither ends nothing)
+  rs_agent(w, t, "{\"alive\":true}")
+  rs_tip_at(t, 100.0, 25.0, "alive said meanwhile")
+  // The view lost and opened again within the lease: the cursor stays, its 3 s still its own.
+  (w.ended)("disconnected", "The connection went.")
+  t.draw()
+  debug_assert(rs_agent_tip(t) is Some(_), "the picture kept, the cursor with it")
+  rs_wait(t, 600.0)
+  debug_assert(w.asks.length() == 2 && rs_agent_tip(t) is Some(_), "opened again within the lease: \{w.asks.length()}")
+  rs_agent(w, t, "{\"agent\":false}")
+  debug_assert(rs_agent_tip(t) is None, "the lease ended: gone at once")
+  t.dispose()
+}
+
+test "P-639 remote screen: a device stands in from its stage, its edge round it while the lease lasts; its finger and the Agent's find it there" {
+  let w = rs_way()
+  let shown = signals::signal(true)
+  let (port, t) = rs_start(w, shown, screen="android:emu")
+  let _ = rs_live(w, t, port)
+  let room = comma_tokens::space_xl
+  // (1600 × 1000 in 400 × 300 but for 16 each side: 368 × 230 from 16, 35)
+  let wide = 400.0 - 2.0 * room
+  let (top, tall) = (room + (300.0 - 2.0 * room - wide / 1.6) / 2.0, wide / 1.6)
+  debug_assert(t.drawn_shadows().length() == 0, "no lease: no edge")
+  rs_agent(w, t, "{\"agent\":true}")
+  rs_wait(t, 200.0)
+  let edge = t.drawn_shadows()
+  debug_assert(edge.length() == 2, "its glowing edge (its line has no blur)")
+  for s in edge { debug_assert((s.0 + s.2 / 2.0 - 200.0).abs() < 0.01 && (s.1 + s.3 / 2.0 - 150.0).abs() < 0.01 && s.2 > wide && s.3 > tall && s.2 < 400.0 && s.3 < 300.0, "round the picture: \{s.2} x \{s.3}") }
+  rs_agent(w, t, "{\"agentPointer\":{\"x\":1,\"y\":1,\"down\":false}}")
+  rs_wait(t, 200.0)
+  rs_tip_at(t, room + wide, top + tall, "its picture's far corner")
+  for c in t.drawn_cut() {
+    if c.0 == 4 && c.3 > 15.0 && c.3 < 23.0 { debug_assert((c.5.2 - room - wide).abs() < 0.3 && (c.5.3 - top - tall).abs() < 0.3, "cut where its screen ends: \{c.5.2}, \{c.5.3}") }
+  }
+  // (the person's own finger, once it drives, by the same picture; the edge and the cursor take no press)
+  (port.choose)("dev_1", true)
+  rs_agent(w, t, "{\"control\":true,\"switches\":true,\"agent\":true}")
+  let at = w.writes.length()
+  t.tap(room + wide * 0.25, top + tall * 0.5)
+  let down = rs_inputs(w.said(at))
+  debug_assert(down.length() > 0 && (rs_num(down[0], "x") - 0.25).abs() < 0.002 && (rs_num(down[0], "y") - 0.5).abs() < 0.002, "a quarter across, half down")
+  rs_agent(w, t, "{\"agent\":false}")
+  debug_assert(rs_agent_tip(t) is None && t.drawn_shadows().length() == 0, "the lease ended: neither")
+  t.dispose()
+}
+
+test "P-639 remote screen: the station's pointer is on the picture where it says, a device's in from its stage's edges" {
+  // (1600 × 1000 in 400 × 300: 400 × 250 from 0, 25; a device's but for 16 each side: 368 × 230 from 16, 35)
+  let room = comma_tokens::space_xl
+  let wide = 400.0 - 2.0 * room
+  for c in [("display", (0.0, 25.0, 400.0, 250.0)), ("android:emu", (room, (300.0 - wide / 1.6) / 2.0, wide, wide / 1.6))] {
+    let w = rs_way()
+    let shown = signals::signal(true)
+    let (port, t) = rs_start(w, shown, screen=c.0)
+    let _ = rs_live(w, t, port)
+    let before = t.drawn_images().length()
+    (w.bytes)(rs_json(comma_mesh::SCREEN_STATE, "{\"cursor\":{\"x\":0.25,\"y\":0.5,\"shape\":\"default\"}}"))
+    t.draw()
+    t.draw()
+    let (x, y, pw, ph) = c.1
+    // (the least it is: 11 points)
+    let (arrow, said) : (Array[Array[Double]], Array[String]) = ([], [])
+    for m in t.drawn_images() {
+      said.push("\{m[0]}, \{m[1]} \{m[2]} x \{m[3]}")
+      if (m[2] - 11.0).abs() < 0.3 && (m[3] - 11.0).abs() < 0.3 { arrow.push(m) }
+    }
+    let all = said.join("; ")
+    debug_assert(arrow.length() == 1 && t.drawn_images().length() == before + 1, c.0 + ": the pointer drawn: " + all)
+    debug_assert((arrow[0][0] - x - pw * 0.25).abs() < 0.3 && (arrow[0][1] - y - ph * 0.5).abs() < 0.3, c.0 + ": a quarter across, half down: " + all)
+    t.dispose()
+  }
+}
+
+test "P-639 remote screen: an Agent's cursor goes 3 s after its last move, and leaves nothing waiting as its view closes or its picture changes" {
+  for way in ["lease", "panel", "window"] {
+    let w = rs_way()
+    let shown = signals::signal(true)
+    let (port, t) = rs_start(w, shown, screen="android:emu")
+    let _ = rs_live(w, t, port)
+    rs_agent(w, t, "{\"agent\":true}")
+    rs_agent(w, t, "{\"agentPointer\":{\"x\":0.1,\"y\":0.1,\"down\":false}}")
+    rs_wait(t, 200.0)
+    rs_agent(w, t, "{\"agentPointer\":{\"x\":0.9,\"y\":0.9,\"down\":true}}")
+    rs_wait(t, 30.0)
+    debug_assert(rs_agent_tip(t) is Some(_), "on its way: " + way)
+    match way {
+      "lease" => {
+        rs_agent(w, t, "{\"agent\":false}")
+        // (the panel too then: what is left waiting is the view's own)
+        shown.set(false)
+      }
+      "panel" => shown.set(false)
+      _ => {
+        t.dispose()
+        // (the station's word after its window went)
+        (w.bytes)(rs_json(comma_mesh::SCREEN_STATE, "{\"agent\":true,\"agentPointer\":{\"x\":0.5,\"y\":0.5,\"down\":true}}"))
+        continue
+      }
+    }
+    t.draw()
+    t.draw()
+    debug_assert(rs_agent_tip(t) is None && t.drawn_shadows().length() == 0, "gone: " + way)
+    debug_assert(t.next_wake() is None && !t.awake(), "nothing waited on: " + way)
+    (w.bytes)(rs_json(comma_mesh::SCREEN_STATE, "{\"agent\":true,\"agentPointer\":{\"x\":0.5,\"y\":0.5,\"down\":true}}"))
+    rs_wait(t, 5000.0)
+    debug_assert(rs_agent_tip(t) is None && t.next_wake() is None, "said late, to a view closed: nothing: " + way)
+    t.dispose()
+  }
+  let w = rs_way()
+  let shown = signals::signal(true)
+  let (port, t) = rs_start(w, shown)
+  let _ = rs_live(w, t, port)
+  rs_agent(w, t, "{\"agent\":true}")
+  rs_agent(w, t, "{\"agentPointer\":{\"x\":0.5,\"y\":0.5,\"down\":false}}")
+  for _i in 0..<14 {
+    rs_wait(t, 200.0)
+    (w.bytes)(rs_json(comma_mesh::SCREEN_STATE, "{\"alive\":true}"))
+  }
+  rs_tip_at(t, 200.0, 150.0, "2.8 s on")
+  rs_wait(t, 210.0)
+  rs_wait(t, 200.0)
+  debug_assert(rs_agent_tip(t) is None, "3 s on: gone, the lease still on")
+  t.dispose()
+}
+
+test "remote screen: a card's look of a Task's sandbox is opened as that Task's, so its screen is kept asked" {
+  let w = rs_way()
+  let tasks : Array[String] = []
+  let port = remote_screen_port(ScreenWay::{ ..w.way(), open: fn(_device : String, task : String, _screen : String, _ask : String, _bytes : (Bytes) -> Unit, _ended : (String, String) -> Unit) {
+    tasks.push(task)
+    1
+  } }, codecs=fn() { ["h264"] })
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.box(fn(v : view::View) {
+      let _ = v.width(view::Live::Is(Some(400.0))).height(view::Live::Is(Some(300.0)))
+      let _ = (port.look)(v, "dev_1", "t_1", "display", [], comma_app::ScreenLookOpt::plain())
+    })
+  }, w=400.0, h=300.0, h264=true)
+  debug_assert(tasks == ["t_1"], "its Task's: \{tasks.length()}")
+  t.dispose()
+  debug_assert(w.closes.length() == 1, "closed with its slot")
 }

@@ -1,0 +1,202 @@
+// A computer's screen over all of the display (ScreenStreamStage.tsx `useFullscreen`): the panel fills its window, the
+// window fills the display, and out again. In the app's window what stands around the panel is laid out nowhere
+// meanwhile (shell.pion, sidebar.pion), so the panel is never made anew and its stream goes on; a screen's own window
+// holds nothing else.
+//
+// Escape leaves, before anything open in the panel hears it, as the browser's does. While the screen is driven Escape
+// goes to it (`navigator.keyboard.lock(["Escape"])`), and held down it leaves.
+
+import "comma_ui"
+import "hostapi"
+import "signals"
+import "ui"
+import "view"
+
+// (how long Escape is held to leave while it goes to the screen: Chromium's exclusive access, 1.5 s)
+let screen_full_hold_ms : Double = 1500.0
+
+// (how often the window is asked whether it fills the display, while a panel does or it is put back: no host tells)
+let screen_full_look_ms : Double = 100.0
+
+// (how many looks the window is waited for, on its way in or out: macOS takes some 0.7 s each way)
+let screen_full_looks : Int = 40
+
+///|
+/// One window's full screen for the screen shown in it.
+pub struct ScreenFull {
+  host : view::View
+  // A panel fills the window.
+  pub on : signals::Signal[Bool]
+  // Which one (its serial; 0 none), and whether it is driven now.
+  mut panel : Int
+  mut driven : () -> Bool
+  // The window was made full for the panel, not by the person before; it was seen full since.
+  mut ours : Bool
+  mut seen : Bool
+  // Looks left: for the window to come in while a panel fills it, or to go out once none does (0: as it should be).
+  mut waits : Int
+  mut looking : Bool
+  // Escape is down, to leave once held long enough.
+  mut holding : Option[() -> Unit]
+}
+
+///|
+/// Its timers live as long as `host`: the window's layer. Made before what floats there, so where the screen is driven
+/// and has not the keyboard Escape is asked of that first, and leaves where nothing takes it.
+pub fn ScreenFull::new(host : view::View) -> ScreenFull {
+  let self = ScreenFull::{ host, on: signals::signal(false), panel: 0, driven: fn() { false }, ours: false, seen: false, waits: 0, looking: false, holding: None }
+  let _ = host.box(fn(last : view::View) -> Unit { let _ = last.over(view::Live::Is(true)).on_key(fn(k : view::Key) { self.escape(k, driven=true) }) })
+  self
+}
+
+// (what a window's parts read it by: provided on its root and on its layer)
+let screen_full : ui::Context[Option[ScreenFull]] = ui::Context::new(fn() { None })
+
+// (the one of the window `v` is in; one of its own where the window has none)
+fn screen_full_of(v : view::View, layer : comma_ui::Layer) -> ScreenFull {
+  match screen_full.untracked(v) {
+    Some(x) => x
+    None => {
+      let x = ScreenFull::new(layer.node())
+      screen_full.provide_is(v, Some(x))
+      x
+    }
+  }
+}
+
+// (what floats over the window's pages, `v`, steps aside while a screen fills it: only what the panel holds shows then)
+fn screen_full_hides(v : view::View) -> Unit {
+  match screen_full.untracked(v) {
+    Some(x) => { let _ = v.laid_nowhere(view::Live::By(fn() { x.on.get() })) }
+    None => ()
+  }
+}
+
+// `panel` over all of the window, or, one there already, out.
+fn ScreenFull::toggle(self : ScreenFull, panel : Int, driven : () -> Bool) -> Unit {
+  if self.on.untracked() {
+    self.leave()
+    return
+  }
+  let full = hostapi::full_screen()
+  // (still on its way out from before: that window was made full here, and is again)
+  self.ours = !full || self.waits > 0
+  self.seen = full && self.waits == 0
+  self.panel = panel
+  self.driven = driven
+  self.waits = screen_full_looks
+  comma_ui::cause(fn() { self.on.set(true) })
+  if self.ours {
+    hostapi::set_full_screen(true)
+  }
+  self.look_on()
+}
+
+fn ScreenFull::leave(self : ScreenFull) -> Unit {
+  self.out()
+  self.look()
+}
+
+// (`panel` is let go of (its tab closed or left, moved to a window): out, the window put back at the next look: what
+// lets it go may run in another window's place)
+fn ScreenFull::gone(self : ScreenFull, panel : Int) -> Unit {
+  if self.panel == panel && self.on.untracked() {
+    self.out()
+  }
+}
+
+fn ScreenFull::out(self : ScreenFull) -> Unit {
+  self.let_escape_go()
+  self.panel = 0
+  self.driven = fn() { false }
+  self.waits = if self.ours { screen_full_looks } else { 0 }
+  comma_ui::cause(fn() { self.on.set(false) })
+}
+
+// (the window looked at: gone out by itself (the system's own button, its keys), so does the panel; never come in (a
+// display that refuses), the panel does not stay either; asked out until it is, for macOS hears nothing while its
+// way in goes on)
+fn ScreenFull::look(self : ScreenFull) -> Unit {
+  let full = hostapi::full_screen()
+  if self.on.untracked() {
+    if full {
+      self.seen = true
+      self.waits = 0
+    } else if self.waits <= 1 {
+      self.ours = false
+      self.out()
+    } else {
+      self.waits -= 1
+    }
+  } else if self.waits > 0 {
+    self.waits -= 1
+    if full {
+      self.seen = true
+      hostapi::set_full_screen(false)
+    } else if self.seen {
+      self.waits = 0
+    }
+  }
+  if !self.on.untracked() && self.waits == 0 {
+    self.ours = false
+    self.seen = false
+  }
+}
+
+fn ScreenFull::look_on(self : ScreenFull) -> Unit {
+  if self.looking {
+    return
+  }
+  self.looking = true
+  let _ = ui::after(self.host, screen_full_look_ms, fn() {
+    self.looking = false
+    self.look()
+    if self.on.untracked() || self.waits > 0 {
+      self.look_on()
+    }
+  })
+}
+
+fn ScreenFull::let_escape_go(self : ScreenFull) -> Unit {
+  match self.holding {
+    Some(cancel) => {
+      self.holding = None
+      cancel()
+    }
+    None => ()
+  }
+}
+
+// (Escape while the screen has not the keyboard: true, it left)
+fn ScreenFull::escape(self : ScreenFull, k : view::Key, driven~ : Bool) -> Bool {
+  if k.code != ui::key_escape || !self.on.untracked() || signals::untracked(self.driven) != driven {
+    return false
+  }
+  self.leave()
+  true
+}
+
+///|
+/// Escape pressed or let go of (`down`) while the screen in `v` has the keyboard: true where it left full screen, so the
+/// screen is not told of it. A key held as the keyboard goes elsewhere is let go of by its catcher.
+pub fn screen_escape(v : view::View, down : Bool) -> Bool {
+  guard screen_full.untracked(v) is Some(self) else { return false }
+  if !down {
+    self.let_escape_go()
+    return false
+  }
+  if !self.on.untracked() {
+    return false
+  }
+  if !signals::untracked(self.driven) {
+    self.leave()
+    return true
+  }
+  if self.holding is None {
+    self.holding = Some(ui::after(self.host, screen_full_hold_ms, fn() {
+      self.holding = None
+      self.leave()
+    }))
+  }
+  false
+}

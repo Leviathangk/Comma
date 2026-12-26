@@ -1,0 +1,91 @@
+// Task Files that could not be read are not Drive's failure (drive/index.ts `#loadTaskFiles`, drive-files.test.ts "keeps
+// Drive usable when Task Files fail"): Drive says no error, shows the Group's files from before, or no such space.
+
+let dtf_tree : String = "/v1/comma/groups/g_1/drive/tree"
+
+let dtf_files : String = "/v1/comma/groups/g_1/task-files?limit=200"
+
+let dtf_indexing : String = "{\"error\":{\"code\":\"task_files_indexing\",\"message\":\"indexing\"}}"
+
+fn dtf_answer_tree(h : FakeHost, status : Int, body : String) -> Unit {
+  debug_assert(h.respond("GET", dtf_tree, status, body), "the hosted tree asked for")
+}
+
+// (the spaces Drive lists, but the hosted one)
+fn dtf_spaces(h : FakeHost) -> String {
+  let out : Array[String] = []
+  for s in h.core.drive().spaces {
+    if s.id != comma_protocol::DRIVE_HOSTED_SPACE {
+      out.push(s.id)
+    }
+  }
+  out.join(",")
+}
+
+test "Drive's Task Files: still being indexed, refused, or not read as they should be: no error of Drive's, no such space, its own files there" {
+  for c in [(503, dtf_indexing), (500, "{}"), (403, "{\"error\":{\"code\":\"forbidden\"}}"), (200, "{\"data\":1}")] {
+    let h = cs_host()
+    h.cmd(CoreCmd::OpenDrive)
+    dtf_answer_tree(h, 200, "{\"entries\":[{\"path\":\"plan.md\",\"name\":\"plan.md\",\"kind\":\"file\",\"size\":1,\"modified_at\":1}]}")
+    debug_assert(h.core.drive_status() == (true, None) && dtf_spaces(h) == "", "not read yet: no such space")
+    debug_assert(respond_exact(h, "GET", dtf_files, c.0, c.1), "task files asked for")
+    let v = h.core.drive()
+    debug_assert(h.core.drive_status() == (false, None) && v.error == None && !v.loading, "\{c.0}: not Drive's failure: \{v.error.unwrap_or("")}")
+    debug_assert(dtf_spaces(h) == "" && v.files.length() == 1 && v.files[0].name == "plan.md", "\{c.0}: Drive's own files, no Task Files: \{dtf_spaces(h)}")
+    // (read again once they are ready: the space is there, with none in it too)
+    h.cmd(CoreCmd::RefreshDrive)
+    debug_assert(respond_exact(h, "GET", dtf_files, 200, cs2_tf_page([], "null")), "asked for again")
+    debug_assert(dtf_spaces(h) == comma_protocol::DRIVE_TASK_FILES_SPACE, "\{c.0}: read, the space is listed: \{dtf_spaces(h)}")
+  }
+}
+
+test "Drive's Task Files: those of the Group stay when a later read fails, over a restart too, never another Group's" {
+  let first = cs_host()
+  cs2_seed_all(first)
+  first.cmd(CoreCmd::RefreshDrive)
+  debug_assert(respond_exact(first, "GET", dtf_files, 503, dtf_indexing), "asked for again")
+  debug_assert(cs2_task_ids(first) == "task:t1:m1:0" && dtf_spaces(first) == comma_protocol::DRIVE_TASK_FILES_SPACE && first.core.drive().error == None, "kept, no error")
+  let h = cs_restart(first)
+  h.cmd(CoreCmd::OpenDrive)
+  dtf_answer_tree(h, 200, "{\"entries\":[]}")
+  debug_assert(respond_exact(h, "GET", dtf_files, 503, dtf_indexing), "asked for after a restart")
+  debug_assert(cs2_task_ids(h) == "task:t1:m1:0" && dtf_spaces(h) == comma_protocol::DRIVE_TASK_FILES_SPACE && h.core.drive().error == None, "kept from the disk")
+  h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  h.cmd(CoreCmd::OpenDrive)
+  debug_assert(cs2_task_ids(h) == "" && dtf_spaces(h) == "", "another Group: neither the files nor the space: \{dtf_spaces(h)}")
+  // (access lost: what was read before goes, the space with it)
+  let lost = cs_restart(first)
+  lost.cmd(CoreCmd::OpenDrive)
+  debug_assert(respond_exact(lost, "GET", dtf_files, 403, "{\"error\":{\"code\":\"forbidden\"}}"), "refused")
+  debug_assert(cs2_task_ids(lost) == "" && dtf_spaces(lost) == "" && lost.core.drive().error == None, "gone: \{dtf_spaces(lost)}")
+}
+
+test "Drive's Task Files: a Group with none, left and opened again, lists no such space till they are read again" {
+  let h = cs_host()
+  h.cmd(CoreCmd::OpenDrive)
+  debug_assert(respond_exact(h, "GET", dtf_files, 200, cs2_tf_page([], "null")) && dtf_spaces(h) == comma_protocol::DRIVE_TASK_FILES_SPACE, "read: none in it")
+  h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  h.cmd(CoreCmd::OpenDrive)
+  h.cmd(CoreCmd::SelectWorkspace("ws_1"))
+  h.cmd(CoreCmd::OpenDrive)
+  debug_assert(dtf_spaces(h) == "", "not read since: \{dtf_spaces(h)}")
+}
+
+test "Drive's own tree refused is still Drive's error, whichever of the two answers last, and cleared by reading it again" {
+  for tree_last in [false, true] {
+    let h = cs_host()
+    h.cmd(CoreCmd::OpenDrive)
+    if !tree_last {
+      dtf_answer_tree(h, 503, "{\"error\":{\"code\":\"drive_unreachable\"}}")
+    }
+    debug_assert(respond_exact(h, "GET", dtf_files, 503, dtf_indexing), "task files asked for")
+    if tree_last {
+      dtf_answer_tree(h, 503, "{\"error\":{\"code\":\"drive_unreachable\"}}")
+    }
+    debug_assert(h.core.drive_status() == (false, Some("drive_unreachable")), "the tree's: \{h.core.drive().error.unwrap_or("none")}")
+    h.cmd(CoreCmd::RefreshDrive)
+    dtf_answer_tree(h, 200, "{\"entries\":[]}")
+    debug_assert(respond_exact(h, "GET", dtf_files, 503, dtf_indexing), "asked for again")
+    debug_assert(h.core.drive_status() == (false, None), "read again: none")
+  }
+}

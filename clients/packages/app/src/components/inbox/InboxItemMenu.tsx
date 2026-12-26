@@ -15,6 +15,7 @@ import {
   Menu,
   MenuItem,
   MenuPopover,
+  MenuSeparator,
   type MenuPointerOffsets,
 } from "@comma/ui/components/menu";
 import {
@@ -27,9 +28,9 @@ import {
 } from "react";
 
 /**
- * What a row's menu offers. A Task's notification: toggle its unread state, archive the Task when allowed, or hide it.
- * A request the person sent: withdraw it while it waits, or hide it once decided. A request waiting for the owner: decline it.
- * A Router thread: toggle its unread state, mute it, or open it in Home.
+ * What a row's menu offers. A Task's notification: toggle its unread state, hide it, or (after a divider, when
+ * allowed) archive the Task. A request the person sent: withdraw it while it waits, or hide it once decided. A request
+ * waiting for the owner: decline it. A Router thread: toggle its unread state, mute it, or open it in Home.
  */
 export type InboxItemMenuAction =
   | "mark-unread"
@@ -152,17 +153,22 @@ export function InboxItemMenuPopover({
         onAction={(key) => onAction(String(key) as InboxItemMenuAction)}
         onClose={() => onOpenChange(false)}
       >
-        {actions.map((action) => (
-          <MenuItem
-            contentClassName="h-8"
-            gutter="none"
-            icon={items[action].icon}
-            id={action}
-            key={action}
-          >
-            {items[action].label}
-          </MenuItem>
-        ))}
+        {actions.flatMap((action, index) => {
+          const item = (
+            <MenuItem
+              contentClassName="h-8"
+              gutter="none"
+              icon={items[action].icon}
+              id={action}
+              key={action}
+            >
+              {items[action].label}
+            </MenuItem>
+          );
+          return action === "archive" && index > 0
+            ? [<MenuSeparator key={`sep-${action}`} />, item]
+            : [item];
+        })}
       </Menu>
     </MenuPopover>
   );

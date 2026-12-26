@@ -1,0 +1,73 @@
+// A Task's find end to end: its match outside the messages held is asked of the server with the messages around it and
+// brought into sight; refused, never answered, or let go by the reader, the thread stays where it is.
+
+import "comma_app_state"
+import "comma_core"
+import "comma_protocol"
+
+fn fce_messages(from : Int, n : Int) -> Array[String] {
+  let out : Array[String] = []
+  for i in 0..<n {
+    out.push(tl_words("m\{from + i}", from + i, if i % 2 == 0 { "user" } else { "agent" }))
+  }
+  out
+}
+
+fn TlRig::in_sight(self : TlRig, words : String) -> Bool {
+  for d in self.t.drawn() {
+    if d.alpha > 0.5 && d.words == words && d.y > 44.0 && d.y + d.h < 760.0 {
+      return true
+    }
+  }
+  false
+}
+
+fn fce_context() -> String {
+  comma_protocol::message_context_path("g_1", "t_1", "m5")
+}
+
+// (the Task open at its foot, its find's first match one the thread does not hold)
+fn fce_open() -> TlRig {
+  let r = tl_open(fce_messages(100, 60))
+  debug_assert(r.in_sight("Words m159"), "at its foot")
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::SearchOpen("t_1")))
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::SearchType("words")))
+  r.frame()
+  debug_assert(!r.h.has_request("GET", fce_context()), "nothing read before the search answers")
+  debug_assert(w31_answer_exact(r.h, "GET", comma_protocol::conversation_search_path("g_1", "t_1", "words"), 200, "{\"data\":[{\"message_id\":\"m5\"},{\"message_id\":\"m120\"}]}"), "its search")
+  r.frame()
+  r.frame()
+  debug_assert(r.h.has_request("GET", fce_context()), "the messages around its match asked for")
+  r
+}
+
+test "find context, end to end: the match is read with the messages around it and brought into sight" {
+  let r = fce_open()
+  debug_assert(w31_answer_exact(r.h, "GET", fce_context(), 200, "{\"data\":[" + fce_messages(1, 20).join(",") + "],\"has_more\":false}"), "answered")
+  for _i in 0..<4 { r.frame() }
+  debug_assert(r.in_sight("Words m5") && !r.in_sight("Words m159"), "in sight")
+  debug_assert(!r.h.has_request("GET", fce_context()), "read once")
+}
+
+test "find context, end to end: refused, without the match, timed out or scrolled away from, the thread stays; the next match goes on" {
+  for how in ["404", "none of it", "timed out", "scrolled"] {
+    let r = fce_open()
+    match how {
+      "404" => debug_assert(w31_answer_exact(r.h, "GET", fce_context(), 404, "{\"error\":\"not_found\"}"), "refused")
+      "none of it" => debug_assert(w31_answer_exact(r.h, "GET", fce_context(), 200, "{\"data\":[],\"has_more\":false}"), "without it")
+      "timed out" => r.h.advance(30001L)
+      _ => {
+        r.t.wheel(640.0, 400.0, -300.0)
+        r.frame()
+        debug_assert(w31_answer_exact(r.h, "GET", fce_context(), 200, "{\"data\":[" + fce_messages(1, 20).join(",") + "],\"has_more\":false}"), "answered after")
+      }
+    }
+    for _i in 0..<4 { r.frame() }
+    debug_assert(!r.b.ports.core.context_loading("t_1"), "\{how}: the read is over")
+    debug_assert(!r.in_sight("Words m5"), "\{how}: not taken to it")
+    if how != "scrolled" { debug_assert(r.in_sight("Words m159"), "\{how}: where it was") }
+    r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::SearchMove(1)))
+    for _i in 0..<4 { r.frame() }
+    debug_assert(r.in_sight("Words m120"), "\{how}: the next match in sight")
+  }
+}

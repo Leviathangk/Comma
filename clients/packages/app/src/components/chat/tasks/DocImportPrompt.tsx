@@ -31,18 +31,20 @@ export function DocImportPrompt({
   const [confirming, setConfirming] = useState(false);
   return (
     <output className="comma-chat-pr-prompt" data-testid="doc-import-prompt">
-      <DocProviderMark
-        className="comma-chat-pr-prompt-glyph"
-        provider={link.provider}
-      />
-      <span className="comma-chat-pr-prompt-text comma-doc-import-prompt-text">
-        <span className="shrink-0">
-          {link.provider === "lark"
-            ? m.doc_import_prompt_lark()
-            : m.doc_import_prompt_feishu()}
-        </span>
-        <span className="min-w-0 truncate text-tertiary" title={link.url}>
-          {link.url}
+      <span className="comma-chat-pr-prompt-lead comma-doc-import-prompt-lead">
+        <DocProviderMark
+          className="comma-chat-pr-prompt-glyph"
+          provider={link.provider}
+        />
+        <span className="comma-chat-pr-prompt-text comma-doc-import-prompt-text">
+          <span className="shrink-0">
+            {link.provider === "lark"
+              ? m.doc_import_prompt_lark()
+              : m.doc_import_prompt_feishu()}
+          </span>
+          <span className="min-w-0 truncate text-tertiary" title={link.url}>
+            {link.url}
+          </span>
         </span>
       </span>
       <span className="comma-chat-pr-prompt-actions">

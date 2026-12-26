@@ -66,7 +66,7 @@ fn picture_words(p : DocPicture) -> String {
 
 // (the picture `l` holds, drawn in `parent`; `chosen`: it is the block selected)
 fn picture_block(parent : view::View, layer : Option[comma_ui::Layer], e : DocEditing, l : comma_app_state::PageLine, src : String, chosen : signals::Signal[Bool]) -> Unit {
-  let host = document_pictures.v
+  let host = e.pictures_host()
   let read = fn() { match host { Some(h) => (h.read)(e.file, src); None => None } }
   // (0 being read, 1 here, 2 the document has no such file here)
   let state = fn() -> Int {
@@ -106,11 +106,17 @@ fn picture_block(parent : view::View, layer : Option[comma_ui::Layer], e : DocEd
   })
 }
 
-// (`.comma-document-image-skeleton[data-wait]`: 16 / 9, a band of light crossing it)
-fn picture_skeleton(parent : view::View) -> Unit {
+// (`.comma-document-image-skeleton[data-wait]`: 16 / 9, a band of light crossing it;
+// `over`: it stands over a picture on its way with a message, until it has arrived)
+fn picture_skeleton(parent : view::View, over~ : Bool = false) -> Unit {
   let cross = comma_ui::curve(comma_tokens::ease_icon_swap)
   let _ = parent.box(fn(s : view::View) -> Unit {
-    let _ = s.fills_across(view::Live::Is(true)).aspect(view::Live::Is(16.0 / 9.0)).radius(view::Live::Is(comma_tokens::radius_sm)).clips(view::Live::Is(true)).ground(view::Live::By(fn() { comma_ui::colors().bg_tertiary }))
+    let _ = if over {
+      s.over(view::Live::Is(true)).says(view::Live::By(fn() { Some(view::said(view::Role::Status, label=msg("chat_question_uploading"))) }))
+    } else {
+      s.fills_across(view::Live::Is(true)).aspect(view::Live::Is(16.0 / 9.0))
+    }
+    let _ = s.radius(view::Live::Is(comma_tokens::radius_sm)).clips(view::Live::Is(true)).ground(view::Live::By(fn() { comma_ui::colors().bg_tertiary }))
     let _ = s.show(fn() { !ui::reduced_motion() }, fn(band : view::View) -> Unit {
       let _ = band.over(view::Live::Is(true)).points(view::Live::Is(false)).row(view::Live::Is(true))
       // (`linear-gradient(90deg, transparent, bg-quaternary 50%, transparent)`)
@@ -185,6 +191,10 @@ fn picture_frame(parent : view::View, layer : Option[comma_ui::Layer], e : DocEd
           })
         }
       }
+      match e.pictures {
+        Some(c) => { let _ = frame.show(fn() { c.sending(src) }, fn(slot : view::View) -> Unit { let _ = slot.over(view::Live::Is(true)).points(view::Live::Is(false)); picture_skeleton(slot, over=true) }, at_once=true) }
+        None => ()
+      }
       // (where it is read none is chosen: is_chosen)
       chosen_ring(frame, fn() { chosen.get() }, fn() { comma_ui::colors().fg_brand_primary })
       match layer {
@@ -223,12 +233,16 @@ fn picture_bar(parent : view::View, layer : comma_ui::Layer, e : DocEditing, now
     .says(view::Live::By(fn() { Some(view::said(view::Role::Toolbar, label=picture_words(now()))) }))
     bar_look(bar)
     // (left is where a picture is with no side set)
+    let at = fn(to : String) -> Bool { now().align == to }
     for side in [("", "AlignLeftIcon", "file_preview_document_table_align_left"), ("center", "AlignCenterIcon", "file_preview_document_table_align_center"), ("right", "AlignRightIcon", "file_preview_document_table_align_right")] {
       let (to, icon, name) = side
       format_button(bar, layer, icon, name, fn() {
-        write(DocPicture::{ ..signals::untracked(now), align: to })
+        // (the side it is at already: what is written stays as it is)
+        if !signals::untracked(fn() { at(to) }) {
+          write(DocPicture::{ ..signals::untracked(now), align: to })
+        }
         e.focus()
-      }, on=fn() { let a = now().align; (if a == "left" { "" } else { a }) == to }, tip=None)
+      }, on=fn() { at(to) }, tip=None)
     }
     format_rule(bar)
     let open = signals::signal(false)
@@ -256,9 +270,11 @@ fn picture_bar(parent : view::View, layer : comma_ui::Layer, e : DocEditing, now
 fn picture_grip(parent : view::View, end_side : Bool, src : String, wide : () -> Double, most : () -> Double, now : () -> DocPicture, dragged : signals::Signal[Option[Double]], write : (DocPicture) -> Unit) -> Unit {
   let from : signals::Ref[(Double, Double)] = signals::ref_new((0.0, 0.0))
   let thick = comma_tokens::space_sm
+  // (`::before`: a press as far as the pill is wide off either side, inside its border, is still the grip's)
+  let wide_hit = 3.0 * thick - 2.0 * comma_tokens::border_width_0_5
   let _ = parent.box(fn(slot : view::View) -> Unit {
     let _ = slot.over_edges(view::Live::Is((view::Edge::Share(if end_side { 1.0 } else { 0.0 }), view::Edge::Pt(0.0), view::Edge::Auto, view::Edge::Pt(0.0))))
-    .offset(view::Live::Is((-thick / 2.0, 0.0))).width(view::Live::Is(Some(thick))).lies_along(view::Live::Is(view::Lies::Middle)).points(view::Live::Is(false))
+    .offset(view::Live::Is((-wide_hit / 2.0, 0.0))).width(view::Live::Is(Some(wide_hit))).lies_along(view::Live::Is(view::Lies::Middle)).points(view::Live::Is(false))
     let _ = slot.box(fn(grip : view::View) -> Unit {
       let hand = comma_ui::eased_by(grip, fn() { dragged.get() is Some(_) || comma_ui::lit(grip, fn() { true }) }, comma_tokens::ms_state_change, css_ease)
       // (dragged, so not said to point: View::points takes no drag)
@@ -283,7 +299,11 @@ fn picture_grip(parent : view::View, end_side : Bool, src : String, wide : () ->
           view::DragIs::Off => dragged.set(None)
         }
       }, captures=true)
-      comma_ui::face(grip, fn() { comma_tokens::radius_full }, fn() { let c = comma_ui::colors(); comma_ui::mix(c.fg_primary, hand.shown(grip), c.fg_tertiary) }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().bg_primary) })
+      let _ = grip.row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::Middle))
+      let _ = grip.box(fn(pill : view::View) -> Unit {
+        let _ = pill.width(view::Live::Is(Some(thick))).points(view::Live::Is(false))
+        comma_ui::face(pill, fn() { comma_tokens::radius_full }, fn() { let c = comma_ui::colors(); comma_ui::mix(c.fg_primary, hand.shown(grip), c.fg_tertiary) }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().bg_primary) })
+      })
     })
   })
 }

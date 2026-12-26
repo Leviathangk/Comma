@@ -10,6 +10,7 @@
 // block's (`1` before `1. …`), so nothing is closed by a line before its end is here.
 
 import "comma_app_state"
+import "comma_protocol"
 import "comma_tokens"
 import "comma_ui"
 import "markdown"
@@ -23,7 +24,7 @@ pub struct StreamBlock {
   pub id : Int
   pub kind : Int
   pub joins : Bool
-  pub block : markdown::Block
+  pub block : comma_protocol::ChatBlock
 }
 
 // (a stretch of the source closed for good: its blocks, the definitions in it, whether it may refer to one; `number` the
@@ -164,7 +165,29 @@ fn same_block(a : markdown::Block, b : markdown::Block) -> Bool {
   }
 }
 
+fn same_chat_block(a : comma_protocol::ChatBlock, b : comma_protocol::ChatBlock) -> Bool {
+  match (a, b) {
+    (comma_protocol::ChatBlock::Plain(x), comma_protocol::ChatBlock::Plain(y)) => same_block(x, y)
+    (comma_protocol::ChatBlock::Boxed(x), comma_protocol::ChatBlock::Boxed(y)) => {
+      if x.title != y.title || x.admonition != y.admonition || x.blocks.length() != y.blocks.length() {
+        return false
+      }
+      for i in 0..<x.blocks.length() {
+        if !same_chat_block(x.blocks[i], y.blocks[i]) {
+          return false
+        }
+      }
+      true
+    }
+    _ => false
+  }
+}
+
 fn inlines_plain_live(xs : Array[markdown::Inline]) -> Bool {
+  // (math on a line of its own is no words: `chat_math_block`)
+  if comma_protocol::chat_math_alone(xs) is Some(_) {
+    return false
+  }
   for x in xs {
     match x {
       markdown::Inline::Link(_, _, _) | markdown::Inline::Image(_, _, _) => return false
@@ -202,6 +225,14 @@ fn live_block_sig(b : markdown::Block) -> Int {
         0
       }
     _ => 0
+  }
+}
+
+// (a block drawn in place as it grows: the parser's own, a container never)
+fn live_plain(b : comma_protocol::ChatBlock) -> Option[markdown::Block] {
+  match b {
+    comma_protocol::ChatBlock::Plain(x) if live_block_sig(x) != 0 => Some(x)
+    _ => None
   }
 }
 
@@ -290,13 +321,26 @@ fn last_start(s : String) -> (Int, Bool) {
   best
 }
 
-// How many blocks `piece` makes where the document's root alone is open after it (a paragraph put there, after a blank line,
+// How many blocks `piece` makes where the document's root alone is open after it, and its definitions (`ends`). A container
+// is one paragraph here (`chat_outline`); but what the rules over the parser's reach is told from the source as it is
+// written, so the root is to be open there too: rows with no delimiter row are a heading's once a `===` comes, and a
+// comment opened within a container runs on past it. (Waited for no longer than a container's end.)
+fn closes(piece : String, list : Bool) -> Option[(Int, Array[(String, markdown::LinkDef)])] {
+  let outline = comma_protocol::chat_outline(piece)
+  let written = if piece.contains("\r") { piece.replace("\r\n", "\n").replace("\r", "\n") } else { piece }
+  if outline != written && written.length() <= md_container_wait_max && ends(written, list) is None {
+    return None
+  }
+  ends(outline, list)
+}
+
+// How many blocks `text` makes where the document's root alone is open after it (a paragraph put there, after a blank line,
 // is a paragraph of its own), and its definitions; None where something is still open (a fence, raw HTML), or where its
 // last block is no list though it must be (`list`).
-fn closes(piece : String, list : Bool) -> Option[(Int, Array[(String, markdown::LinkDef)])] {
-  let src = piece + "\nx\n"
+fn ends(text : String, list : Bool) -> Option[(Int, Array[(String, markdown::LinkDef)])] {
+  let src = text + "\nx\n"
   let doc = markdown::parse_blocks(src, comma_ui::markdown_options())
-  // (made over as it was read, carriage returns or a NUL in it: its places are not the source's)
+  // (made over as it was read, a NUL in it: its places are not the source's)
   if doc.src != src {
     return None
   }
@@ -325,7 +369,7 @@ fn closes(piece : String, list : Bool) -> Option[(Int, Array[(String, markdown::
     return None
   }
   let m = doc.meta[last]
-  if (m.kf & 15) != 4 || m.line_len != 1 || doc.all_lines[m.line_start].start != piece.length() + 1 {
+  if (m.kf & 15) != 4 || m.line_len != 1 || doc.all_lines[m.line_start].start != text.length() + 1 {
     return None
   }
   Some((made - 1, defs_of(doc)))
@@ -344,6 +388,11 @@ fn defs_of(doc : markdown::BlockDoc) -> Array[(String, markdown::LinkDef)] {
   }
   out
 }
+
+// (how much of a reply a container, or a math block, not closed yet is waited for over: past it its opening line stays words, as every
+// container with a blank line in it does in the React client's reply while it streams; a reply that never closes one is
+// not read over and over from there. Read again whole, it is a container)
+let md_container_wait_max : Int = 16384
 
 // `s` with each of `marks` and `\` escaped.
 fn escaped(s : String, marks : String) -> String {
@@ -387,19 +436,19 @@ fn defs_source(defs : Array[(String, markdown::LinkDef)]) -> String {
 }
 
 // The blocks `src` makes, a list by its items; `number` the next item's where it begins within a list.
-fn MarkdownStream::blocks_of(self : MarkdownStream, src : String, number : Option[Int64]) -> Array[(Bool, markdown::Block)] {
+fn MarkdownStream::blocks_of(self : MarkdownStream, src : String, number : Option[Int64]) -> Array[(Bool, comma_protocol::ChatBlock)] {
   self.read = self.read + src.length()
-  let out : Array[(Bool, markdown::Block)] = []
-  for i, b in comma_ui::parse_chat_markdown(src).blocks {
+  let out : Array[(Bool, comma_protocol::ChatBlock)] = []
+  for i, b in comma_ui::parse_chat_markdown(src) {
     match b {
-      markdown::Block::List(start, tight, items) => {
+      comma_protocol::ChatBlock::Plain(markdown::Block::List(start, tight, items)) => {
         let within = i == 0 && number is Some(_)
         let first = match (start, number) {
           (Some(_), Some(n)) if within => Some(n)
           _ => start
         }
         for k, item in items {
-          out.push((within || k > 0, markdown::Block::List(match first { Some(n) => Some(n + k.to_int64()); None => None }, tight, [item])))
+          out.push((within || k > 0, comma_protocol::ChatBlock::Plain(markdown::Block::List(match first { Some(n) => Some(n + k.to_int64()); None => None }, tight, [item]))))
         }
       }
       _ => out.push((false, b))
@@ -408,9 +457,9 @@ fn MarkdownStream::blocks_of(self : MarkdownStream, src : String, number : Optio
   out
 }
 
-fn MarkdownStream::block(self : MarkdownStream, b : (Bool, markdown::Block)) -> StreamBlock {
+fn MarkdownStream::block(self : MarkdownStream, b : (Bool, comma_protocol::ChatBlock)) -> StreamBlock {
   self.next = self.next + 1
-  StreamBlock::{ id: self.next, kind: kind_of(b.1), joins: b.0, block: b.1 }
+  StreamBlock::{ id: self.next, kind: chat_kind_of(b.1), joins: b.0, block: b.1 }
 }
 
 fn is_utf8_cont(c : Int) -> Bool {
@@ -513,7 +562,8 @@ fn MarkdownStream::arm_fast_paths(self : MarkdownStream) -> Unit {
   }
   let last_block = self.open[self.open.length() - 1].block
   match last_block {
-    markdown::Block::CodeBlock(markdown::CodeBlockKind::Fenced(_), _, parsed_code) => {
+    // (never where a container or a math block may be open: a `:::` or a `$$` closes it inside the fence too)
+    comma_protocol::ChatBlock::Plain(markdown::Block::CodeBlock(markdown::CodeBlockKind::Fenced(_), _, parsed_code)) if !self.src.slice(self.cut, n).contains(":::") && comma_protocol::chat_math_open(self.src.slice(self.cut, n)) == 0 => {
       let mut fence = 0
       let mut fence_len = 0
       let mut fence_indent = 0
@@ -574,7 +624,8 @@ fn MarkdownStream::arm_fast_paths(self : MarkdownStream) -> Unit {
       }
       if fence != 0 && fence_indent == 0 && body_start >= 0 && body_start <= n {
         let mut clean = true
-        for j in body_start..<n {
+        // (its lines were told apart by `\n` alone, a `\r` over it ends one too)
+        for j in self.cut..<n {
           let c = self.src.code_unit_at(j)
           if c == 0x0D || c == 0x00 {
             clean = false
@@ -598,7 +649,7 @@ fn MarkdownStream::arm_fast_paths(self : MarkdownStream) -> Unit {
     }
     // (never after a link in the paragraph: a bare address gives back its trailing `?`, `,` or `.` as text, and the
     // next letters take it back into the address (`https://x.test/a?` then `q`))
-    markdown::Block::Paragraph(inlines) if inlines.length() >= 1 && inlines_plain_live(inlines) => {
+    comma_protocol::ChatBlock::Plain(markdown::Block::Paragraph(inlines)) if inlines.length() >= 1 && inlines_plain_live(inlines) => {
       match inlines[inlines.length() - 1] {
         markdown::Inline::Text(prev_txt) if prev_txt.length() > 0 => {
           let start = n - prev_txt.length()
@@ -637,7 +688,7 @@ fn MarkdownStream::feed(self : MarkdownStream, src : String) -> Unit {
       if self.open_fence_char != 0 && self.open_fence_body_start >= 0 && delta_safe_for_fence(src, prev_len, self.open_fence_char) {
         let last_i = self.open.length() - 1
         match self.open[last_i].block {
-          markdown::Block::CodeBlock(kind, info, _) => {
+          comma_protocol::ChatBlock::Plain(markdown::Block::CodeBlock(kind, info, _)) => {
             let n = src.length()
             let body_start = self.open_fence_body_start
             let next_code = if n <= body_start {
@@ -653,7 +704,7 @@ fn MarkdownStream::feed(self : MarkdownStream, src : String) -> Unit {
               id: self.next,
               kind: self.open[last_i].kind,
               joins: self.open[last_i].joins,
-              block: markdown::Block::CodeBlock(kind, info, next_code),
+              block: comma_protocol::ChatBlock::Plain(markdown::Block::CodeBlock(kind, info, next_code)),
             }
             self.src = src
             return
@@ -663,7 +714,7 @@ fn MarkdownStream::feed(self : MarkdownStream, src : String) -> Unit {
       } else if self.open_plain_para && delta_safe_for_prose(src, prev_len) {
         let last_i = self.open.length() - 1
         match self.open[last_i].block {
-          markdown::Block::Paragraph(inlines) if inlines.length() >= 1 => {
+          comma_protocol::ChatBlock::Plain(markdown::Block::Paragraph(inlines)) if inlines.length() >= 1 => {
             let last_inl = inlines.length() - 1
             match inlines[last_inl] {
               markdown::Inline::Text(prev_txt) => {
@@ -682,7 +733,7 @@ fn MarkdownStream::feed(self : MarkdownStream, src : String) -> Unit {
                   id: self.next,
                   kind: self.open[last_i].kind,
                   joins: self.open[last_i].joins,
-                  block: markdown::Block::Paragraph(next_inlines),
+                  block: comma_protocol::ChatBlock::Plain(markdown::Block::Paragraph(next_inlines)),
                 }
                 self.src = src
                 return
@@ -733,7 +784,7 @@ fn MarkdownStream::take(self : MarkdownStream, tail : String, first : Bool) -> U
       }
     }
     if tail_has_def {
-      all.extend(defs_of(markdown::parse_blocks(tail, comma_ui::markdown_options())))
+      all.extend(defs_of(markdown::parse_blocks(comma_protocol::chat_outline(tail), comma_ui::markdown_options())))
     }
     defs_source(all)
   }
@@ -754,11 +805,11 @@ fn MarkdownStream::take(self : MarkdownStream, tail : String, first : Bool) -> U
   let now = self.blocks_of(if self.pieces.length() > 0 && defs != "" { defs + tail } else { tail }, self.number)
   let was = self.open
   let open : Array[StreamBlock] = Array::with_capacity(now.length())
+  let boxes = tail.contains(":::")
   for i, b in now {
-    // (a block with two after it, or one structurally unchanged since the last chunk, keeps its id)
-    if same_defs && i < was.length() - 2 {
-      open.push(was[i])
-    } else if same_defs && i < was.length() && was[i].joins == b.0 && was[i].kind == kind_of(b.1) && same_block(was[i].block, b.1) {
+    // (one structurally unchanged since the last chunk keeps its id, each looked at: a `===` makes one heading of the
+    // paragraph and the headerless table over it)
+    if same_defs && i < was.length() && was[i].joins == b.0 && was[i].kind == chat_kind_of(b.1) && same_chat_block(was[i].block, b.1) {
       open.push(was[i])
     } else {
       open.push(self.block(b))
@@ -772,10 +823,27 @@ fn MarkdownStream::take(self : MarkdownStream, tail : String, first : Bool) -> U
   if at <= 0 || self.cut + at <= self.tried {
     return
   }
-  self.tried = self.cut + at
   let src = tail.slice(0, at)
+  if boxes {
+    // (what a container not closed yet holds may still be its own: kept open)
+    let since = comma_protocol::chat_container_open(src)
+    if since > 0 && since <= md_container_wait_max {
+      return
+    }
+  }
+  // (a math block not closed yet runs on over blank lines and what else is in it)
+  let math = comma_protocol::chat_math_open(src)
+  if math > 0 && math <= md_container_wait_max {
+    return
+  }
+  self.tried = self.cut + at
   match closes(src, list) {
-    Some((n, own)) if n <= open.length() => {
+    Some((made, own)) if made <= open.length() || boxes => {
+      // (a container and what is left of its last block are one in the outline, as many as they are here)
+      let n = if boxes { self.blocks_of(src, self.number).length() } else { made }
+      if n > open.length() {
+        return
+      }
       let done : Array[StreamBlock] = Array::with_capacity(n)
       let left : Array[StreamBlock] = Array::with_capacity(open.length() - n)
       for i, b in open {
@@ -789,7 +857,7 @@ fn MarkdownStream::take(self : MarkdownStream, tail : String, first : Bool) -> U
       self.cut = self.cut + at
       self.number = if left.length() > 0 && left[0].joins {
         match left[0].block {
-          markdown::Block::List(Some(n), _, _) => Some(n)
+          comma_protocol::ChatBlock::Plain(markdown::Block::List(Some(n), _, _)) => Some(n)
           _ => Some(0L)
         }
       } else {
@@ -901,11 +969,11 @@ fn LiveBlock::set(self : LiveBlock, b : markdown::Block) -> Unit {
 }
 
 // Dense 1-based Int-keyed storage helpers replacing OrderedMap for monotonic `slot_next` / `stream.next` IDs.
-fn md_arr_get_block(arr : Array[Option[markdown::Block]], id : Int) -> Option[markdown::Block] {
+fn md_arr_get_block(arr : Array[Option[comma_protocol::ChatBlock]], id : Int) -> Option[comma_protocol::ChatBlock] {
   if id >= 0 && id < arr.length() { arr[id] } else { None }
 }
 
-fn md_arr_set_block(arr : Array[Option[markdown::Block]], id : Int, v : markdown::Block) -> Unit {
+fn md_arr_set_block(arr : Array[Option[comma_protocol::ChatBlock]], id : Int, v : comma_protocol::ChatBlock) -> Unit {
   while arr.length() <= id {
     arr.push(None)
   }
@@ -937,7 +1005,7 @@ fn md_arr_set_int(arr : Array[Int], id : Int, v : Int) -> Unit {
 // A Markdown part as it is drawn: what stands on its own and their blocks, the blocks themselves by their ids.
 struct MdPart {
   groups : () -> Array[MdGroup]
-  blocks : Array[Option[markdown::Block]]
+  blocks : Array[Option[comma_protocol::ChatBlock]]
   live_blocks : Array[Option[LiveBlock]]
   // (its last code block's lexing: the one that grows goes on from it)
   code : Highlighter
@@ -956,11 +1024,16 @@ struct OpenLiveEntry {
 fn append_md_slot(groups : Array[MdGroup], last_kind : signals::Ref[Int], run_open : signals::Ref[Bool], id : Int, kind : Int, joins : Bool) -> Unit {
   let top = if last_kind.v < 0 { 0.0 } else if joins { comma_tokens::space_md } else { gap_before(last_kind.v, kind) }
   last_kind.v = kind
-  let solo = kind == 2 || kind == 4
-  if solo || !run_open.v {
+  let stands = md_stands(kind)
+  if stands is MdStands::Parts {
+    run_open.v = false
+    return
+  }
+  let solo = stands is MdStands::Figure
+  if !(stands is MdStands::Runs) || !run_open.v {
     let run = [MdSlot::{ id, kind, top: 0.0 }]
     groups.push(MdGroup::{ id, solo, top: if groups.length() == 0 { 0.0 } else { comma_tokens::space_lg }, slots: run })
-    run_open.v = !solo
+    run_open.v = stands is MdStands::Runs
   } else {
     let last_idx = groups.length() - 1
     groups[last_idx].slots.push(MdSlot::{ id, kind, top })
@@ -970,7 +1043,7 @@ fn append_md_slot(groups : Array[MdGroup], last_kind : signals::Ref[Int], run_op
 // The Markdown `words` says, read in `owner` as it changes.
 fn markdown_drawn(owner : view::View, words : () -> String) -> MdPart {
   let stream = MarkdownStream::new()
-  let blocks : Array[Option[markdown::Block]] = []
+  let blocks : Array[Option[comma_protocol::ChatBlock]] = []
   let live_blocks : Array[Option[LiveBlock]] = []
   let stream_to_slot : Array[Int] = []
   let slot_next : signals::Ref[Int] = signals::ref_new(0)
@@ -1016,8 +1089,9 @@ fn markdown_drawn(owner : view::View, words : () -> String) -> MdPart {
         md_arr_set_block(blocks, sid, b.block)
         match md_arr_get_live(live_blocks, sid) {
           Some(lb) =>
-            if !same_block(lb.block, b.block) {
-              lb.set(b.block)
+            match b.block {
+              comma_protocol::ChatBlock::Plain(x) if !same_block(lb.block, x) => lb.set(x)
+              _ => ()
             }
           None => ()
         }
@@ -1042,8 +1116,9 @@ fn markdown_drawn(owner : view::View, words : () -> String) -> MdPart {
       structure_changed = true
     }
     for i, b in stream.open {
-      let lsig = live_block_sig(b.block)
-      let linfo = live_block_info(b.block)
+      let live = live_plain(b.block)
+      let lsig = match live { Some(x) => live_block_sig(x); None => 0 }
+      let linfo = match live { Some(x) => live_block_info(x); None => "" }
       if i < prev_open.length() {
         let prev = prev_open[i]
         if prev.stream_id == b.id {
@@ -1056,9 +1131,9 @@ fn markdown_drawn(owner : view::View, words : () -> String) -> MdPart {
           prev.stream_id = b.id
           md_arr_set_int(stream_to_slot, b.id, prev.slot_id)
           md_arr_set_block(blocks, prev.slot_id, b.block)
-          match prev.sig {
-            Some(sig) => sig.set(b.block)
-            None => ()
+          match (prev.sig, live) {
+            (Some(sig), Some(x)) => sig.set(x)
+            _ => ()
           }
           next_open.push(prev)
           continue
@@ -1069,12 +1144,13 @@ fn markdown_drawn(owner : view::View, words : () -> String) -> MdPart {
       let sid = slot_next.v
       md_arr_set_int(stream_to_slot, b.id, sid)
       md_arr_set_block(blocks, sid, b.block)
-      let sig_opt = if lsig != 0 {
-        let s = LiveBlock::new(b.block)
-        md_arr_set_live(live_blocks, sid, s)
-        Some(s)
-      } else {
-        None
+      let sig_opt = match live {
+        Some(x) => {
+          let s = LiveBlock::new(x)
+          md_arr_set_live(live_blocks, sid, s)
+          Some(s)
+        }
+        None => None
       }
       next_open.push(OpenLiveEntry::{ stream_id: b.id, slot_id: sid, live_sig: lsig, joins: b.joins, kind: b.kind, info: linfo, sig: sig_opt })
     }
@@ -1102,10 +1178,10 @@ fn markdown_drawn(owner : view::View, words : () -> String) -> MdPart {
 }
 
 // `part` in `parent` (MarkdownStream's "bubbles" presentation (blockPresentation.ts)): a run of prose roots (paragraphs,
-// headings, lists, quotes) in one bubble; a code block, a Mermaid diagram or a table stands on its own, its own figure
-// with no bubble round it; each slot `.node-slot + .node-slot` apart. As its words grow, what changed of it alone is made.
-// `anchor_out`: the bubbles there are.
-fn markdown_node(parent : view::View, part : MdPart, model? : comma_app_state::AppModel, anchor_out? : Array[view::View]) -> Unit {
+// headings, lists, quotes) in one bubble, ended by a rule, which is not drawn; a container in one of its own; a code
+// block, a Mermaid diagram or a table stands on its own, its own figure with no bubble round it; each slot `.node-slot + .node-slot` apart. As its words grow, what changed of it alone is made.
+// `anchor_out`: the bubbles there are. `cards`: as `md_block_one`'s, never within a container.
+fn markdown_node(parent : view::View, part : MdPart, model? : comma_app_state::AppModel, anchor_out? : Array[view::View], cards? : () -> Bool) -> Unit {
   // (each bubble and each figure standing on its own (`.markdown-stream-bubble`, a code block's and a table's too), what
   // was made again let go of)
   let anchor = fn(v : view::View) {
@@ -1141,13 +1217,13 @@ fn markdown_node(parent : view::View, part : MdPart, model? : comma_app_state::A
         }
         None =>
           match md_arr_get_block(part.blocks, first.id) {
-            Some(markdown::Block::CodeBlock(_, info, code)) =>
+            Some(comma_protocol::ChatBlock::Plain(markdown::Block::CodeBlock(_, info, code))) =>
               if comma_ui::is_mermaid_info(info) {
                 let _ = comma_ui::mermaid_node(slot, code, loc=locale())
               } else {
                 highlighting_by(part.code, fn() { let _ = code_block_node(slot, info, code, corner=20.0) })
               }
-            Some(markdown::Block::Table(aligns, head, rows)) => { let _ = table_node(slot, head, rows, aligns~, model?=model) }
+            Some(comma_protocol::ChatBlock::Plain(markdown::Block::Table(aligns, head, rows))) => { let _ = table_node(slot, head, rows, aligns~, model?=model) }
             _ => ()
           }
       }
@@ -1160,10 +1236,16 @@ fn markdown_node(parent : view::View, part : MdPart, model? : comma_app_state::A
         let _ = v.margin(view::Live::Is((0.0, at.top, 0.0, 0.0))).min_width(view::Live::Is(Some(0.0)))
         md_blocks_made.v = md_blocks_made.v + 1
         match md_arr_get_live(part.live_blocks, at.id) {
-          Some(bsig) => live_prose_block_node(v, bsig, code_ground=bubble_code_ground)
+          Some(bsig) =>
+            match (model, cards, bsig.block) {
+              // (a bare address is plain words as it streams in, a card once its message is whole)
+              (Some(m), Some(on), markdown::Block::Paragraph(_)) =>
+                card_paragraph_node(v, m, fn() { match bsig.get() { markdown::Block::Paragraph(inl) => inl; _ => [] } }, fn() { bsig.ver.get() }, on, bubble_code_ground, fn(s : view::View) { live_prose_block_node(s, bsig, code_ground=bubble_code_ground) })
+              _ => live_prose_block_node(v, bsig, code_ground=bubble_code_ground)
+            }
           None =>
             match md_arr_get_block(part.blocks, at.id) {
-              Some(x) => highlighting_by(part.code, fn() { md_block_one(v, x, 0.0, code_ground=bubble_code_ground, model?=model) })
+              Some(x) => highlighting_by(part.code, fn() { chat_block_one(v, x, 0.0, code_ground=bubble_code_ground, model?=model, cards?=cards) })
               None => ()
             }
         }
@@ -1175,24 +1257,24 @@ fn markdown_node(parent : view::View, part : MdPart, model? : comma_app_state::A
 
 // ---- static (immutable) Markdown fast path with bounded parsed-AST cache
 
-let md_static_ast_cache : Map[String, Array[(Bool, markdown::Block)]] = Map::new()
+let md_static_ast_cache : Map[String, Array[(Bool, comma_protocol::ChatBlock)]] = Map::new()
 let md_static_ast_cache_cap : Int = 4096
 
-fn static_md_blocks(src : String) -> Array[(Bool, markdown::Block)] {
+fn static_md_blocks(src : String) -> Array[(Bool, comma_protocol::ChatBlock)] {
   if src.length() <= 4096 {
     match md_static_ast_cache.get(src) {
       Some(hit) => return hit
       None => ()
     }
   }
-  let parsed = comma_ui::parse_chat_markdown(src).blocks
-  let out : Array[(Bool, markdown::Block)] = Array::with_capacity(parsed.length())
+  let parsed = comma_ui::parse_chat_markdown(src)
+  let out : Array[(Bool, comma_protocol::ChatBlock)] = Array::with_capacity(parsed.length())
   for b in parsed {
     match b {
-      markdown::Block::List(start, tight, items) => {
+      comma_protocol::ChatBlock::Plain(markdown::Block::List(start, tight, items)) => {
         for k, item in items {
           let item_start = match start { Some(n) => Some(n + k.to_int64()); None => None }
-          out.push((k > 0, markdown::Block::List(item_start, tight, [item])))
+          out.push((k > 0, comma_protocol::ChatBlock::Plain(markdown::Block::List(item_start, tight, [item]))))
         }
       }
       _ => out.push((false, b))
@@ -1214,18 +1296,24 @@ struct StaticMdInfo {
   last_is_prose : Bool
 }
 
-fn static_md_info(items : Array[(Bool, markdown::Block)]) -> StaticMdInfo {
-  if items.length() == 0 {
+fn static_md_info(items : Array[(Bool, comma_protocol::ChatBlock)]) -> StaticMdInfo {
+  // (what is drawn of it: a rule is not)
+  let kinds : Array[Int] = Array::with_capacity(items.length())
+  for item in items {
+    let k = chat_kind_of(item.1)
+    if !(md_stands(k) is MdStands::Parts) {
+      kinds.push(k)
+    }
+  }
+  if kinds.length() == 0 {
     return StaticMdInfo::{ first_kind: 0, non_empty: false, code_only: false, last_is_prose: false }
   }
-  let first_kind = kind_of(items[0].1)
-  let last_kind = kind_of(items[items.length() - 1].1)
-  let code_only = items.length() == 1 && first_kind == 2
-  StaticMdInfo::{ first_kind, non_empty: true, code_only, last_is_prose: last_kind != 2 && last_kind != 4 }
+  let last_is_prose = !(md_stands(kinds[kinds.length() - 1]) is MdStands::Figure)
+  StaticMdInfo::{ first_kind: kinds[0], non_empty: true, code_only: kinds.length() == 1 && kinds[0] == 2, last_is_prose }
 }
 
 // Renders immutable Markdown directly without MarkdownStream, memo_by, or nested each_batched reconcilers.
-fn markdown_static_node(parent : view::View, items : Array[(Bool, markdown::Block)], model? : comma_app_state::AppModel, anchor_out? : Array[view::View], bubble_wide? : (Double) -> Unit) -> Unit {
+fn markdown_static_node(parent : view::View, items : Array[(Bool, comma_protocol::ChatBlock)], model? : comma_app_state::AppModel, anchor_out? : Array[view::View], bubble_wide? : (Double) -> Unit, cards? : () -> Bool) -> Unit {
   if items.length() == 0 {
     return
   }
@@ -1239,8 +1327,13 @@ fn markdown_static_node(parent : view::View, items : Array[(Bool, markdown::Bloc
   let n = items.length()
   let mut group_idx = 0
   while i < n {
-    let k0 = kind_of(items[i].1)
-    let solo = k0 == 2 || k0 == 4
+    let k0 = chat_kind_of(items[i].1)
+    let stands = md_stands(k0)
+    if stands is MdStands::Parts {
+      i += 1
+      continue
+    }
+    let solo = stands is MdStands::Figure
     let g_top = if group_idx == 0 { 0.0 } else { comma_tokens::space_lg }
     group_idx += 1
     if solo {
@@ -1248,13 +1341,13 @@ fn markdown_static_node(parent : view::View, items : Array[(Bool, markdown::Bloc
       let slot = parent.box(fn(s : view::View) -> Unit {
         let _ = s.margin(view::Live::Is((0.0, g_top, 0.0, 0.0))).min_width(view::Live::Is(Some(0.0))).row(view::Live::Is(k0 == 4))
         match b {
-          markdown::Block::CodeBlock(_, info, code) =>
+          comma_protocol::ChatBlock::Plain(markdown::Block::CodeBlock(_, info, code)) =>
             if comma_ui::is_mermaid_info(info) {
               let _ = comma_ui::mermaid_node(s, code, loc=locale())
             } else {
               let _ = code_block_node(s, info, code, corner=20.0)
             }
-          markdown::Block::Table(aligns, head, rows) => { let _ = table_node(s, head, rows, aligns~, model?=model) }
+          comma_protocol::ChatBlock::Plain(markdown::Block::Table(aligns, head, rows)) => { let _ = table_node(s, head, rows, aligns~, model?=model) }
           _ => ()
         }
       })
@@ -1263,21 +1356,17 @@ fn markdown_static_node(parent : view::View, items : Array[(Bool, markdown::Bloc
     } else {
       let start = i
       let mut end = i + 1
-      while end < n {
-        let ke = kind_of(items[end].1)
-        if ke == 2 || ke == 4 {
-          break
-        }
+      while stands is MdStands::Runs && end < n && md_stands(chat_kind_of(items[end].1)) is MdStands::Runs {
         end += 1
       }
       let bubble = agent_bubble(parent, fn(b : view::View) {
         let mut prev_k = -1
         for j in start..<end {
           let (joins, blk) = items[j]
-          let kj = kind_of(blk)
+          let kj = chat_kind_of(blk)
           let top = if prev_k < 0 { 0.0 } else if joins { comma_tokens::space_md } else { gap_before(prev_k, kj) }
           prev_k = kj
-          md_block_one(b, blk, top, code_ground=bubble_code_ground, model?=model)
+          chat_block_one(b, blk, top, code_ground=bubble_code_ground, model?=model, cards?=cards)
         }
       }, wide?=bubble_wide)
       let _ = bubble.margin(view::Live::Is((0.0, g_top, 0.0, 0.0))).min_width(view::Live::Is(Some(0.0)))

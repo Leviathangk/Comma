@@ -19,23 +19,28 @@ defmodule SalixStore.TriageContextQuery do
      [pid, ids, k, s]}
   end
 
-  def active_context_query(pid, lim, k, s, channel, due_before \\ nil)
+  def active_context_query(pid, lim, k, s, channel, due_before \\ nil, due_after \\ nil)
 
-  def active_context_query(pid, lim, k, s, %{} = ch, nil) do
+  def active_context_query(pid, lim, k, s, %{} = ch, nil, nil) do
     tail =
       "SELECT #{@ctx_cols} FROM relevant_all ORDER BY updated_at DESC, entry_id DESC LIMIT $2"
 
     ch_query(ch, 5, [pid, lim, k, s], active_union_ctes("$2", "$3", "$4"), tail)
   end
 
-  def active_context_query(pid, lim, k, s, nil, nil) do
+  def active_context_query(pid, lim, k, s, nil, nil, nil) do
     {"SELECT #{@ctx_cols} FROM triage_context_entries WHERE project_id = $1 AND state = 'active' AND ($3::text[] IS NULL OR kind = ANY($3::text[])) AND ($4::text[] IS NULL OR payload->>'knowledge_scope' = ANY($4::text[])) #{@no_ch} ORDER BY updated_at DESC, entry_id DESC LIMIT $2",
      [pid, lim, k, s]}
   end
 
-  def active_context_query(pid, lim, k, s, nil, %DateTime{} = due_before) do
+  def active_context_query(pid, lim, k, s, nil, %DateTime{} = due_before, nil) do
     {"SELECT #{@ctx_cols} FROM triage_context_entries WHERE project_id = $1 AND state = 'active' AND kind = 'follow_up' AND ($3::text[] IS NULL OR kind = ANY($3::text[])) AND ($4::text[] IS NULL OR payload->>'knowledge_scope' = ANY($4::text[])) #{@no_ch} AND next_check_at IS NOT NULL AND next_check_at <= $5 ORDER BY next_check_at ASC, entry_id ASC LIMIT $2",
      [pid, lim, k, s, due_before]}
+  end
+
+  def active_context_query(pid, lim, k, s, nil, %DateTime{} = due_before, %DateTime{} = due_after) do
+    {"SELECT #{@ctx_cols} FROM triage_context_entries WHERE project_id = $1 AND state = 'active' AND kind = 'follow_up' AND ($3::text[] IS NULL OR kind = ANY($3::text[])) AND ($4::text[] IS NULL OR payload->>'knowledge_scope' = ANY($4::text[])) #{@no_ch} AND next_check_at IS NOT NULL AND next_check_at >= $6 AND next_check_at <= $5 ORDER BY next_check_at ASC, entry_id ASC LIMIT $2",
+     [pid, lim, k, s, due_before, due_after]}
   end
 
   def combined_active_context_query(pid, lim, ids, k, s, %{} = ch) do

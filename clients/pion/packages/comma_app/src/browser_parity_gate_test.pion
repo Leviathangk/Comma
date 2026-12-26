@@ -1,7 +1,7 @@
 // The Chat Sidebar's browser as a person uses it (RightSidebarBrowserToolbar.tsx, RightSidebarBrowserControlToolbar.tsx,
 // ChatSidebar.tsx's browser panel, SettingsPanel's Browser), over a host scripted here: its toolbar drives the page and
 // follows it, a tab keeps its page, the page's title names its tab, More actions hands the page to the system's browser
-// and reads and keeps what its site may use, the control strip while an Agent works in it, and Settings' clear.
+// (the rest of that menu: browser_page_menu_test.pion), the control strip while an Agent works in it, and Settings' clear.
 
 import "comma_app_state"
 import "comma_i18n"
@@ -123,7 +123,7 @@ fn bg_host(clears~ : Bool = true, native~ : Bool = false) -> ScriptedBrowser {
       h.resets.push(url)
       h.keep(SiteNow::{ origin: bg_origin(url), microphone: "ask", camera: "ask" })
     },
-    site_enforced: false,
+    system_settings: None,
     clear_workspace_logins: fn(_ws : String, _team : Bool) { h.clears.push(clears); clears },
     clear_logins: fn() -> Bool {
       h.clears.push(clears)
@@ -159,13 +159,6 @@ fn bg_nav(t : ui::Tester, label : String) -> ui::SemNode {
 
 fn bg_press(t : ui::Tester, label : String) -> Unit {
   t.click(view::Role::Button, label~, within=bg_bar(t))
-}
-
-fn bg_chosen(t : ui::Tester, label : String) -> Bool {
-  match t.query(view::Role::Radio, label~) {
-    Some(n) => n.check == Some(view::Check::On) || n.selected == Some(true)
-    None => false
-  }
 }
 
 test "browser P1-177: Back and Forward follow the page's history, Reload turns to Stop while it loads, its load shown on the toolbar's rule" {
@@ -292,47 +285,10 @@ test "browser P2-275: More actions hands the page shown to the system's browser"
   t.run_for(400.0)
   t.click(view::Role::Button, label=msg("browser_more_actions"))
   t.run_for(300.0)
-  t.click(view::Role::Button, label=msg("chat_open_in_default_browser"))
+  t.click(view::Role::MenuItem, label=msg("chat_open_in_default_browser"))
   t.run_for(300.0)
   debug_assert(fx.contains(comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::OpenUrl("https://example.com/docs"))), "the page's address to the system")
-  debug_assert(t.query(view::Role::Button, label=msg("chat_open_in_default_browser")) is None, "the popup closed")
-  t.dispose()
-  set_browser_view(None)
-}
-
-test "browser P1-294, P1-298: what a site may use is read from the host, kept as chosen with no ask waiting, and reset" {
-  let host = bg_host()
-  host.keep(SiteNow::{ origin: "https://meet.google.com", microphone: "allow", camera: "ask" })
-  let m = comma_app_state::AppModel::new(tasks=[])
-  rs_page(m, "https://meet.google.com/abc-defg")
-  let a = bg_tab(m).id
-  let t = page(m)
-  t.run_for(400.0)
-  t.click(view::Role::Button, label=msg("browser_more_actions"))
-  t.run_for(300.0)
-  debug_assert(shows(t, "https://meet.google.com"), "its origin named")
-  debug_assert(bg_chosen(t, "Microphone: Allow") && bg_chosen(t, "Camera: Ask") && !bg_chosen(t, "Microphone: Ask"), "as the host keeps it, the first time it opens")
-  t.click(view::Role::Radio, label="Microphone: Block")
-  t.run_for(200.0)
-  debug_assert(host.sets == [("https://meet.google.com/abc-defg", "microphone", "block")], "kept at once, no ask waiting")
-  debug_assert(bg_chosen(t, "Microphone: Block") && !bg_chosen(t, "Microphone: Allow"), "and shown")
-  t.click(view::Role::Radio, label="Camera: Allow")
-  t.run_for(200.0)
-  debug_assert(host.site("https://meet.google.com") == SiteNow::{ origin: "https://meet.google.com", microphone: "block", camera: "allow" }, "both kept")
-  // (another tab and back: read from the host again, not a switch's own memory)
-  t.key(ui::key_escape)
-  t.run_for(300.0)
-  rs_page(m, "https://example.org/")
-  t.run_for(300.0)
-  m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::SelectTab("page:\{a}")))
-  t.run_for(300.0)
-  t.click(view::Role::Button, label=msg("browser_more_actions"))
-  t.run_for(300.0)
-  debug_assert(bg_chosen(t, "Microphone: Block") && bg_chosen(t, "Camera: Allow"), "as kept, after the tab was left")
-  t.click(view::Role::Button, label="Reset permissions")
-  t.run_for(200.0)
-  debug_assert(host.resets == ["https://meet.google.com/abc-defg"] && bg_chosen(t, "Microphone: Ask") && bg_chosen(t, "Camera: Ask"), "both asked again")
-  debug_assert(bg_button(t, "Reset permissions").disabled, "nothing left to reset")
+  debug_assert(t.query(view::Role::MenuItem, label=msg("chat_open_in_default_browser")) is None, "the menu closed")
   t.dispose()
   set_browser_view(None)
 }
@@ -664,6 +620,66 @@ test "browser tab favicon: renders site icon from page_icon once fetched and fal
   t.run_for(100.0)
   debug_assert(t.query(view::Role::Group, label="browser-tab-favicon") is None, "falls back to globe on refused favicon")
   t.dispose()
+  set_browser_view(None)
+}
+
+test "browser P-592: Return to agent tells the conversation beside the page where it is now, without what its address may carry, in either language; the draft stays" {
+  for zh in [false, true] {
+    let h = bg_host(native=true)
+    let m = comma_app_state::AppModel::new(tasks=[])
+    let told : Array[(String, String)] = []
+    m.on_effect(fn(e : comma_app_state::Effect) {
+      if e is comma_app_state::Effect::SendDirect(thread, words, _, _) { told.push((thread, words)) }
+    })
+    let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::SetDraft("home", "half a thought"))))
+    rs_page(m, "https://shop.example/sign-in")
+    let id = bg_tab(m).id
+    let t = page(m)
+    if zh { set_locale(comma_i18n::Locale::ZhCn) }
+    t.run_for(400.0)
+    let give_back = fn() {
+      m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::PageControl(id, Some(comma_app_state::BrowserControl::ByAgent))))
+      t.run_for(300.0)
+      t.click(view::Role::Button, label=msg("chat_browser_take_control"))
+      t.run_for(300.0)
+      t.click(view::Role::Button, label=msg("chat_browser_return_control"))
+      t.run_for(300.0)
+    }
+    // (the page went on by itself, to where a sign-in ends)
+    h.says(id, bg_at("https://lin:pw@shop.example/done?code=abc#token=xyz"))
+    t.run_for(100.0)
+    give_back()
+    let at = if zh { "我已将浏览器标签页（\{id}，当前页面：https://shop.example/done）的控制权交还给你，请先重新 snapshot 确认最新页面状态再继续。" } else { "I've returned control of the browser tab (\{id}, current URL: https://shop.example/done). Take a fresh snapshot before continuing." }
+    debug_assert(told == [("home", at)], "told once: \{told.length()} " + (if told.length() > 0 { told[0].1 } else { "" }))
+    debug_assert(m.draft_for("home") == "half a thought", "the draft as it was")
+    h.says(id, bg_at("about:blank"))
+    t.run_for(100.0)
+    give_back()
+    let bare = if zh { "我已将浏览器标签页（\{id}）的控制权交还给你，请先重新 snapshot 确认最新页面状态再继续。" } else { "I've returned control of the browser tab (\{id}). Take a fresh snapshot before continuing." }
+    debug_assert(told.length() == 2 && told[1] == ("home", bare), "no address to tell: " + told[told.length() - 1].1)
+    t.dispose()
+  }
+  set_locale(comma_i18n::Locale::En)
+  set_browser_view(None)
+}
+
+test "browser P-592: beside a page of the app the person is told to tell the Agent, in either language" {
+  for zh in [false, true] {
+    let _host = bg_host(native=true)
+    let m = comma_app_state::AppModel::new(tasks=[], route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None))
+    rs_page(m, "https://example.com/")
+    let id = bg_tab(m).id
+    let t = page(m)
+    if zh { set_locale(comma_i18n::Locale::ZhCn) }
+    m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::PageControl(id, Some(comma_app_state::BrowserControl::ByAgent))))
+    m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::TakeControl(id)))
+    t.run_for(400.0)
+    t.click(view::Role::Button, label=msg("chat_browser_return_control"))
+    t.run_for(400.0)
+    debug_assert(shows(t, if zh { "已释放标签页控制权；请回到对应任务会话通知 Agent 继续。" } else { "Released tab control. Reply in the task chat if the agent needs to resume." }), "said: " + drawn_words(t).join(" | "))
+    t.dispose()
+  }
+  set_locale(comma_i18n::Locale::En)
   set_browser_view(None)
 }
 

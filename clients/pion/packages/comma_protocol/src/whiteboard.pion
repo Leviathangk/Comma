@@ -1,0 +1,212 @@
+// Whiteboard HTTP API paths and JSON codecs per SSOT v1 (`whiteboard-contract.md` section 2).
+
+import "comma_board"
+import "json"
+
+///|
+pub fn whiteboard_path(group : String, board_id : String) -> String {
+  "/v1/comma/groups/" + enc(group) + "/whiteboards/" + enc(board_id)
+}
+
+///|
+/// `POST` a Task's direct image edit (remove_bg, upscale) of its whiteboard `board_id` (SSOT v4 Track B3).
+pub fn whiteboard_image_ops_path(workspace : String, board_id : String) -> String {
+  "/v1/comma/workspaces/" + enc(workspace) + "/whiteboards/" + enc(board_id) + "/image-ops"
+}
+
+///|
+/// `POST` a server-side trimmed/muted/speed-adjusted MP4 export for a video node (SSOT v7 §8.3).
+pub fn whiteboard_video_export_path(workspace : String, board_id : String) -> String {
+  "/v1/comma/workspaces/" + enc(workspace) + "/whiteboards/" + enc(board_id) + "/video-export"
+}
+
+///|
+/// `POST` Apple image normalization fallback (`.heic`/`.heif`/`.tif`/`.tiff`) for non-Apple hosts (SSOT v7 §8.3).
+pub fn whiteboard_media_normalize_path(workspace : String, board_id : String, task_conversation_id : String, name : String) -> String {
+  "/v1/comma/workspaces/" + enc(workspace) + "/whiteboards/" + enc(board_id) + "/media-normalize?task_conversation_id=" + enc(task_conversation_id) + "&name=" + enc(name)
+}
+
+///|
+/// `PUT` streaming group file upload (videos up to 512 MiB: `.mp4`/`.webm`/`.mov`/`.m4v`).
+pub fn group_files_stream_path(group : String, name : String, size : Int64) -> String {
+  "/v1/comma/groups/" + enc(group) + "/files?name=" + enc(name) + "&size=" + size.to_string()
+}
+
+///|
+/// How long an `image-ops` request is waited for: an image model's turn, far longer than a plain request's.
+pub let WHITEBOARD_IMAGE_OP_TIMEOUT_MS : Int64 = 180000L
+
+///|
+/// How long a `video-export` ffmpeg request is waited for (backend timeout 60s + margin).
+pub let WHITEBOARD_VIDEO_EXPORT_TIMEOUT_MS : Int64 = 90000L
+
+///|
+#derive(Eq)
+pub struct WhiteboardVideoExportBody {
+  pub task_conversation_id : String
+  pub source_file_path : String
+  pub source_title : String
+  pub trim_start_ms : Int
+  pub trim_end_ms : Int
+  pub muted : Bool
+  pub playback_rate : Double
+}
+
+///|
+pub fn whiteboard_video_export_body(req : WhiteboardVideoExportBody) -> json::Json {
+  let fields : Array[(String, json::Json)] = [
+    ("task_conversation_id", json::Json::Str(req.task_conversation_id)),
+    ("source_file_path", json::Json::Str(req.source_file_path)),
+    ("trim_start_ms", json::Json::Int(req.trim_start_ms.to_int64())),
+    ("trim_end_ms", json::Json::Int(req.trim_end_ms.to_int64())),
+    ("muted", json::Json::Bool(req.muted)),
+    ("playback_rate", json::Json::Float(comma_board::normalize_video_rate(req.playback_rate))),
+  ]
+  if req.source_title != "" {
+    fields.push(("source_title", json::Json::Str(req.source_title)))
+  }
+  json::Json::obj(fields)
+}
+
+///|
+#derive(Eq)
+pub struct WhiteboardVideoExportReply {
+  pub file_path : String
+  pub mime_type : String
+  pub name : String
+  pub size : Int64
+  pub duration_ms : Int
+}
+
+///|
+pub fn decode_whiteboard_video_export_reply(v : json::Json) -> Result[WhiteboardVideoExportReply, String] {
+  let file_path = match v.get_str("file_path") { Some(s) if s != "" => s; _ => return Err("missing file_path") }
+  let duration_ms = match v.get("duration_ms") {
+    Some(json::Json::Int(n)) => n.to_int()
+    _ => 0
+  }
+  let size = match v.get("size") {
+    Some(json::Json::Int(n)) => n.to_int64()
+    _ => match v.get("byte_size") {
+      Some(json::Json::Int(n)) => n.to_int64()
+      _ => 0L
+    }
+  }
+  Ok(WhiteboardVideoExportReply::{
+    file_path,
+    mime_type: v.get_str("mime_type").unwrap_or("video/mp4"),
+    name: v.get_str("name").unwrap_or(""),
+    size,
+    duration_ms,
+  })
+}
+
+///|
+#derive(Eq)
+pub struct WhiteboardMediaNormalizeReply {
+  pub file_path : String
+  pub mime_type : String
+  pub name : String
+  pub size : Int64
+  pub natural_w : Int
+  pub natural_h : Int
+}
+
+///|
+pub fn decode_whiteboard_media_normalize_reply(v : json::Json) -> Result[WhiteboardMediaNormalizeReply, String] {
+  let file_path = match v.get_str("file_path") { Some(s) if s != "" => s; _ => return Err("missing file_path") }
+  let natural_w = match v.get("natural_w") { Some(json::Json::Int(n)) => n.to_int(); _ => 0 }
+  let natural_h = match v.get("natural_h") { Some(json::Json::Int(n)) => n.to_int(); _ => 0 }
+  let size = match v.get("size") {
+    Some(json::Json::Int(n)) => n.to_int64()
+    _ => match v.get("byte_size") {
+      Some(json::Json::Int(n)) => n.to_int64()
+      _ => 0L
+    }
+  }
+  Ok(WhiteboardMediaNormalizeReply::{
+    file_path,
+    mime_type: v.get_str("mime_type").unwrap_or("image/png"),
+    name: v.get_str("name").unwrap_or(""),
+    size,
+    natural_w,
+    natural_h,
+  })
+}
+
+///|
+pub fn whiteboard_put_body(doc : comma_board::BoardDoc) -> json::Json {
+  json::Json::obj([("board", comma_board::encode_board_json(doc))])
+}
+
+///|
+/// The body of `POST .../image-ops`: all of it belongs to the board's own Task (`task_conversation_id`).
+#derive(Eq)
+pub struct WhiteboardImageOpBody {
+  pub client_request_id : String
+  pub task_conversation_id : String
+  pub action : String
+  pub source_node_id : String
+  pub source_file_path : String
+  pub source_title : String
+}
+
+///|
+pub fn whiteboard_image_op_body(req : WhiteboardImageOpBody) -> json::Json {
+  json::Json::obj([
+    ("client_request_id", json::Json::Str(req.client_request_id)),
+    ("task_conversation_id", json::Json::Str(req.task_conversation_id)),
+    ("action", json::Json::Str(req.action)),
+    ("source_node_id", json::Json::Str(req.source_node_id)),
+    ("source_file_path", json::Json::Str(req.source_file_path)),
+    ("source_title", json::Json::Str(req.source_title)),
+  ])
+}
+
+///|
+/// `200` of `POST .../image-ops`: the edited picture saved in the Task's files.
+#derive(Eq)
+pub struct WhiteboardImageOpReply {
+  pub file_path : String
+  pub mime_type : String
+  pub name : String
+  pub size : Int64
+  pub action : String
+  pub source_node_id : String
+  pub task_conversation_id : String
+}
+
+///|
+pub fn decode_whiteboard_image_op_reply(v : json::Json) -> Result[WhiteboardImageOpReply, String] {
+  let file_path = match v.get_str("file_path") { Some(s) if s != "" => s; _ => return Err("missing file_path") }
+  let size = match v.get("size") {
+    Some(json::Json::Int(n)) => n.to_int64()
+    _ => 0L
+  }
+  Ok(WhiteboardImageOpReply::{
+    file_path,
+    mime_type: v.get_str("mime_type").unwrap_or(""),
+    name: v.get_str("name").unwrap_or(""),
+    size,
+    action: v.get_str("action").unwrap_or(""),
+    source_node_id: v.get_str("source_node_id").unwrap_or(""),
+    task_conversation_id: v.get_str("task_conversation_id").unwrap_or(""),
+  })
+}
+
+///|
+pub fn decode_whiteboard_doc_reply(v : json::Json, etag_header : String) -> Result[(comma_board::BoardDoc, String), String] {
+  let board_json = match v.get("board") {
+    Some(b) => b
+    None => return Err("missing board object")
+  }
+  let doc = match comma_board::decode_board_json(board_json) {
+    Ok(d) => d
+    Err(e) => return Err(e)
+  }
+  let mut rev = v.get_str("revision").unwrap_or("")
+  if rev == "" && etag_header != "" {
+    rev = etag_header.trim(" \"").to_string()
+  }
+  Ok((doc, rev))
+}

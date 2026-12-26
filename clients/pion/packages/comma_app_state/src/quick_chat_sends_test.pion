@@ -1,0 +1,279 @@
+// Quick Chat's sends as the Notch lists them (quick-chat.ts `MainTask`): each from Return till its row leaves, a failed
+// one tried again by a click, and every way a row ends.
+
+import "signals"
+
+struct QcsRig {
+  m : AppModel
+  notch : signals::Ref[Bool]
+}
+
+fn qcs_rig(notch : Bool) -> QcsRig {
+  let m = AppModel::new(route=Route::Home, platform=Platform::MacOS, tasks=[])
+  m.login.set(LoginStage::SignedIn)
+  let shows = signals::ref_new(notch)
+  m.quick_chat.set_notch(fn(_id : String) { shows.v })
+  let r = QcsRig::{ m, notch: shows }
+  r.works_in("ws-1")
+  r
+}
+
+fn QcsRig::works_in(self : QcsRig, ws : String) -> Unit {
+  let _ = self.m.dispatch(AppAction::Surface(SurfaceAct::WorkspacesLoaded([
+    WorkspaceRef::{ id: "ws-1", name: "Personal", kind: "standard", org_name: "", icon_hash: "", status: "", org_status: None },
+    WorkspaceRef::{ id: "ws-2", name: "Engineering", kind: "team", org_name: "Acme", icon_hash: "", status: "", org_status: None },
+  ], ws)))
+}
+
+// What an act sends: (workspace, request, words).
+fn QcsRig::act(self : QcsRig, a : QuickChatAct) -> Array[(String, String, String)] {
+  let out : Array[(String, String, String)] = []
+  for e in self.m.dispatch(AppAction::QuickChat(a)) {
+    match e {
+      Effect::QuickChat(QuickChatFx::SendMessage(ws, id, text)) => out.push((ws, id, text))
+      _ => ()
+    }
+  }
+  out
+}
+
+fn QcsRig::state(self : QcsRig) -> QuickChatState { signals::untracked(fn() { self.m.quick_chat.state.get() }) }
+
+fn QcsRig::sends(self : QcsRig) -> Array[QuickChatSend] { signals::untracked(fn() { self.m.quick_chat.sends.get() }) }
+
+// Opens Quick Chat, types `text` and presses Return: the send's request.
+fn QcsRig::send(self : QcsRig, text : String) -> String {
+  let _ = self.act(QuickChatAct::Open)
+  let _ = self.act(QuickChatAct::SetText(text))
+  let sent = self.act(QuickChatAct::Submit)
+  let _ = self.act(QuickChatAct::FinishClose)
+  debug_assert(sent.length() == 1 && sent[0].2 == text, "'\{text}' went once")
+  sent[0].1
+}
+
+// The sends as `words:stage`.
+fn QcsRig::says(self : QcsRig) -> String {
+  let out : Array[String] = []
+  for s in self.sends() {
+    out.push(s.text + ":" + (match s.stage {
+      QuickChatSendStage::QcUnderWay => "sending"
+      QuickChatSendStage::QcSent => "sent"
+      QuickChatSendStage::QcFailed(code) => "failed " + code + (if s.in_notch { "@notch" } else { "" })
+    }))
+  }
+  out.join(", ")
+}
+
+test "M-44: a send is listed from Return, and sent as the server takes it" {
+  let r = qcs_rig(true)
+  let id = r.send("Plan the launch")
+  debug_assert(r.says() == "Plan the launch:sending" && r.sends()[0].workspace_id == "ws-1", r.says())
+  let _ = r.act(QuickChatAct::SendResult(id, true, ""))
+  debug_assert(r.says() == "Plan the launch:sent", r.says())
+  debug_assert(r.act(QuickChatAct::FailedClicked(id)).length() == 0 && r.says() == "Plan the launch:sent", "a sent one is never sent again")
+}
+
+test "M-44: a failed send waits in the Notch: a click sends the same request once, to its own workspace, till it goes" {
+  let r = qcs_rig(true)
+  let id = r.send("Plan the launch")
+  let later = r.send("Draft the memo")
+  let _ = r.act(QuickChatAct::SendResult(id, false, "timeout"))
+  debug_assert(r.says() == "Plan the launch:failed timeout@notch, Draft the memo:sending", r.says())
+  debug_assert(signals::untracked(fn() { r.m.quick_chat.waits_in_notch(id) }) && r.m.quick_chat.failure_says(id, "timeout") == "quick_chat_send_failed", "to try again from the Notch")
+  // Its words are the Notch's: Quick Chat opens empty and listens.
+  debug_assert(r.state().kept_draft == "" && r.state().error_banner == "", "nothing back in Quick Chat")
+  let _ = r.act(QuickChatAct::Open)
+  debug_assert(r.state().phase == QuickChatOverlayPhase::QcListening && r.state().text == "", "opens empty")
+  let _ = r.act(QuickChatAct::SetText("something else"))
+  // The app works in another workspace now: the send goes where it went.
+  r.works_in("ws-2")
+  debug_assert(r.m.quick_chat_workspace() == "ws-2", "where a new send would go")
+  debug_assert(r.act(QuickChatAct::FailedClicked(id)) == [("ws-1", id, "Plan the launch")], "the same request again")
+  debug_assert(r.act(QuickChatAct::FailedClicked(id)).length() == 0, "a second click sends nothing")
+  debug_assert(r.says() == "Draft the memo:sending, Plan the launch:sending", "after those waiting: \{r.says()}")
+  debug_assert(r.state().text == "something else", "what is being typed stays")
+  // Fails again, then goes.
+  let _ = r.act(QuickChatAct::SendResult(id, false, "network"))
+  debug_assert(r.says() == "Draft the memo:sending, Plan the launch:failed network@notch", r.says())
+  debug_assert(r.act(QuickChatAct::FailedClicked(id)).length() == 1, "again")
+  let _ = r.act(QuickChatAct::SendResult(id, true, ""))
+  let _ = r.act(QuickChatAct::SendResult(later, true, ""))
+  debug_assert(r.says() == "Draft the memo:sent, Plan the launch:sent" && r.state().text == "something else", r.says())
+}
+
+test "M-44: with no Notch the words go back to Quick Chat, and sent again or let go from there their row follows" {
+  let r = qcs_rig(false)
+  let id = r.send("Plan the launch")
+  let _ = r.act(QuickChatAct::SendResult(id, false, "timeout"))
+  debug_assert(r.says() == "Plan the launch:failed timeout" && r.state().kept_draft == "Plan the launch", "back in Quick Chat: \{r.says()}")
+  debug_assert(r.m.quick_chat.failure_says(id, "timeout") == "quick_chat_send_failed_windows", "never to try from a Notch not there")
+  // Unchanged, it is the same request, and the same row.
+  let _ = r.act(QuickChatAct::Open)
+  let again = r.act(QuickChatAct::Submit)
+  let _ = r.act(QuickChatAct::FinishClose)
+  debug_assert(again.length() == 1 && again[0].1 == id && r.says() == "Plan the launch:sending", r.says())
+  let _ = r.act(QuickChatAct::SendResult(id, false, "timeout"))
+  // Changed, it is another: the failed one's row goes.
+  let _ = r.act(QuickChatAct::Open)
+  let _ = r.act(QuickChatAct::SetText("Plan the launch today"))
+  let other = r.act(QuickChatAct::Submit)
+  let _ = r.act(QuickChatAct::FinishClose)
+  debug_assert(other[0].1 != id && r.says() == "Plan the launch today:sending", r.says())
+  // Failed and thrown away: gone.
+  let _ = r.act(QuickChatAct::SendResult(other[0].1, false, "timeout"))
+  let _ = r.act(QuickChatAct::Open)
+  let _ = r.act(QuickChatAct::Close)
+  debug_assert(r.says() == "", "discarded with its draft: \{r.says()}")
+  // The Notch turned on after a failure: its row sends it too, and the draft goes once it went.
+  let third = r.send("Call Kai")
+  let _ = r.act(QuickChatAct::SendResult(third, false, "timeout"))
+  r.notch.v = true
+  debug_assert(r.act(QuickChatAct::FailedClicked(third)) == [("ws-1", third, "Call Kai")], "from the row")
+  let _ = r.act(QuickChatAct::SendResult(third, true, ""))
+  debug_assert(r.says() == "Call Kai:sent" && r.state().kept_draft == "", "sent, no draft left to send twice")
+}
+
+test "M-44: a send refused as it is says why, its words back in Quick Chat; a click lets its row go" {
+  for each in [("budget_exhausted", "quick_chat_task_budget"), ("budget_member_cap", "billing_team_member_cap_title"), ("budget_team_pool", "billing_team_pool_exhausted_title"), ("refused", "quick_chat_task_refused"), ("too_long", "quick_chat_task_too_long"), ("workspace_lost", "quick_chat_task_workspace_lost")] {
+    let (code, key) = each
+    let r = qcs_rig(true)
+    let id = r.send("Plan the launch")
+    let _ = r.act(QuickChatAct::SendResult(id, false, code))
+    debug_assert(r.says() == "Plan the launch:failed \{code}" && r.state().kept_draft == "Plan the launch", r.says())
+    debug_assert(r.m.quick_chat.failure_says(id, code) == key && r.state().error_banner == key, code)
+    debug_assert(r.act(QuickChatAct::FailedClicked(id)).length() == 0 && r.says() == "", "let go: \{r.says()}")
+  }
+}
+
+test "M-44: a send still being prepared is listed at Return; called off, its row goes, or its failed send stands" {
+  let prepare = fn(r : QcsRig, text : String) -> Int {
+    let _ = r.act(QuickChatAct::Open)
+    let sid = r.state().session_id
+    let _ = r.act(QuickChatAct::SetMicStatus(sid, QuickChatMicStatus::QcMicLive))
+    let _ = r.act(QuickChatAct::TranscriptUpdated(sid, text))
+    debug_assert(r.act(QuickChatAct::Submit).length() == 0 && r.state().pending_prep is Some(_), "its last words waited for")
+    sid
+  }
+  for how in 0..<4 {
+    let r = qcs_rig(true)
+    let sid = prepare(r, "Plan the")
+    debug_assert(r.says() == "Plan the:sending", "listed at Return: \{r.says()}")
+    let shown = r.sends()[0].shown
+    if how == 0 {
+      let sent = r.act(QuickChatAct::SubmitClip(sid, "Plan the launch"))
+      debug_assert(sent.length() == 1 && r.says() == "Plan the launch:sending" && r.sends()[0].shown == shown, "the same row, its last words in it: \{r.says()}")
+      continue
+    }
+    let _ = if how == 1 { r.act(QuickChatAct::FailClip(sid, "Plan the", "")) } else if how == 2 { r.act(QuickChatAct::Close) } else { r.act(QuickChatAct::FinishClose) }
+    debug_assert(r.says() == "", "called off \{how}: \{r.says()}")
+  }
+  // Prepared from a failed send's own draft, then called off: that failure still stands.
+  let r = qcs_rig(false)
+  let id = r.send("Plan the launch")
+  let _ = r.act(QuickChatAct::SendResult(id, false, "timeout"))
+  let _ = r.act(QuickChatAct::Open)
+  let _ = r.act(QuickChatAct::Open)
+  let sid = r.state().session_id
+  let _ = r.act(QuickChatAct::SetMicStatus(sid, QuickChatMicStatus::QcMicLive))
+  let _ = r.act(QuickChatAct::Submit)
+  debug_assert(r.says() == "Plan the launch:sending" && r.sends()[0].request_id == id, "prepared again: \{r.says()}")
+  let _ = r.act(QuickChatAct::FailClip(sid, "Plan the launch", ""))
+  debug_assert(r.says() == "Plan the launch:failed timeout", "as it was: \{r.says()}")
+}
+
+test "M-44: attachments that did not all upload go back to Quick Chat, and no row promises a click that cannot send them" {
+  let r = qcs_rig(true)
+  let _ = r.act(QuickChatAct::Open)
+  let _ = r.act(QuickChatAct::SetText("Read this"))
+  let _ = r.act(QuickChatAct::SubmitPayload([QuickChatAttachment::{ name: "brief.pdf", upload_key: "picked-1", ready_path: "" }]))
+  debug_assert(r.says() == "Read this:sending", r.says())
+  let id = r.sends()[0].request_id
+  let _ = r.act(QuickChatAct::SendFailedWithFiles(id, "chat_upload_failed", [QuickChatRestoredFile::{ name: "brief.pdf", upload_key: "picked-1", ready_path: "", error: "network" }]))
+  debug_assert(r.says() == "" && r.state().kept_draft == "Read this", "back in Quick Chat: \{r.says()}")
+  // All uploaded, only the message failed: the Notch sends it whole.
+  let q = qcs_rig(true)
+  let _ = q.act(QuickChatAct::Open)
+  let _ = q.act(QuickChatAct::SetText("Read this"))
+  let first = q.act(QuickChatAct::SubmitPayload([QuickChatAttachment::{ name: "brief.pdf", upload_key: "", ready_path: "uploads/brief.pdf" }]))
+  let _ = q.act(QuickChatAct::SendResult(first[0].1, false, "timeout"))
+  debug_assert(q.says() == "Read this:failed timeout@notch", q.says())
+  debug_assert(q.act(QuickChatAct::FailedClicked(first[0].1)) == first && first[0].2.contains("uploads/brief.pdf"), "the same message, its file in it")
+}
+
+test "M-44: files sent with no words are tried again as they were sent, however often, their row named by the files" {
+  let r = qcs_rig(true)
+  let files = [QuickChatAttachment::{ name: "brief.pdf", upload_key: "", ready_path: "uploads/brief.pdf" }, QuickChatAttachment::{ name: "plan.md", upload_key: "", ready_path: "uploads/plan.md" }]
+  let _ = r.act(QuickChatAct::Open)
+  let _ = r.act(QuickChatAct::SetMicStatus(r.state().session_id, QuickChatMicStatus::QcMicMuted))
+  let first = r.act(QuickChatAct::SubmitPayload(files))
+  let _ = r.act(QuickChatAct::FinishClose)
+  debug_assert(first.length() == 1 && first[0].2.split("Attached files in your workspace:").length() == 2, "its files listed once")
+  let id = first[0].1
+  for i in 0..<3 {
+    let _ = r.act(QuickChatAct::SendResult(id, false, "timeout"))
+    let s = r.sends()[0]
+    debug_assert(s.text == "" && s.title == "brief.pdf, plan.md" && s.in_notch, "waits in the Notch by its files' names: \{s.title}")
+    let again = r.act(QuickChatAct::FailedClicked(id))
+    debug_assert(again == first, "try \{i}: " + (if again.length() > 0 { again[0].2 } else { "none" }))
+  }
+  // Not all uploaded yet: named by its files too.
+  let q = qcs_rig(true)
+  let _ = q.act(QuickChatAct::Open)
+  let _ = q.act(QuickChatAct::SetMicStatus(q.state().session_id, QuickChatMicStatus::QcMicMuted))
+  let _ = q.act(QuickChatAct::SubmitPayload([QuickChatAttachment::{ name: "brief.pdf", upload_key: "picked-1", ready_path: "" }]))
+  debug_assert(q.sends().length() == 1 && q.sends()[0].title == "brief.pdf", "named as it uploads")
+}
+
+test "M-44: the Notch turned off gives the failed send last waiting there back to Quick Chat, and never over newer words" {
+  let r = qcs_rig(true)
+  let old = r.send("Call Kai")
+  let id = r.send("Plan the launch")
+  let _ = r.act(QuickChatAct::SendResult(old, false, "timeout"))
+  let _ = r.act(QuickChatAct::SendResult(id, false, "timeout"))
+  let shown = r.sends()[1].shown
+  r.notch.v = false
+  let _ = r.act(QuickChatAct::NotchOff)
+  debug_assert(r.says() == "Call Kai:failed timeout, Plan the launch:failed timeout" && r.sends()[1].shown == shown, "none waits there, none moved: \{r.says()}")
+  debug_assert(r.state().kept_draft == "Plan the launch" && r.m.quick_chat.failure_says(id, "timeout") == "quick_chat_send_failed_windows", "back in Quick Chat: \{r.state().kept_draft}")
+  // Sent from there it is the same request; the Notch on again, the other is still there to try.
+  let _ = r.act(QuickChatAct::Open)
+  let again = r.act(QuickChatAct::Submit)
+  let _ = r.act(QuickChatAct::FinishClose)
+  debug_assert(again == [("ws-1", id, "Plan the launch")], "the same request")
+  r.notch.v = true
+  debug_assert(r.act(QuickChatAct::FailedClicked(old)) == [("ws-1", old, "Call Kai")], "the other from its row")
+  // Newer words in Quick Chat stay; the failed send keeps its row.
+  let q = qcs_rig(true)
+  let gone = q.send("Plan the launch")
+  let _ = q.act(QuickChatAct::SendResult(gone, false, "timeout"))
+  let _ = q.act(QuickChatAct::Open)
+  let _ = q.act(QuickChatAct::SetText("something else"))
+  q.notch.v = false
+  let _ = q.act(QuickChatAct::NotchOff)
+  debug_assert(q.state().text == "something else" && q.state().kept_draft != "Plan the launch" && q.says() == "Plan the launch:failed timeout", "\{q.state().text}, \{q.says()}")
+}
+
+test "M-44: the newest twenty sent and five failed are kept, every one under way stays, and signing out leaves none" {
+  let r = qcs_rig(true)
+  let waiting = r.send("waiting")
+  for i in 0..<22 {
+    let _ = r.act(QuickChatAct::SendResult(r.send("sent \{i}"), true, ""))
+  }
+  let failed : Array[String] = []
+  for i in 0..<7 { failed.push(r.send("failed \{i}")) }
+  // (the first of them fails last: it is the newest failure)
+  for i in 1..<8 { let _ = r.act(QuickChatAct::SendResult(failed[i % 7], false, "timeout")) }
+  let said = r.says()
+  debug_assert(r.sends().length() == 26 && said.contains("waiting:sending"), "1 + 20 + 5: \{said}")
+  debug_assert(!said.contains("sent 1:") && said.contains("sent 2:") && said.contains("sent 21:"), said)
+  debug_assert(!said.contains("failed 1:") && !said.contains("failed 2:") && said.contains("failed 3:") && said.contains("failed 0:"), said)
+  debug_assert(r.act(QuickChatAct::FailedClicked(failed[1])).length() == 0, "one gone cannot be clicked")
+  // Quick Chat off: none listed, and a send that ends after brings no row back.
+  let _ = r.act(QuickChatAct::ForgetSends)
+  let _ = r.act(QuickChatAct::SendResult(waiting, true, ""))
+  debug_assert(r.says() == "", r.says())
+  let last = r.send("last")
+  let _ = r.act(QuickChatAct::Reset)
+  let _ = r.act(QuickChatAct::SendResult(last, false, "timeout"))
+  debug_assert(r.says() == "" && r.state().kept_draft == "", "signed out: \{r.says()}")
+}

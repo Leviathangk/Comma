@@ -145,6 +145,136 @@ defmodule CommaWeb.ChannelBridge do
   """
   def cmft_workspace_cached?(group_id), do: CmftControl.cmft_workspace_cached?(group_id)
 
+  @doc """
+  Resolves the initial Task-card model label for a CMFT Worker. Checks
+  `cmft_turn_usages` first for any runtime/model already reported by the
+  Task's primary Worker Session, then falls back to
+  `CommaWeb.CmftContextBundle.runtime_model/3`. Returns `{:ok, label}` (which
+  may be `""` when a bound workspace picks its own default runtime/model or
+  when a known CMFT group is temporarily unavailable) or `:passthrough` when
+  the Worker runs outside CMFT.
+  """
+  @spec resolve_worker_model_label(map(), map()) :: {:ok, String.t()} | :passthrough
+  def resolve_worker_model_label(conversation, agent)
+      when is_map(conversation) and is_map(agent) do
+    group_id = conversation["agent_group_id"]
+
+    with true <- is_binary(group_id) and group_id != "",
+         true <- agent["role"] == "worker",
+         true <- agent["group_id"] == group_id,
+         false <- SalixAgent.AgentControl.archived?(agent),
+         false <- SalixAgent.StationBinding.bound?(agent) do
+      case CmftControl.resolve_cmft_project(group_id) do
+        {:ok, {:cmft, project_ctx}} ->
+          reported =
+            with conv_id when is_binary(conv_id) and conv_id != "" <-
+                   conversation["conversation_id"],
+                 session_id when is_binary(session_id) and session_id != "" <-
+                   SalixIM.TaskCardProjection.primary_worker_session_id(conversation),
+                 {:ok, label} <-
+                   reported_worker_model_label(
+                     project_ctx.project_id,
+                     agent["agent_id"],
+                     session_id
+                   ) do
+              label
+            else
+              _ -> nil
+            end
+
+          if is_binary(reported) and reported != "" do
+            {:ok, reported}
+          else
+            target_kind =
+              if is_binary(project_ctx[:cmft_workspace_device_id]) and
+                   project_ctx[:cmft_workspace_device_id] != "",
+                 do: :workspace,
+                 else: :station
+
+            {runtime, model, _effort} =
+              CmftContextBundle.runtime_model(agent, project_ctx, target_kind)
+
+            {:ok, SalixIM.AgentModelLabel.format_runtime_label(runtime, model)}
+          end
+
+        {:error, :cft_unavailable} ->
+          {:ok, ""}
+
+        _ ->
+          :passthrough
+      end
+    else
+      _ -> :passthrough
+    end
+  end
+
+  def resolve_worker_model_label(_conversation, _agent), do: :passthrough
+
+  @doc """
+  Resolves the latest reported CMFT model label for a Task card's primary
+  Worker Participant from `cmft_turn_usages`. Cloud/personal groups short-circuit
+  on ETS via `CmftControl.resolve_cmft_project/1` with zero participant or DB
+  queries. Returns `{:ok, label}` when a non-empty reported label exists, else
+  `:passthrough` (preserving whatever label the card already has).
+  """
+  @spec resolve_reported_worker_model_label(String.t(), String.t(), String.t(), keyword()) ::
+          {:ok, String.t()} | :passthrough | {:error, term()}
+  def resolve_reported_worker_model_label(group_id, conversation_id, primary_pid, opts \\ [])
+
+  def resolve_reported_worker_model_label(group_id, conversation_id, primary_pid, opts)
+      when is_binary(group_id) and group_id != "" and is_binary(conversation_id) and
+             conversation_id != "" and is_binary(primary_pid) and primary_pid != "" and
+             is_list(opts) do
+    participant_reader =
+      Keyword.get(
+        opts,
+        :participant_reader,
+        &SalixIM.Conversations.get_group_conversation_participant/3
+      )
+
+    case CmftControl.resolve_cmft_project(group_id) do
+      {:ok, {:cmft, project_ctx}} ->
+        with {:ok, participant} <-
+               participant_reader.(group_id, conversation_id, primary_pid),
+             agent_id when is_binary(agent_id) and agent_id != "" <- participant["agent_id"],
+             session_id when is_binary(session_id) and session_id != "" <-
+               get_in(participant, ["payload", "session_id"]) do
+          reported_worker_model_label(project_ctx.project_id, agent_id, session_id)
+        else
+          {:error, :unavailable} -> {:error, :unavailable}
+          _ -> :passthrough
+        end
+
+      {:error, reason} ->
+        {:error, reason}
+
+      _ ->
+        :passthrough
+    end
+  end
+
+  def resolve_reported_worker_model_label(_group_id, _conversation_id, _primary_pid, _opts),
+    do: :passthrough
+
+  defp reported_worker_model_label(project_id, agent_id, session_id) do
+    case CmftControl.latest_worker_session_model(project_id, agent_id, session_id) do
+      {:ok, {runtime, model}} ->
+        case SalixIM.AgentModelLabel.format_runtime_label(runtime, model) do
+          "" -> :passthrough
+          label -> {:ok, label}
+        end
+
+      {:ok, nil} ->
+        :passthrough
+
+      {:error, reason} ->
+        {:error, reason}
+
+      _ ->
+        :passthrough
+    end
+  end
+
   def maybe_dispatch_router_delivery(agent, source_id, payload, opts \\ [])
       when is_map(agent) and is_map(payload) do
     agent_id = agent["id"] || agent[:id] || agent["agent_id"] || agent[:agent_id]

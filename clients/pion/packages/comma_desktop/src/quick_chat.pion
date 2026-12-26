@@ -592,8 +592,8 @@ pub fn QuickChat::rebind(self : QuickChat, shortcut : Option[QuickChatShortcut])
 }
 
 ///|
-/// Enables or disables Quick Chat (`quickChatEnabled` setting): disabling immediately releases the global hotkey
-/// and tears down any open overlay or active microphone session.
+/// Enables or disables Quick Chat (`quick_chat_runs`, as `Shell::follow_hotkeys` follows it): disabling immediately
+/// releases the global hotkey and tears down any open overlay or active microphone session.
 pub fn QuickChat::set_enabled(self : QuickChat, enabled : Bool, shortcut_pref : String, mac : Bool) -> Bool {
   if !enabled {
     self.close_now()
@@ -605,9 +605,16 @@ pub fn QuickChat::set_enabled(self : QuickChat, enabled : Bool, shortcut_pref : 
 }
 
 ///|
+/// Whether Quick Chat runs: turned on in Settings, and not a guest's session (quick-chat.ts `sessionChanged` starts it
+/// for a registered account alone).
+pub fn quick_chat_runs(m : comma_app_state::AppModel) -> Bool {
+  m.pref_on("quickChatEnabled", true) && !m.more.guest_session.get()
+}
+
+///|
 /// Retries global double-tap registration when Comma returns to the front (e.g. after granting Accessibility).
 pub fn QuickChat::retry_global(self : QuickChat) -> Bool {
-  if !signals::untracked(fn() { self.bridge.model.pref_on("quickChatEnabled", true) }) {
+  if !signals::untracked(fn() { quick_chat_runs(self.bridge.model) }) {
     return false
   }
   match self.shortcut {
@@ -627,7 +634,7 @@ pub fn QuickChat::retry_global(self : QuickChat) -> Bool {
 /// Handles a global shortcut event on `invar.hotkey`: returns true if it belonged to Quick Chat.
 pub fn QuickChat::hotkey_said(self : QuickChat, json : String) -> Bool {
   if json.contains("\"" + quick_chat_hotkey + "\"") {
-    if signals::untracked(fn() { self.bridge.model.pref_on("quickChatEnabled", true) }) {
+    if signals::untracked(fn() { quick_chat_runs(self.bridge.model) }) {
       self.open()
     }
     true
@@ -696,7 +703,7 @@ pub fn QuickChat::modifiers_now(self : QuickChat, now : Int, t : Double, modifie
   let prev = self.mods
   self.mods = now
   let st = signals::untracked(fn() { self.bridge.model.quick_chat.state.get() })
-  let qc_on = signals::untracked(fn() { self.bridge.model.pref_on("quickChatEnabled", true) })
+  let qc_on = signals::untracked(fn() { quick_chat_runs(self.bridge.model) })
   let cur_seq = hostapi::non_mod_key_down_seq()
   if qc_on && st.phase == comma_app_state::QuickChatOverlayPhase::QcEditing && self.shortcut == Some(QuickChatShortcut::TapOf(modifier)) {
     match tap_event_of(prev, now, modifier) {
@@ -858,11 +865,11 @@ fn QuickChat::reveal_gated(self : QuickChat) -> Bool {
 }
 
 ///|
-/// Opens Quick Chat: guards `quickChatEnabled`, locks one target monitor for both overlay windows and display
+/// Opens Quick Chat: guards `quick_chat_runs`, locks one target monitor for both overlay windows and display
 /// capture, allocates a fresh generational display capture target on every open/cross-screen reopen (destroying any
 /// hanging previous target), opens overlay window(s), and focuses the interactive panel without activating Comma.
 pub fn QuickChat::open(self : QuickChat) -> Unit {
-  if !signals::untracked(fn() { self.bridge.model.pref_on("quickChatEnabled", true) }) {
+  if !signals::untracked(fn() { quick_chat_runs(self.bridge.model) }) {
     return
   }
   (self.before_open)()
@@ -1404,7 +1411,8 @@ fn QuickChat::hold_for_failure(self : QuickChat, st : comma_app_state::QuickChat
     comma_app_state::QuickChatOverlayPhase::QcLeaving(true) => ()
     _ => return
   }
-  if st.error_banner == "" || st.restored_from_id != self.leaving_crid {
+  let back_here = st.error_banner != "" && st.restored_from_id == self.leaving_crid
+  if !back_here && !signals::untracked(fn() { self.bridge.model.quick_chat.waits_in_notch(self.leaving_crid) }) {
     return
   }
   self.leaving_crid = ""
@@ -1580,6 +1588,8 @@ pub struct QcLeaveClock {
   // (to the thread: a time in ms from now, `qc_clock_cancel` or `qc_clock_stop`)
   ch : Channel[Int64]
   mut armed : Bool
+  // When attached to the app's shared `WakeHub` (`main.pion`), arms and cancels go to this slot instead of `ch`.
+  pub mut wake : Option[WakeClock]
 }
 
 let qc_clock_cancel : Int64 = -1L
@@ -1587,14 +1597,18 @@ let qc_clock_cancel : Int64 = -1L
 let qc_clock_stop : Int64 = -2L
 
 pub fn QcLeaveClock::new() -> QcLeaveClock {
-  QcLeaveClock::{ ch: Channel::new(16), armed: false }
+  QcLeaveClock::{ ch: Channel::new(16), armed: false, wake: None }
 }
 
 ///|
 /// The time asked: the deadline `due_ms` on `qc_mono_ms`, the one `QuickChat::poll_leave` compares with.
 pub fn QcLeaveClock::arm(self : QcLeaveClock, due_ms : Int64) -> Unit {
   self.armed = true
-  let _ = self.ch.send(if due_ms < 0L { 0L } else { due_ms })
+  let at = if due_ms < 0L { 0L } else { due_ms }
+  match self.wake {
+    Some(w) => w.wake_at(at)
+    None => { let _ = self.ch.send(at) }
+  }
 }
 
 ///|
@@ -1606,12 +1620,18 @@ pub fn qc_mono_ms() -> Int64 {
 pub fn QcLeaveClock::cancel(self : QcLeaveClock) -> Unit {
   if self.armed {
     self.armed = false
-    let _ = self.ch.send(qc_clock_cancel)
+    match self.wake {
+      Some(w) => w.cancel()
+      None => { let _ = self.ch.send(qc_clock_cancel) }
+    }
   }
 }
 
 pub fn QcLeaveClock::stop(self : QcLeaveClock) -> Unit {
-  let _ = self.ch.send(qc_clock_stop)
+  match self.wake {
+    Some(w) => w.stop()
+    None => { let _ = self.ch.send(qc_clock_stop) }
+  }
 }
 
 ///|

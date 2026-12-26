@@ -87,6 +87,7 @@ defmodule CommaWeb.Application do
     SalixEnv.Registry.observe_device_connects(CommaWeb.DeviceSetupOffers)
     SystemsRuntime.put_env(:salix_agent, :stations, CommaWeb.Stations)
     SystemsRuntime.put_env(:salix_agent, :cmft_inbound_dispatcher, CommaWeb.ChannelBridge)
+    SystemsRuntime.put_env(:salix_im, :cmft_model_label_mod, CommaWeb.ChannelBridge)
     # A bound Monoid workspace reports CMFT usage and drafts over /v1/connect.
     SystemsRuntime.put_env(:salix_web, :cmft_runtime_events, CommaWeb.CmftRuntimeEvents)
     # The Mac apps MCP runs only for the requests of the member whose Mac it is.
@@ -146,7 +147,8 @@ defmodule CommaWeb.Application do
           CommaWeb.StationPresence,
           CommaWeb.StationReleases,
           CommaWeb.AppStoreConnectStudio.SummaryCache,
-          CommaWeb.DictationSocket
+          CommaWeb.DictationSocket,
+          CommaWeb.WhiteboardRealtimeSocket
         ] ++
         [
           CommaWeb.ProactiveFileThread,

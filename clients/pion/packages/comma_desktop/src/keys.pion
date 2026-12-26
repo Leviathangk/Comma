@@ -6,9 +6,13 @@
 // - ⌘V (Ctrl+V elsewhere), with no other modifier, where a message is being written (Home, a chat, a Task open, a
 //   notification open; not Settings, Drive, Plugins or a dialog over them) reads the clipboard for a picture or files
 //   to attach (comma_host's ClipboardHost); the field still pastes the words itself.
+// - while a web page has the keyboard, that paste and Escape are the page's, and it is asked about the application
+//   menu's chords before they run (macOS; on Windows and Linux Invar asks the app of them before the page); the command
+//   palette, Settings or the New task window opened over it takes the keyboard back, for what is typed and Escape to be
+//   its own.
 //
 // Then the bridge's own shortcuts, as comma_bridge `install_keys` hands them to the model; last the window's zoom and
-// full screen (window_view.pion), so a shortcut the person gave the same keys comes first.
+// full screen (window_view.pion), as the menu's items they are there: which of two has the same keys, `install_keys` says.
 
 import "comma_app"
 import "comma_app_state"
@@ -18,6 +22,24 @@ import "hostapi"
 import "signals"
 import "ui"
 import "view"
+
+extern "C" fn comma_page_has_keys() -> Int
+
+extern "C" fn comma_app_takes_keys() -> Unit
+
+///|
+/// Whether a web page of the app's has the keyboard (native/page_keys.c: macOS, Windows, Linux).
+pub fn page_has_keys() -> Bool {
+  // Safety: asks the system alone, on the thread the window's keys come on
+  unsafe { comma_page_has_keys() } != 0
+}
+
+///|
+/// The keyboard taken back from the web page that has it, once what is under way is done; nothing where none has.
+pub fn app_takes_keys() -> Unit {
+  // Safety: no argument, no answer; on the window's own thread
+  unsafe { comma_app_takes_keys() }
+}
 
 ///|
 /// Whether a message is being written at `route` with Settings `settings_open` or not: where a pasted picture goes.
@@ -44,8 +66,8 @@ pub fn is_paste_key(code : Int, mods : Int, primary : Int) -> Bool {
 ///|
 /// The desktop's key-down step: returns `true` when it consumed the paste shortcut (starting `ClipboardHost::paste`
 /// so Invar's focused `ui::field` does not read the clipboard a second time and attach duplicate images).
-/// Secondary windows (e.g. Quick Chat), non-composer editors (search, command palette, dialogs), and overlays are
-/// never hijacked.
+/// A web page with the keyboard (`in_page`), secondary windows (e.g. Quick Chat), non-composer editors (search, command
+/// palette, dialogs), and overlays are never hijacked.
 pub fn desktop_key_down(
   bridge : comma_bridge::Bridge,
   code : Int,
@@ -55,12 +77,18 @@ pub fn desktop_key_down(
   quick? : QuickChat,
   clip? : comma_host::ClipboardHost,
   in_secondary_window~ : Bool = hostapi::window_current() != 0,
+  in_page~ : () -> Bool = page_has_keys,
 ) -> Bool {
   match quick {
     Some(q) => q.input_at(hostapi::now() / 1000.0)
     None => ()
   }
   if !is_paste_key(code, mods, primary) || in_secondary_window {
+    return false
+  }
+  // (a page is asked about after the app: what is pasted while it has the keyboard is its own, a browser tab's or a
+  // Mini App's beside the chat)
+  if in_page() {
     return false
   }
   if comma_app::focused_composer_thread() is Some(_) {
@@ -96,12 +124,50 @@ pub fn desktop_key_down(
 }
 
 ///|
+/// Whether a key is first the web page's that has the keyboard (`in_page`), as in Electron: Escape, which closes what the
+/// page has open and never the task or the thread beside it, and the application menu's accelerators, which run once the
+/// page has left them (⌘K makes a link in a page's editor, and is Search where the page has no use for it). The command
+/// palette open over the page keeps its own.
+pub fn key_is_pages(bridge : comma_bridge::Bridge, code : Int, mods : Int, in_page~ : () -> Bool = page_has_keys) -> Bool {
+  let asked = if code == ui::key_escape && mods == 0 {
+    true
+  } else {
+    match comma_bridge::key_press_of(code, mods) {
+      Some(k) => bridge.model.menu_key(k, false) is Some(_) && bridge.model.sidebar_takes(k) is None
+      None => false
+    }
+  }
+  asked && signals::untracked(fn() { bridge.model.palette.get() is None }) && in_page()
+}
+
+///|
+/// Whether what takes the keyboard for itself is open over the window: the command palette, Settings, the New task window.
+fn opened_over(m : comma_app_state::AppModel) -> Bool {
+  m.palette.get() is Some(_) || m.settings.get() is Some(_) || m.new_task.get() is Some(_)
+}
+
+///|
 /// The window's keys: installs `comma_bridge::install_keys` once with the desktop step as `before`, keeping bridge
 /// `held` auto-repeat filtering active.
-pub fn install_desktop_keys(root : view::View, bridge : comma_bridge::Bridge, primary : Int, quick? : QuickChat, clip? : comma_host::ClipboardHost) -> Unit {
+pub fn install_desktop_keys(
+  root : view::View,
+  bridge : comma_bridge::Bridge,
+  primary : Int,
+  quick? : QuickChat,
+  clip? : comma_host::ClipboardHost,
+  in_page~ : () -> Bool = page_has_keys,
+  take_keys~ : () -> Unit = app_takes_keys,
+) -> Unit {
+  let _ = root.reacts(fn() { opened_over(bridge.model) }, fn(open : Bool) {
+    if open && in_page() {
+      take_keys()
+    }
+  }, at_start=false)
   comma_bridge::install_keys(root, bridge, before=fn(code : Int, mods : Int) -> Bool {
-    desktop_key_down(bridge, code, mods, primary, root~, quick?=quick, clip?=clip)
+    desktop_key_down(bridge, code, mods, primary, root~, quick?=quick, clip?=clip, in_page~)
+  }, left=fn(code : Int, mods : Int) -> Bool {
+    key_is_pages(bridge, code, mods, in_page~)
   }, after=fn(code : Int, mods : Int) -> Bool {
     window_view_key_down(bridge, code, mods, mac=primary == ui::mod_cmd)
-  })
+  }, anew=fn() { !ui::window_key_is_repeat() })
 }

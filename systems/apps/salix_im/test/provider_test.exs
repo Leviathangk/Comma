@@ -884,8 +884,7 @@ defmodule SalixIM.ProviderTest do
             "msg" => "ok",
             "data" => %{
               "chat_id" => chat_id,
-              "external" =>
-                not (String.starts_with?(chat_id, "oc_internal") or chat_id == "oc_schedule_team"),
+              "external" => not String.starts_with?(chat_id, "oc_internal"),
               "chat_mode" => if(String.starts_with?(chat_id, "oc_p2p"), do: "p2p", else: "group"),
               "chat_type" => "group",
               "member_count" => 2,
@@ -20359,6 +20358,127 @@ defmodule SalixIM.ProviderTest do
     assert {:error, :not_found} = SalixAgent.TestSupport.SessionData.read(agent_id, session_id)
     assert fake_records_with_prefix(Keys.ctl_group_conversations_prefix(group_id)) == %{}
     assert fake_records_with_prefix("ctl/bridge_conversations/#{tenant}/") == %{}
+  end
+
+  test "ordinary Swarm allows automated/unaddressed Slack external channel replies while OperatorAudience still blocks Operator external DMs",
+       %{tenant: tenant, group_id: group_id, agent_id: agent_id} do
+    MockSlack.respond("conversations.info", %{
+      "ok" => true,
+      "channel" => %{
+        "id" => "C_EXT_SHARED",
+        "is_channel" => true,
+        "is_ext_shared" => true,
+        "is_shared" => true,
+        "is_org_shared" => false
+      }
+    })
+
+    MockSlack.respond("chat.postMessage", %{
+      "ok" => true,
+      "channel" => "C_EXT_SHARED",
+      "ts" => "1700000001.000100"
+    })
+
+    MockSlack.respond("users.info", %{
+      "ok" => true,
+      "user" => %{
+        "id" => "U_EXT_ONLY",
+        "name" => "extuser",
+        "real_name" => "External User",
+        "deleted" => false,
+        "team_id" => "T_OTHER_ORG",
+        "is_stranger" => true,
+        "is_restricted" => true,
+        "profile" => %{
+          "display_name" => "External User",
+          "real_name" => "External User"
+        }
+      }
+    })
+
+    slack_connect =
+      seed_connect(group_id, "con-ext-allow-slack", "slack", %{
+        "tenant_id" => tenant,
+        "workspace_id" => "T_EXT_ALLOW",
+        "bot_token" => "xoxb-ext-allow"
+      })
+
+    loop_ctx = %{"loop_id" => "loop_ext_1"}
+
+    slack_triage_ctx = %{
+      "source_message_ids" => [
+        "im_provider:slack:#{slack_connect["connect_id"]}:triage:batch_1"
+      ]
+    }
+
+    for {label, tool_context} <- [{"group_triage", slack_triage_ctx}, {"loop", loop_ctx}] do
+      assert {:ok, %{"ts" => _}} =
+               Provider.call_api(agent_id, "slack", "slack.reply_message", %{
+                 "connect_id" => slack_connect["connect_id"],
+                 "params" => %{
+                   "channel" => "C_EXT_SHARED",
+                   "thread_ts" => "1700000000.000100",
+                   "text" => "slack #{label} thread reply"
+                 },
+                 "tool_context" => tool_context
+               })
+
+      assert {:ok, %{"ts" => _}} =
+               Provider.call_api(agent_id, "slack", "slack.post_channel_message", %{
+                 "connect_id" => slack_connect["connect_id"],
+                 "params" => %{
+                   "channel" => "C_EXT_SHARED",
+                   "text" => "slack #{label} post"
+                 },
+                 "tool_context" => tool_context
+               })
+    end
+
+    slack_posts = MockSlack.requests("chat.postMessage")
+    assert length(slack_posts) == 4
+    assert Enum.count(slack_posts, &(&1.params["thread_ts"] == "1700000000.000100")) == 2
+
+    # Operator group still enforces SalixIM.OperatorAudience against external user DMs.
+    op_group_id = Ids.new_group_id(tenant)
+
+    SalixAgent.TestSupport.create_control_group!(op_group_id, %{
+      "name" => "Operator Group",
+      "operator" => true
+    })
+
+    {:ok, op_agent} =
+      create_control_agent(
+        %{"group_id" => op_group_id, "name" => "Operator Router", "role" => "router"},
+        tenant
+      )
+
+    op_agent_id = op_agent["agent_id"]
+
+    {:ok, _op_group} =
+      SalixStore.CasRecord.update(Keys.ctl_group(op_group_id), fn rec ->
+        Map.put(rec, "router_agent_id", op_agent_id)
+      end)
+
+    op_connect =
+      seed_connect(op_group_id, "con-op-slack", "slack", %{
+        "tenant_id" => tenant,
+        "workspace_id" => "T_EXT_ALLOW",
+        "bot_token" => "xoxb-op-test",
+        "inbound_agent_id" => op_agent_id
+      })
+
+    assert {:error, :external_chat} =
+             Provider.call_api(op_agent_id, "slack", "slack.send_dm", %{
+               "connect_id" => op_connect["connect_id"],
+               "params" => %{
+                 "user_id" => "U_EXT_ONLY",
+                 "recipient" => "External User",
+                 "text" => "operator blocked dm"
+               }
+             })
+
+    assert MockSlack.requests("conversations.open") == []
+    assert length(MockSlack.requests("chat.postMessage")) == 4
   end
 
   def mention_latency(name, measurements, metadata, owner),

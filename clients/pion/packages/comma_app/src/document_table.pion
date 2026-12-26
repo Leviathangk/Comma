@@ -23,7 +23,7 @@ struct TableDrag {
   from : (Double, Double, Double, Double)
 }
 
-// (the width of a column with no words in it yet at the least (`columnMinWidth`, 9rem))
+// (the width of an edited table's column at the least (`columnMinWidth`, 9rem), and of a read one's with no words in it)
 let table_column_least : Double = comma_ui::tw(36.0)
 
 // (a table in its window: `wrap` holds both, and the controls that stand on the table's edges)
@@ -108,7 +108,9 @@ fn page_table(parent : view::View, layer : Option[comma_ui::Layer], e : DocEditi
     let _ = wrap.box(fn(port : view::View) -> Unit {
       let wide = column_parts(port, e, r, cols)
       let parts = fn() { wide().0 }
-      let _ = port.fills_across(view::Live::Is(true)).min_width(view::Live::Is(Some(0.0))).clips(view::Live::Is(true)).scrolls(across, fn(held : view::View) -> Unit {
+      // (one that came or went whole from one version to the other)
+      let how = comma_app_state::diff_of(r.node.marks)
+      let _ = port.ground(view::Live::By(fn() { diff_ground(how) })).fills_across(view::Live::Is(true)).min_width(view::Live::Is(Some(0.0))).clips(view::Live::Is(true)).scrolls(across, fn(held : view::View) -> Unit {
         let _ = held.box(fn(grid : view::View) -> Unit {
           // (the cells selected in it: the first row and column, and the last)
           let area_now = fn() -> Option[(Int, Int, Int, Int)] {
@@ -118,10 +120,23 @@ fn page_table(parent : view::View, layer : Option[comma_ui::Layer], e : DocEditi
               _ => None
             }
           }
-          let area : signals::Signal[Option[(Int, Int, Int, Int)]] = signals::signal(signals::untracked(area_now))
-          grid.reacts(area_now, fn(now) { area.set(now) }, at_start=false)
+          // (each cell is told of itself alone, by its place, as is each of the header's of the header; a page may hold a table
+          // of thousands)
+          let chosen : signals::Keyed[Int] = signals::keyed()
+          chosen.set(cells_picked(signals::untracked(area_now), r.cells.length(), cols))
+          grid.reacts(area_now, fn(now) { chosen.set(cells_picked(now, r.cells.length(), cols)) }, at_start=false)
           // (as wide as its columns come to, whatever its words would take on one line)
           let whole = fn() -> Double { match port.laid_size_told() { Some((w, _)) if w > wide().1 => w; _ => wide().1 } }
+          // (what each column's cells have for their words, given to them all at once as it changes)
+          let rooms = fn() -> Array[Double] {
+            let all = whole() - 2.0 * hair
+            let out : Array[Double] = []
+            for part in parts() { out.push(part * all - 2.0 * comma_tokens::space_xl) }
+            out
+          }
+          let at_first = signals::untracked(rooms)
+          let made : Array[(Int, view::View)] = []
+          grid.reacts(rooms, fn(now) { for m in made { let _ = m.1.grow(view::Live::Is(now[m.0])) } }, at_start=false)
           let _ = grid.shrink(view::Live::Is(0.0)).width(view::Live::By(fn() { Some(whole()) })).padding(view::Live::Is((hair, hair, hair, hair)))
           // (the line around it, under the handles that stand on it)
           let _ = grid.box(fn(around : view::View) -> Unit {
@@ -135,7 +150,7 @@ fn page_table(parent : view::View, layer : Option[comma_ui::Layer], e : DocEditi
               let _ = line.row(view::Live::Is(true))
               if rw == 0 {
                 // (one ground for the whole header, no seam between its cells, while none of them is selected)
-                let _ = line.ground(view::Live::By(fn() { if head_picked(area.get()) { 0L } else { comma_ui::colors().markdown_bg_table } }))
+                let _ = line.ground(view::Live::By(fn() { if how != 0 || chosen.has(-1) { 0L } else { comma_ui::colors().markdown_bg_table } }))
               }
               rows.push(line)
               for c in 0..<cols {
@@ -143,7 +158,8 @@ fn page_table(parent : view::View, layer : Option[comma_ui::Layer], e : DocEditi
                   if rw == 0 {
                     columns.push(cell)
                   }
-                  page_cell(cell, e, r, rw, c, if c < cells.length() { Some(cells[c]) } else { None }, area, port, fn() { parts()[c] * (whole() - 2.0 * hair) - 2.0 * comma_tokens::space_xl })
+                  made.push((c, cell))
+                  page_cell(cell, e, r, rw, c, if c < cells.length() { Some(cells[c]) } else { None }, chosen, port, at_first[c])
                 })
               }
             })
@@ -158,14 +174,16 @@ fn page_table(parent : view::View, layer : Option[comma_ui::Layer], e : DocEditi
   })
 }
 
-// (each column's part of the table's width, and the least width it all takes: by what its cells say, read and edited
-// alike (a table's `width: 100%` shares what its columns leave by their widths), told again as the page is written, so
-// still while its words are typed. A column with no words yet has room for some (`columnMinWidth`))
+// (each column's part of the table's width, and the least width it all takes. Edited, the columns are alike, whatever is
+// written in them, and the table is as wide as each at its least comes to (tiptap's TableView over `table-layout: fixed`).
+// Read, by what its cells say (MarkdownStream's CommaTableNode: a table's `width: 100%` shares what its columns leave by
+// their widths))
 fn column_parts(port : view::View, e : DocEditing, r : comma_app_state::PageRow, cols : Int) -> () -> (Array[Double], Double) {
-  let told = port.memo(fn() {
-    let _ = e.written.get()
-    column_words(r, cols)
-  })
+  if !e.reading {
+    let alike = (Array::make(cols, 1.0 / cols.to_double()), table_column_least * cols.to_double() + 2.0 * comma_tokens::border_width_0_5)
+    return fn() { alike }
+  }
+  let told = port.memo(fn() { column_words(r, cols) })
   let room = fn() { match port.laid_size_told() { Some((w, _)) => w - 2.0 * comma_tokens::border_width_0_5; None => -1.0 } }
   let tracks = port.tracks(fn() { told().0 }, room, fn(extents : Array[Array[view::TrackExtent]], room : Double) { table_widths(extents, told().1, fn(_c : Int) { 2.0 * comma_tokens::space_xl }, room) })
   port.memo(fn() {
@@ -215,12 +233,25 @@ fn parts_before(parts : Array[Double], at : Int) -> Double {
   x
 }
 
-// (whether the cells selected reach the header row)
-fn head_picked(area : Option[(Int, Int, Int, Int)]) -> Bool {
-  match area { Some((top, _, _, _)) => top == 0; None => false }
+// (the cells selected in a table of `rows` by `cols`, each by its place from the first; where they reach the header row,
+// the header too: -1, and each column's cell in it, -2 the first's)
+fn cells_picked(area : Option[(Int, Int, Int, Int)], rows : Int, cols : Int) -> Array[Int] {
+  let out : Array[Int] = []
+  match area {
+    Some((top, left, bottom, right)) => {
+      for row in 0..<rows {
+        for column in 0..<cols {
+          if row >= top && row <= bottom && column >= left && column <= right { out.push(row * cols + column) }
+        }
+      }
+      if top == 0 { for k in 0..<cols + 1 { out.push(-1 - k) } }
+    }
+    None => ()
+  }
+  out
 }
 
-fn page_cell(cell : view::View, e : DocEditing, r : comma_app_state::PageRow, row : Int, column : Int, has : Option[comma_app_state::PageCell], area : signals::Signal[Option[(Int, Int, Int, Int)]], port : view::View, room : () -> Double) -> Unit {
+fn page_cell(cell : view::View, e : DocEditing, r : comma_app_state::PageRow, row : Int, column : Int, has : Option[comma_app_state::PageCell], chosen : signals::Keyed[Int], port : view::View, room : Double) -> Unit {
   let hair = comma_tokens::border_width_0_5
   // (the line over it is part of it)
   let over = if row > 0 { hair } else { 0.0 }
@@ -228,16 +259,14 @@ fn page_cell(cell : view::View, e : DocEditing, r : comma_app_state::PageRow, ro
   let along = match align { "center" => view::Along::Middle; "right" => view::Along::End; _ => view::Along::Start }
   let _ = cell
   // (its room for words, beside its padding: what a line shares out is what the paddings leave)
-  .grow(view::Live::By(room))
+  .grow(view::Live::Is(room))
   .basis(view::Live::Is(Some(0.0)))
   .min_width(view::Live::Is(Some(0.0)))
   .padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_lg + over, comma_tokens::space_xl, comma_tokens::space_lg)))
   .lines_up(view::Live::Is(Some(along)))
   .says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("file_preview_document_table_row") + " \{row + 1} · " + msg("file_preview_document_table_column") + " \{column + 1}"))))
-  let picked = fn() -> Bool {
-    match area.get() { Some((top, left, bottom, right)) => row >= top && row <= bottom && column >= left && column <= right; None => false }
-  }
-  let _ = cell.ground(view::Live::By(fn() { let c = comma_ui::colors(); if picked() { comma_ui::alpha(c.bg_brand_solid, 0.1) } else if row == 0 && head_picked(area.get()) { c.markdown_bg_table } else { 0L } }))
+  let picked = fn() -> Bool { chosen.has(row * r.cells[0].length() + column) }
+  let _ = cell.ground(view::Live::By(fn() { let c = comma_ui::colors(); if picked() { comma_ui::alpha(c.bg_brand_solid, 0.1) } else if row == 0 && chosen.has(-2 - column) { c.markdown_bg_table } else { diff_ground(match has { Some(x) => x.diff; None => 0 }) } }))
   if row > 0 {
     let _ = cell.box(fn(line : view::View) -> Unit {
       let _ = line.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), None)).height(view::Live::Is(Some(hair))).points(view::Live::Is(false)).ground(view::Live::By(fn() { if picked() { 0L } else { comma_ui::colors().markdown_border_table } }))

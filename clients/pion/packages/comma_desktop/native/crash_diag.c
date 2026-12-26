@@ -282,3 +282,15 @@ int comma_crash_install(const char *dir, const char *v, const char *rev, const c
 void comma_crash_uninstall(void) {
     if (diag_exchange(&active, 0)) restore();
 }
+
+// How many handles (elsewhere: descriptors below 4096) this process holds now, for `--native-probe`; -1 not known.
+int32_t comma_process_handles(void) {
+#ifdef _WIN32
+    DWORD n = 0;
+    return GetProcessHandleCount(GetCurrentProcess(), &n) ? (int32_t)n : -1;
+#else
+    int32_t n = 0;
+    for (int fd = 0; fd < 4096; fd++) n += fcntl(fd, F_GETFD) != -1;
+    return n;
+#endif
+}

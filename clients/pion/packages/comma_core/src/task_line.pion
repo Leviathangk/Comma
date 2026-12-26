@@ -1,0 +1,131 @@
+// What a Task's status line stands on beside its run (ActivityLine.tsx `participantStatuses`; workerStarting.ts): each of
+// its participants as its conversation's stream said them last, what its newest message is, and whether it is in progress.
+
+import "comma_protocol"
+import "json"
+
+///|
+/// The newest message of a Task's transcript, sends on their way last (conversationChannel.ts `combineMessages`), as
+/// workerStarting.ts reads it: a person's (`failed`: a send that did not go), the Router's, a station Worker's mid-turn
+/// one (`continuesTurn`); whether it asks a question still open; the Task's brief; a request the Router handed in.
+#derive(Eq)
+pub struct TaskNewest {
+  pub from_person : Bool
+  pub failed : Bool
+  pub from_router : Bool
+  pub continues_turn : Bool
+  pub asks : Bool
+  pub brief : Bool
+  pub router_request : Bool
+}
+
+///|
+/// A Task's line: its participants, each by the name it joined with (None while no snapshot said them), its newest
+/// message, and whether it is in progress with no Loop to pace it.
+#derive(Eq)
+pub struct TaskLineSaid {
+  pub people : Option[Array[(String, comma_protocol::ParticipantStatus)]]
+  pub newest : Option[TaskNewest]
+  pub in_progress : Bool
+}
+
+fn metadata_of(m : comma_protocol::SalixMessage) -> json::Json {
+  m.raw.get("metadata").unwrap_or(json::Json::Null)
+}
+
+// (conversationChannel.ts `isBrief`: a Task's command or a meeting's recording, or the message that delegated it)
+fn is_brief(m : comma_protocol::SalixMessage, conv : String) -> Bool {
+  let mt = comma_protocol::message_type(m)
+  mt == Some("task_command") || mt == Some("meeting_recording") || m.client_request_id == Some("delegate-task-" + conv)
+}
+
+// (conversationChannel.ts `continuesTurn`: a station Task's post whose Session's turn goes on: neither declared
+// `all_done` or `need_help`, nor a blocked run or a failed turn)
+fn continues_turn(m : comma_protocol::SalixMessage) -> Bool {
+  let md = metadata_of(m)
+  if md.get_str("kind") != Some("station_task") {
+    return false
+  }
+  match md.get_str("declared") {
+    Some("all_done") | Some("need_help") => false
+    _ => comma_protocol::message_type(m) != Some("task_run_blocked") && comma_protocol::parse_salix_turn_failure(m) is None
+  }
+}
+
+// (workerStarting.ts `hasOpenQuestion`: the question `m` asks, open, its answer on its way or not gone)
+fn Core::asks_still(self : Core, c : ChatState, m : comma_protocol::SalixMessage) -> Bool {
+  match question_of(m) {
+    None => false
+    Some(q) =>
+      match self.settled_questions(c).get(q.message_id) {
+        None | Some(CardState::Open) | Some(CardState::Sending) | Some(CardState::AnswerFailed(_)) => true
+        _ => false
+      }
+  }
+}
+
+fn Core::task_newest(self : Core, c : ChatState) -> Option[TaskNewest] {
+  let none = TaskNewest::{ from_person: false, failed: false, from_router: false, continues_turn: false, asks: false, brief: false, router_request: false }
+  if c.sends.length() > 0 {
+    return Some(TaskNewest::{ ..none, from_person: true, failed: c.sends[c.sends.length() - 1].status is SendStatus::Failed(_) })
+  }
+  let mut i = c.messages.length() - 1
+  while i >= 0 {
+    let m = c.messages[i]
+    if m.shown_in_transcript() {
+      let router = m.actor_type == "agent" && m.role_label == Some("delegator")
+      return Some(TaskNewest::{
+        from_person: m.is_effective_user(),
+        failed: false,
+        from_router: router,
+        continues_turn: continues_turn(m),
+        asks: self.asks_still(c, m),
+        brief: is_brief(m, c.conversation_id),
+        router_request: router && metadata_of(m).get_bool("task_request") == Some(true),
+      })
+    }
+    i -= 1
+  }
+  None
+}
+
+// (ConversationView.tsx `headerTaskStatus === "in_progress" && taskLoop === undefined`: its listed self's status where
+// that is no older than its conversation as last read, `taskSummaryIsNewer`, else its conversation's)
+fn Core::task_in_progress(self : Core, c : ChatState) -> Bool {
+  let mut row : Option[comma_protocol::TaskConversation] = None
+  for t in self.tasks.items {
+    if t.id == c.conversation_id { row = Some(t) }
+  }
+  if row is None {
+    for t in self.tasks.station_items {
+      if t.id == c.conversation_id { row = Some(t) }
+    }
+  }
+  let read = self.task_read_revision(c.conversation_id).unwrap_or(0.0)
+  let (status, loop_state) = match row {
+    Some(t) if t.task_loop is Some(_) => return false
+    Some(t) if t.updated_at.unwrap_or(0.0) >= read || c.conv_status == "" => (t.status, t.loop_state)
+    Some(t) => (c.conv_status, t.loop_state)
+    None => (c.conv_status, None)
+  }
+  status != "" && comma_protocol::bucket_eq(comma_protocol::task_status_bucket(status, loop_state), comma_protocol::TaskBucket::InProgress)
+}
+
+///|
+/// Task `conv`'s line; None for what is no Task, or is not held. Its participants stay as last said while its stream
+/// is made again (conversationChannel.ts `streamTaskInvalidations`: the next snapshot replaces them whole); a read
+/// refused for good says nothing of it any more.
+pub fn Core::task_line(self : Core, conv : String) -> Option[TaskLineSaid] {
+  let c = self.chats.get(conv)?
+  if !comma_protocol::is_station_hosted_task_id(conv) && self.shown_task(conv) is None {
+    return None
+  }
+  if c.connection == "paused" {
+    return Some(TaskLineSaid::{ people: None, newest: None, in_progress: false })
+  }
+  Some(TaskLineSaid::{
+    people: if c.received_statuses { Some(c.shown.people) } else { None },
+    newest: self.task_newest(c),
+    in_progress: self.task_in_progress(c),
+  })
+}

@@ -1,0 +1,728 @@
+// The blocks of a message's Markdown that Comma's core reads beyond the parser's own (clients/packages/core/src/markdown:
+// `parse.ts`, `syntax.ts`), in one place for every reader of a message (the chat, its notification):
+// - a table whose `| --- |` row was left out (`headerlessTable`);
+// - a web address alone over `---`: a paragraph and a rule, no heading (`addressRule`);
+// - math on lines of its own (`blockMath`, chat_math.pion): a paragraph of nothing but it (`chat_math_block`);
+// - `:::name` … `:::` containers (@incremark/core 1.0.2 `preprocessTokens`, `parse.ts` `transformContainer`).
+//
+// The parser takes no block rule, so the source is made over before it reads it: the row put back, the rule parted from
+// its address, a container left as one paragraph that stands for it. What a container holds, and what is left of the
+// block its closing line is in, is read on its own as `preprocessTokens` reads it: plain GFM, none of Comma's rules,
+// and no link definition shared with what is round it.
+
+import "ecma_string"
+import "markdown"
+
+///|
+/// A block of a message.
+pub enum ChatBlock {
+  Plain(markdown::Block)
+  Boxed(ChatContainer)
+}
+
+///|
+/// A `:::name` container: its title as written (drawn with each word's first letter a capital), whether it is one of
+/// `ADMONITIONS`, what it holds.
+pub struct ChatContainer {
+  pub title : String
+  pub admonition : Bool
+  pub blocks : Array[ChatBlock]
+}
+
+// (`parse.ts` `ADMONITIONS`)
+let ADMONITIONS : Array[String] = ["warning", "info", "note", "tip", "danger", "caution"]
+
+// (containers in containers read this deep, then as words: each level reads what it holds again)
+let CONTAINER_DEPTH_MAX : Int = 64
+
+///|
+/// The blocks of `src`: `comma` reads Markdown with Comma's inline rules, `plain` without them.
+pub fn chat_blocks(src : String, comma~ : (String) -> Array[markdown::Block], plain~ : (String) -> Array[markdown::Block]) -> Array[ChatBlock] {
+  let read = cb_comma_lines(cb_eols(src))
+  cb_read(read.lines, fn(s : String) { if read.mark != "" || s.contains("$") || s.contains("\\(") { cm_blocks(comma(s), read.mark) } else { comma(s) } }, plain, 0)
+}
+
+///|
+/// `src` as its own blocks are read, each container one paragraph: what the document's own link definitions, and where
+/// its blocks end, are told from.
+pub fn chat_outline(src : String) -> String {
+  let lines = cb_comma_lines(cb_eols(src)).lines
+  match cb_containers(lines) {
+    Some(parts) => parts.0
+    None => cb_text(lines)
+  }
+}
+
+///|
+/// How many bytes of `src` there are from the first container not closed yet: 0 where every one is.
+pub fn chat_container_open(src : String) -> Int {
+  if !src.contains(":::") {
+    return 0
+  }
+  let lines = cb_comma_lines(cb_eols(src)).lines
+  let ends = cb_ends(lines)
+  let mut past = 0
+  for r in cb_roots(cb_text(lines)) {
+    if r.0 < past || !r.1 || !cb_opens(lines[r.0].wrote) {
+      continue
+    }
+    if ends[r.0] < 0 {
+      let mut n = 0
+      for i in r.0..<lines.length() {
+        if !lines[i].added {
+          n += lines[i].wrote.length() + 1
+        }
+      }
+      return n
+    }
+    past = ends[r.0] + 1
+  }
+  0
+}
+
+///|
+/// The title of the container `line` opens and whether it is an admonition (`transformContainer`, `parse.ts`): an
+/// admonition's is the names among what is written after its kind (`My title`, `[Label]`, `{key=value}`), each once and
+/// numbers first, as an object's keys are, else its kind, the first letter a capital; any other's is its name.
+pub fn chat_container_title(line : String) -> (String, Bool) {
+  let from = cb_name_at(line)
+  let mut i = from
+  while i < line.length() && cb_name_byte(np_at(line, i)) {
+    i += 1
+  }
+  let name = line.slice(from, i)
+  if !ADMONITIONS.contains(name) {
+    return (name, false)
+  }
+  let n = match line.index_of("\n") { -1 => line.length(); e => e }
+  let numbers : Array[Int] = []
+  let keys : Array[String] = []
+  let seen : Map[String, Bool] = Map::new()
+  while i < n {
+    let mut z = i
+    while z < n && cb_name_byte(np_at(line, z)) {
+      z += 1
+    }
+    if z == i {
+      i += 1
+      continue
+    }
+    let key = line.slice(i, z)
+    // (its value: in quotes, or up to the next space)
+    if z < n && np_at(line, z) == 0x3D {
+      z += 1
+    }
+    let quote = if z < n { np_at(line, z) } else { 0 }
+    let mut e = -1
+    if quote == 0x22 || quote == 0x27 {
+      e = z + 1
+      while e < n && np_at(line, e) != quote {
+        e += 1
+      }
+      e = if e < n { e + 1 } else { -1 }
+    }
+    if e < 0 {
+      e = z
+      while e < n && np_at(line, e) != 0x20 {
+        e += 1
+      }
+    }
+    i = e
+    if seen.get(key) is Some(_) {
+      continue
+    }
+    seen.set(key, true)
+    if cb_index_key(key) {
+      let mut value = 0
+      for k in 0..<key.length() {
+        value = value * 10 + np_at(key, k) - 0x30
+      }
+      numbers.push(value)
+    } else {
+      keys.push(key)
+    }
+  }
+  numbers.sort()
+  let names : Array[String] = []
+  for n in numbers {
+    names.push(n.to_string())
+  }
+  names.extend(keys)
+  (if names.length() > 0 { names.join(" ") } else { ascii_upper(name.slice(0, 1)) + name.slice(1, name.length()) }, true)
+}
+
+// (an object's key that is a number: `0`, `12`, no `012`)
+fn cb_index_key(key : String) -> Bool {
+  if key.length() > 9 || (key.length() > 1 && np_at(key, 0) == 0x30) {
+    return false
+  }
+  for i in 0..<key.length() {
+    let c = np_at(key, i)
+    if c < 0x30 || c > 0x39 {
+      return false
+    }
+  }
+  true
+}
+
+fn cb_name_byte(c : Int) -> Bool {
+  (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || (c >= 0x30 && c <= 0x39) || c == 0x2D || c == 0x5F
+}
+
+// (where the name of the container `line` opens is, past `:::` and any blanks; -1 where it opens none
+// (`/^:::(\s*)([a-zA-Z0-9_-]+)/`))
+fn cb_name_at(line : String) -> Int {
+  if !line.starts_with(":::") {
+    return -1
+  }
+  let mut i = 3
+  while i < line.length() {
+    let k = np_next_char(line, i)
+    if !ecma_string::is_white_space(np_code_point(line, i, k)) {
+      break
+    }
+    i = k
+  }
+  if i < line.length() && cb_name_byte(np_at(line, i)) { i } else { -1 }
+}
+
+fn cb_opens(line : String) -> Bool {
+  cb_name_at(line) >= 0
+}
+
+// ---- the source, line by line
+
+// (`said` as the parser is handed it, `wrote` as it was written)
+struct ChatLine {
+  said : String
+  wrote : String
+  // (a line of ours, none of the source's)
+  added : Bool
+}
+
+fn cb_line(s : String) -> ChatLine {
+  ChatLine::{ said: s, wrote: s, added: false }
+}
+
+fn cb_added(s : String) -> ChatLine {
+  ChatLine::{ said: s, wrote: "", added: true }
+}
+
+fn cb_times(s : String, n : Int) -> String {
+  let sb = StringBuilder::new()
+  for _ in 0..<n {
+    sb.write_string(s)
+  }
+  sb.to_string()
+}
+
+fn cb_eols(src : String) -> String {
+  if src.contains("\r") { src.replace("\r\n", "\n").replace("\r", "\n") } else { src }
+}
+
+fn cb_text(lines : Array[ChatLine]) -> String {
+  let sb = StringBuilder::new()
+  for i, l in lines {
+    if i > 0 {
+      sb.write_string("\n")
+    }
+    sb.write_string(l.said)
+  }
+  sb.to_string()
+}
+
+// (`lines[a..b)` as written)
+fn cb_wrote(lines : Array[ChatLine], a : Int, b : Int) -> String {
+  let sb = StringBuilder::new()
+  let mut first = true
+  for i in a..<b {
+    if !lines[i].added {
+      if !first {
+        sb.write_string("\n")
+      }
+      sb.write_string(lines[i].wrote)
+      first = false
+    }
+  }
+  sb.to_string()
+}
+
+fn cb_plain_lines(src : String) -> Array[ChatLine] {
+  let words : Array[String] = []
+  np_split_into(src, words)
+  let out : Array[ChatLine] = Array::with_capacity(words.length())
+  for w in words {
+    out.push(cb_line(w))
+  }
+  out
+}
+
+// (where each of `lines` begins in their text)
+fn cb_starts(lines : Array[ChatLine]) -> Array[Int] {
+  let starts : Array[Int] = Array::with_capacity(lines.length())
+  let mut at = 0
+  for l in lines {
+    starts.push(at)
+    at += l.said.length() + 1
+  }
+  starts
+}
+
+let cb_options : markdown::Options = markdown::Options::{ ..markdown::Options::commonmark(), tables: true }
+
+// `src` with a blank line put between the link definitions a paragraph at its root opens with and its words. Electron
+// reads a definition as a block of its own and what is under it as the next; the parser has them one paragraph, and keeps
+// no place in the source for its words: neither rule nor container would be found there, or one where there is none.
+fn cb_parted(src : String) -> String {
+  if !src.contains("]:") {
+    return src
+  }
+  let doc = markdown::parse_blocks(src, cb_options)
+  let lines = cb_plain_lines(doc.src)
+  let starts = cb_starts(lines)
+  // (the lines a blank one goes before, in order)
+  let parted : Array[Int] = []
+  let mut c = doc.tree[0].first_child
+  while c >= 0 {
+    let m = doc.meta[c]
+    let kind = m.kf & 15
+    if (kind == 4 || kind == 5) && m.line_len > 0 && m.line_start > 0 && doc.all_lines[m.line_start].pad < 0 {
+      // (its words are written out again as it ends, right after its last line as it stood in the source)
+      let last = doc.all_lines[m.line_start - 1]
+      let first = doc.extra_strs[doc.all_lines[m.line_start].start].trim(" \t")
+      if last.pad >= 0 {
+        let at = cb_line_of(starts, last.start) - m.line_len + 1
+        // (a line less where its last became the header of the table after it)
+        for k in [at, at - 1] {
+          if k > 0 && lines[k].said.trim(" \t") == first {
+            parted.push(k)
+            break
+          }
+        }
+      }
+    }
+    c = doc.tree[c].next_sibling
+  }
+  if parted.length() == 0 {
+    return src
+  }
+  let sb = StringBuilder::new()
+  let mut next = 0
+  for i, l in lines {
+    if i > 0 {
+      sb.write_string("\n")
+    }
+    if next < parted.length() && parted[next] == i {
+      sb.write_string("\n")
+      next += 1
+    }
+    sb.write_string(l.said)
+  }
+  sb.to_string()
+}
+
+// `src`'s lines with its math blocks made over, a left out table row put back and a rule parted from the address over it.
+fn cb_comma_lines(src : String) -> MathLines {
+  let math = cm_lines(cb_plain_lines(cb_parted(src)))
+  let written = math.lines
+  if !cb_may_rewrite(written) {
+    return math
+  }
+  let doc = markdown::parse_blocks(cb_text(written), cb_options)
+  // (the source as the parser reads it: a character cut short, or a NUL, made over)
+  let lines = cb_plain_lines(doc.src)
+  for i, l in written {
+    // (a math block's lines are as they were made)
+    if i < lines.length() && (l.added || l.said != l.wrote) {
+      lines[i] = l
+    }
+  }
+  let starts = cb_starts(lines)
+  let before : Map[Int, String] = Map::new()
+  let after : Map[Int, String] = Map::new()
+  // (each block still to look at: what a line of its container opens with, and how many quotes it is in)
+  let left : Array[(Int, String, Int)] = [(0, "", 0)]
+  while left.length() > 0 {
+    let (b, prefix, quotes) = left[left.length() - 1]
+    let _ = left.pop()
+    // (no reader's nesting: each level's opening is written out again)
+    if prefix.length() > 256 {
+      continue
+    }
+    let mut c = doc.tree[b].first_child
+    while c >= 0 {
+      let m = doc.meta[c]
+      match m.kf & 15 {
+        1 => left.push((c, prefix + "> ", quotes + 1))
+        2 => left.push((c, prefix, quotes))
+        3 => left.push((c, prefix + cb_times(" ", m.extra), quotes))
+        4 | 5 => cb_rewrite(doc, c, lines, starts, prefix, quotes, before, after)
+        _ => ()
+      }
+      c = doc.tree[c].next_sibling
+    }
+  }
+  let out : Array[ChatLine] = Array::with_capacity(lines.length() + before.length() + after.length())
+  for i, l in lines {
+    match before.get(i) {
+      Some(x) => out.push(cb_added(x))
+      None => ()
+    }
+    out.push(l)
+    match after.get(i) {
+      Some(x) => out.push(cb_added(x))
+      None => ()
+    }
+  }
+  MathLines::{ ..math, lines: out }
+}
+
+// (whether a line may be one of the two rules': two rows of pipes one after the other, or dashes under an address)
+fn cb_may_rewrite(lines : Array[ChatLine]) -> Bool {
+  let mut pipes = false
+  let mut address = false
+  for l in lines {
+    let t = np_trim_end(l.said)
+    let row = t.length() > 1 && np_at(t, t.length() - 1) == 0x7C
+    if row && pipes {
+      return true
+    }
+    if address && t.ends_with("-") {
+      return true
+    }
+    pipes = row
+    address = t.contains("://")
+  }
+  false
+}
+
+fn cb_rewrite(doc : markdown::BlockDoc, b : Int, lines : Array[ChatLine], starts : Array[Int], prefix : String, quotes : Int, before : Map[Int, String], after : Map[Int, String]) -> Unit {
+  let m = doc.meta[b]
+  if m.line_len == 0 {
+    return
+  }
+  // (its lines: which, and where on each its words begin)
+  let own : Array[(Int, Int)] = Array::with_capacity(m.line_len)
+  for k in 0..<m.line_len {
+    let s = doc.all_lines[m.line_start + k]
+    if s.pad < 0 {
+      return
+    }
+    let i = cb_line_of(starts, s.start)
+    own.push((i, s.start - starts[i]))
+  }
+  let last = own[own.length() - 1]
+  let heading = (m.kf & 15) == 5
+  if heading {
+    if last.0 + 1 >= lines.length() || lines[last.0].said.slice(0, last.1).contains("#") {
+      return
+    }
+    // (`addressRule`: a `---` heading whose last line is a web address and nothing else)
+    let under = lines[last.0 + 1].said
+    let mut p = 0
+    while p < under.length() && (np_at(under, p) == 0x3E || np_at(under, p) == 0x20 || np_at(under, p) == 0x09) {
+      p += 1
+    }
+    let dashes = np_trim_end(under.slice(p, under.length()))
+    if dashes.starts_with("-") && cb_address_line(lines[last.0].said.slice(last.1, lines[last.0].said.length())) {
+      if dashes.length() >= 3 {
+        // (a rule however it is read: no blank line, which would part a list's items)
+        lines[last.0 + 1] = ChatLine::{ ..lines[last.0 + 1], said: under.slice(0, p) + "***" }
+      } else {
+        before.set(last.0 + 1, prefix)
+      }
+      return
+    }
+  }
+  // (`headerlessTable`: the first two rows of a paragraph, which it cuts; a heading only as it opens)
+  let rows : Array[(Int, Int)] = own.copy()
+  if !heading {
+    let next = doc.tree[b].next_sibling
+    if next >= 0 && (doc.meta[next].kf & 15) == 10 && last.0 + 1 < lines.length() {
+      // (its last row the one over a table: the table begins a row before)
+      match lines[last.0 + 1].said.index_of("|") {
+        -1 => ()
+        p => rows.push((last.0 + 1, p))
+      }
+    }
+  }
+  let row_at = fn(r : (Int, Int)) -> String {
+    let l = lines[r.0].said
+    // (in as many quotes, and no further in than a paragraph's line may be)
+    let mut q = 0
+    let mut col = 0
+    for i in 0..<r.1 {
+      let c = np_at(l, i)
+      if c == 0x3E { q += 1 }
+      col = if c == 0x09 { col + 4 - col % 4 } else { col + 1 }
+    }
+    if q < quotes || col - prefix.length() > 3 { "" } else { np_trim_end(l.slice(r.1, l.length())) }
+  }
+  for k in 0..<(rows.length() - 1) {
+    let cells = cb_row_cells(row_at(rows[k]))
+    if cells >= 2 && cells == cb_row_cells(row_at(rows[k + 1])) {
+      after.set(rows[k].0, prefix + "|" + cb_times(" --- |", cells))
+      // (a line of a list's item that is not set in under it goes on its paragraph, but no table: set in)
+      if quotes == 0 {
+        for i in (if k == 0 { 1 } else { k })..<own.length() {
+          let (at, from) = own[i]
+          if from < prefix.length() {
+            let l = lines[at]
+            lines[at] = ChatLine::{ ..l, said: prefix + l.said.slice(from, l.said.length()) }
+          }
+        }
+      }
+      return
+    }
+    if heading {
+      return
+    }
+  }
+}
+
+// (the last of `starts` at or before `at`)
+fn cb_line_of(starts : Array[Int], at : Int) -> Int {
+  let mut a = 0
+  let mut z = starts.length() - 1
+  while a < z {
+    let mid = (a + z + 1) / 2
+    if starts[mid] <= at { a = mid } else { z = mid - 1 }
+  }
+  a
+}
+
+// (how many cells the row of pipes `t` has: `PIPE_ROW`, `cellCount`; 0 for no such row, and for a `| --- |` one
+// (`DELIMITER_ROW`))
+fn cb_row_cells(t : String) -> Int {
+  let n = t.length()
+  if n < 2 || np_at(t, 0) != 0x7C || np_at(t, n - 1) != 0x7C || np_at(t, n - 2) == 0x5C {
+    return 0
+  }
+  let mut cells = 0
+  let mut dashed = true
+  let mut from = 1
+  for i in 1..<n {
+    if np_at(t, i) == 0x7C && (i == n - 1 || np_at(t, i - 1) != 0x5C) {
+      cells += 1
+      dashed = dashed && cb_delimiter_cell(t.slice(from, i))
+      from = i + 1
+    }
+  }
+  if dashed { 0 } else { cells }
+}
+
+// (`[ \t]*:?-+:?[ \t]*`)
+fn cb_delimiter_cell(cell : String) -> Bool {
+  let c = cell.trim(" \t")
+  let a = if c.starts_with(":") { 1 } else { 0 }
+  let z = if c.length() > 1 && c.ends_with(":") { c.length() - 1 } else { c.length() }
+  if z <= a {
+    return false
+  }
+  for i in a..<z {
+    if np_at(c, i) != 0x2D {
+      return false
+    }
+  }
+  true
+}
+
+// (`ADDRESS_LINE`: `<?https?://…>?` alone on its line)
+fn cb_address_line(line : String) -> Bool {
+  let t = line.trim(" \t")
+  let s = if t.starts_with("<") { t.slice(1, t.length()) } else { t }
+  let scheme = if s.starts_with("https://") { 8 } else if s.starts_with("http://") { 7 } else { return false }
+  let e = if s.ends_with(">") { s.length() - 1 } else { s.length() }
+  let mut i = scheme
+  while i < e {
+    let k = np_next_char(s, i)
+    let c = np_code_point(s, i, k)
+    if c == 0x3C || c == 0x3E || ecma_string::is_white_space(c) {
+      return false
+    }
+    i = k
+  }
+  e > scheme
+}
+
+fn np_trim_end(s : String) -> String {
+  let mut n = s.length()
+  while n > 0 && (np_at(s, n - 1) == 0x20 || np_at(s, n - 1) == 0x09) {
+    n -= 1
+  }
+  if n == s.length() { s } else { s.slice(0, n) }
+}
+
+// ---- containers
+
+// (each line's: the line that closes the container it opens, -1 where none does or it opens none)
+fn cb_ends(lines : Array[ChatLine]) -> Array[Int] {
+  let ends : Array[Int] = Array::make(lines.length(), -1)
+  let open : Array[Int] = []
+  for i, l in lines {
+    if l.added || !l.wrote.contains(":::") {
+      continue
+    }
+    if cb_opens(l.wrote) {
+      open.push(i)
+    } else if ecma_string::trim(l.wrote) == ":::" {
+      match open.pop() {
+        Some(k) => ends[k] = i
+        None => ()
+      }
+    }
+  }
+  ends
+}
+
+// (each block at `text`'s root: the line it begins on, whether it is a paragraph, and the line after its last)
+fn cb_roots(text : String) -> Array[(Int, Bool, Int)] {
+  let out : Array[(Int, Bool, Int)] = []
+  let mut deep = 0
+  let mut line = 0
+  let mut read = 0
+  for e in markdown::parse_with_offsets(text, cb_options) {
+    let root = deep == 0
+    let mut words = false
+    match e.event {
+      markdown::Event::Start(tag) => {
+        deep += 1
+        words = tag is markdown::Tag::Paragraph
+      }
+      markdown::Event::End(_) => {
+        deep -= 1
+        continue
+      }
+      _ => ()
+    }
+    if root {
+      while read < e.start {
+        if np_at(text, read) == 0x0A {
+          line += 1
+        }
+        read += 1
+      }
+      let begins = line
+      while read < e.end {
+        if np_at(text, read) == 0x0A {
+          line += 1
+        }
+        read += 1
+      }
+      let ends = if e.end > e.start && np_at(text, e.end - 1) == 0x0A { line } else { line + 1 }
+      out.push((begins, words, ends))
+    }
+  }
+  out
+}
+
+// (`text` with each container and what is left of its last block one paragraph, `mark` and its place in `taken`)
+struct ChatParts {
+  mark : String
+  taken : Array[ChatTaken]
+}
+
+// (containers one after the other, each the lines it opens and closes on, and the lines left after them)
+struct ChatTaken {
+  boxes : Array[(Int, Int)]
+  rest : (Int, Int)
+}
+
+// `lines` with their containers taken out of them (None where there is none).
+fn cb_containers(lines : Array[ChatLine]) -> Option[(String, ChatParts)] {
+  let ends = cb_ends(lines)
+  let mut any = false
+  for e in ends {
+    any = any || e >= 0
+  }
+  if !any {
+    return None
+  }
+  let text = cb_text(lines)
+  let mut mark = "\u{E000}"
+  while text.contains(mark) {
+    mark = mark + "\u{E000}"
+  }
+  let taken : Array[ChatTaken] = []
+  let said : Array[String] = []
+  let mut from = 0
+  let roots = cb_roots(text)
+  for i, r in roots {
+    let at = r.0
+    if at < from || !r.1 || ends[at] < 0 {
+      continue
+    }
+    // (to the end of the block its closing line is in)
+    let mut n = i
+    while n + 1 < roots.length() && roots[n + 1].0 <= ends[at] {
+      n += 1
+    }
+    let bound = if roots[n].2 > ends[at] { roots[n].2 } else { ends[at] + 1 }
+    let boxes : Array[(Int, Int)] = [(at, ends[at])]
+    let mut on = ends[at] + 1
+    while true {
+      while on < bound && ecma_string::trim(lines[on].wrote) == "" {
+        on += 1
+      }
+      if on < bound && ends[on] >= 0 && ends[on] < bound {
+        boxes.push((on, ends[on]))
+        on = ends[on] + 1
+      } else {
+        break
+      }
+    }
+    for k in from..<at {
+      said.push(lines[k].said)
+    }
+    // (no blank line over it: a paragraph began here as it was, and code left open over it would have one more)
+    said.push(mark + taken.length().to_string() + mark)
+    said.push("")
+    taken.push(ChatTaken::{ boxes, rest: (on, bound) })
+    from = bound
+  }
+  if taken.length() == 0 {
+    return None
+  }
+  for k in from..<lines.length() {
+    said.push(lines[k].said)
+  }
+  Some((said.join("\n"), ChatParts::{ mark, taken }))
+}
+
+fn cb_read(lines : Array[ChatLine], read : (String) -> Array[markdown::Block], plain : (String) -> Array[markdown::Block], deep : Int) -> Array[ChatBlock] {
+  let out : Array[ChatBlock] = []
+  match (if deep < CONTAINER_DEPTH_MAX { cb_containers(lines) } else { None }) {
+    None => {
+      for b in read(cb_text(lines)) {
+        out.push(ChatBlock::Plain(b))
+      }
+    }
+    Some((text, parts)) => {
+      let mut next = 0
+      for b in read(text) {
+        let here = next < parts.taken.length() && (match b {
+          markdown::Block::Paragraph(xs) if xs.length() == 1 =>
+            match xs[0] {
+              markdown::Inline::Text(t) => t == parts.mark + next.to_string() + parts.mark
+              _ => false
+            }
+          _ => false
+        })
+        if !here {
+          out.push(ChatBlock::Plain(b))
+          continue
+        }
+        let t = parts.taken[next]
+        next += 1
+        for x in t.boxes {
+          let (title, admonition) = chat_container_title(lines[x.0].wrote)
+          out.push(ChatBlock::Boxed(ChatContainer::{ title, admonition, blocks: cb_read(cb_plain_lines(cb_parted(cb_wrote(lines, x.0 + 1, x.1))), plain, plain, deep + 1) }))
+        }
+        if t.rest.0 < t.rest.1 {
+          out.extend(cb_read(cb_plain_lines(cb_parted(cb_wrote(lines, t.rest.0, t.rest.1))), plain, plain, deep + 1))
+        }
+      }
+    }
+  }
+  out
+}

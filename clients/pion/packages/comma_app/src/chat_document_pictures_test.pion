@@ -1,0 +1,305 @@
+// The pictures of a conversation's document (chat_document_pictures.pion): put in and sent with the person's version, on
+// their way till they arrive, and those the conversation's people sent.
+
+fn cdp_editing(k : String) -> DocEditing {
+  match doc_editing("chat-doc:" + comma_app_state::doc_edit_key("t-doc", k, "plan.md")) { Some(e) => e; None => abort("the page's editing") }
+}
+
+fn cdp_page(t : ui::Tester) -> (Double, Double, Double, Double) {
+  t.get(view::Role::Group, label=msg("file_preview_document_editor")).rect
+}
+
+fn cdp_drop(t : ui::Tester, files : Array[(String, Bytes)]) -> Unit {
+  let r = cdp_page(t)
+  t.drop_files(r.0 + 60.0, r.1 + 40.0, files)
+  t.run_for(600.0)
+}
+
+fn cdp_said(m : comma_app_state::AppModel) -> String {
+  match m.ui.notice.get() { Some(n) => n.said; None => "" }
+}
+
+fn cdp_send(t : ui::Tester, words : String) -> Unit {
+  t.click(view::Role::TextField, label=msg("chat_composer_placeholder"))
+  t.run_for(50.0)
+  t.type_text(words)
+  t.key(ui::key_enter)
+  t.run_for(300.0)
+}
+
+test "chat document pictures: dropped on the page, drawn, sent with the version and named to the Agent; on their way till they arrive" {
+  set_document_pictures(None)
+  let (m, _, k2) = cd_model()
+  let fx = effects_of(m)
+  preview_in_sidebar(m, k2)
+  let t = page(m, w=1280.0, h=800.0)
+  t.run_for(300.0)
+  let png = dpc_png(120, 60)
+  cdp_drop(t, [("My map (1).PNG", png), ("notes.txt", "x".to_bytes())])
+  let key = comma_app_state::doc_edit_key("t-doc", k2, "plan.md")
+  debug_assert(m.doc_edit(key).unwrap_or("").contains("![My-map-1](My-map-1.png)"), "named in the page")
+  debug_assert(dpc_image(t, "My-map-1").2 == 120.0, "drawn at its own size")
+  let uploading = fn() { t.query(view::Role::Status, label=msg("chat_question_uploading")) }
+  debug_assert(uploading() is None, "not on its way yet")
+  cdp_send(t, "hello")
+  let mut went : Array[(String, String, Bytes)] = []
+  let mut words = ""
+  let mut named : Array[(String, String)] = []
+  for e in fx {
+    match e {
+      comma_app_state::Effect::More(comma_app_state::MoreCmd::UploadCarried("t-doc", files)) => went = files
+      comma_app_state::Effect::SendAfterUploads("t-doc", w, files) => { words = w; named = files }
+      _ => ()
+    }
+  }
+  debug_assert(went.length() == 2 && went[0].1 == "plan.md" && went[0].2.to_string().contains("My-map-1.png") && went[1].1 == "My-map-1.png" && went[1].2 == png, "the version, then its picture")
+  debug_assert(named == [("plan.md", went[0].0), ("My-map-1.png", went[1].0)] && went[0].0 != went[1].0, "both files of the message")
+  debug_assert(words.starts_with("hello\n\n<user-reminder>") && words.contains("they are attached: My-map-1.png."), words)
+  let over = match uploading() { Some(n) => n.rect; None => (0.0, 0.0, 0.0, 0.0) }
+  let pic = dpc_image(t, "My-map-1")
+  debug_assert((over.0 - pic.0).abs() < 0.6 && (over.1 - pic.1).abs() < 0.6 && (over.2 - pic.2).abs() < 0.6 && (over.3 - pic.3).abs() < 0.6, "the skeleton stands over the picture")
+  // (come before the version's own file is told in: its skeleton goes)
+  let messages = m.thread_messages("t-doc").copy()
+  messages.push(comma_app_state::Message::{ id: "m-9", from: "", at_ms: 1796883700000L, parts: [comma_app_state::Part::Markdown("hello")] })
+  m.threads.set([("t-doc", messages)])
+  let files = m.more.chat_files.get().copy()
+  files.push(comma_app_state::ChatFile::{ message: "m-9", index: -1, kind: "image", name: "My-map-1.png", mime: "image/png", size: 40L, local: false, path: "/uploads/x-My-map-1.png", hosted: false })
+  more_fed(m, comma_app_state::MoreFeed::ChatFiles(files))
+  t.run_for(600.0)
+  debug_assert(m.doc_edit_sent(key) && uploading() is None && dpc_image(t, "My-map-1").2 == 120.0, "arrived")
+  // (the next message says nothing of it)
+  let before = fx.length()
+  cdp_send(t, "next")
+  debug_assert(fx.contains(comma_app_state::Effect::SendMessage("t-doc", "next")) && fx.length() > before, "carried once")
+  t.dispose()
+  doc_editing_close("chat-doc:" + key)
+}
+
+test "chat document pictures: too large, or past what the message has room for, is said and left out; a name taken gets a number" {
+  let (m, _, k2) = cd_model()
+  preview_in_sidebar(m, k2)
+  let t = page(m, w=1280.0, h=800.0)
+  t.run_for(300.0)
+  let e = cdp_editing(k2)
+  take_pictures(e, [("big.png", Bytes::new(10000001))])
+  debug_assert(cdp_said(m) == "chat_attachment_too_large" && m.doc_pictures_count("t-doc", "plan.md") == 0 && !e.markdown().contains("big"), "10 MB at most")
+  take_pictures(e, [("edge.png", Bytes::new(10000000))])
+  debug_assert(m.doc_pictures_count("t-doc", "plan.md") == 1, "10 MB fits")
+  let png = dpc_png(4, 4)
+  let many : Array[(String, Bytes)] = []
+  for _i in 0..<8 { many.push(("a.png", png)) }
+  take_pictures(e, many)
+  debug_assert(m.doc_pictures_count("t-doc", "plan.md") == 7 && cdp_said(m) == "chat_selections_full", "seven beside the document: \{m.doc_pictures_count("t-doc", "plan.md")}")
+  debug_assert(e.markdown().contains("(a.png)") && e.markdown().contains("(a-6.png)") && !e.markdown().contains("(a-7.png)"), e.markdown())
+  t.dispose()
+  doc_editing_close(e.file)
+}
+
+test "chat document pictures: what is selected takes room too; what is no picture is left out unsaid" {
+  let (m, _, k2) = cd_model()
+  preview_in_sidebar(m, k2)
+  let t = page(m, w=1280.0, h=800.0)
+  t.run_for(300.0)
+  let e = cdp_editing(k2)
+  let was = e.markdown()
+  take_pictures(e, [("notes.txt", "x".to_bytes())])
+  debug_assert(e.markdown() == was && m.doc_pictures_count("t-doc", "plan.md") == 0 && cdp_said(m) == "", "no picture")
+  for k in ["s1", "s2"] {
+    m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::StageScreenNote(comma_app_state::DraftScreenNote::{ ..sp_note(k, ""), thread: "t-doc" }))))
+  }
+  debug_assert(m.selection_files_count("t-doc") == 2, "two selected")
+  let many : Array[(String, Bytes)] = []
+  for _i in 0..<6 { many.push(("a.png", dpc_png(4, 4))) }
+  take_pictures(e, many)
+  debug_assert(m.doc_pictures_count("t-doc", "plan.md") == 5 && cdp_said(m) == "chat_selections_full", "eight in all with the document: \{m.doc_pictures_count("t-doc", "plan.md")}")
+  t.dispose()
+  doc_editing_close(e.file)
+}
+
+test "chat document pictures: two edited documents that are more than a message together go one after the other, the one that waits said" {
+  let (m, _, k2) = cd_model()
+  let fx = effects_of(m)
+  let other = comma_app_state::ChatFile::{ message: "m-2", index: 2, kind: "file", name: "other.md", mime: "text/markdown", size: 40L, local: false, path: "", hosted: false }
+  let files = m.more.chat_files.get().copy()
+  files.push(other)
+  more_fed(m, comma_app_state::MoreFeed::ChatFiles(files))
+  let mut md = "# Plan\n"
+  for i in 0..<7 {
+    m.act(comma_app_state::AppAction::DocEdit(comma_app_state::DocEditAct::DocPicturePut("t-doc", "plan.md", "p\{i}.png", dpc_png(4, 4))))
+    md = md + "\n![p](p\{i}.png)\n"
+  }
+  let plan = comma_app_state::doc_edit_key("t-doc", k2, "plan.md")
+  let second = comma_app_state::doc_edit_key("t-doc", comma_app_state::chat_file_key(other), "other.md")
+  m.act(comma_app_state::AppAction::DocEdit(comma_app_state::DocEditAct::DocSave(plan, md)))
+  m.act(comma_app_state::AppAction::DocEdit(comma_app_state::DocEditAct::DocSave(second, "# Other, edited\n")))
+  // (each message's files, and its words)
+  let sent = fn(from : Int) -> (String, String) {
+    let names : Array[String] = []
+    let mut words = ""
+    for i, e in fx {
+      if i >= from {
+        match e {
+          comma_app_state::Effect::More(comma_app_state::MoreCmd::UploadCarried("t-doc", ups)) => { for u in ups { names.push(u.1) } }
+          comma_app_state::Effect::SendAfterUploads("t-doc", w, _) => words = w
+          _ => ()
+        }
+      }
+    }
+    (names.join(","), words)
+  }
+  let t = page(m, w=1280.0, h=800.0)
+  t.run_for(300.0)
+  cdp_send(t, "one")
+  let (names, words) = sent(0)
+  debug_assert(names == "plan.md,p0.png,p1.png,p2.png,p3.png,p4.png,p5.png,p6.png", names)
+  debug_assert(words.contains("File: plan.md") && !words.contains("other.md"), words)
+  debug_assert(m.doc_edit_sent(plan) && !m.doc_edit_sent(second) && shows(t, msg("chat_selections_full")), "the other waits, and it is said")
+  m.ui.notice.set(None)
+  let from = fx.length()
+  cdp_send(t, "two")
+  let (names, words) = sent(from)
+  debug_assert(names == "other.md" && words.contains("File: other.md") && !words.contains("plan.md"), names + " " + words)
+  debug_assert(m.doc_edit_sent(second) && m.documents_to_carry("t-doc").length() == 0 && cdp_said(m) == "", "all gone")
+  t.dispose()
+}
+
+test "chat document pictures: a page in a window of its own draws them and takes none" {
+  let (m, _, k2) = cd_model()
+  m.act(comma_app_state::AppAction::DocEdit(comma_app_state::DocEditAct::DocPicturePut("t-doc", "plan.md", "map.png", dpc_png(120, 60))))
+  m.act(comma_app_state::AppAction::DocEdit(comma_app_state::DocEditAct::DocSave(comma_app_state::doc_edit_key("t-doc", k2, "plan.md"), "# Plan\n\n![Map](map.png)\n")))
+  let t = ui::Tester::tree(fn(root : view::View) { desktop_document_page(root, m, k2, "t-doc") }, w=600.0, h=680.0, theme=comma_ui::ui_theme, platform=0)
+  t.set_a11y(true)
+  t.run_for(300.0)
+  debug_assert(dpc_image(t, "Map").2 == 120.0, "drawn")
+  let e = cdp_editing(k2)
+  let was = e.markdown()
+  cdp_drop(t, [("new.png", dpc_png(4, 4))])
+  take_pictures(e, [("new.png", dpc_png(4, 4))])
+  debug_assert(e.markdown() == was && m.doc_pictures_count("t-doc", "plan.md") == 1, "none put in")
+  t.dispose()
+  doc_editing_close(e.file)
+}
+
+test "chat document pictures: one the conversation's people sent is read from where it was sent; its words where it cannot be" {
+  let (m, _, k2) = cd_model()
+  let fx = effects_of(m)
+  let files = m.more.chat_files.get().copy()
+  let messages = m.thread_messages("t-doc").copy()
+  messages.push(comma_app_state::Message::{ id: "m-3", from: "", at_ms: 1796883700000L, parts: [comma_app_state::Part::Markdown("here")] })
+  m.threads.set([("t-doc", messages)])
+  for name in ["map.png", "lost.png"] {
+    files.push(comma_app_state::ChatFile::{ message: "m-3", index: -1, kind: "image", name, mime: "image/png", size: 40L, local: false, path: "/uploads/x-" + name, hosted: false })
+  }
+  more_fed(m, comma_app_state::MoreFeed::ChatFiles(files))
+  m.act(comma_app_state::AppAction::DocEdit(comma_app_state::DocEditAct::DocSave(comma_app_state::doc_edit_key("t-doc", k2, "plan.md"), "# Plan\n\n![Map](map.png)\n\n![Lost map](lost.png)\n\n![Nowhere](none.png)\n")))
+  let t = ui::Tester::tree(fn(root : view::View) { desktop_document_page(root, m, k2, "t-doc") }, w=600.0, h=680.0, theme=comma_ui::ui_theme, platform=0)
+  t.set_a11y(true)
+  t.run_for(300.0)
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::LoadMedia("file:/uploads/x-map.png")) && shows(t, "Nowhere") && !shows(t, "Lost map"), "asked for; one nobody sent by its words")
+  more_fed(m, comma_app_state::MoreFeed::Media("file:/uploads/x-map.png", comma_app_state::MediaState::MediaHere(dpc_png(120, 60), "image/png")))
+  more_fed(m, comma_app_state::MoreFeed::Media("file:/uploads/x-lost.png", comma_app_state::MediaState::MediaRefused("not_found")))
+  t.run_for(300.0)
+  debug_assert(dpc_image(t, "Map").2 == 120.0 && shows(t, "Lost map"), "drawn as it comes")
+  t.dispose()
+  doc_editing_close("chat-doc:" + comma_app_state::doc_edit_key("t-doc", k2, "plan.md"))
+}
+
+test "chat document pictures: no room for the version and its pictures beside the message's files: neither they nor their words go" {
+  // (`board`: one of them a picture of the whiteboard)
+  for board in [false, true] {
+    let (m, _, k2) = cd_model()
+    let fx = effects_of(m)
+    let key = comma_app_state::doc_edit_key("t-doc", k2, "plan.md")
+    m.act(comma_app_state::AppAction::DocEdit(comma_app_state::DocEditAct::DocPicturePut("t-doc", "plan.md", "map.png", dpc_png(4, 4))))
+    m.act(comma_app_state::AppAction::DocEdit(comma_app_state::DocEditAct::DocSave(key, "![Map](map.png)\n")))
+    let names : Array[(String, String, Int64)] = []
+    for i in 0..<(if board { 6 } else { 7 }) { names.push(("f\{i}", "f\{i}.pdf", 1L)) }
+    let (a, _) = comma_app_state::Attachments::new().add(names, false)
+    let mut all = a
+    for n in names { all = all.uploaded(n.0, Ok("/uploads/" + n.1)) }
+    more_fed(m, comma_app_state::MoreFeed::Attachments(comma_app_state::ThreadAttachments::new().with("t-doc", all)))
+    if board {
+      m.stage_board_selection(comma_app_state::DraftBoardSelection::{ thread: "t-doc", board_id: "b", board_title: "Board", node_id: "n", title: "Shelf", file_path: "/uploads/shelf.png", media_key: "", natural_w: 4, natural_h: 4, crop: comma_board::BoardCrop::full(), crop_pending: false })
+    }
+    let t = page(m, w=1280.0, h=800.0)
+    t.run_for(300.0)
+    cdp_send(t, "hello")
+    for e in fx {
+      match e {
+        comma_app_state::Effect::More(comma_app_state::MoreCmd::UploadCarried(_, _)) => debug_assert(false, "nothing carried")
+        comma_app_state::Effect::SendMessage(_, w) | comma_app_state::Effect::SendAfterUploads(_, w, _) => debug_assert(!w.contains("<document_selection_context>"), w)
+        _ => ()
+      }
+    }
+    debug_assert(!m.doc_edit_sent(key) && m.documents_to_carry("t-doc").length() == 1, "it waits for the next message")
+    t.dispose()
+  }
+}
+
+test "chat document pictures: drawn on a page being typed in and on one cut short; two versions compared say its words" {
+  ui::set_reduced_motion(Some(false))
+  let pictured = "# Launch plan\n\n![Map](map.png)\n\nShip on "
+  let put = fn(m : comma_app_state::AppModel) { m.act(comma_app_state::AppAction::DocEdit(comma_app_state::DocEditAct::DocPicturePut("t-doc", "plan.md", "map.png", dpc_png(120, 60)))) }
+  let (m, _, k2) = dw_model(pictured + "Monday.\n", pictured + "Friday.\n")
+  put(m)
+  preview_in_sidebar(m, k2)
+  let t = page(m, w=1280.0, h=800.0)
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=msg("file_preview_document_versions", args=[("fileName", "plan.md")]))
+  t.run_for(300.0)
+  t.click(view::Role::MenuItem, label=msg("file_preview_document_compare"))
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Group, label="document-diff") is Some(_) && t.query(view::Role::Image, label="Map") is None && t.query(view::Role::Text, label="Map") is Some(_), "compared: its words (`inlineHtml`)")
+  t.dispose()
+
+  // (typed in: the picture stands over what is being written)
+  let (m, _, k2) = dw_model("# Launch plan\n\n![Map](map.png)\n", pictured + "Friday, once every soak on both platforms is over and the notes are written.\n")
+  put(m)
+  dw_came(m, k2)
+  preview_in_sidebar(m, k2)
+  let t = page(m, w=1280.0, h=800.0)
+  dw_until(t, "its line typed", fn() { t.query(view::Role::Image, label="Map") is Some(_) })
+  debug_assert(dw_flag(t) && !dw_edits(t) && !shows_part(t, "written.") && dpc_image(t, "Map").2 == 120.0, "still being written")
+  t.dispose()
+
+  let (m, k1, _) = cd_model()
+  put(m)
+  let long = StringBuilder::new()
+  long.write_string(pictured)
+  for _i in 0..<8 {
+    for _k in 0..<2500 { long.write_string("Ship on Monday. ") }
+    long.write_string("\n\n")
+  }
+  more_fed(m, comma_app_state::MoreFeed::Media(k1, comma_app_state::MediaState::MediaHere(long.to_string().to_bytes().slice(0, text_preview_max + 1), "text/markdown")))
+  preview_in_sidebar(m, k1)
+  let t = page(m, w=1280.0, h=800.0)
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("file_preview_text_truncated")) && dpc_image(t, "Map").2 == 120.0, "read only")
+  t.dispose()
+}
+
+test "chat document pictures: one the host held unread is said too large; a name a sent picture has gets a number" {
+  let (m, _, k2) = cd_model()
+  preview_in_sidebar(m, k2)
+  let t = page(m, w=1280.0, h=800.0)
+  t.run_for(300.0)
+  let r = cdp_page(t)
+  t.picks_by_hand()
+  t.drop_files(r.0 + 60.0, r.1 + 40.0, [("big.png", "".to_bytes())])
+  t.picks_held([("big.png", "0123456789".to_bytes(), "")])
+  t.run_for(100.0)
+  t.pick_answer(t.pick_asks().length())
+  t.run_for(200.0)
+  debug_assert(cdp_said(m) == "chat_attachment_too_large" && m.doc_pictures_count("t-doc", "plan.md") == 0, "said")
+  let messages = m.thread_messages("t-doc").copy()
+  messages.push(comma_app_state::Message::{ id: "m-3", from: "", at_ms: 1796883700000L, parts: [comma_app_state::Part::Markdown("here")] })
+  m.threads.set([("t-doc", messages)])
+  let files = m.more.chat_files.get().copy()
+  files.push(comma_app_state::ChatFile::{ message: "m-3", index: -1, kind: "image", name: "map.png", mime: "image/png", size: 40L, local: false, path: "/uploads/x-map.png", hosted: false })
+  more_fed(m, comma_app_state::MoreFeed::ChatFiles(files))
+  let e = cdp_editing(k2)
+  take_pictures(e, [("map.png", dpc_png(4, 4))])
+  debug_assert(e.markdown().contains("(map-2.png)"), e.markdown())
+  t.dispose()
+  doc_editing_close(e.file)
+}

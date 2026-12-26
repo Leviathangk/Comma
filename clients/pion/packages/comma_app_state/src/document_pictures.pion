@@ -1,0 +1,263 @@
+// The pictures a person puts in a chat's document (chat-sidebar `documentCarry.ts` `stagedDocumentPictures`,
+// `FilePreviewPanel.tsx`'s `allImages`, `documentEditorModel.ts` `documentPictureNames`): kept in this session under the
+// file name the document names each by, and carried by the message that carries the person's version of the document.
+// The conversation's people have sent the others: a document names those by the same file names.
+
+///|
+/// How many pictures of one document wait for a message; past it the oldest is let go (`maxStagedPictures`).
+pub let doc_pictures_most : Int = 16
+
+///|
+/// A picture put in document `file` of the conversation `place` says, not a file of any message yet.
+#derive(Eq)
+pub struct DocPictureStaged {
+  pub place : String
+  pub file : String
+  pub name : String
+  pub bytes : Bytes
+}
+
+///|
+/// What the next message carries of one document the person edited (`documentVersionsToCarry`): the version's key, how
+/// the Agent finds the attachment it was sent as, the file's name, the whole document, and the pictures it names that
+/// wait here, by their names.
+#derive(Eq)
+pub struct DocCarry {
+  pub key : String
+  pub reference : String
+  pub name : String
+  pub markdown : String
+  pub pictures : Array[(String, Bytes)]
+}
+
+///|
+/// How many files of the message it is.
+pub fn DocCarry::files(self : DocCarry) -> Int {
+  1 + self.pictures.length()
+}
+
+// (the ending a picture's or a video's name takes, by what it is: "" for any other file)
+fn picture_ending(name : String) -> String {
+  let mut dot = name.length() - 1
+  while dot >= 0 && name.code_unit_at(dot) != 0x2E {
+    dot -= 1
+  }
+  if dot < 0 {
+    return ""
+  }
+  match utf16::to_lower(part(name, dot + 1, name.length())) {
+    "jpeg" => "jpg"
+    e => match e { "png" | "jpg" | "gif" | "webp" | "svg" | "webm" | "mp4" | "mov" => e; _ => "" }
+  }
+}
+
+///|
+/// Whether a file put in a document is a picture or a video its page shows (`picturesOf`).
+pub fn is_picture_file(name : String) -> Bool {
+  picture_ending(name) != ""
+}
+
+///|
+/// The file name a document names a picture by (`pictureName`): the file's own without what a Markdown address cannot
+/// hold, with its kind's ending, and a number after it where `taken` has the name.
+pub fn document_picture_name(file : String, taken : (String) -> Bool) -> String {
+  let ending = picture_ending(file)
+  let mut dot = file.length() - 1
+  while dot >= 0 && file.code_unit_at(dot) != 0x2E {
+    dot -= 1
+  }
+  let own = if dot >= 0 { part(file, 0, dot) } else { file }
+  let sb = StringBuilder::new()
+  let mut gap = false
+  let mut any = false
+  let mut i = 0
+  while i < own.length() {
+    let (cp, n) = letter_at(own, i)
+    match cp {
+      // (`[\s/\\?#:()[\]]+`, and a `-` at either end, are left off)
+      0x2F | 0x5C | 0x3F | 0x23 | 0x3A | 0x28 | 0x29 | 0x5B | 0x5D => gap = true
+      _ if is_space_letter(cp, written=true) => gap = true
+      _ => {
+        if gap && any {
+          sb.write_string("-")
+        }
+        gap = false
+        any = any || cp != 0x2D
+        if any {
+          sb.write_string(part(own, i, i + n))
+        }
+      }
+    }
+    i += n
+  }
+  let mut stem = sb.to_string()
+  while stem.ends_with("-") {
+    stem = part(stem, 0, stem.length() - 1)
+  }
+  if stem == "" {
+    stem = "image"
+  }
+  let mut count = 1
+  while true {
+    let name = stem + (if count > 1 { "-\{count}" } else { "" }) + "." + ending
+    if !taken(name) {
+      return name
+    }
+    count += 1
+  }
+  stem
+}
+
+///|
+/// The pictures and videos a document's text names by a file name, each once (`documentPictureNames`): those Markdown
+/// writes first, then those in a line of HTML.
+pub fn document_picture_names(markdown : String) -> Array[String] {
+  let out : Array[String] = []
+  let add = fn(address : String) {
+    let name = plain_address(address)
+    if is_document_file(name) && !out.contains(name) {
+      out.push(name)
+    }
+  }
+  let n = markdown.length()
+  // (`!\[[^\]]*\]\(([^)\s]+)\)`; where each of the two runs ends is kept, so a long text is read once)
+  let mut close = -1
+  let mut stop = -1
+  let mut i = 0
+  while i < n {
+    if !str_at(markdown, i, "![") {
+      i += 1
+      continue
+    }
+    if close < i + 2 {
+      close = i + 2
+      while close < n && markdown.code_unit_at(close) != 0x5D {
+        close += 1
+      }
+    }
+    if close >= n {
+      break
+    }
+    let from = close + 2
+    i = close + 1
+    if byte_at(markdown, close + 1) == 0x28 {
+      if stop < from {
+        stop = from
+        while stop < n && markdown.code_unit_at(stop) != 0x29 && !is_space_letter(markdown.code_unit_at(stop)) {
+          stop += 1
+        }
+      }
+      if stop < n && stop > from && markdown.code_unit_at(stop) == 0x29 {
+        add(part(markdown, from, stop))
+        i = stop + 1
+      }
+    }
+  }
+  // (`<(?:img|video) src="([^"]+)"`)
+  i = 0
+  while i < n {
+    let from = if str_at(markdown, i, "<img src=\"") { i + 10 } else if str_at(markdown, i, "<video src=\"") { i + 12 } else { -1 }
+    if from < 0 {
+      i += 1
+      continue
+    }
+    let mut end = from
+    while end < n && markdown.code_unit_at(end) != 0x22 {
+      end += 1
+    }
+    if end < n {
+      add(part(markdown, from, end).replace("&quot;", "\"").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&"))
+    }
+    i = end + 1
+  }
+  out
+}
+
+// (whose conversation `thread` is: Home's Router chat is one of each account and workspace)
+fn AppModel::doc_pictures_place(self : AppModel, thread : String) -> String {
+  signals::untracked(fn() { self.user_id.get() + "\n" + self.ui.workspace_id.get() }) + "\n" + thread
+}
+
+///|
+/// The bytes of picture `name` put in document `file` of `thread` and kept here.
+pub fn AppModel::doc_picture_staged(self : AppModel, thread : String, file : String, name : String) -> Option[Bytes] {
+  let place = self.doc_pictures_place(thread)
+  for x in self.doc_pictures {
+    if x.name == name && x.file == file && x.place == place {
+      return Some(x.bytes)
+    }
+  }
+  None
+}
+
+///|
+/// How many pictures put in document `file` of `thread` are kept here.
+pub fn AppModel::doc_pictures_count(self : AppModel, thread : String, file : String) -> Int {
+  let place = self.doc_pictures_place(thread)
+  let mut n = 0
+  for x in self.doc_pictures {
+    if x.file == file && x.place == place {
+      n += 1
+    }
+  }
+  n
+}
+
+// (a picture put in document `file` of `thread`, under a name none there has: the newest; the document's oldest let go
+// past `doc_pictures_most`)
+fn AppModel::stage_doc_picture(self : AppModel, thread : String, file : String, name : String, bytes : Bytes) -> Unit {
+  let place = self.doc_pictures_place(thread)
+  if self.doc_pictures_count(thread, file) >= doc_pictures_most {
+    for i, x in self.doc_pictures {
+      if x.file == file && x.place == place {
+        let _ = self.doc_pictures.remove(i)
+        break
+      }
+    }
+  }
+  self.doc_pictures.push(DocPictureStaged::{ place, file, name, bytes })
+}
+
+///|
+/// The picture or video `name` a person sent in `thread`, the later of two (`sentPictures`); followed.
+pub fn AppModel::sent_picture(self : AppModel, thread : String, name : String) -> Option[ChatFile] {
+  if !is_document_file(name) {
+    return None
+  }
+  let of : Array[ChatFile] = []
+  for f in self.more.chat_files.get() {
+    if f.name == name && f.path != "" && !f.local {
+      of.push(f)
+    }
+  }
+  if of.length() == 0 {
+    return None
+  }
+  let senders = self.more.chat_senders.get()
+  let mut found = None
+  for msg in self.thread_messages(thread) {
+    for f in of {
+      if f.message == msg.id && !sent_by_agent(msg, senders) {
+        found = Some(f)
+      }
+    }
+  }
+  found
+}
+
+///|
+/// How many files the selections staged in `thread`'s composer are (`selectionFiles`): their pictures, and the logs that
+/// go with them.
+pub fn AppModel::selection_files_count(self : AppModel, thread : String) -> Int {
+  let logs : Array[String] = []
+  let mut n = 0
+  for x in self.more.screen_notes.get() {
+    if x.thread == thread && !unpictured(x) {
+      n += 1
+      if x.log_key != "" && !logs.contains(x.log_key) {
+        logs.push(x.log_key)
+      }
+    }
+  }
+  n + logs.length()
+}

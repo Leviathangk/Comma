@@ -120,7 +120,7 @@ function iconButton(
       <Button
         aria-label={label}
         hierarchy="tertiary-gray"
-        size="small"
+        size="medium"
         iconOnly
         iconLeading={icon}
         isDisabled={disabled}
@@ -193,6 +193,21 @@ export function AgentBrowserPanel({
     if (focusAddress)
       root.current?.querySelector<HTMLInputElement>("input[inputmode=url]")?.focus();
   }, [focusAddress]);
+  useEffect(() => {
+    if (!session.controlling) {
+      setAddress(undefined);
+      setAddressInvalid(false);
+    }
+  }, [session.controlling]);
+  useEffect(() => {
+    if (session.controlling || address !== undefined) return;
+    const input = root.current?.querySelector<HTMLInputElement>("input[inputmode=url]");
+    if (!input) return;
+    if (input.ownerDocument.activeElement === input) {
+      input.setSelectionRange(0, 0);
+    }
+    input.scrollLeft = 0;
+  }, [session.controlling, tabUrl, address]);
   return (
     <section
       ref={root}
@@ -269,7 +284,7 @@ export function AgentBrowserPanel({
         </form>
         <Button
           hierarchy={session.status === "waiting" ? "primary" : "secondary-gray"}
-          size="small"
+          size="medium"
           className="shrink-0"
           isDisabled={!session.tab || session.pending}
           onPress={session.toggleControl}
@@ -302,7 +317,7 @@ export function AgentBrowserPanel({
             <Button
               aria-label={messages.chat_browser_more()}
               hierarchy="tertiary-gray"
-              size="small"
+              size="medium"
               iconOnly
               iconLeading={<MoreHorizontalIcon />}
             />
@@ -450,7 +465,7 @@ export function AgentBrowserPanel({
               type="submit"
               aria-label={messages.chat_browser_send_text()}
               hierarchy="tertiary-gray"
-              size="small"
+              size="medium"
               iconOnly
               iconLeading={<ArrowUpIcon />}
               isDisabled={!text}
@@ -467,7 +482,7 @@ export function AgentBrowserPanel({
             <Button
               aria-label={messages.chat_browser_storage_info()}
               hierarchy="tertiary-gray"
-              size="small"
+              size="medium"
               iconOnly
               iconLeading={<CircleInfoIcon />}
             />

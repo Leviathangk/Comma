@@ -8,26 +8,77 @@ defmodule CommaWeb.WhiteboardsTest do
   defmodule FakeSalixVfs do
     use Agent
 
-    def start_link do
-      Agent.start_link(fn -> %{} end, name: __MODULE__)
+    def start_link(_opts \\ []) do
+      Agent.start_link(
+        fn -> %{store: %{}, conversations: %{}, read_paths: [], list_calls: 0} end,
+        name: __MODULE__
+      )
     end
 
-    def stop do
-      case Process.whereis(__MODULE__) do
-        pid when is_pid(pid) -> Agent.stop(pid)
-        nil -> :ok
-      end
+    def reset_counters do
+      Agent.update(__MODULE__, &%{&1 | read_paths: [], list_calls: 0})
     end
 
-    def list_agent_files(workspace, dir, _opts) do
+    def read_paths, do: Agent.get(__MODULE__, &Enum.reverse(&1.read_paths))
+    def list_calls, do: Agent.get(__MODULE__, & &1.list_calls)
+
+    def put_raw_file(group_id, path, bytes) do
+      Agent.update(__MODULE__, fn state ->
+        group_files = Map.get(state.store, group_id, %{})
+        %{state | store: Map.put(state.store, group_id, Map.put(group_files, path, bytes))}
+      end)
+    end
+
+    def get_raw_file(group_id, path) do
+      Agent.get(__MODULE__, &get_in(&1.store, [group_id, path]))
+    end
+
+    def put_conversation(group_id, conversation_id, attrs) do
+      Agent.update(__MODULE__, fn state ->
+        group_convs = Map.get(state.conversations, group_id, %{})
+
+        conv =
+          Map.merge(
+            %{
+              "conversation_id" => conversation_id,
+              "group_id" => group_id,
+              "kind" => "agent_task"
+            },
+            attrs
+          )
+
+        %{
+          state
+          | conversations:
+              Map.put(state.conversations, group_id, Map.put(group_convs, conversation_id, conv))
+        }
+      end)
+    end
+
+    def resolve_workspace_scope(workspace) when is_map(workspace), do: {:ok, workspace}
+
+    def get_group_conversation(workspace, conversation_id) do
       group_id = workspace["default_group_id"]
 
-      Agent.get(__MODULE__, fn store ->
+      Agent.get(__MODULE__, fn state ->
+        case get_in(state.conversations, [group_id, conversation_id]) do
+          %{} = conv -> {:ok, conv}
+          nil -> {:error, :not_found}
+        end
+      end)
+    end
+
+    def list_agent_files(workspace, dir, opts) do
+      group_id = workspace["default_group_id"]
+      limit = Keyword.get(opts, :limit, 100)
+
+      Agent.get_and_update(__MODULE__, fn state ->
         files =
-          store
+          state.store
           |> Map.get(group_id, %{})
           |> Enum.filter(fn {path, _bytes} -> String.starts_with?(path, dir) end)
           |> Enum.sort_by(&elem(&1, 0))
+          |> Enum.take(limit)
           |> Enum.map(fn {path, bytes} ->
             %{
               "path" => path,
@@ -36,43 +87,121 @@ defmodule CommaWeb.WhiteboardsTest do
             }
           end)
 
-        {:ok, %{"files" => files, "next_cursor" => nil}}
+        {{:ok, %{"files" => files, "next_cursor" => nil}},
+         %{state | list_calls: state.list_calls + 1}}
       end)
     end
 
     def read_agent_file(workspace, path, max_bytes) do
       group_id = workspace["default_group_id"]
 
-      Agent.get(__MODULE__, fn store ->
-        case get_in(store, [group_id, path]) do
-          bytes when is_binary(bytes) and byte_size(bytes) <= max_bytes -> {:ok, bytes}
-          bytes when is_binary(bytes) -> {:error, :too_large}
-          nil -> {:error, :not_found}
-        end
+      Agent.get_and_update(__MODULE__, fn state ->
+        result =
+          case get_in(state.store, [group_id, path]) do
+            bytes when is_binary(bytes) and byte_size(bytes) <= max_bytes -> {:ok, bytes}
+            bytes when is_binary(bytes) -> {:error, :too_large}
+            nil -> {:error, :not_found}
+          end
+
+        {result, %{state | read_paths: [path | state.read_paths]}}
       end)
     end
 
     def write_agent_file(workspace, path, bytes) do
       group_id = workspace["default_group_id"]
 
-      Agent.update(__MODULE__, fn store ->
-        group_files = Map.get(store, group_id, %{})
-        Map.put(store, group_id, Map.put(group_files, path, bytes))
+      Agent.update(__MODULE__, fn state ->
+        group_files = Map.get(state.store, group_id, %{})
+        %{state | store: Map.put(state.store, group_id, Map.put(group_files, path, bytes))}
       end)
 
       {:ok, %{"path" => path, "size" => byte_size(bytes)}}
     end
 
+    def agent_file_ref(workspace, path) do
+      group_id = workspace["default_group_id"]
+
+      Agent.get(__MODULE__, fn state ->
+        case get_in(state.store, [group_id, path]) do
+          bytes when is_binary(bytes) ->
+            {:ok,
+             %{
+               agent_id: "agt_router_#{group_id}",
+               ref: %{"size" => byte_size(bytes), "path" => path}
+             }}
+
+          nil ->
+            {:error, :not_found}
+        end
+      end)
+    end
+
+    def stream_agent_blob(workspace, _agent_id, %{"path" => path}, _range) do
+      group_id = workspace["default_group_id"]
+
+      Agent.get(__MODULE__, fn state ->
+        case get_in(state.store, [group_id, path]) do
+          bytes when is_binary(bytes) -> {:ok, [bytes], byte_size(bytes)}
+          nil -> {:error, :not_found}
+        end
+      end)
+    end
+
+    def write_agent_file_stream(workspace, path, stream) do
+      try do
+        bytes = Enum.into(stream, <<>>)
+        write_agent_file(workspace, path, bytes)
+      rescue
+        err in ArgumentError -> {:error, err}
+      end
+    end
+
+    def write_agent_file_conditional(workspace, path, bytes, opts) do
+      group_id = workspace["default_group_id"]
+      if_match = Keyword.get(opts, :if_match)
+
+      Agent.get_and_update(__MODULE__, fn state ->
+        group_files = Map.get(state.store, group_id, %{})
+        current = Map.get(group_files, path)
+
+        case if_match do
+          "none" ->
+            if is_nil(current) do
+              next_store = Map.put(state.store, group_id, Map.put(group_files, path, bytes))
+              {{:ok, %{"path" => path, "size" => byte_size(bytes)}}, %{state | store: next_store}}
+            else
+              {{:error, :conflict}, state}
+            end
+
+          "*" ->
+            next_store = Map.put(state.store, group_id, Map.put(group_files, path, bytes))
+            {{:ok, %{"path" => path, "size" => byte_size(bytes)}}, %{state | store: next_store}}
+
+          expected when is_binary(expected) and expected != "" ->
+            if is_binary(current) and Whiteboards.revision_for(current) == expected do
+              next_store = Map.put(state.store, group_id, Map.put(group_files, path, bytes))
+              {{:ok, %{"path" => path, "size" => byte_size(bytes)}}, %{state | store: next_store}}
+            else
+              {{:error, :conflict}, state}
+            end
+
+          _ ->
+            {{:error, :precondition_required}, state}
+        end
+      end)
+    end
+
     def delete_agent_file(workspace, path, _opts) do
       group_id = workspace["default_group_id"]
 
-      Agent.get_and_update(__MODULE__, fn store ->
-        group_files = Map.get(store, group_id, %{})
+      Agent.get_and_update(__MODULE__, fn state ->
+        group_files = Map.get(state.store, group_id, %{})
 
         if Map.has_key?(group_files, path) do
-          {{:ok, %{"deleted" => true}}, Map.put(store, group_id, Map.delete(group_files, path))}
+          next_store = Map.put(state.store, group_id, Map.delete(group_files, path))
+          {{:ok, %{"deleted" => true}}, %{state | store: next_store}}
         else
-          {{:error, :not_found}, store}
+          {{:error, :not_found}, state}
         end
       end)
     end
@@ -86,15 +215,8 @@ defmodule CommaWeb.WhiteboardsTest do
   defmodule FakeTaskStarter do
     use Agent
 
-    def start_link do
+    def start_link(_opts \\ []) do
       Agent.start_link(fn -> %{calls: [], by_request_id: %{}, seq: 0} end, name: __MODULE__)
-    end
-
-    def stop do
-      case Process.whereis(__MODULE__) do
-        pid when is_pid(pid) -> Agent.stop(pid)
-        nil -> :ok
-      end
     end
 
     def calls, do: Agent.get(__MODULE__, &Enum.reverse(&1.calls))
@@ -132,26 +254,133 @@ defmodule CommaWeb.WhiteboardsTest do
     end
   end
 
+  defmodule FakeHostedModelPolicy do
+    @behaviour SalixAgent.HostedModelPolicy
+    use Agent
+
+    def start_link(_opts \\ []) do
+      Agent.start_link(fn -> %{"mode" => "unrestricted"} end, name: __MODULE__)
+    end
+
+    def set_policy(policy), do: Agent.update(__MODULE__, fn _ -> policy end)
+
+    @impl true
+    def policy(_account_id), do: {:ok, Agent.get(__MODULE__, & &1)}
+  end
+
+  defmodule FakeMediaResolver do
+    @behaviour SalixAgent.MediaResolver
+    use Agent
+
+    @default_image_config %{
+      "provider" => "openai",
+      "model" => "gpt-image-1",
+      "credential_scope" => "platform",
+      "provider_config" => %{"base_url" => "https://image.example.test"}
+    }
+
+    def start_link(_opts \\ []) do
+      Agent.start_link(fn -> {:ok, %{"image_config" => @default_image_config}} end,
+        name: __MODULE__
+      )
+    end
+
+    def set_result(result), do: Agent.update(__MODULE__, fn _ -> result end)
+    def default_image_config, do: @default_image_config
+
+    @impl true
+    def resolve(_agent_id), do: Agent.get(__MODULE__, & &1)
+  end
+
+  defmodule FakeGroupContext do
+    @behaviour SalixAgent.GroupContext
+    use Agent
+
+    def start_link(_opts \\ []) do
+      Agent.start_link(
+        fn -> %{"billing_owner" => %{"billing_account_id" => "acct_wb_test"}} end,
+        name: __MODULE__
+      )
+    end
+
+    @impl true
+    def list(_tenant_id), do: []
+
+    @impl true
+    def get(_group_id, _tenant_id), do: {:ok, Agent.get(__MODULE__, & &1)}
+  end
+
+  defmodule FakeImageOpRunner do
+    use Agent
+
+    @png_bytes <<137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, "IHDR", 0, 0, 0, 1, 0, 0, 0, 1, 8,
+                 6, 0, 0, 0, 31, 21, 196, 137>>
+
+    def start_link(_opts \\ []) do
+      Agent.start_link(
+        fn ->
+          %{
+            calls: [],
+            reply: {:ok, %{b64: Base.encode64(@png_bytes), mime_type: "image/png"}}
+          }
+        end,
+        name: __MODULE__
+      )
+    end
+
+    def png_bytes, do: @png_bytes
+    def calls, do: Agent.get(__MODULE__, &Enum.reverse(&1.calls))
+    def reset_calls, do: Agent.update(__MODULE__, &%{&1 | calls: []})
+    def set_reply(reply), do: Agent.update(__MODULE__, &%{&1 | reply: reply})
+
+    def generate_image(prompt, opts, identity) do
+      Agent.get_and_update(__MODULE__, fn state ->
+        call = %{prompt: prompt, opts: opts, identity: identity}
+        {state.reply, %{state | calls: [call | state.calls]}}
+      end)
+    end
+  end
+
   setup do
     owner = CommaWeb.TestRepoSandbox.start_owner!(:transaction)
 
-    {:ok, _} = FakeSalixVfs.start_link()
-    {:ok, _} = FakeTaskStarter.start_link()
+    start_supervised!(FakeSalixVfs)
+    start_supervised!(FakeTaskStarter)
+    start_supervised!(FakeHostedModelPolicy)
+    start_supervised!(FakeMediaResolver)
+    start_supervised!(FakeGroupContext)
+    start_supervised!(FakeImageOpRunner)
 
     prev_salix = SystemsRuntime.get_env(:comma_core, :salix_client)
     prev_starter = SystemsRuntime.get_env(:comma_web, :whiteboard_task_starter)
     prev_dir = SystemsRuntime.get_env(:comma_web, :whiteboard_group_directory)
+    prev_runner = SystemsRuntime.get_env(:comma_web, :whiteboard_image_op_runner)
+    prev_ffmpeg = SystemsRuntime.get_env(:comma_web, :whiteboard_ffmpeg_path)
+    prev_normalizer = SystemsRuntime.get_env(:comma_web, :whiteboard_media_normalizer)
+    prev_policy = SystemsRuntime.get_env(:salix_agent, :hosted_model_policy_mod)
+    prev_media = SystemsRuntime.get_env(:salix_agent, :media_resolver)
+    prev_group_ctx = SystemsRuntime.get_env(:salix_agent, :group_context_mod)
 
     SystemsRuntime.put_env(:comma_core, :salix_client, FakeSalixVfs)
     SystemsRuntime.put_env(:comma_web, :whiteboard_task_starter, FakeTaskStarter)
     SystemsRuntime.put_env(:comma_web, :whiteboard_group_directory, FakeGroupDirectory)
+    SystemsRuntime.put_env(:comma_web, :whiteboard_image_op_runner, FakeImageOpRunner)
+    SystemsRuntime.delete_env(:comma_web, :whiteboard_ffmpeg_path)
+    SystemsRuntime.delete_env(:comma_web, :whiteboard_media_normalizer)
+    SystemsRuntime.put_env(:salix_agent, :hosted_model_policy_mod, FakeHostedModelPolicy)
+    SystemsRuntime.put_env(:salix_agent, :media_resolver, FakeMediaResolver)
+    SystemsRuntime.put_env(:salix_agent, :group_context_mod, FakeGroupContext)
 
     on_exit(fn ->
       restore_env(:comma_core, :salix_client, prev_salix)
       restore_env(:comma_web, :whiteboard_task_starter, prev_starter)
       restore_env(:comma_web, :whiteboard_group_directory, prev_dir)
-      FakeTaskStarter.stop()
-      FakeSalixVfs.stop()
+      restore_env(:comma_web, :whiteboard_image_op_runner, prev_runner)
+      restore_env(:comma_web, :whiteboard_ffmpeg_path, prev_ffmpeg)
+      restore_env(:comma_web, :whiteboard_media_normalizer, prev_normalizer)
+      restore_env(:salix_agent, :hosted_model_policy_mod, prev_policy)
+      restore_env(:salix_agent, :media_resolver, prev_media)
+      restore_env(:salix_agent, :group_context_mod, prev_group_ctx)
       CommaWeb.TestRepoSandbox.stop_owner(owner)
     end)
 
@@ -229,29 +458,70 @@ defmodule CommaWeb.WhiteboardsTest do
     assert %{status: 404} = request(:get, list_url, ctx.outsider)
     assert %{status: 404} = request(:put, board_url, ctx.outsider, json: %{"board" => board})
 
-    # Empty list -> 200 {"whiteboards": []}
-    assert %{status: 200, body: %{"whiteboards" => []}} = request(:get, list_url, ctx.owner)
-    assert %{status: 200, body: %{"whiteboards" => []}} = request(:get, list_url, ctx.viewer)
+    # Empty list -> 200 {"whiteboards": [], "next_cursor": nil}
+    assert %{status: 200, body: %{"whiteboards" => [], "next_cursor" => nil}} =
+             request(:get, list_url, ctx.owner)
+
+    assert %{status: 200, body: %{"whiteboards" => [], "next_cursor" => nil}} =
+             request(:get, list_url, ctx.viewer)
 
     # Viewer cannot PUT or DELETE -> 403
-    assert %{status: 403} = request(:put, board_url, ctx.viewer, json: %{"board" => board})
+    assert %{status: 403} =
+             request(:put, board_url, ctx.viewer,
+               json: %{"board" => board},
+               headers: [{"if-match", ~s("none")}]
+             )
+
     assert %{status: 403} = request(:delete, board_url, ctx.viewer)
 
-    # Owner PUT -> 200 with ETag
-    resp = request(:put, board_url, ctx.owner, json: %{"board" => board})
+    # Missing If-Match -> 428 Precondition Required
+    missing_if_match = request(:put, board_url, ctx.owner, json: %{"board" => board})
+    assert missing_if_match.status == 428
+    assert missing_if_match.body["error"] == "precondition_required"
+    assert missing_if_match.body["message"] == "If-Match header is required"
+
+    # Owner PUT with If-Match: "none" -> 200 with 64-hex ETag
+    resp =
+      request(:put, board_url, ctx.owner,
+        json: %{"board" => board},
+        headers: [{"if-match", ~s("none")}]
+      )
+
     assert resp.status == 200
     rev = resp.body["revision"]
-    assert rev =~ ~r/\A[0-9a-f]{16}\z/
+    assert rev =~ ~r/\A[0-9a-f]{64}\z/
     assert header(resp, "etag") == ~s("#{rev}")
 
-    # Viewer can GET board and list
+    # Second create with If-Match: "none" -> 412 with current board & 64-hex revision
+    dup_create =
+      request(:put, board_url, ctx.owner,
+        json: %{"board" => board},
+        headers: [{"if-match", ~s("none")}]
+      )
+
+    assert dup_create.status == 412
+    assert dup_create.body["error"] == "revision_conflict"
+    assert dup_create.body["revision"] == rev
+    assert dup_create.body["board"] == board
+
+    # Viewer can GET board and list (in 1 single VFS read of _index.json)
     get_resp = request(:get, board_url, ctx.viewer)
     assert get_resp.status == 200
     assert get_resp.body["revision"] == rev
     assert header(get_resp, "etag") == ~s("#{rev}")
 
-    assert %{status: 200, body: %{"whiteboards" => [%{"id" => "wb_auth_01", "revision" => ^rev}]}} =
-             request(:get, list_url, ctx.viewer)
+    FakeSalixVfs.reset_counters()
+
+    assert %{
+             status: 200,
+             body: %{
+               "whiteboards" => [%{"id" => "wb_auth_01", "revision" => ^rev}],
+               "next_cursor" => nil
+             }
+           } = request(:get, list_url, ctx.viewer)
+
+    assert FakeSalixVfs.read_paths() == ["/whiteboards/_index.json"]
+    assert FakeSalixVfs.list_calls() == 0
 
     # Member can update with matching If-Match, and delete
     updated = sample_board("wb_auth_01", %{"title" => "Member Edit"})
@@ -264,6 +534,7 @@ defmodule CommaWeb.WhiteboardsTest do
 
     assert put_resp.status == 200
     assert put_resp.body["revision"] != rev
+    assert put_resp.body["revision"] =~ ~r/\A[0-9a-f]{64}\z/
 
     # Stale If-Match returns 412 with current revision & board
     conflict_resp =
@@ -277,10 +548,59 @@ defmodule CommaWeb.WhiteboardsTest do
     assert conflict_resp.body["revision"] == put_resp.body["revision"]
     assert conflict_resp.body["board"]["title"] == "Member Edit"
 
-    # Delete is idempotent -> 200 {"deleted": true}
+    # Delete is idempotent -> 200 {"deleted": true} and removes board from _index.json
     assert %{status: 200, body: %{"deleted" => true}} = request(:delete, board_url, ctx.owner)
     assert %{status: 404} = request(:get, board_url, ctx.owner)
     assert %{status: 200, body: %{"deleted" => true}} = request(:delete, board_url, ctx.owner)
+
+    assert %{status: 200, body: %{"whiteboards" => [], "next_cursor" => nil}} =
+             request(:get, list_url, ctx.owner)
+  end
+
+  test "GET /whiteboards supports O(1) _index.json read and limit/cursor pagination over >100 boards",
+       ctx do
+    list_url = "/v1/comma/groups/#{ctx.group_id}/whiteboards"
+
+    boards_map =
+      for i <- 1..110, into: %{} do
+        id = "wb_http_" <> String.pad_leading(Integer.to_string(i), 3, "0")
+
+        {id,
+         %{
+           "id" => id,
+           "title" => "HTTP Board #{i}",
+           "conversation_id" => "cnv1_home",
+           "node_count" => 1,
+           "updated_at_ms" => 1_798_000_000_000 + i,
+           "revision" => String.duplicate("b", 64)
+         }}
+      end
+
+    FakeSalixVfs.put_raw_file(
+      ctx.group_id,
+      Whiteboards.index_path(),
+      Jason.encode!(%{"schema_version" => 1, "boards" => boards_map})
+    )
+
+    FakeSalixVfs.reset_counters()
+
+    page1 = request(:get, "#{list_url}?limit=60", ctx.owner)
+    assert page1.status == 200
+    assert length(page1.body["whiteboards"]) == 60
+    assert is_binary(page1.body["next_cursor"])
+
+    page2 =
+      request(:get, "#{list_url}?limit=60&cursor=#{page1.body["next_cursor"]}", ctx.owner)
+
+    assert page2.status == 200
+    assert length(page2.body["whiteboards"]) == 50
+    assert page2.body["next_cursor"] == nil
+
+    all_ids = Enum.map(page1.body["whiteboards"] ++ page2.body["whiteboards"], & &1["id"])
+    assert length(all_ids) == 110
+    assert length(Enum.uniq(all_ids)) == 110
+    assert FakeSalixVfs.read_paths() == ["/whiteboards/_index.json", "/whiteboards/_index.json"]
+    assert FakeSalixVfs.list_calls() == 0
   end
 
   test "edit-tasks enforces viewer 403, validates all 4 actions, requires prompt for quick_edit, and is idempotent on client_request_id",
@@ -378,9 +698,15 @@ defmodule CommaWeb.WhiteboardsTest do
     board_url = "#{list_url}/wb_personal_01"
     board = sample_board("wb_personal_01")
 
-    assert %{status: 200, body: %{"whiteboards" => []}} = request(:get, list_url, owner_session)
+    assert %{status: 200, body: %{"whiteboards" => [], "next_cursor" => nil}} =
+             request(:get, list_url, owner_session)
 
-    put_resp = request(:put, board_url, owner_session, json: %{"board" => board})
+    put_resp =
+      request(:put, board_url, owner_session,
+        json: %{"board" => board},
+        headers: [{"if-match", ~s("none")}]
+      )
+
     assert put_resp.status == 200
     assert %{status: 200, body: %{"board" => ^board}} = request(:get, board_url, owner_session)
 
@@ -416,13 +742,20 @@ defmodule CommaWeb.WhiteboardsTest do
     edit_url = "/v1/comma/workspaces/#{ctx.workspace.id}/whiteboards/wb_restricted_01/edit-tasks"
     board = sample_board("wb_restricted_01")
 
-    assert %{status: 200} = request(:put, board_url, ctx.owner, json: %{"board" => board})
+    assert %{status: 200} =
+             request(:put, board_url, ctx.owner,
+               json: %{"board" => board},
+               headers: [{"if-match", ~s("none")}]
+             )
 
     assert %{status: 403} = request(:get, list_url, restricted_session)
     assert %{status: 403} = request(:get, board_url, restricted_session)
 
     assert %{status: 403} =
-             request(:put, board_url, restricted_session, json: %{"board" => board})
+             request(:put, board_url, restricted_session,
+               json: %{"board" => board},
+               headers: [{"if-match", ~s("none")}]
+             )
 
     assert %{status: 403} = request(:delete, board_url, restricted_session)
 
@@ -435,6 +768,738 @@ defmodule CommaWeb.WhiteboardsTest do
                  "source_file_path" => valid_upload_path("restricted.png")
                }
              )
+  end
+
+  test "image-ops enforces auth, agent_task ownership, parameter validation, and source file limits",
+       ctx do
+    task_id = Ids.new_conversation_id()
+    chat_id = Ids.new_conversation_id()
+    other_ws = workspace!(ctx.owner_user)
+    other_task_id = Ids.new_conversation_id()
+
+    FakeSalixVfs.put_conversation(ctx.group_id, task_id, %{"kind" => "agent_task"})
+    FakeSalixVfs.put_conversation(ctx.group_id, chat_id, %{"kind" => "user_chat"})
+
+    FakeSalixVfs.put_conversation(other_ws.salix_group_id, other_task_id, %{
+      "kind" => "agent_task"
+    })
+
+    upload_path = valid_upload_path("cloak.png")
+    FakeSalixVfs.put_raw_file(ctx.group_id, upload_path, FakeImageOpRunner.png_bytes())
+
+    url = "/v1/comma/workspaces/#{ctx.workspace.id}/whiteboards/wb_imgop_01/image-ops"
+
+    base = %{
+      "client_request_id" => "wb-op-req-1",
+      "task_conversation_id" => task_id,
+      "action" => "remove_bg",
+      "source_node_id" => "n_01",
+      "source_file_path" => upload_path,
+      "source_title" => "Cloak"
+    }
+
+    # Unauthenticated -> 401
+    assert %{status: 401} =
+             CommaWeb.TestSupport.RouterClient.request!(:post, url, json: base, retry: false)
+
+    # Viewer -> 403
+    assert %{status: 403} = request(:post, url, ctx.viewer, json: base)
+
+    # Outsider -> 404
+    assert %{status: 404} = request(:post, url, ctx.outsider, json: base)
+
+    # Restricted session -> 403
+    {:ok, restricted_session} =
+      Accounts.create_session(ctx.owner_user["id"],
+        restricted: true,
+        session_source: "ops_api"
+      )
+
+    assert %{status: 403} = request(:post, url, restricted_session, json: base)
+
+    # Non-agent_task (user_chat) -> 404
+    assert %{status: 404} =
+             request(:post, url, ctx.owner, json: Map.put(base, "task_conversation_id", chat_id))
+
+    # Unknown conversation -> 404
+    assert %{status: 404} =
+             request(:post, url, ctx.owner,
+               json: Map.put(base, "task_conversation_id", Ids.new_conversation_id())
+             )
+
+    # Task from another workspace -> 404
+    assert %{status: 404} =
+             request(:post, url, ctx.owner,
+               json: Map.put(base, "task_conversation_id", other_task_id)
+             )
+
+    # Parameter validation -> 400
+    assert %{status: 400} =
+             request(
+               :post,
+               "/v1/comma/workspaces/#{ctx.workspace.id}/whiteboards/_index/image-ops",
+               ctx.owner,
+               json: base
+             )
+
+    assert %{status: 400} =
+             request(:post, url, ctx.owner, json: Map.put(base, "client_request_id", ""))
+
+    assert %{status: 400} =
+             request(:post, url, ctx.owner, json: Map.put(base, "task_conversation_id", "   "))
+
+    assert %{status: 400} =
+             request(:post, url, ctx.owner, json: Map.put(base, "action", "quick_edit"))
+
+    assert %{status: 400} =
+             request(:post, url, ctx.owner, json: Map.put(base, "action", "split_layers"))
+
+    assert %{status: 400} =
+             request(:post, url, ctx.owner, json: Map.put(base, "source_node_id", ""))
+
+    assert %{status: 400} =
+             request(:post, url, ctx.owner,
+               json: Map.put(base, "source_file_path", "/etc/passwd")
+             )
+
+    assert %{status: 400} =
+             request(:post, url, ctx.owner,
+               json: Map.put(base, "source_file_path", valid_upload_path("notes.txt"))
+             )
+
+    assert %{status: 400} =
+             request(:post, url, ctx.owner,
+               json: Map.put(base, "source_title", String.duplicate("a", 257))
+             )
+
+    # Missing source file -> 404
+    assert %{status: 404} =
+             request(:post, url, ctx.owner,
+               json: Map.put(base, "source_file_path", valid_upload_path("missing.png"))
+             )
+
+    # Oversized source file -> 413
+    oversized_path = valid_upload_path("huge.png")
+
+    FakeSalixVfs.put_raw_file(
+      ctx.group_id,
+      oversized_path,
+      :binary.copy("x", Comma.GroupFiles.max_upload_bytes() + 1)
+    )
+
+    assert %{status: 413} =
+             request(:post, url, ctx.owner,
+               json: Map.put(base, "source_file_path", oversized_path)
+             )
+
+    # Non-owner workspace member (writer) with valid agent_task -> 200
+    member_resp = request(:post, url, ctx.member, json: base)
+    assert member_resp.status == 200
+    assert member_resp.body["action"] == "remove_bg"
+    assert member_resp.body["task_conversation_id"] == task_id
+  end
+
+  test "image-ops enforces hosted model plan policy (403) and unconfigured media (503)", ctx do
+    task_id = Ids.new_conversation_id()
+    FakeSalixVfs.put_conversation(ctx.group_id, task_id, %{"kind" => "agent_task"})
+
+    upload_path = valid_upload_path("policy.png")
+    FakeSalixVfs.put_raw_file(ctx.group_id, upload_path, FakeImageOpRunner.png_bytes())
+
+    url = "/v1/comma/workspaces/#{ctx.workspace.id}/whiteboards/wb_policy_01/image-ops"
+
+    payload = %{
+      "client_request_id" => "wb-op-policy-1",
+      "task_conversation_id" => task_id,
+      "action" => "remove_bg",
+      "source_node_id" => "n_01",
+      "source_file_path" => upload_path
+    }
+
+    # Restricted plan + platform credential -> 403 image_not_in_plan
+    FakeHostedModelPolicy.set_policy(%{"mode" => "restricted", "allowed_models" => []})
+    resp = request(:post, url, ctx.owner, json: payload)
+    assert resp.status == 403
+    assert resp.body["error"] == "image_not_in_plan"
+    assert is_binary(resp.body["message"])
+
+    # Restricted plan + tenant credential -> 200 allowed
+    tenant_cfg = Map.put(FakeMediaResolver.default_image_config(), "credential_scope", "tenant")
+    FakeMediaResolver.set_result({:ok, %{"image_config" => tenant_cfg}})
+    tenant_resp = request(:post, url, ctx.owner, json: payload)
+    assert tenant_resp.status == 200
+
+    # Unrestricted plan + unconfigured media -> 503 image_unconfigured
+    FakeHostedModelPolicy.set_policy(%{"mode" => "unrestricted"})
+    FakeMediaResolver.set_result({:ok, nil})
+    unconf_resp = request(:post, url, ctx.owner, json: payload)
+    assert unconf_resp.status == 503
+    assert unconf_resp.body["error"] == "image_unconfigured"
+    assert is_binary(unconf_resp.body["message"])
+  end
+
+  test "image-ops runs remove_bg (format png) and upscale, stores to GroupFiles, and handles concurrent calls",
+       ctx do
+    task_id = Ids.new_conversation_id()
+    FakeSalixVfs.put_conversation(ctx.group_id, task_id, %{"kind" => "agent_task"})
+
+    upload_path = valid_upload_path("cloak.png")
+    source_bytes = FakeImageOpRunner.png_bytes()
+    FakeSalixVfs.put_raw_file(ctx.group_id, upload_path, source_bytes)
+
+    url = "/v1/comma/workspaces/#{ctx.workspace.id}/whiteboards/wb_ops_01/image-ops"
+
+    FakeImageOpRunner.reset_calls()
+
+    # Concurrent remove_bg + upscale on the same board and task (no shared lock)
+    t1 =
+      Task.async(fn ->
+        request(:post, url, ctx.owner,
+          json: %{
+            "client_request_id" => "wb-op-concurrent-1",
+            "task_conversation_id" => task_id,
+            "action" => "remove_bg",
+            "source_node_id" => "n_01",
+            "source_file_path" => upload_path,
+            "source_title" => "Cloak Coat"
+          }
+        )
+      end)
+
+    t2 =
+      Task.async(fn ->
+        request(:post, url, ctx.owner,
+          json: %{
+            "client_request_id" => "wb-op-concurrent-2",
+            "task_conversation_id" => task_id,
+            "action" => "upscale",
+            "source_node_id" => "n_02",
+            "source_file_path" => upload_path,
+            "source_title" => "Cloak Coat"
+          }
+        )
+      end)
+
+    [r1, r2] = Task.await_many([t1, t2], :infinity)
+
+    assert r1.status == 200
+    assert r1.body["action"] == "remove_bg"
+    assert r1.body["mime_type"] == "image/png"
+    assert r1.body["name"] == "Cloak-Coat-remove-bg.png"
+    assert r1.body["size"] == byte_size(FakeImageOpRunner.png_bytes())
+    assert r1.body["source_node_id"] == "n_01"
+    assert r1.body["task_conversation_id"] == task_id
+    assert Whiteboards.valid_upload_path?(r1.body["file_path"])
+
+    assert FakeSalixVfs.get_raw_file(ctx.group_id, r1.body["file_path"]) ==
+             FakeImageOpRunner.png_bytes()
+
+    assert r2.status == 200
+    assert r2.body["action"] == "upscale"
+    assert r2.body["mime_type"] == "image/png"
+    assert r2.body["name"] == "Cloak-Coat-upscale.png"
+    assert r2.body["size"] == byte_size(FakeImageOpRunner.png_bytes())
+    assert r2.body["source_node_id"] == "n_02"
+    assert r2.body["task_conversation_id"] == task_id
+    assert Whiteboards.valid_upload_path?(r2.body["file_path"])
+    assert r1.body["file_path"] != r2.body["file_path"]
+
+    assert FakeSalixVfs.get_raw_file(ctx.group_id, r2.body["file_path"]) ==
+             FakeImageOpRunner.png_bytes()
+
+    calls = FakeImageOpRunner.calls()
+    assert length(calls) == 2
+
+    for call <- calls do
+      assert Keyword.get(call.opts, :format) == "png"
+      assert Keyword.get(call.opts, :allow_api_key) == true
+      assert Keyword.get(call.opts, :entrypoint) == "whiteboard_image_op"
+
+      assert [%{data: ^source_bytes, mime_type: "image/png"}] =
+               Keyword.get(call.opts, :input_images)
+
+      assert call.identity[:agent_id] == ctx.workspace.salix_router_agent_id
+      assert call.identity[:billing_context]["billing_account_id"] == "acct_wb_test"
+      assert call.identity[:billing_context]["entrypoint"] == "whiteboard_image_op"
+    end
+  end
+
+  test "video-export enforces auth, task ownership, parameter bounds, path traversal defense, and 503 when ffmpeg missing",
+       ctx do
+    task_id = Ids.new_conversation_id()
+    chat_id = Ids.new_conversation_id()
+    other_ws = workspace!(ctx.owner_user)
+    other_task_id = Ids.new_conversation_id()
+
+    FakeSalixVfs.put_conversation(ctx.group_id, task_id, %{"kind" => "agent_task"})
+    FakeSalixVfs.put_conversation(ctx.group_id, chat_id, %{"kind" => "user_chat"})
+
+    FakeSalixVfs.put_conversation(other_ws.salix_group_id, other_task_id, %{
+      "kind" => "agent_task"
+    })
+
+    video_path = valid_upload_path("clip.mp4")
+    FakeSalixVfs.put_raw_file(ctx.group_id, video_path, <<0, 0, 0, 24, "ftypmp42">>)
+
+    url = "/v1/comma/workspaces/#{ctx.workspace.id}/whiteboards/wb_vid_01/video-export"
+
+    base = %{
+      "task_conversation_id" => task_id,
+      "source_file_path" => video_path,
+      "trim_start_ms" => 0,
+      "trim_end_ms" => 1_000,
+      "muted" => false,
+      "playback_rate" => 1.0,
+      "source_title" => "Demo Clip"
+    }
+
+    # Auth boundaries
+    assert %{status: 401} =
+             CommaWeb.TestSupport.RouterClient.request!(:post, url, json: base, retry: false)
+
+    assert %{status: 403} = request(:post, url, ctx.viewer, json: base)
+    assert %{status: 404} = request(:post, url, ctx.outsider, json: base)
+
+    {:ok, restricted_session} =
+      Accounts.create_session(ctx.owner_user["id"],
+        restricted: true,
+        session_source: "ops_api"
+      )
+
+    assert %{status: 403} = request(:post, url, restricted_session, json: base)
+
+    # Task ownership & kind boundaries
+    assert %{status: 404} =
+             request(:post, url, ctx.owner, json: Map.put(base, "task_conversation_id", chat_id))
+
+    assert %{status: 404} =
+             request(:post, url, ctx.owner,
+               json: Map.put(base, "task_conversation_id", other_task_id)
+             )
+
+    # Missing source file -> 404
+    assert %{status: 404} =
+             request(:post, url, ctx.owner,
+               json: Map.put(base, "source_file_path", valid_upload_path("missing.mp4"))
+             )
+
+    # Parameter validation & path traversal -> 400
+    assert %{status: 400} =
+             request(
+               :post,
+               "/v1/comma/workspaces/#{ctx.workspace.id}/whiteboards/_index/video-export",
+               ctx.owner,
+               json: base
+             )
+
+    assert %{status: 400} =
+             request(:post, url, ctx.owner,
+               json: Map.put(base, "source_file_path", "/uploads/../../etc/passwd")
+             )
+
+    assert %{status: 400} =
+             request(:post, url, ctx.owner,
+               json: Map.put(base, "source_file_path", valid_upload_path("photo.png"))
+             )
+
+    assert %{status: 400} =
+             request(:post, url, ctx.owner, json: Map.put(base, "trim_start_ms", -1))
+
+    assert %{status: 400} =
+             request(:post, url, ctx.owner,
+               json: Map.merge(base, %{"trim_start_ms" => 500, "trim_end_ms" => 500})
+             )
+
+    assert %{status: 400} =
+             request(:post, url, ctx.owner,
+               json: Map.merge(base, %{"trim_start_ms" => 100, "trim_end_ms" => 250})
+             )
+
+    assert %{status: 400} =
+             request(:post, url, ctx.owner, json: Map.put(base, "muted", "yes"))
+
+    assert %{status: 400} =
+             request(:post, url, ctx.owner, json: Map.put(base, "playback_rate", 3.0))
+
+    assert %{status: 400} =
+             request(:post, url, ctx.owner, json: Map.put(base, "playback_rate", 0.25))
+
+    # Unavailable ffmpeg -> 503 video_export_unavailable
+    SystemsRuntime.put_env(:comma_web, :whiteboard_ffmpeg_path, :unavailable)
+    resp = request(:post, url, ctx.owner, json: base)
+    assert resp.status == 503
+    assert resp.body["error"] == "video_export_unavailable"
+  end
+
+  test "video-export performs real ffmpeg trim, mute, and 2x speed export and stores mp4 to GroupFiles",
+       ctx do
+    ffmpeg = System.find_executable("ffmpeg")
+    assert is_binary(ffmpeg), "ffmpeg must be installed to run real video-export tests"
+
+    task_id = Ids.new_conversation_id()
+    FakeSalixVfs.put_conversation(ctx.group_id, task_id, %{"kind" => "agent_task"})
+
+    video_with_audio = generate_test_video!(ffmpeg, with_audio: true)
+    video_only = generate_test_video!(ffmpeg, with_audio: false)
+
+    audio_video_path = valid_upload_path("source.mp4")
+    silent_video_path = valid_upload_path("silent.mp4")
+    FakeSalixVfs.put_raw_file(ctx.group_id, audio_video_path, video_with_audio)
+    FakeSalixVfs.put_raw_file(ctx.group_id, silent_video_path, video_only)
+
+    url = "/v1/comma/workspaces/#{ctx.workspace.id}/whiteboards/wb_vid_real/video-export"
+
+    # 1. Trim [200, 1200] at 1.0x unmuted (fast stream copy path)
+    trim_resp =
+      request(:post, url, ctx.owner,
+        json: %{
+          "task_conversation_id" => task_id,
+          "source_file_path" => audio_video_path,
+          "trim_start_ms" => 200,
+          "trim_end_ms" => 1_200,
+          "muted" => false,
+          "playback_rate" => 1.0,
+          "source_title" => "Demo Clip"
+        }
+      )
+
+    assert trim_resp.status == 200
+    assert trim_resp.body["mime_type"] == "video/mp4"
+    assert trim_resp.body["name"] == "Demo-Clip-clip.mp4"
+    assert trim_resp.body["duration_ms"] == 1_000
+    assert Whiteboards.valid_upload_path?(trim_resp.body["file_path"])
+
+    trim_bytes = FakeSalixVfs.get_raw_file(ctx.group_id, trim_resp.body["file_path"])
+    assert is_binary(trim_bytes) and byte_size(trim_bytes) == trim_resp.body["size"]
+    assert trim_resp.body["size"] > 0
+
+    # 2. Trim [0, 1600] muted -> 0 audio streams
+    mute_resp =
+      request(:post, url, ctx.member,
+        json: %{
+          "task_conversation_id" => task_id,
+          "source_file_path" => audio_video_path,
+          "trim_start_ms" => 0,
+          "trim_end_ms" => 1_600,
+          "muted" => true,
+          "playback_rate" => 1.0
+        }
+      )
+
+    assert mute_resp.status == 200
+    assert mute_resp.body["mime_type"] == "video/mp4"
+    assert mute_resp.body["name"] == "source-clip.mp4"
+    assert mute_resp.body["duration_ms"] == 1_600
+    mute_bytes = FakeSalixVfs.get_raw_file(ctx.group_id, mute_resp.body["file_path"])
+    assert is_binary(mute_bytes) and byte_size(mute_bytes) == mute_resp.body["size"]
+
+    if ffprobe = System.find_executable("ffprobe") do
+      probe = probe_video!(ffprobe, mute_bytes)
+      assert probe.audio_streams == 0
+      assert probe.video_streams == 1
+    end
+
+    # 3. 2x speed on video with audio -> output_duration_ms == 1000 and real duration ~1.0s
+    speed_resp =
+      request(:post, url, ctx.owner,
+        json: %{
+          "task_conversation_id" => task_id,
+          "source_file_path" => audio_video_path,
+          "trim_start_ms" => 0,
+          "trim_end_ms" => 2_000,
+          "muted" => false,
+          "playback_rate" => 2.0
+        }
+      )
+
+    assert speed_resp.status == 200
+    assert speed_resp.body["duration_ms"] == 1_000
+    speed_bytes = FakeSalixVfs.get_raw_file(ctx.group_id, speed_resp.body["file_path"])
+    assert is_binary(speed_bytes) and byte_size(speed_bytes) == speed_resp.body["size"]
+
+    if ffprobe = System.find_executable("ffprobe") do
+      probe = probe_video!(ffprobe, speed_bytes)
+      assert probe.video_streams == 1
+      assert probe.audio_streams == 1
+      assert probe.duration_s >= 0.7 and probe.duration_s <= 1.3
+    end
+
+    # 4. 2x speed unmuted on a video without an audio stream -> falls back cleanly to -an
+    silent_speed_resp =
+      request(:post, url, ctx.owner,
+        json: %{
+          "task_conversation_id" => task_id,
+          "source_file_path" => silent_video_path,
+          "trim_start_ms" => 0,
+          "trim_end_ms" => 2_000,
+          "muted" => false,
+          "playback_rate" => 2
+        }
+      )
+
+    assert silent_speed_resp.status == 200
+    assert silent_speed_resp.body["duration_ms"] == 1_000
+  end
+
+  test "media-normalize enforces auth, size bounds, content-type validation, and converts TIFF & HEIC",
+       ctx do
+    task_id = Ids.new_conversation_id()
+    chat_id = Ids.new_conversation_id()
+    FakeSalixVfs.put_conversation(ctx.group_id, task_id, %{"kind" => "agent_task"})
+    FakeSalixVfs.put_conversation(ctx.group_id, chat_id, %{"kind" => "user_chat"})
+
+    base_url =
+      "/v1/comma/workspaces/#{ctx.workspace.id}/whiteboards/wb_norm_01/media-normalize"
+
+    url = "#{base_url}?task_conversation_id=#{task_id}&name=IMG_001.HEIC"
+
+    # Auth boundaries
+    assert %{status: 401} =
+             CommaWeb.TestSupport.RouterClient.request!(:post, url,
+               body: "fake-heic",
+               headers: [{"content-type", "image/heic"}],
+               retry: false
+             )
+
+    assert %{status: 403} =
+             request(:post, url, ctx.viewer,
+               body: "fake-heic",
+               headers: [{"content-type", "image/heic"}]
+             )
+
+    assert %{status: 404} =
+             request(:post, url, ctx.outsider,
+               body: "fake-heic",
+               headers: [{"content-type", "image/heic"}]
+             )
+
+    assert %{status: 404} =
+             request(
+               :post,
+               "#{base_url}?task_conversation_id=#{chat_id}&name=IMG_001.HEIC",
+               ctx.owner,
+               body: "fake-heic",
+               headers: [{"content-type", "image/heic"}]
+             )
+
+    # Unsupported media type -> 400
+    assert %{status: 400} =
+             request(
+               :post,
+               "#{base_url}?task_conversation_id=#{task_id}&name=notes.txt",
+               ctx.owner,
+               body: "hello",
+               headers: [{"content-type", "application/octet-stream"}]
+             )
+
+    # Empty body -> 400
+    assert %{status: 400} =
+             request(:post, url, ctx.owner,
+               body: "",
+               headers: [{"content-type", "image/heic"}]
+             )
+
+    # Oversized body (> 10 MiB) -> 413
+    oversized = :binary.copy("a", Comma.GroupFiles.max_upload_bytes() + 1)
+
+    assert %{status: 413} =
+             request(:post, url, ctx.owner,
+               body: oversized,
+               headers: [{"content-type", "image/heic"}]
+             )
+
+    # Real ffmpeg TIFF -> PNG normalization with real dimension extraction
+    ffmpeg = System.find_executable("ffmpeg")
+    assert is_binary(ffmpeg), "ffmpeg must be installed to run real TIFF normalization test"
+    tiff_bytes = generate_test_tiff!(ffmpeg, 32, 24)
+
+    tiff_resp =
+      request(
+        :post,
+        "#{base_url}?task_conversation_id=#{task_id}&name=scan.tiff",
+        ctx.owner,
+        body: tiff_bytes,
+        headers: [{"content-type", "image/tiff"}]
+      )
+
+    assert tiff_resp.status == 200
+    assert tiff_resp.body["mime_type"] == "image/png"
+    assert tiff_resp.body["name"] == "scan.png"
+    assert tiff_resp.body["natural_w"] == 32
+    assert tiff_resp.body["natural_h"] == 24
+    assert Whiteboards.valid_upload_path?(tiff_resp.body["file_path"])
+
+    stored_png = FakeSalixVfs.get_raw_file(ctx.group_id, tiff_resp.body["file_path"])
+    assert is_binary(stored_png) and byte_size(stored_png) == tiff_resp.body["size"]
+    assert <<137, 80, 78, 71, 13, 10, 26, 10, _::binary>> = stored_png
+
+    # HEIC normalization via injectable runner (verifying Plug.Parsers passes image/heic raw body)
+    SystemsRuntime.put_env(:comma_web, :whiteboard_media_normalizer, fn :heif, raw ->
+      assert raw == "fake-heic-payload"
+      {:ok, FakeImageOpRunner.png_bytes(), "image/png"}
+    end)
+
+    heic_resp =
+      request(:post, url, ctx.owner,
+        body: "fake-heic-payload",
+        headers: [{"content-type", "image/heic"}]
+      )
+
+    assert heic_resp.status == 200
+    assert heic_resp.body["mime_type"] == "image/png"
+    assert heic_resp.body["name"] == "IMG_001.png"
+    assert heic_resp.body["natural_w"] == 1
+    assert heic_resp.body["natural_h"] == 1
+    assert Whiteboards.valid_upload_path?(heic_resp.body["file_path"])
+
+    assert FakeSalixVfs.get_raw_file(ctx.group_id, heic_resp.body["file_path"]) ==
+             FakeImageOpRunner.png_bytes()
+  end
+
+  # --- Media Test Fixtures
+
+  defp generate_test_video!(ffmpeg, opts) do
+    with_audio = Keyword.get(opts, :with_audio, true)
+
+    dir =
+      Path.join(
+        System.tmp_dir!(),
+        "wb-vid-fixture-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+      )
+
+    try do
+      File.mkdir_p!(dir)
+      out = Path.join(dir, "fixture.mp4")
+
+      args =
+        if with_audio do
+          [
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=blue:s=160x120:d=2",
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc=r=44100:cl=mono",
+            "-t",
+            "2",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-y",
+            out
+          ]
+        else
+          [
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=blue:s=160x120:d=2",
+            "-t",
+            "2",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-an",
+            "-y",
+            out
+          ]
+        end
+
+      {_, 0} = System.cmd(ffmpeg, args, stderr_to_stdout: true)
+      File.read!(out)
+    after
+      File.rm_rf(dir)
+    end
+  end
+
+  defp generate_test_tiff!(ffmpeg, w, h) do
+    dir =
+      Path.join(
+        System.tmp_dir!(),
+        "wb-tiff-fixture-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+      )
+
+    try do
+      File.mkdir_p!(dir)
+      out = Path.join(dir, "fixture.tiff")
+
+      args = [
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=red:s=#{w}x#{h}:d=1",
+        "-frames:v",
+        "1",
+        "-c:v",
+        "tiff",
+        "-y",
+        out
+      ]
+
+      {_, 0} = System.cmd(ffmpeg, args, stderr_to_stdout: true)
+      File.read!(out)
+    after
+      File.rm_rf(dir)
+    end
+  end
+
+  defp probe_video!(ffprobe, bytes) do
+    dir =
+      Path.join(
+        System.tmp_dir!(),
+        "wb-probe-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+      )
+
+    try do
+      File.mkdir_p!(dir)
+      path = Path.join(dir, "probe.mp4")
+      File.write!(path, bytes)
+
+      {out, 0} =
+        System.cmd(
+          ffprobe,
+          [
+            "-v",
+            "error",
+            "-show_entries",
+            "stream=codec_type:format=duration",
+            "-of",
+            "json",
+            path
+          ],
+          stderr_to_stdout: true
+        )
+
+      decoded = Jason.decode!(out)
+      streams = decoded["streams"] || []
+      duration_s = decoded |> get_in(["format", "duration"]) |> String.to_float()
+
+      %{
+        video_streams: Enum.count(streams, &(&1["codec_type"] == "video")),
+        audio_streams: Enum.count(streams, &(&1["codec_type"] == "audio")),
+        duration_s: duration_s
+      }
+    after
+      File.rm_rf(dir)
+    end
   end
 
   # --- Helpers

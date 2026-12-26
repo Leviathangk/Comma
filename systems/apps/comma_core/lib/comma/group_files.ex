@@ -295,56 +295,56 @@ defmodule Comma.GroupFiles do
 
   defp image_content_type(_path), do: {:error, :not_found}
 
-  defp image_dimensions(
-         "image/gif",
-         <<version::binary-size(6), width::little-16, height::little-16,
-           _descriptor::binary-size(3), _rest::binary>>
-       )
-       when version in ["GIF87a", "GIF89a"],
-       do: {:ok, width, height}
+  def image_dimensions(
+        "image/gif",
+        <<version::binary-size(6), width::little-16, height::little-16,
+          _descriptor::binary-size(3), _rest::binary>>
+      )
+      when version in ["GIF87a", "GIF89a"],
+      do: {:ok, width, height}
 
-  defp image_dimensions(
-         "image/png",
-         <<137, 80, 78, 71, 13, 10, 26, 10, 13::32, "IHDR", width::32, height::32,
-           _ihdr_tail_and_crc::binary-size(9), _rest::binary>>
-       ),
-       do: {:ok, width, height}
+  def image_dimensions(
+        "image/png",
+        <<137, 80, 78, 71, 13, 10, 26, 10, 13::32, "IHDR", width::32, height::32,
+          _ihdr_tail_and_crc::binary-size(9), _rest::binary>>
+      ),
+      do: {:ok, width, height}
 
-  defp image_dimensions("image/jpeg", <<0xFF, 0xD8, rest::binary>>) do
+  def image_dimensions("image/jpeg", <<0xFF, 0xD8, rest::binary>>) do
     header_bytes = min(byte_size(rest), @max_jpeg_header_bytes)
     rest |> binary_part(0, header_bytes) |> jpeg_dimensions()
   end
 
-  defp image_dimensions(
-         "image/webp",
-         <<"RIFF", _riff_size::little-32, "WEBP", "VP8X", chunk_size::little-32,
-           _flags_and_reserved::binary-size(4), width_minus_one::little-24,
-           height_minus_one::little-24, _rest::binary>>
-       )
-       when chunk_size >= 10,
-       do: {:ok, width_minus_one + 1, height_minus_one + 1}
+  def image_dimensions(
+        "image/webp",
+        <<"RIFF", _riff_size::little-32, "WEBP", "VP8X", chunk_size::little-32,
+          _flags_and_reserved::binary-size(4), width_minus_one::little-24,
+          height_minus_one::little-24, _rest::binary>>
+      )
+      when chunk_size >= 10,
+      do: {:ok, width_minus_one + 1, height_minus_one + 1}
 
-  defp image_dimensions(
-         "image/webp",
-         <<"RIFF", _riff_size::little-32, "WEBP", "VP8 ", chunk_size::little-32,
-           _frame_tag::binary-size(3), 0x9D, 0x01, 0x2A, width_bits::little-16,
-           height_bits::little-16, _rest::binary>>
-       )
-       when chunk_size >= 10,
-       do: {:ok, Bitwise.band(width_bits, 0x3FFF), Bitwise.band(height_bits, 0x3FFF)}
+  def image_dimensions(
+        "image/webp",
+        <<"RIFF", _riff_size::little-32, "WEBP", "VP8 ", chunk_size::little-32,
+          _frame_tag::binary-size(3), 0x9D, 0x01, 0x2A, width_bits::little-16,
+          height_bits::little-16, _rest::binary>>
+      )
+      when chunk_size >= 10,
+      do: {:ok, Bitwise.band(width_bits, 0x3FFF), Bitwise.band(height_bits, 0x3FFF)}
 
-  defp image_dimensions(
-         "image/webp",
-         <<"RIFF", _riff_size::little-32, "WEBP", "VP8L", chunk_size::little-32, 0x2F,
-           dimension_bits::little-32, _rest::binary>>
-       )
-       when chunk_size >= 5 do
+  def image_dimensions(
+        "image/webp",
+        <<"RIFF", _riff_size::little-32, "WEBP", "VP8L", chunk_size::little-32, 0x2F,
+          dimension_bits::little-32, _rest::binary>>
+      )
+      when chunk_size >= 5 do
     width = Bitwise.band(dimension_bits, 0x3FFF) + 1
     height = Bitwise.band(Bitwise.bsr(dimension_bits, 14), 0x3FFF) + 1
     {:ok, width, height}
   end
 
-  defp image_dimensions(_content_type, _body), do: {:error, :not_found}
+  def image_dimensions(_content_type, _body), do: {:error, :not_found}
 
   defp jpeg_dimensions(<<0xFF, 0xFF, rest::binary>>),
     do: jpeg_dimensions(<<0xFF, rest::binary>>)
@@ -386,7 +386,7 @@ defmodule Comma.GroupFiles do
 
   defp jpeg_segment(_body), do: {:error, :not_found}
 
-  defp valid_image_dimensions?(width, height) do
+  def valid_image_dimensions?(width, height) do
     is_integer(width) and is_integer(height) and width > 0 and height > 0 and
       width <= @max_image_edge and height <= @max_image_edge and
       width * height <= @max_image_pixels

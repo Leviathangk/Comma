@@ -281,7 +281,17 @@ fn Core::close_settings_devices(self : Core) -> Unit {
   x.checks.clear()
   self.sdev_reset_writes()
   self.sdev_cancel_timers()
+  self.sdev_unread()
   self.sdev_bump()
+}
+
+// The first read ended with no answer to come: failed, not loading for ever (rows already read stay as they are).
+fn Core::sdev_unread(self : Core) -> Unit {
+  if self.sdev.loading {
+    self.sdev.loading = false
+    self.sdev.failed = true
+    self.sdev_bump()
+  }
 }
 
 fn Core::sdev_request(self : Core, method : String, path : String, body : Option[json::Json], req : DevReq, timeout~ : Int64 = comma_protocol::REQUEST_TIMEOUT_MS) -> Bool {
@@ -407,6 +417,10 @@ fn Core::on_devices_cmd(self : Core, cmd : DevicesCmd) -> Unit {
     _ => ()
   }
   if self.lease().is_none() {
+    // (no one signed in to read for: the visit says so, never that it is being read)
+    if cmd is DevicesCmd::Open(_) {
+      self.sdev_unread()
+    }
     return
   }
   match cmd {
@@ -424,6 +438,10 @@ fn Core::on_devices_cmd(self : Core, cmd : DevicesCmd) -> Unit {
         if ws != "" {
           let _ = self.restore_devices_snapshot(ws, local)
         }
+      } else if x.failed && x.devices.length() == 0 && x.cloud is None {
+        // (never read: this visit's read is its first)
+        x.loading = true
+        x.failed = false
       }
       x.open = true
       x.visit = x.visit + 1
@@ -566,6 +584,7 @@ fn Core::sdev_read(self : Core, cursor : String) -> Unit {
     self.device_setup_reconcile(ws)
   }
   if !self.sdev_request("GET", comma_protocol::devices_page_path(ws, cursor), None, DevReq::Page(x.visit, ws, cursor)) {
+    self.sdev_unread()
     return
   }
   x.reading = Some(cursor)

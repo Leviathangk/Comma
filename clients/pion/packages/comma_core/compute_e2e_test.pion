@@ -386,3 +386,32 @@ test "compute e2e: Retry this creation continues the kept request, and once it w
   h.answer_kept()
   debug_assert(cp_answer(h, 2).code == "settled" && cp_count(h, "POST", CP + "/workloads") == 1 && !h.store.contains("acct:u_1:computeCreation:ws_1"), "no second Shell")
 }
+
+test "P-540 compute e2e: a store that never answers ends the ask as not stored after 30 s, nothing sent; the same ask goes again" {
+  let h = cp_host()
+  h.cmd(cp(ComputeCmd::Open("", "")))
+  debug_assert(h.respond("GET", CP + "?workload_after=", 200, cp_page([cp_w("w-1", gen=3)])), "page")
+  h.store_keep_held = true
+  h.cmd(cp(ComputeCmd::Create(1, "ws_1", "env-1", "Box", "")))
+  h.cmd(cp(ComputeCmd::Delete(2, "ws_1", "w-1", 3L, "", true)))
+  h.advance(KEEP_ANSWER_MS - 1L)
+  debug_assert(cp_answer(h, 1).code == "none" && cp_answer(h, 2).code == "none", "both waiting")
+  h.advance(1L)
+  debug_assert(cp_answer(h, 1).code == "store_failed" && cp_answer(h, 2).code == "store_failed", "both answered")
+  h.answer_kept()
+  debug_assert(cp_count(h, "POST", CP + "/workloads") == 0 && cp_count(h, "POST", CP + "/workloads/w-1/deletion") == 0, "nothing sent, late answers or not")
+  h.cmd(cp(ComputeCmd::Create(3, "ws_1", "env-1", "Box", "")))
+  debug_assert(cp_count(h, "POST", CP + "/workloads") == 1 && h.core.compute().creation.is_some(), "asked again, sent")
+}
+
+test "P-540 compute e2e: an ask waiting on the store when its account goes leaves no timer behind" {
+  let h = cp_host()
+  h.cmd(cp(ComputeCmd::Open("", "")))
+  debug_assert(h.respond("GET", CP + "?workload_after=", 200, cp_page([])), "page")
+  h.store_keep_held = true
+  h.cmd(cp(ComputeCmd::Create(1, "ws_1", "env-1", "Box", "")))
+  debug_assert(h.core.keep_deadlines.length() == 1, "waiting")
+  h.cmd(CoreCmd::SignOut)
+  let _ = h.respond("POST", "/v1/comma/auth/logout", 200, "{\"signed_out\":true}")
+  debug_assert(h.core.keep_deadlines.length() == 0 && h.core.batch_kept.length() == 0, "let go with the account")
+}

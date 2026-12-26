@@ -60,6 +60,8 @@ pub struct ScreenWay {
   screens : (Int) -> Array[comma_core::ListedScreen]
   shutdown : (Int, String, (Bool) -> Unit) -> Unit
   listed : (Int) -> json::Json
+  // Whether the view's station answered it, before anything of the screen came.
+  opened : (Int) -> Bool
   debug : (String, String, String, Array[(String, String)], (Bytes) -> Unit, (String, String) -> Unit, (Int64) -> Unit) -> Int
   finish : (Int) -> Unit
   ack_read : (Int, Int) -> Unit
@@ -109,6 +111,8 @@ pub struct ScreenView {
   touch : Bool
   // The view's figures as the station and its config say them; its frames and their bytes counted beside them.
   figures : signals::Signal[comma_app::ScreenStats]
+  // How large its picture last was: as its config said, kept while the view opens again (the lease and what shows it go on).
+  last_picture : signals::Signal[(Int, Int)]
   mut frames : Int
   mut frame_bytes : Int64
   // When the frames and their bytes were last read (the frame clock, ms) and what they were, and the rate since the
@@ -169,6 +173,8 @@ pub struct ScreenView {
   // The same instance keeps its last reported pose and lease across reconnects.
   pose : signals::Signal[String]
   agent : signals::Signal[Option[Bool]]
+  // Where that Agent's finger is (its `agentPointer`), while its lease lasts.
+  agent_cursor : comma_app::ScreenAgentCursor
   // What the person (or a lease) wants of the open view, Watch or Control, and the one `control` frame sent for it and
   // not yet said back by its station: never a second while one is (the one wanted then is sent once it is said back).
   mut want_control : Bool
@@ -191,6 +197,11 @@ pub struct ScreenView {
   // A device's view that last ended as not listed (`unsupported`) or with another instance in its place (`409`).
   mut gone : Bool
   mut stop_online : () -> Unit
+  // Minimum logical room (w, h) used for initial resolution selection (e.g. inline card's expanded room).
+  mut min_room : (Double, Double)
+  // Compact thumbnail presentation factor in [0.0, 1.0]: 0.0 = full expanded contain + device inset; 1.0 = compact
+  // top-centered cover + zero inset.
+  mut compact : () -> Double
 }
 
 ///|
@@ -207,6 +218,7 @@ pub fn ScreenView::new(way : ScreenWay, device : String, task : String, screen :
     size: signals::signal((0.0, 0.0)),
     touch: screen_is_device(screen),
     figures: signals::signal(comma_app::screen_stats_none()),
+    last_picture: signals::signal((0, 0)),
     frames: 0, frame_bytes: 0L, counted: None, rate: None,
     copies: signals::signal((0, false)),
     pic: None,
@@ -214,8 +226,8 @@ pub fn ScreenView::new(way : ScreenWay, device : String, task : String, screen :
     stream: None, node: None, call: -1, gen: 0, reader: comma_mesh::ScreenFrameReader::new(), picture: (0, 0),
     shown: false, live: false, tries: 0, first_tries: 0, retry_waiting: false, says: false, quiet: 0, silent: false, switches: None, opened: false, ended_said: None,
     closed: false, cancel_wait: fn() { () }, cancel_tick: fn() { () }, input: None, held: [], clicks_before: -1, press_clicks: Map::new(), pending: 0, stalled: 0, codec: "",
-    played: false, failures: 0, let_go: 0, log_instance: signals::signal(""), bound_instance: "", pose: signals::signal(""), shortcuts: Map::new(), agent: signals::signal(None), want_control: false, control_in_flight: None, debugs: Map::new(), apps: [], pin_reported_apps: false, on_pin: fn(_a : Array[String]) { () }, showing: signals::signal(None), takeover: signals::signal(false),
-    gone: false, stop_online: fn() { () }, side: 0, orientation: 0, hinge: None, fold: "", chosen_pose: "", chosen_reached: false,
+    played: false, failures: 0, let_go: 0, log_instance: signals::signal(""), bound_instance: "", pose: signals::signal(""), shortcuts: Map::new(), agent: signals::signal(None), agent_cursor: comma_app::ScreenAgentCursor::new(), want_control: false, control_in_flight: None, debugs: Map::new(), apps: [], pin_reported_apps: false, on_pin: fn(_a : Array[String]) { () }, showing: signals::signal(None), takeover: signals::signal(false),
+    gone: false, stop_online: fn() { () }, min_room: (0.0, 0.0), compact: fn() { 0.0 }, side: 0, orientation: 0, hinge: None, fold: "", chosen_pose: "", chosen_reached: false,
   }
 }
 
@@ -244,14 +256,21 @@ pub fn ScreenView::mount(self : ScreenView, slot : view::View) -> Unit {
       if self.touch {
         // Measure the slot before opening. Decoded frames can change shape without a resize.
         // A quality change and a resize in one frame must open just once, with the new bounds.
-        let changed = signals::ref_new(false)
-        let measure = fn(_x : Double, _y : Double, w : Double, h : Double) {
-          if self.closed || w <= 0.0 || h <= 0.0 { return }
-          let pixels = (if w > h { w } else { h }) * slot.pixel_scale()
+        let pick_side = fn(w : Double, h : Double, sc : Double) -> Int {
+          let mw = if w > self.min_room.0 { w } else { self.min_room.0 }
+          let mh = if h > self.min_room.1 { h } else { self.min_room.1 }
+          let scale = if sc > 0.0 { sc } else { 1.0 }
+          let pixels = (if mw > mh { mw } else { mh }) * scale
           let mut side = 2560
           for step in [480, 720, 1080, 1440, 1920] {
             if pixels <= step.to_double() { side = step; break }
           }
+          side
+        }
+        let changed = signals::ref_new(false)
+        let measure = fn(_x : Double, _y : Double, w : Double, h : Double) {
+          if self.closed || w <= 0.0 || h <= 0.0 { return }
+          let side = pick_side(w, h, slot.pixel_scale())
           let previous = self.side
           if side > previous { self.side = side }
           if changed.v {
@@ -271,7 +290,19 @@ pub fn ScreenView::mount(self : ScreenView, slot : view::View) -> Unit {
           (self.cancel_wait)()
           (stop.v)()
           stop.v = slot.on_layout(measure)
+          if self.min_room.0 > 0.0 && self.min_room.1 > 0.0 {
+            let side = pick_side(self.min_room.0, self.min_room.1, slot.pixel_scale())
+            if side > self.side { self.side = side }
+            changed.v = false
+            self.retry()
+          }
         }, at_start=false)
+        // When `min_room` is provided (e.g. inline preview hidden with `laid_nowhere` until the first frame arrives),
+        // open immediately at the expanded room size rather than waiting for `on_layout`.
+        if self.min_room.0 > 0.0 && self.min_room.1 > 0.0 && self.call < 0 {
+          self.side = pick_side(self.min_room.0, self.min_room.1, slot.pixel_scale())
+          self.open()
+        }
       } else {
         slot.reacts(q.read, fn(_ : String) { if !self.closed { self.retry() } }, at_start=false)
         self.open()
@@ -280,16 +311,87 @@ pub fn ScreenView::mount(self : ScreenView, slot : view::View) -> Unit {
     None => self.open()
   }
   let _ = ui::key_catcher_node(slot, comma_app::msg("remote_screen_keys"), fn(k : ui::KeyIn) { self.keyed(k) }, fn(kc : view::View) {
-    let _ = kc.fill()
+    // (`.comma-remote-screen-device-area`: a device stands spacing-xl in from the stage's edges, room for its glow;
+    // smoothly interpolates to 0 inset as compact -> 1.0)
+    let _ = kc.fill().padding(view::Live::By(fn() {
+      let room = self.inset()
+      (room, room, room, room)
+    }))
+    // (an Agent's lease lasts: a device's glowing edge, under its picture; enabled near full expanded state)
+    let leased = fn() { self.agent.get() == Some(true) && (self.compact)() <= 0.05 }
+    if self.touch { kc.show(leased, fn(v : view::View) { comma_app::screen_agent_edge_node(v.over(view::Live::Is(true)).points(view::Live::Is(false)), fn() { self.placed() }) }) }
     // (its keys lose the focus: what is held is let go of)
     kc.reacts(fn() { ui::key_catcher_focused(kc) }, fn(on : Bool) { if !on { self.let_go(false) } }, at_start=false)
     // (each view's decoder drawn in its own node: the one before let go with its node)
     kc.switch_by(fn() { self.stream_no.get() }, fn(v : view::View, _n : Int) {
-      let _ = v.fill().alpha(view::Live::By(fn() { if self.locked() { 0.0 } else { 1.0 } }))
+      let view_size : signals::Signal[(Double, Double)] = signals::signal((0.0, 0.0))
+      let is_compact = fn() -> Bool { rs_clamp01((self.compact)()) > 0.001 }
+      let _ = v
+      .fill()
+      .clips(view::Live::By(is_compact))
+      .alpha(view::Live::By(fn() { if self.locked() { 0.0 } else { 1.0 } }))
+      .on_layout(fn(_x : Double, _y : Double, w : Double, h : Double) { view_size.set((w, h)) })
+      let stream_box = fn() -> Option[(Double, Double, Double, Double)] {
+        let k = rs_clamp01((self.compact)())
+        if k <= 0.001 {
+          return None
+        }
+        let (vw, vh) = view_size.get()
+        let (iw, ih) = self.last_picture.get()
+        if vw <= 0.0 || vh <= 0.0 || iw <= 0 || ih <= 0 {
+          return None
+        }
+        let (l0, t0, w0, h0) = comma_app::screen_fitted(vw, vh, iw, ih)
+        let r = iw.to_double() / ih.to_double()
+        let (l1, t1, w1, h1) = if r < vw / vh {
+          (0.0, 0.0, vw, vw / r)
+        } else {
+          let cw = vh * r
+          ((vw - cw) * 0.5, 0.0, cw, vh)
+        }
+        Some((
+          l0 + (l1 - l0) * k,
+          t0 + (t1 - t0) * k,
+          w0 + (w1 - w0) * k,
+          h0 + (h1 - h0) * k,
+        ))
+      }
       match self.stream {
-        Some(s) => self.stage(kc, ui::stream(v, s, fit=ui::Fit::FitContain, closes=false).fill(), frame)
+        Some(s) => {
+          let pic = ui::stream(v, s, fit=ui::Fit::FitContain, closes=false)
+          let _ = pic
+          .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+          .over_at(view::Live::By(fn() {
+            match stream_box() {
+              Some((cx, cy, _, _)) => (Some(cx), Some(cy), None, None)
+              None => (Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            }
+          }))
+          .width(view::Live::By(fn() {
+            match stream_box() {
+              Some((_, _, cw, _)) => Some(cw)
+              None => None
+            }
+          }))
+          .height(view::Live::By(fn() {
+            match stream_box() {
+              Some((_, _, _, ch)) => Some(ch)
+              None => None
+            }
+          }))
+          self.stage(kc, pic, frame)
+        }
         None => ()
       }
+    })
+    // (and its cursor, over any screen's, cut where a device's screen or the stage ends)
+    kc.show(leased, fn(v : view::View) {
+      let _ = v.over(view::Live::Is(true)).points(view::Live::Is(false)).clips(view::Live::Is(true))
+      if self.touch {
+        let _ = v.over_at(view::Live::By(fn() { let (x, y, _, _) = self.placed().unwrap_or((0.0, 0.0, 0.0, 0.0)); (Some(x), Some(y), None, None) }))
+        .width(view::Live::By(fn() { Some(self.placed().unwrap_or((0.0, 0.0, 0.0, 0.0)).2) })).height(view::Live::By(fn() { Some(self.placed().unwrap_or((0.0, 0.0, 0.0, 0.0)).3) }))
+      }
+      self.agent_cursor.node(v, fn() { match self.placed() { Some((_, _, w, h)) if self.touch => Some((0.0, 0.0, w, h)); at => at } })
     })
   }, paste=fn(text : String) { self.pasted(text) })
   let _ = slot.owns(fn() {
@@ -297,6 +399,22 @@ pub fn ScreenView::mount(self : ScreenView, slot : view::View) -> Unit {
   })
   slot.reacts(fn() { (self.way.online)() }, fn(_n : Int) { self.online_recovered() }, at_start=false)
   self.tick()
+}
+
+fn rs_clamp01(v : Double) -> Double {
+  if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
+}
+
+fn ScreenView::inset(self : ScreenView) -> Double {
+  comma_app::screen_inset(self.screen) * (1.0 - rs_clamp01((self.compact)()))
+}
+
+// Where its picture shows in its key catcher (left, top, width, height), fitted whole; None until both have a size.
+fn ScreenView::placed(self : ScreenView) -> Option[(Double, Double, Double, Double)] {
+  let (w, h) = self.size.get()
+  let (iw, ih) = self.last_picture.get()
+  let (x, y, pw, ph) = comma_app::screen_fitted(w, h, iw, ih)
+  if pw > 0.0 && ph > 0.0 { Some((self.inset() + x, self.inset() + y, pw, ph)) } else { None }
 }
 
 // What the person does on the picture `pic` (in key catcher `kc`), and the screen's pointer over it.
@@ -421,13 +539,15 @@ fn ScreenView::stage(self : ScreenView, kc : view::View, pic : view::View, frame
 // over 81, 11 to 20; none while hidden or while this pointer drives it over the picture; the arrow whatever its shape)
 fn ScreenView::pointer(self : ScreenView, kc : view::View, pic : view::View) -> Unit {
   let place = fn() -> Option[(Double, Double, Double)] {
+    if (self.compact)() > 0.05 { return None }
+    let room = self.inset()
     let (w, h) = self.size.get()
     let (pw, ph) = (self.picture.0.to_double(), self.picture.1.to_double())
     match self.cursor.get() {
       Some((x, y, shape)) if shape != "none" && pw > 0.0 && ph > 0.0 && w > 0.0 && h > 0.0 && !(self.control.get() && pic.pointed()) => {
         let scale = if w / pw < h / ph { w / pw } else { h / ph }
         let side = pw * scale / 81.0
-        Some(((w - pw * scale) / 2.0 + x * pw * scale, (h - ph * scale) / 2.0 + y * ph * scale, if side < 11.0 { 11.0 } else if side > 20.0 { 20.0 } else { side.round() }))
+        Some((room + (w - pw * scale) / 2.0 + x * pw * scale, room + (h - ph * scale) / 2.0 + y * ph * scale, if side < 11.0 { 11.0 } else if side > 20.0 { 20.0 } else { side.round() }))
       }
       _ => None
     }
@@ -602,6 +722,10 @@ fn ScreenView::keyed(self : ScreenView, k : ui::KeyIn) -> Unit {
   match k {
     ui::KeyIn::Text(t) => self.typed(t)
     ui::KeyIn::Key(down, key, code, mods) => {
+      // (over all of the display: Escape leaves while it only watches; driven, held down)
+      if code == "Escape" {
+        match self.node { Some(slot) if comma_app::screen_escape(slot, down) => return; _ => () }
+      }
       match self.input { Some(f) => f.now(); None => () }
       if self.touch && self.device_shortcut(down, code, mods) { return }
       if down {
@@ -752,6 +876,7 @@ fn ScreenView::bytes(self : ScreenView, b : Bytes) -> Unit {
       Some(comma_mesh::ScreenEvent::Config(c)) => {
         let avcc = comma_protocol::base64_decode(c.description).unwrap_or(Bytes::new(0))
         self.picture = (c.width, c.height)
+        self.last_picture.set((c.width, c.height))
         self.codec = c.codec
         self.figures.set(comma_app::ScreenStats::{ ..self.figures.untracked(), codec: c.codec, width: c.width, height: c.height })
         match self.stream {
@@ -876,6 +1001,10 @@ fn ScreenView::state(self : ScreenView, st : comma_mesh::ScreenState) -> Unit {
   if st.agent is Some(_) && st.agent != self.agent.untracked() {
     self.agent.set(st.agent)
   }
+  match st.agent_pointer {
+    Some((x, y, down)) => self.agent_cursor.point(x, y, down)
+    None => ()
+  }
   if self.screen == "app" {
     // A heartbeat has no target. The station sends apps with each change, and older ones omit the count.
     match st.apps {
@@ -903,8 +1032,8 @@ fn ScreenView::state(self : ScreenView, st : comma_mesh::ScreenState) -> Unit {
       }
       None => ()
     }
-    if self.sidebar && self.control.untracked() && self.agent.untracked() == Some(true) { self.takeover.set(true) }
   }
+  if self.takes_over() && self.control.untracked() { self.takeover.set(true) }
   if st.ended != "" && st.ended != "finished" {
     self.ended_said = Some((if st.ended_code != "" { st.ended_code } else { "screen_ended" }, st.ended))
   }
@@ -1086,7 +1215,8 @@ fn ScreenView::again_later(self : ScreenView) -> Bool {
   true
 }
 
-// Only a takeover survives an app going away. No input goes out until a retry is granted Control.
+// Only a takeover survives what went (useScreenStreamShows.ts `keepControl`). No input goes out until a retry is
+// granted Control.
 fn ScreenView::fail(self : ScreenView, why : String) -> Unit {
   (self.cancel_wait)()
   self.retry_waiting = false
@@ -1094,7 +1224,7 @@ fn ScreenView::fail(self : ScreenView, why : String) -> Unit {
   self.live = false
   self.stop_probe()
   self.showing.set(None)
-  let keep = self.sidebar && self.takeover.untracked() && comma_app::screen_failure_kind(why) == comma_app::ScreenFailureKind::FailureAppGone
+  let keep = self.takeover.untracked() && !self.gone
   self.takeover.set(keep)
   self.want_control = keep
   self.control_in_flight = None
@@ -1164,21 +1294,44 @@ pub fn ScreenView::retry(self : ScreenView) -> Unit {
 /// as it is asked now; one whose station keeps what it opened with stays as it is. Before it watches, what waits for
 /// the next frame is dropped and what is held down let go of.
 pub fn ScreenView::choose(self : ScreenView, on : Bool) -> Unit {
+  let hands_back = !on && self.takeover.untracked()
+  if hands_back { self.takeover.set(false) }
   if self.want_control == on || !self.may_switch() || (on && !self.may_drive()) {
     return
   }
   self.want_control = on
-  if !on { self.takeover.set(false) }
   if on {
-    if self.sidebar && self.screen == "app" && self.agent.untracked() == Some(true) { self.takeover.set(true) }
+    if self.takes_over() { self.takeover.set(true) }
     // (it drives only once its station says it does)
     self.refused.set("")
   } else {
     self.drop_control()
   }
-  if self.switches == Some(true) && self.control_in_flight is None {
+  // (handed back while its Control is still asked: let go of now, ahead of what the Agent is told; the late yes is old)
+  if self.switches == Some(true) && (self.control_in_flight is None || (hands_back && self.control_in_flight == Some(true))) {
     self.send_control(on)
   }
+}
+
+// (Control now is taken over from an Agent (ScreenStreamPanel.tsx `humanTakeover`): its lease lasts, in the sidebar or
+// the screen's own window, on a computer's screen or a person's phone; a simulator goes by its lease alone)
+fn ScreenView::takes_over(self : ScreenView) -> Bool {
+  self.sidebar && self.drives_here() && self.agent.untracked() == Some(true) && !comma_app::screen_simulated(self.screen, self.phone())
+}
+
+fn ScreenView::phone(self : ScreenView) -> Bool {
+  match (if self.call >= 0 { (self.way.listed)(self.call) } else { json::Json::Null }).get("phone") { Some(json::Json::Bool(b)) => b; _ => false }
+}
+
+///|
+/// Goes on in Control as where the screen showed before (`ScreenPort::carry`), asked as its station first says how it
+/// stands.
+pub fn ScreenView::carry(self : ScreenView, takeover : Bool) -> Unit {
+  if self.closed || !self.drives_here() || self.now.untracked() is comma_app::ScreenNow::ScreenFailed(_) {
+    return
+  }
+  self.want_control = true
+  self.takeover.set(takeover)
 }
 
 // (its station switches it, or has not said yet: a station from before keeps what the view opened with)
@@ -1237,6 +1390,7 @@ pub fn ScreenView::close(self : ScreenView) -> Unit {
   }
   self.let_go(false)
   self.closed = true
+  self.agent.set(None)
   self.drop_online()
   let under_way : Array[() -> Unit] = []
   for k in self.debugs.keys() {
@@ -1279,17 +1433,23 @@ fn screen_look(at : () -> Option[ScreenView]) -> comma_app::ScreenLook {
       let v = match at() { Some(v) => v; None => return true }
       match v.now.get() { comma_app::ScreenNow::ScreenFailed(_) => v.gone; _ => false }
     },
+    retry: fn() { match at() { Some(v) => v.retry(); None => () } },
   }
 }
 
 ///|
 /// The sidebar's screens shown over `way`, by device: the one mounted last.
-pub fn remote_screen_port(way : ScreenWay, codecs~ : () -> Array[String] = screen_codecs, save~ : (String, Bytes, (Result[String, String]) -> Unit) -> Unit = fn(name : String, b : Bytes, told : (Result[String, String]) -> Unit) { keep_download(name, b, told) }, pick~ : (Array[String], (Option[(String, Int64, String)]) -> Unit) -> Unit = screen_app_pick, files~ : Option[ScreenFiles] = None) -> comma_app::ScreenPort {
+pub fn remote_screen_port(way : ScreenWay, codecs~ : () -> Array[String] = screen_codecs, save~ : (String, Bytes, (Result[String, String]) -> Unit) -> Unit = fn(name : String, b : Bytes, told : (Result[String, String]) -> Unit) { keep_download(name, b, told) }, pick~ : (Array[String], (Option[(String, Int64, String)]) -> Unit) -> Unit = screen_app_pick, files~ : Option[ScreenFiles] = None, log~ : (String) -> Unit = fn(_line : String) { () }) -> comma_app::ScreenPort {
   let views : Map[String, ScreenView] = Map::new()
   // Pinned apps for unnamed "app" sidebar views, kept across unmount/remount by (workspace/account, device, task)
   // like Electron's remoteScreenStream.ts (cleared on sign-out or when mounting "display").
   let pinned_apps : Map[String, Array[String]] = Map::new()
-  let of = fn(device : String) -> Option[ScreenView] { views.get(device) }
+  // (one more as each is mounted: a panel whose stage is made anew reads the view it shows now)
+  let mounts = signals::signal(0)
+  let of = fn(device : String) -> Option[ScreenView] {
+    let _ = mounts.get()
+    views.get(device)
+  }
   let now = fn(device : String) { match of(device) { Some(v) => v.now.get(); None => comma_app::ScreenNow::ScreenFailed("no_transport") } }
   let preferences : Map[String, Bool] = Map::new()
   let tails = comma_app::ScreenLogTails::new()
@@ -1350,6 +1510,7 @@ pub fn remote_screen_port(way : ScreenWay, codecs~ : () -> Array[String] = scree
         _ => ()
       }
       views.set(device, v)
+      mounts.set(mounts.untracked() + 1)
       let _ = slot.owns(fn() {
         match views.get(device) {
           Some(x) if physical_equal(x, v) => views.remove(device)
@@ -1394,7 +1555,6 @@ pub fn remote_screen_port(way : ScreenWay, codecs~ : () -> Array[String] = scree
         Some(v) => {
           let _ = v.now.get()
           let listed = if v.call >= 0 { (v.way.listed)(v.call) } else { json::Json::Null }
-          let phone = match listed.get("phone") { Some(json::Json::Bool(b)) => b; _ => false }
           let choices : Array[comma_app_state::ScreenChoice] = []
           if v.call >= 0 {
             for row in (way.screens)(v.call) {
@@ -1405,24 +1565,28 @@ pub fn remote_screen_port(way : ScreenWay, codecs~ : () -> Array[String] = scree
           }
           let pose = v.pose.get()
           let selected = if pose == "" && comma_core::listed_screen(v.screen, listed).poses.contains("tent") { "coverPortrait" } else { pose }
-          comma_app::ScreenFacts::{ showing: v.showing.get(), choices, pose: selected, agent: v.agent.get(), phone, can_control: v.target_allows() && v.drives_here() && (!v.touch || v.bound_instance != "") }
+          comma_app::ScreenFacts::{ showing: v.showing.get(), choices, pose: selected, agent: v.agent.get(), phone: v.phone(), takeover: v.takeover.get(), can_control: v.target_allows() && v.drives_here() && (!v.touch || v.bound_instance != "") }
         }
         None => comma_app::screen_facts_none()
       }
     },
+    carry: fn(device : String, takeover : Bool) { match views.get(device) { Some(v) => v.carry(takeover); None => () } },
     debug: match files { Some(fl) => Some(screen_debug_port(of, fl, save, pick)); None => None },
     asks: Some(screen_asks(way)),
+    peek: fn(slot : view::View, device : String, screen : comma_app_state::ListedDevice) { screen_peek(way, log, slot, device, screen) },
     // (a card's: a view of its own, never one of the sidebar's by device, so neither closes the other; it takes the
     // person's input only once the card asks for Control. A device not listed, or another instance in its place, lets
     // its view go and is looked at anew, watching and bound to none, after 1, 2, 4, 8, then 15 s; a refusal stands)
-    look: fn(slot : view::View, device : String, screen : String, apps : Array[String]) {
+    look: fn(slot : view::View, device : String, task : String, screen : String, apps : Array[String], opt : comma_app::ScreenLookOpt) {
       let cur : signals::Ref[Option[ScreenView]] = signals::ref_new(None)
       let round = signals::signal(0)
       let tries = signals::ref_new(0)
       slot.switch_by(fn() { round.get() }, fn(s : view::View, _n : Int) {
         let _ = s.fill()
-        let v = ScreenView::new(way, device, "", screen, codecs())
+        let v = ScreenView::new(way, device, task, screen, codecs())
         v.apps = apps
+        v.min_room = opt.room
+        v.compact = opt.compact
         cur.v = Some(v)
         v.mount(s)
         s.reacts(fn() { v.now.get() }, fn(n : comma_app::ScreenNow) {
@@ -1649,6 +1813,9 @@ pub fn core_screen_way(core : comma_core::Core, dispatch : (comma_core::CoreCmd)
         None => json::Json::Null
       }
     },
+    opened: fn(id : Int) {
+      match core.station_duplex(key_of(id)) { Some(d) => d.phase == comma_core::DuplexPhase::Open; None => false }
+    },
     debug: fn(device : String, screen : String, action : String, query : Array[(String, String)], bytes : (Bytes) -> Unit, ended : (String, String) -> Unit, moved : (Int64) -> Unit) {
       let v = add("screen-debug-", bytes, ended, moved, fn(_j : json::Json) { () })
       dispatch(comma_core::CoreCmd::OpenScreenDebug(v.key, "", device, screen, action, query.to_imm()))
@@ -1725,9 +1892,9 @@ fn drop_view(views : Array[CoreView], id : Int) -> Unit {
 }
 
 ///|
-/// The sidebar's screens on `way`; None where the app has no way to a station's screen (the panel says so).
-pub fn install_remote_screen(way : Option[ScreenWay], files~ : Option[ScreenFiles] = None) -> Unit {
-  comma_app::set_screen_view(match way { Some(w) => Some(remote_screen_port(w, files~)); None => None }, quality=match way { Some(w) => w.quality; None => None })
+/// The sidebar's screens on `way`, `log` told why a card's preview did not open; None where the app has no way to a station's screen (the panel says so).
+pub fn install_remote_screen(way : Option[ScreenWay], files~ : Option[ScreenFiles] = None, log~ : (String) -> Unit = fn(_line : String) { () }) -> Unit {
+  comma_app::set_screen_view(match way { Some(w) => Some(remote_screen_port(w, files~, log~)); None => None }, quality=match way { Some(w) => w.quality; None => None })
 }
 
 fn screen_choice(row : comma_core::ListedScreen) -> comma_app_state::ScreenChoice {

@@ -1,0 +1,95 @@
+// Where a Task delegated from Home came from: the person's words there, shown over the Task's own first message
+// (conversationChannel.ts `originMessages`, `originConversationId`; useConversationThread.ts `visibleOriginMessages`).
+
+import "comma_protocol"
+import "json"
+
+///|
+/// The words a Task was delegated for, as its thread shows them over its first message: said in `conversation_id`, where
+/// their files are read.
+pub struct TaskOrigin {
+  pub group_id : String
+  pub conversation_id : String
+  pub messages : Array[comma_protocol::SalixMessage]
+}
+
+fn forget_origin(c : ChatState) -> Unit {
+  c.origin_conversation = ""
+  c.origin_messages = []
+  c.origin_said = false
+}
+
+// What an answer says of where its Task was delegated from: a Task's alone, the person's words alone; an answer that
+// says nothing of them leaves what is held. `whole`: read whole, so it says them wherever there are any.
+fn take_origin(c : ChatState, conversation : comma_protocol::Conversation, whole~ : Bool = false) -> Unit {
+  if conversation.kind != "agent_task" {
+    forget_origin(c)
+    return
+  }
+  if whole { c.origin_said = true }
+  if conversation.parent_conversation_id is Some(id) {
+    c.origin_conversation = id
+  }
+  let said = if conversation.parent_messages.length() > 0 {
+    conversation.parent_messages
+  } else {
+    match conversation.parent_message { Some(m) => [m]; None => return }
+  }
+  c.origin_said = true
+  c.origin_messages = origin_words(said)
+}
+
+fn origin_words(said : Array[comma_protocol::SalixMessage]) -> Array[comma_protocol::SalixMessage] {
+  let out : Array[comma_protocol::SalixMessage] = []
+  for m in said {
+    if m.is_effective_user() && m.shown_in_transcript() { out.push(m) }
+  }
+  out
+}
+
+fn kept_origin(c : ChatState) -> json::Json {
+  if c.origin_messages.length() == 0 { return json::Json::Null }
+  let rows : Array[json::Json] = []
+  for m in c.origin_messages { rows.push(m.raw) }
+  comma_protocol::jobj([("conversation", comma_protocol::jstr(c.origin_conversation)), ("messages", json::Json::Array(rows))])
+}
+
+fn restore_origin(c : ChatState, v : json::Json) -> Unit {
+  match v.get("origin") {
+    None => forget_origin(c)
+    Some(o) => {
+      c.origin_said = true
+      c.origin_conversation = jfield(o, "conversation")
+      c.origin_messages = origin_words(kept_messages(o.get("messages")))
+    }
+  }
+}
+
+///|
+/// What a Task's thread shows over its first message of where it was delegated from: nothing while messages older than
+/// what is held remain, where the Task's own first message is the person's, or of a message that is its first itself.
+pub fn Core::task_origin(self : Core, conv : String) -> Option[TaskOrigin] {
+  let c = match self.chats.get(conv) { Some(c) => c; None => return None }
+  if c.origin_messages.length() == 0 || c.has_older { return None }
+  let first = match first_shown(c.context) { Some(m) => Some(m); None => first_shown(c.messages) }
+  match first {
+    Some(m) => if m.is_effective_user() { return None }
+    None => if c.sends.length() > 0 { return None }
+  }
+  let messages : Array[comma_protocol::SalixMessage] = []
+  for m in c.origin_messages {
+    if first is Some(f) && f.message_id == m.message_id { continue }
+    messages.push(m)
+  }
+  if messages.length() == 0 { return None }
+  Some(TaskOrigin::{
+    group_id: c.group_id,
+    conversation_id: if c.origin_conversation != "" { c.origin_conversation } else { conv },
+    messages,
+  })
+}
+
+fn first_shown(rows : Array[comma_protocol::SalixMessage]) -> Option[comma_protocol::SalixMessage] {
+  for m in rows { if m.shown_in_transcript() { return Some(m) } }
+  None
+}

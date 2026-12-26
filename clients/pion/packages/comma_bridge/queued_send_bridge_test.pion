@@ -2,12 +2,17 @@
 // chat at once, nothing is posted while the file is on its way, and once it is in the one message goes, naming the file.
 // Old behavior: the composer refused to send ("Wait for the attachments to upload").
 
+import "comma_app"
 import "comma_app_state"
+import "comma_board"
 import "comma_core"
 import "signals"
+import "ui"
+import "view"
 
-// (the demo app signed in, its uploads and the held message left for the test: the demo answers nothing of them)
-fn queued_run() -> Run {
+// (the demo app signed in, its uploads and the held message left for the test: the demo answers nothing of them;
+// while `alone` says so it answers nothing at all, for what is typed would have it answer the upload too)
+fn queued_run(alone~ : signals::Ref[Bool] = signals::ref_new(false)) -> Run {
   let app = DemoApp::new(test_info(), fn(_s : comma_core::Settings) { () })
   let cmds : Array[String] = []
   let opened : Array[String] = []
@@ -17,7 +22,11 @@ fn queued_run() -> Run {
     dispatch: fn(c : comma_core::CoreCmd) {
       cmds.push(cmd_name(c))
       match c {
-        comma_core::CoreCmd::UploadGroupFile(_, _, _) | comma_core::CoreCmd::SendAfterUploads(_, _, _) => {
+        comma_core::CoreCmd::UploadGroupFile(_, _, _) | comma_core::CoreCmd::HaveGroupFile(_, _) | comma_core::CoreCmd::SendAfterUploads(_, _, _) => {
+          app.host.cmd(c)
+          let _ = app.signals.apply(app.host.core)
+        }
+        _ if alone.v => {
           app.host.cmd(c)
           let _ = app.signals.apply(app.host.core)
         }
@@ -76,4 +85,69 @@ test "queued send: shown at once, one request with the file once it is in" {
   r.b.sync()
   debug_assert(message_posts(r).length() == before + 1, "sent once")
   r.b.assert_current()
+}
+
+// (a whiteboard's picture, staged for `conv`'s next message)
+fn qs_board_pick(conv : String) -> comma_app_state::DraftBoardSelection {
+  let path = "/uploads/aaaaaaaaaaaaaaaaaaaaaa-logo.png"
+  comma_app_state::DraftBoardSelection::{ thread: conv, board_id: "wb1", board_title: "Launch", node_id: "n1", title: "Logo", file_path: path, media_key: path, natural_w: 4, natural_h: 2, crop: comma_board::BoardCrop::full(), crop_pending: false }
+}
+
+fn qs_send(t : ui::Tester) -> Unit {
+  t.click(view::Role::TextField, label=comma_app::msg("chat_composer_placeholder"))
+  t.run_for(50.0)
+  t.type_text("hello")
+  t.key(ui::key_enter)
+  t.run_for(300.0)
+}
+
+test "P-711 queued send: a whiteboard's picture goes with a message whose file is still uploading, named by its path, never sent again" {
+  let alone = signals::ref_new(false)
+  let r = queued_run(alone~)
+  let t = ui::Tester::tree(fn(root : view::View) { comma_app::app_root(root, r.b.model) }, w=1280.0, h=800.0)
+  t.run_for(400.0)
+  alone.v = true
+  attach_do(r, comma_app_state::MoreCmd::Attach("home", [("paste-1", "notes.txt", "NOTES".to_bytes())], true))
+  r.b.model.stage_board_selection(qs_board_pick("home"))
+  t.run_for(300.0)
+  let before = message_posts(r).length()
+  qs_send(t)
+  debug_assert(message_posts(r).length() == before, "held for the file on its way")
+  attach_answer(r, 201, "{\"path\":\"/uploads/notes.txt\",\"name\":\"notes.txt\",\"size\":5}")
+  let posts = message_posts(r)
+  debug_assert(posts.length() == before + 1, "one request: \{posts.length() - before}")
+  let body = posts[posts.length() - 1]
+  debug_assert(body.contains("notes.txt (workspace file: /uploads/notes.txt)\\n- Logo (workspace file: /uploads/aaaaaaaaaaaaaaaaaaaaaa-logo.png)"), "both files, in order: \{body}")
+  debug_assert(sent(r, "UploadGroupFile") == 1, "the picture not uploaded")
+  t.dispose()
+}
+
+test "P-711 a whiteboard's picture sent to a Task on a Station: its bytes go up to the Station, its receipt with the message" {
+  let r = rts_opened(rts_entry(1, "agent", ""))
+  let b = r.o.b
+  let host = r.o.host
+  b.model.stage_board_selection(qs_board_pick(rts_conv))
+  b.model.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Media("file:/uploads/aaaaaaaaaaaaaaaaaaaaaa-logo.png", comma_app_state::MediaState::MediaHere("PNG-BYTES".to_bytes(), "image/png")))))
+  let t = ui::Tester::tree(fn(root : view::View) { comma_app::app_root(root, b.model) }, w=1280.0, h=800.0)
+  t.run_for(400.0)
+  qs_send(t)
+  let ask = fn(path : String) -> Option[(Int, comma_core::MeshAskRequest)] {
+    let mut out : Option[(Int, comma_core::MeshAskRequest)] = None
+    for a in host.mesh_asks { if a.1.method == "POST" && a.1.path == path { out = Some(a) } }
+    out
+  }
+  let file = "{\"name\":\"Logo.png\",\"path\":\"/station/logo.png\",\"size\":9}"
+  match ask("/uploads?name=Logo.png") {
+    Some((id, req)) => {
+      debug_assert(req.body == Some("PNG-BYTES"), "its bytes")
+      debug_assert(ask("/threads/7/messages") is None, "the message waits for it")
+      host.mesh_done(id, comma_core::MeshResult::MeshAnswered(200, [], file.to_bytes()))
+    }
+    None => debug_assert(false, "the picture goes up to the Station:\n" + r.asks())
+  }
+  match ask("/threads/7/messages") {
+    Some((_, req)) => debug_assert(req.body.unwrap_or("").contains("\"attachments\":[" + file + "]") && req.body.unwrap_or("").contains("hello"), "the receipt with the words: " + req.body.unwrap_or(""))
+    None => debug_assert(false, "the message goes:\n" + r.asks())
+  }
+  t.dispose()
 }

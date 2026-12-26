@@ -1,0 +1,969 @@
+// A workbook read for its preview (SheetFilePreview.tsx `readWorkbook`): `xl/workbook.xml` and its rels, the number
+// formats of `xl/styles.xml`, `xl/sharedStrings.xml`, and each sheet that is not hidden. A cell is read as saved (a
+// formula is not computed again) and says what Excel shows by its format (sheet_format.pion); with the sheet's merged
+// cells, its columns' widths, what is hidden in it and its cells' web links.
+//
+// Bounds: a sheet's first `sheet_rows_max` rows and `sheet_cols_max` columns, streamed (`xml::Reader`) and neither
+// inflated nor read further (`part_start`), and only the shared strings they show kept. What a part says after its rows
+// (merged cells, links) is read where the part is at most `part_max`. Of the whole workbook: `book_sheets_max` sheets,
+// `book_cells_max` of cells and their words, and `book_parts_max` of the sheets' parts; a sheet they end in is cut there,
+// one they end before says it is not shown. A format is at most `sheet_format_max` characters and a cell's words at most
+// `sheet_words_max`, cut as they are made. What asked for it let go, no further row is read.
+
+import "xml"
+import "zip"
+
+///|
+/// A sheet's rows drawn at most (`sheetPreviewRows`).
+pub let sheet_rows_max : Int = 500
+
+///|
+/// A sheet's columns drawn at most (`sheetPreviewColumns`).
+pub let sheet_cols_max : Int = 50
+
+///|
+/// A cell's words kept at most, in bytes: more than a column at its widest shows.
+pub let sheet_words_max : Int = 4096
+
+///|
+/// A number format's characters at most, as Excel has it; a longer one is read as General.
+pub let sheet_format_max : Int = 255
+
+///|
+/// A cell's link's address at most, in bytes (Excel's own is 2,083 characters); a longer one is no link.
+pub let sheet_link_max : Int = 8192
+
+///|
+/// A workbook's visible sheets at most; one of more is not read.
+pub let book_sheets_max : Int = 1000
+
+///|
+/// What the cells of a workbook's sheets take at most, all together: each its words' bytes, a number's its format's too,
+/// and `book_cell_cost`.
+pub let book_cells_max : Int = 67108864
+
+let book_cell_cost : Int = 64
+
+///|
+/// The bytes of its sheets' parts and their relationships gone through at most, all together.
+pub let book_parts_max : Int = 134217728
+
+///|
+/// A visible sheet of a workbook. A cell's key is its row times `sheet_cols_max` and its column, from 0.
+#derive(Eq)
+pub struct SheetGrid {
+  name : String
+  // The rows of cells' words, as Excel shows them, cut at the bounds.
+  rows : Array[Array[String]]
+  // Whether the sheet is larger than the bounds, and how many rows and columns it has.
+  cut : Bool
+  full : (Int, Int)
+  // The rows and columns drawn (0, 0: a sheet of no cells).
+  used : (Int, Int)
+  // The cells that hold a number or a date, by key.
+  right : Array[Int]
+  // The cells' web links: a key and an address.
+  links : Array[(Int, String)]
+  // The merged cells: first row and column, last row and column.
+  merges : Array[(Int, Int, Int, Int)]
+  // The columns' widths in pixels, -1 one hidden; a column past them has the default.
+  widths : Array[Int]
+  hidden_rows : Array[Int]
+  // Whether none of it was read: the sheets before it took all there is for a workbook.
+  unread : Bool
+}
+
+///|
+/// A sheet as it crosses threads: its name, rows and whether it is cut; its numbers (its sizes, right-set cells, merged
+/// cells, widths, hidden rows); its links.
+pub struct SheetSent {
+  name : String
+  rows : ImmArray[ImmArray[String]]
+  cut : Bool
+  numbers : ImmArray[ImmArray[Int]]
+  links : ImmArray[(Int, String)]
+}
+
+fn SheetGrid::sent(self : SheetGrid) -> SheetSent {
+  let merges : Array[Int] = []
+  for m in self.merges {
+    merges.push(m.0)
+    merges.push(m.1)
+    merges.push(m.2)
+    merges.push(m.3)
+  }
+  let sizes = [self.full.0, self.full.1, self.used.0, self.used.1, if self.unread { 1 } else { 0 }]
+  let numbers : Array[ImmArray[Int]] = [sizes.to_imm(), self.right.to_imm(), merges.to_imm(), self.widths.to_imm(), self.hidden_rows.to_imm()]
+  SheetSent::{ name: self.name, rows: rows_said(self.rows), cut: self.cut, numbers: numbers.to_imm(), links: self.links.to_imm() }
+}
+
+fn sheet_heard(s : SheetSent) -> SheetGrid {
+  let merges : Array[(Int, Int, Int, Int)] = []
+  let flat = s.numbers[2]
+  for i in 0..<(flat.length() / 4) {
+    merges.push((flat[i * 4], flat[i * 4 + 1], flat[i * 4 + 2], flat[i * 4 + 3]))
+  }
+  let sizes = s.numbers[0]
+  SheetGrid::{ name: s.name, rows: rows_heard(s.rows), cut: s.cut, full: (sizes[0], sizes[1]), used: (sizes[2], sizes[3]), right: s.numbers[1].to_array(), links: s.links.to_array(), merges, widths: s.numbers[3].to_array(), hidden_rows: s.numbers[4].to_array(), unread: sizes[4] == 1 }
+}
+
+// (an element's local name: `x:row` is `row`)
+fn local_of(name : String) -> String {
+  let i = name.index_of(":")
+  if i >= 0 { name.slice(i + 1, name.length()) } else { name }
+}
+
+// (a streamed element's attribute by its local name, whatever its prefix; None where it has none)
+fn raw_attr_of(e : xml::StartElement, name : String) -> Option[String] {
+  for a in e.attributes() {
+    if local_of(a.name) == name {
+      return Some(a.value)
+    }
+  }
+  None
+}
+
+fn raw_attr(e : xml::StartElement, name : String) -> String {
+  raw_attr_of(e, name).unwrap_or("")
+}
+
+fn xml_true(v : String) -> Bool {
+  v == "1" || v == "true"
+}
+
+///|
+/// A cell reference's column (`"C12"`: 2), counted from 0; -1 none.
+pub fn column_of(r : String) -> Int {
+  let mut col = 0
+  let mut any = false
+  for i in 0..<r.length() {
+    let c = r.code_unit_at(i)
+    if c >= 0x41 && c <= 0x5A {
+      // (no column is past XFD: a longer run of letters is held there)
+      if col < 1000000 {
+        col = col * 26 + (c - 0x40)
+      }
+      any = true
+    } else {
+      break
+    }
+  }
+  if any { col - 1 } else { -1 }
+}
+
+///|
+/// A column's name (2: "C").
+pub fn column_name(i : Int) -> String {
+  let mut n = i + 1
+  let mut s = ""
+  while n > 0 {
+    let d = (n - 1) % 26
+    s = upper_letters.slice(d, d + 1) + s
+    n = (n - 1) / 26
+  }
+  s
+}
+
+// (a cell's row and column from its address (`$C$12`), from 0; None where it is none)
+fn sheet_cell_at(address : String) -> Option[(Int, Int)] {
+  let sb = StringBuilder()
+  for i in 0..<address.length() {
+    if address.code_unit_at(i) != 0x24 {
+      sb.write_string(address.slice(i, i + 1))
+    }
+  }
+  let a = sb.to_string()
+  let col = column_of(a)
+  let mut i = 0
+  while i < a.length() && a.code_unit_at(i) >= 0x41 && a.code_unit_at(i) <= 0x5A {
+    i = i + 1
+  }
+  let row = int_of(a.slice(i, a.length()))?
+  if col < 0 || row < 1 { None } else { Some((row - 1, col)) }
+}
+
+// (a range's first and last cells from its address (`A1:C7`, or one cell); None where it is none, or ends before it
+// starts)
+fn range_of(address : String) -> Option[(Int, Int, Int, Int)] {
+  let i = address.index_of(":")
+  let a = sheet_cell_at(if i < 0 { address } else { address.slice(0, i) })?
+  let b = if i < 0 { a } else { sheet_cell_at(address.slice(i + 1, address.length()))? }
+  if b.0 < a.0 || b.1 < a.1 { None } else { Some((a.0, a.1, b.0, b.1)) }
+}
+
+// (words as a cell keeps them: their first `sheet_words_max` bytes, no character cut in two)
+fn words_held(words : String) -> String {
+  if words.length() <= sheet_words_max {
+    return words
+  }
+  let mut end = sheet_words_max
+  while end > 0 && (words.code_unit_at(end) & 0xC0) == 0x80 {
+    end = end - 1
+  }
+  words.slice(0, end)
+}
+
+// (words as a workbook writes them, a UTF-16 unit XML has no place for as `_x000D_`)
+fn book_words(words : String) -> String {
+  if words.index_of("_x") < 0 && words.index_of("_X") < 0 {
+    return words
+  }
+  let unit = fn(i : Int) -> Int {
+    if i + 7 > words.length() || words.code_unit_at(i) != 0x5F || (words.code_unit_at(i + 1) | 0x20) != 0x78 || words.code_unit_at(i + 6) != 0x5F {
+      return -1
+    }
+    let mut v = 0
+    for k in (i + 2)..<(i + 6) {
+      let c = words.code_unit_at(k)
+      let d = if c >= 0x30 && c <= 0x39 { c - 0x30 } else if (c | 0x20) >= 0x61 && (c | 0x20) <= 0x66 { (c | 0x20) - 0x57 } else { return -1 }
+      v = v * 16 + d
+    }
+    v
+  }
+  let sb = StringBuilder()
+  let mut from = 0
+  let mut i = 0
+  while i < words.length() {
+    let mut v = if words.code_unit_at(i) == 0x5F { unit(i) } else { -1 }
+    if v < 0 {
+      i = i + 1
+      continue
+    }
+    sb.write_string(words.slice(from, i))
+    i = i + 7
+    if v >= 0xD800 && v < 0xDC00 {
+      let low = unit(i)
+      if low >= 0xDC00 && low < 0xE000 {
+        v = 0x10000 + (v - 0xD800) * 1024 + low - 0xDC00
+        i = i + 7
+      }
+    }
+    // (half a pair, no character)
+    let c = if v >= 0xD800 && v < 0xE000 { 0xFFFD } else { v }
+    sb.write_string("\{c.unsafe_to_char()}")
+    from = i
+  }
+  sb.write_string(words.slice(from, words.length()))
+  // (a break written as two is one)
+  sb.to_string().replace("\r\n", "\n")
+}
+
+// ---- Shared strings
+
+// (a shared string's words open: its own `t`, or a rich run's (`r`) `t`)
+fn string_words_open(open : Array[String]) -> Bool {
+  open.length() == 2 && open[1] == "t" || open.length() == 3 && open[1] == "r" && open[2] == "t"
+}
+
+// (the shared strings at the indices `wanted` holds, streamed: what the shown cells use, the rest passed over; rich
+// runs' `t` too, not their phonetic `rPh`)
+// Whether all of them are in `src`, the part's start.
+fn shared_strings(src : String, wanted : Map[Int, String], last : Int, gone : () -> Bool) -> Bool {
+  let r = xml::Reader::new(src)
+  let mut at = -1
+  let mut keep = false
+  // (the elements open within the string: `t`, or `r` then `t`, hold its words)
+  let open : Array[String] = []
+  let sb = StringBuilder()
+  while true {
+    match r.next_event() {
+      Ok(xml::Event::StartElement(e)) => {
+        let l = local_of(e.name())
+        if l == "si" && open.length() == 0 {
+          at = at + 1
+          if at > last || gone() {
+            return true
+          }
+          keep = wanted.get(at) != None
+          sb.reset()
+          open.push(l)
+        } else if open.length() > 0 {
+          open.push(l)
+        }
+      }
+      Ok(xml::Event::EndElement(_)) =>
+        if open.length() > 0 {
+          if open.length() == 1 && keep {
+            wanted.set(at, words_held(book_words(sb.to_string())))
+          }
+          let _ = open.pop()
+        }
+      Ok(xml::Event::EmptyElement(e)) =>
+        if open.length() == 0 && local_of(e.name()) == "si" {
+          at = at + 1
+        }
+      Ok(xml::Event::Text(t)) => if keep && string_words_open(open) { sb.write_string(t) }
+      Ok(xml::Event::CData(t)) => if keep && string_words_open(open) { sb.write_string(t) }
+      Ok(xml::Event::Eof) => return true
+      Err(_) => return false
+      Ok(_) => ()
+    }
+  }
+  false
+}
+
+// ---- Number formats
+
+// (a format as it is used: General for one past `sheet_format_max`)
+fn format_held(format : String) -> String {
+  if format.length() <= sheet_format_max {
+    return format
+  }
+  let mut n = 0
+  for i in 0..<format.length() {
+    if (format.code_unit_at(i) & 0xC0) != 0x80 {
+      n = n + 1
+    }
+    if n > sheet_format_max {
+      return "General"
+    }
+  }
+  format
+}
+
+// (each cell style's number format (`cellXfs`), by a cell's `s`, into `out`: a format the workbook writes out, or the
+// built-in one of its number. Whether all of them are in `src`, the part's start.)
+fn cell_formats(src : String, out : Array[String]) -> Bool {
+  let r = xml::Reader::new(src)
+  let written : Map[Int, String] = Map::new()
+  let mut in_xfs = false
+  let starts = fn(e : xml::StartElement, empty : Bool) {
+    let l = local_of(e.name())
+    if l == "numFmt" && !in_xfs {
+      match int_of(raw_attr(e, "numFmtId")) {
+        Some(id) => if id > 0 { written.set(id, format_held(book_words(raw_attr(e, "formatCode")))) }
+        None => ()
+      }
+    } else if l == "cellXfs" {
+      in_xfs = !empty
+    } else if l == "xf" && in_xfs {
+      let id = int_of(raw_attr(e, "numFmtId")).unwrap_or(0)
+      out.push(match written.get(id) { Some(f) => f; None => built_in_format(id) })
+    }
+  }
+  while true {
+    match r.next_event() {
+      Ok(xml::Event::StartElement(e)) => starts(e, false)
+      Ok(xml::Event::EmptyElement(e)) => starts(e, true)
+      Ok(xml::Event::EndElement(e)) =>
+        if in_xfs && local_of(e.name()) == "cellXfs" {
+          return true
+        }
+      Ok(xml::Event::Eof) => return true
+      Err(_) => return false
+      Ok(_) => ()
+    }
+  }
+  false
+}
+
+// (what Excel shows for the number `v` in the format `format`; a format that cannot be read, the number itself)
+fn number_shown(format : String, v : Double, from_1904 : Bool) -> String {
+  match format_number(format, v, from_1904~) {
+    Some(s) => s
+    None => number_words(v)
+  }
+}
+
+// (the days since 1899-12-30 of an ISO 8601 date (`2024-03-01T09:30:00`), as a cell of type `d` writes one)
+fn iso_serial(s : String) -> Option[Double] {
+  let part = fn(from : Int, to : Int) -> Option[Int] { if s.length() >= to { int_of(s.slice(from, to)) } else { None } }
+  let y = part(0, 4)?
+  let mo = part(5, 7)?
+  let d = part(8, 10)?
+  if mo < 1 || mo > 12 || d < 1 || d > 31 {
+    return None
+  }
+  // (days from the civil calendar, years counted from March)
+  let yy = if mo <= 2 { y - 1 } else { y }
+  let era = yy / 400
+  let yoe = yy - era * 400
+  let doy = (153 * (if mo > 2 { mo - 3 } else { mo + 9 }) + 2) / 5 + d - 1
+  let day = era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 693899
+  let secs = part(11, 13).unwrap_or(0) * 3600 + part(14, 16).unwrap_or(0) * 60 + part(17, 19).unwrap_or(0)
+  Some(day.to_double() + secs.to_double() / 86400.0)
+}
+
+// ---- Column widths
+
+// (a column's width in the file is in digits of the workbook's font. How many pixels a digit takes is not written: it is
+// found, as the Electron client's reader does, as the size at which the first width comes back to itself)
+fn width_px(width : Double, digit : Double) -> Double {
+  ((width + (128.0 / digit).round() / 256.0) * digit).floor()
+}
+
+fn width_again(width : Double, digit : Double) -> Double {
+  let chars = ((width_px(width, digit) - 5.0) / digit * 100.0 + 0.5).floor() / 100.0
+  ((chars * digit + 5.0) / digit * 256.0).round() / 256.0
+}
+
+fn digit_px(width : Double, now : Double) -> Double {
+  let mut off = (width - width_again(width, now)).abs()
+  let mut best = now
+  if off > 0.005 {
+    for i in 1..<15 {
+      let d = (width - width_again(width, i.to_double())).abs()
+      if d <= off {
+        off = d
+        best = i.to_double()
+      }
+    }
+  }
+  best
+}
+
+// (Excel's default column width, in pixels)
+let sheet_col_default : Int = 64
+
+///|
+/// A column's width at most, in pixels: the widest a file can ask for, or its words can take. Excel's widest (255
+/// characters) is under it.
+pub let sheet_col_most : Int = 4096
+
+// ---- A sheet
+
+// (what the sheets of a workbook are read with: each cell style's format, whether dates count from 1904, and a digit's
+// width as last found; how many of a sheet's rows and columns are wanted; and what is left of the workbook's bounds, for its
+// cells and for its sheets' parts)
+struct BookRead {
+  formats : Array[String]
+  from_1904 : Bool
+  mut digit : Double
+  rows : Int
+  cols : Int
+  gone : () -> Bool
+  mut cells_left : Int
+  mut parts_left : Int
+}
+
+// (a sheet as it is read)
+struct SheetRead {
+  rows : Array[Array[String]]
+  right : Array[Int]
+  // (the cells that show a shared string: row, column, the string's index and the cell's format)
+  refs : Array[(Int, Int, Int, String)]
+  merges : Array[(Int, Int, Int, Int)]
+  // (a link: where it is, its relationship's id, its place in what it opens)
+  links : Array[((Int, Int, Int, Int), String, String)]
+  widths : Array[Int]
+  hidden_rows : Array[Int]
+  // (the size the part writes, and the last row and column with anything in it, -1 none)
+  mut said : Option[(Int, Int, Int, Int)]
+  mut last_row : Int
+  mut last_col : Int
+  // (a row past the most of them was come to: nothing after it was read)
+  mut stopped : Bool
+  // (what is left for the workbook's cells ran out in it)
+  mut spent : Bool
+  // (a column's first width was read)
+  mut sized : Bool
+}
+
+fn sheet_read_new() -> SheetRead {
+  SheetRead::{ rows: [], right: [], refs: [], merges: [], links: [], widths: [], hidden_rows: [], said: None, last_row: -1, last_col: -1, stopped: false, spent: false, sized: false }
+}
+
+// (columns `<col min max width hidden>`)
+fn SheetRead::col_read(self : SheetRead, e : xml::StartElement, book : BookRead) -> Unit {
+  let from = match int_of(raw_attr(e, "min")) { Some(n) => n - 1; None => return }
+  let to = match int_of(raw_attr(e, "max")) { Some(n) => n - 1; None => return }
+  let width = leading_number(raw_attr(e, "width")).unwrap_or(0.0)
+  if width > 0.0 && !self.sized {
+    self.sized = true
+    book.digit = digit_px(width, book.digit)
+  }
+  let px = if xml_true(raw_attr(e, "hidden")) {
+    -1
+  } else if width > 0.0 {
+    let w = width_px(width, book.digit)
+    if w >= sheet_col_most.to_double() { sheet_col_most } else { w.to_int() }
+  } else {
+    sheet_col_default
+  }
+  let mut c = if from < 0 { 0 } else { from }
+  while c <= to && c < book.cols {
+    while self.widths.length() <= c {
+      self.widths.push(sheet_col_default)
+    }
+    self.widths[c] = px
+    c = c + 1
+  }
+}
+
+// (an element after the rows: a merged cell, cut at the bounds, or a link)
+fn SheetRead::after_read(self : SheetRead, l : String, e : xml::StartElement, book : BookRead) -> Unit {
+  if l != "mergeCell" && l != "hyperlink" {
+    return
+  }
+  let (r0, c0, r1, c1) = match range_of(raw_attr(e, "ref")) { Some(x) => x; None => return }
+  if r0 >= book.rows || c0 >= book.cols {
+    return
+  }
+  let at = (r0, c0, if r1 < book.rows { r1 } else { book.rows - 1 }, if c1 < book.cols { c1 } else { book.cols - 1 })
+  // (no more of either than there are cells to be in)
+  let most = book.rows * book.cols
+  if l == "mergeCell" {
+    if (r1 > r0 || c1 > c0) && self.merges.length() < most {
+      self.merges.push(at)
+    }
+  } else if self.links.length() < most {
+    self.links.push((at, raw_attr(e, "id"), raw_attr(e, "location")))
+  }
+}
+
+// (a cell's words put at `col` of the row being read)
+fn put_words(book : BookRead, cells : Array[String], col : Int, words : String) -> Unit {
+  while cells.length() <= col {
+    cells.push("")
+  }
+  let held = words_held(words)
+  book.cells_left = book.cells_left - held.length() - book_cell_cost
+  cells[col] = held
+}
+
+// (a sheet's part streamed: its columns, its first `sheet_rows_max` rows, never the whole part as a tree (a sheet of a
+// million cells is read as far as it is shown and no further), and what comes after them. Its cells that show a shared
+// string are said in `refs`, filled in once the strings are read. Whether it ends, or its last row shown does, in `src`,
+// the part's start.)
+fn sheet_read(src : String, into : SheetRead, book : BookRead) -> Bool {
+  let r = xml::Reader::new(src)
+  let mut in_data = false
+  let mut after = false
+  // (the row being read: its cells and number; the cell being read: its column, type, style, value and inline words)
+  let mut row : Option[Array[String]] = None
+  let mut at = -1
+  let mut open = false
+  let mut col = -1
+  let mut t = ""
+  let mut typed = false
+  let mut format = "General"
+  let v = StringBuilder()
+  let inline = StringBuilder()
+  let mut in_v = false
+  let mut in_is = false
+  let mut in_t = false
+  let row_ends = fn(cells : Array[String]) {
+    while into.rows.length() <= at {
+      into.rows.push([])
+    }
+    into.rows[at] = cells
+    if at > into.last_row {
+      into.last_row = at
+    }
+  }
+  let cell_ends = fn(cells : Array[String]) {
+    open = false
+    let value = v.to_string()
+    // (a cell with no type and no value has only a look: it is none)
+    if !typed && value == "" {
+      return
+    }
+    if col > into.last_col {
+      into.last_col = col
+    }
+    if col >= book.cols {
+      return
+    }
+    let number = fn(n : Double) {
+      into.right.push(at * sheet_cols_max + col)
+      // (a long format is gone through again for each number)
+      book.cells_left = book.cells_left - format.length()
+      put_words(book, cells, col, number_shown(format, n, book.from_1904))
+    }
+    if t == "s" {
+      match int_of(value.trim().to_string()) {
+        Some(i) => {
+          put_words(book, cells, col, "")
+          into.refs.push((at, col, i, format))
+        }
+        None => ()
+      }
+    } else if t == "inlineStr" || t == "str" {
+      let s = words_held(book_words(if t == "str" { value } else { inline.to_string() }))
+      put_words(book, cells, col, format_text(format, s).unwrap_or(s))
+    } else if t == "b" {
+      put_words(book, cells, col, if xml_true(value) { "TRUE" } else { "FALSE" })
+    } else if t == "e" {
+      put_words(book, cells, col, value)
+    } else if t == "d" {
+      match iso_serial(value) {
+        Some(n) => number(if book.from_1904 { n - 1462.0 } else { n })
+        None => put_words(book, cells, col, value)
+      }
+    } else if value != "" {
+      // (a value that is no number, as it is written)
+      match leading_number(value) {
+        Some(n) => number(n)
+        None => put_words(book, cells, col, value)
+      }
+    }
+  }
+  // (an element started: false where nothing more is read)
+  let starts = fn(e : xml::StartElement, empty : Bool) -> Bool {
+    let l = local_of(e.name())
+    // (let go of: no row more, and nothing after them)
+    if (after || l == "row") && (book.gone)() {
+      return false
+    }
+    if after {
+      into.after_read(l, e, book)
+      return true
+    }
+    if !in_data {
+      if l == "sheetData" {
+        in_data = !empty
+        after = empty
+      } else if l == "dimension" {
+        let ref = raw_attr(e, "ref")
+        if ref.index_of(":") >= 0 {
+          into.said = range_of(ref)
+        }
+      } else if l == "col" {
+        into.col_read(e, book)
+      }
+      return true
+    }
+    match row {
+      None =>
+        if l == "row" {
+          // (a row's number: rows skipped show empty)
+          at = match int_of(raw_attr(e, "r")) { Some(n) => n - 1; None => at + 1 }
+          if at >= book.rows {
+            into.stopped = true
+            return false
+          }
+          if book.cells_left <= 0 {
+            into.stopped = true
+            into.spent = true
+            return false
+          }
+          if at < 0 {
+            at = 0
+          }
+          if xml_true(raw_attr(e, "hidden")) {
+            into.hidden_rows.push(at)
+          }
+          col = -1
+          if empty { row_ends([]) } else { row = Some([]) }
+        }
+      Some(cells) =>
+        if l == "c" && !open {
+          let k = column_of(raw_attr(e, "r"))
+          col = if k < 0 { col + 1 } else { k }
+          open = true
+          let said = raw_attr_of(e, "t")
+          typed = said is Some(_)
+          t = said.unwrap_or("n")
+          format = match int_of(raw_attr(e, "s")) {
+            Some(i) if i < book.formats.length() => book.formats[i]
+            _ => "General"
+          }
+          v.reset()
+          inline.reset()
+          if empty {
+            cell_ends(cells)
+          }
+        } else if open {
+          if l == "v" && !in_is {
+            in_v = !empty
+          } else if l == "is" {
+            in_is = !empty
+          } else if in_is && l == "rPh" {
+            // (how a word is read aloud is no part of it)
+            in_is = false
+          } else if in_is && l == "t" {
+            in_t = !empty
+          }
+        }
+    }
+    true
+  }
+  while true {
+    match r.next_event() {
+      Ok(xml::Event::StartElement(e)) => if !starts(e, false) { return true }
+      Ok(xml::Event::EmptyElement(e)) => if !starts(e, true) { return true }
+      Ok(xml::Event::Text(x)) => if in_v { v.write_string(x) } else if in_t { inline.write_string(x) }
+      Ok(xml::Event::CData(x)) => if in_v { v.write_string(x) } else if in_t { inline.write_string(x) }
+      Ok(xml::Event::EndElement(e)) => {
+        let l = local_of(e.name())
+        if l == "v" {
+          in_v = false
+        } else if l == "t" {
+          in_t = false
+        } else if l == "is" {
+          in_is = false
+        } else if l == "rPh" && open {
+          in_is = true
+        } else if l == "c" && open {
+          match row {
+            Some(cells) => cell_ends(cells)
+            None => ()
+          }
+        } else if l == "row" {
+          match row {
+            Some(cells) => row_ends(cells)
+            None => ()
+          }
+          row = None
+        } else if l == "sheetData" {
+          in_data = false
+          after = true
+        }
+      }
+      Ok(xml::Event::Eof) => return true
+      // (a part not well formed, or no more of it here: what was read before it shows)
+      Err(_) => return false
+      Ok(_) => ()
+    }
+  }
+  false
+}
+
+// (the part's root element's start tag, with what goes before it: the prefixes its elements are written with are bound
+// there)
+fn root_start(src : String) -> String {
+  let mut i = 0
+  let mut at_root = false
+  let mut quote = 0
+  while i < src.length() {
+    let c = src.code_unit_at(i)
+    if !at_root {
+      let next = if i + 1 < src.length() { src.code_unit_at(i + 1) } else { 0 }
+      at_root = c == 0x3C && next != 0x3F && next != 0x21
+    } else if quote != 0 {
+      if c == quote {
+        quote = 0
+      }
+    } else if c == 0x22 || c == 0x27 {
+      quote = c
+    } else if c == 0x3E {
+      return src.slice(0, i + 1)
+    }
+    i = i + 1
+  }
+  ""
+}
+
+// (what a sheet's part says after its rows, where they were read no further than the last one shown)
+fn sheet_after_read(src : String, into : SheetRead, book : BookRead) -> Unit {
+  let mut end = src.length() - 9
+  while end >= 0 && (src.code_unit_at(end) != 0x73 || src.slice(end, end + 9) != "sheetData") {
+    end = end - 1
+  }
+  while end >= 0 && end < src.length() && src.code_unit_at(end) != 0x3E {
+    end = end + 1
+  }
+  if end < 0 || end >= src.length() {
+    return
+  }
+  let r = xml::Reader::new(root_start(src) + src.slice(end + 1, src.length()))
+  while !(book.gone)() {
+    match r.next_event() {
+      Ok(xml::Event::StartElement(e)) => into.after_read(local_of(e.name()), e, book)
+      Ok(xml::Event::EmptyElement(e)) => into.after_read(local_of(e.name()), e, book)
+      Ok(xml::Event::Eof) | Err(_) => return
+      Ok(_) => ()
+    }
+  }
+}
+
+// (a link's address as it opens, one a rendered file may open (wholeFile.ts `opensInBrowser`): the scheme at its very start.
+// As a browser has an address: no breaks in it, the spaces at its end left out and one within it escaped)
+fn sheet_link(to : String) -> Option[String] {
+  let l = lower_ascii(to.slice(0, if to.length() < 8 { to.length() } else { 8 }))
+  if !(l.starts_with("http:") || l.starts_with("https:") || l.starts_with("mailto:")) {
+    return None
+  }
+  Some(to.replace("\r", "").replace("\n", "").replace("\t", "").trim(" ").to_string().replace(" ", "%20"))
+}
+
+// (a sheet as it is drawn, its links' addresses from its part's relationships `rel`. How much of it: what the part writes
+// (`dimension`), or what was read; of one that writes more rows than are read, no further than was read, as the Electron
+// client's reader has it)
+fn SheetRead::grid(self : SheetRead, name : String, rel : Map[String, String], book : BookRead) -> SheetGrid {
+  let (full, used) = match self.said {
+    Some((_, _, r, c)) =>
+      if r >= book.rows || self.spent {
+        ((r + 1, c + 1), ((if self.last_row < 0 { 0 } else { self.last_row }) + 1, (if self.last_col < c { if self.last_col < 0 { 0 } else { self.last_col } } else { c }) + 1))
+      } else {
+        ((r + 1, c + 1), (r + 1, c + 1))
+      }
+    None =>
+      if self.last_row < 0 || self.last_col < 0 {
+        ((0, 0), (0, 0))
+      } else {
+        // (rows past the last one read, not counted: one more than are shown)
+        ((if self.stopped { book.rows + 1 } else { self.last_row + 1 }, self.last_col + 1), (self.last_row + 1, self.last_col + 1))
+      }
+  }
+  let used = (used.0, if used.1 < book.cols { used.1 } else { book.cols })
+  let cut = self.spent || full.0 > book.rows || full.1 > book.cols
+  // (cut short of the rows there is room for: as many as are shown)
+  let full = if self.spent { (used.0, full.1) } else { full }
+  let links : Array[(Int, String)] = []
+  for l in self.links {
+    let (at, id, place) = l
+    let (r0, c0, r1, c1) = at
+    let to = if id != "" { rel.get(id).unwrap_or("") } else { "" }
+    if to.length() + place.length() > sheet_link_max {
+      continue
+    }
+    let url = match sheet_link(if to != "" && place != "" { to + "#" + place } else { to }) { Some(u) => u; None => continue }
+    // (no more of them than there are cells to be in, nor than there is room for)
+    if links.length() >= book.rows * book.cols || book.cells_left <= 0 || (book.gone)() {
+      break
+    }
+    book.cells_left = book.cells_left - url.length() - book_cell_cost
+    for r in r0..<(r1 + 1) {
+      for c in c0..<(c1 + 1) {
+        if links.length() < book.rows * book.cols {
+          links.push((r * sheet_cols_max + c, url))
+        }
+      }
+    }
+  }
+  SheetGrid::{ name, rows: self.rows, cut, full, used, right: self.right, links, merges: self.merges, widths: self.widths, hidden_rows: self.hidden_rows, unread: false }
+}
+
+// (relationships by their ids; of two of one id, the last)
+fn rels_by_id(z : zip::ZipReader, path : String, base : String) -> Map[String, String] {
+  let out : Map[String, String] = Map::new()
+  for l in rels(z, path, base) {
+    out.set(l.0, l.1)
+  }
+  out
+}
+
+// (the bytes `part` makes of a part: 0 where it makes none)
+fn part_size(z : zip::ZipReader, name : String) -> Int {
+  match z.find_index(name) {
+    Some(i) => match z.entry_at(i) { Some(e) => if e.uncompressed_size > part_max.to_int64() { 0 } else { e.uncompressed_size.to_int() }; None => 0 }
+    None => 0
+  }
+}
+
+fn read_workbook(z : zip::ZipReader, gone : () -> Bool) -> Option[OfficeDoc] {
+  Some(OfficeDoc::SheetDoc(read_sheets(z, gone, sheet_rows_max, sheet_cols_max, false)?))
+}
+
+// (the workbook's visible sheets, `most_rows` and `most_cols` of each at most (no more than `sheet_rows_max` and
+// `sheet_cols_max`), or the `first` alone; None where there is none, or it is no workbook)
+fn read_sheets(z : zip::ZipReader, gone : () -> Bool, most_rows : Int, most_cols : Int, first : Bool, cells~ : Int = book_cells_max, parts~ : Int = book_parts_max) -> Option[Array[SheetGrid]] {
+  let d = parse(part(z, "xl/workbook.xml")?)?
+  let paths = rels_by_id(z, "xl/_rels/workbook.xml.rels", "xl/")
+  let sheets : Array[(String, String)] = []
+  for s in children_named(child(d.root_element(), "sheets")?, "sheet") {
+    // (a sheet hidden from the person is not theirs to see here)
+    let state = attr(s, "state")
+    if state == "hidden" || state == "veryHidden" {
+      continue
+    }
+    let path = paths.get(rel_id(s)).unwrap_or("")
+    if path != "" && !(first && sheets.length() > 0) {
+      sheets.push((words_held(book_words(attr(s, "name"))), path))
+    }
+  }
+  if sheets.length() == 0 || sheets.length() > book_sheets_max {
+    return None
+  }
+  let formats : Array[String] = []
+  part_start(z, "xl/styles.xml", fn(src : String, _whole : Bool) -> Bool {
+    formats.clear()
+    cell_formats(src, formats)
+  }, gone)
+  let from_1904 = match child(d.root_element(), "workbookPr") { Some(p) => xml_true(attr(p, "date1904")); None => false }
+  let book = BookRead::{ formats, from_1904, digit: 6.0, rows: most_rows, cols: most_cols, gone, cells_left: cells, parts_left: parts }
+  let reads : Array[(String, Option[SheetRead], Map[String, String])] = []
+  for s in sheets {
+    if gone() {
+      return None
+    }
+    let (name, path) = s
+    if book.cells_left <= 0 || book.parts_left <= 0 {
+      reads.push((name, None, Map::new()))
+      continue
+    }
+    let mut read = sheet_read_new()
+    let digit = book.digit
+    let had = book.cells_left
+    part_start(z, path, fn(src : String, whole : Bool) -> Bool {
+      read = sheet_read_new()
+      book.digit = digit
+      book.cells_left = had
+      book.parts_left = book.parts_left - src.length()
+      let ended = sheet_read(src, read, book)
+      // (rows past the most of it that is read)
+      if !ended && !whole {
+        read.stopped = true
+      }
+      ended
+    }, gone)
+    if read.stopped && !gone() {
+      match part(z, path) {
+        Some(src) => {
+          book.parts_left = book.parts_left - src.length()
+          sheet_after_read(src, read, book)
+        }
+        None => ()
+      }
+    }
+    let mut cut = path.length()
+    while cut > 0 && path.code_unit_at(cut - 1) != 0x2F {
+      cut = cut - 1
+    }
+    let rels_path = path.slice(0, cut) + "_rels/" + path.slice(cut, path.length()) + ".rels"
+    let rel = if read.links.length() > 0 && book.parts_left > 0 {
+      book.parts_left = book.parts_left - part_size(z, rels_path)
+      rels_by_id(z, rels_path, "")
+    } else {
+      Map::new()
+    }
+    reads.push((name, Some(read), rel))
+  }
+  // (only the strings the shown cells use read: the rest of a large workbook's passed over)
+  let wanted : Map[Int, String] = Map::new()
+  let mut last = -1
+  for x in reads {
+    match x.1 {
+      Some(read) => {
+        for f in read.refs {
+          wanted.set(f.2, "")
+          if f.2 > last {
+            last = f.2
+          }
+        }
+      }
+      None => ()
+    }
+  }
+  if last >= 0 {
+    part_start(z, "xl/sharedStrings.xml", fn(src : String, _whole : Bool) -> Bool { shared_strings(src, wanted, last, gone) }, gone)
+  }
+  let out : Array[SheetGrid] = []
+  for x in reads {
+    if gone() {
+      return None
+    }
+    match x.1 {
+      None => out.push(SheetGrid::{ name: x.0, rows: [], cut: false, full: (0, 0), used: (0, 0), right: [], links: [], merges: [], widths: [], hidden_rows: [], unread: true })
+      Some(read) => {
+        for f in read.refs {
+          // (a row cut short by a part not well formed was never kept)
+          if f.0 < read.rows.length() && f.1 < read.rows[f.0].length() {
+            let s = wanted.get(f.2).unwrap_or("")
+            // (words of its own only where its format makes them other than the string its cells share, and while there is
+            // room for them)
+            let own = if book.cells_left > 0 { format_text(f.3, s).unwrap_or(s) } else { s }
+            if own == s {
+              read.rows[f.0][f.1] = s
+            } else {
+              put_words(book, read.rows[f.0], f.1, own)
+            }
+          }
+        }
+        out.push(read.grid(x.0, x.2, book))
+      }
+    }
+  }
+  Some(out)
+}

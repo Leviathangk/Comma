@@ -936,6 +936,17 @@ fn Core::hold_sign_in(self : Core) -> Unit {
   }
 }
 
+// The lease closed: what a source's account and a credential's form wait on is never answered. Both take acts again, the
+// form saying its send did not go through (a send that landed all the same is what the next read shows).
+fn Core::release_plugin_waits(self : Core) -> Unit {
+  let p = self.live.plugins
+  p.sources_pending.clear()
+  match p.credentials {
+    Some(c) if c.pending => p.credentials = Some(PluginCredentialsAsk::{ ..c, pending: false, error: "generic", number: 0 })
+    _ => ()
+  }
+}
+
 fn Core::stop_sign_in(self : Core) -> Unit {
   self.rest_sign_in()
   self.live.plugins.sign_in = None
@@ -994,7 +1005,10 @@ fn Core::check_sign_in(self : Core) -> Unit {
       let left = a.expires_at - self.now
       let within = if left > 0L && left < comma_protocol::PLUGIN_REQUEST_TIMEOUT_MS { left } else { comma_protocol::PLUGIN_REQUEST_TIMEOUT_MS }
       a.checking = self.live_request_within("POST", path, Some(body), LiveReq::PluginCheck(a.number), within)
-      if !a.checking {
+      if a.checking {
+        // (what shows the plugin says so at once, as it does when the check ends: `#check`, plugins.ts:1305-1308)
+        self.bump_plugins()
+      } else {
         self.follow_sign_in()
       }
     }
@@ -1127,7 +1141,8 @@ pub struct PluginDetailView {
   pub sources : Array[comma_protocol::PluginPersonalSource]
   // load_failed | not_personal | confirm_failed (usePluginPersonalSources.ts:455)
   pub sources_error : Option[String]
-  // The connection or binding reconnected: asked of the server, or its sign-in waited on in the browser.
+  // The connection or binding reconnected: its request or a check of its sign-in in flight (`reauthorizing`,
+  // plugins.ts:837-845). Waiting on the browser is not: a page closed there may be asked for again at once.
   pub sources_busy : Option[String]
   pub sources_confirmation : Option[comma_protocol::PluginAccountConfirmation]
   // ("prepare", account) | ("confirm", "")
@@ -1151,7 +1166,7 @@ pub fn Core::plugin_detail(self : Core, plugin_id : String) -> PluginDetailView 
       Some(r) if r.operation == "reauthorize" => Some(r.ask.target())
       _ =>
       match p.sign_in {
-        Some(a) if a.workspace == p.workspace && !a.install && a.plugin == plugin_id && a.connection != "" => Some(a.connection)
+        Some(a) if a.workspace == p.workspace && !a.install && a.plugin == plugin_id && a.connection != "" && a.checking => Some(a.connection)
         _ => None
       }
     },

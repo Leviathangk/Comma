@@ -81,8 +81,9 @@ pub struct CodingChanges {
 ///|
 /// A sandbox Task's place (`commaTaskRunSchema` `place {kind: sandbox}` with the run's `facts`): its repository (""
 /// none: a plain sandbox), the branch it starts from and its own ("" not said), where the sandbox stands and why, who
-/// may see its screen ("" none), and what the server kept of its changes (files, lines added and removed), of its
-/// pull request (None not said, `Some(None)` it has none) and of its token use.
+/// may see its screen ("" none), the Device it runs as, whose display that is ("" not said), and whether something is on
+/// it now (its Agent's browser, in the turn under way), and what the server kept of its changes (files, lines added and
+/// removed), of its pull request (None not said, `Some(None)` it has none) and of its token use.
 #derive(Eq)
 pub struct SandboxInfo {
   pub owner : String
@@ -92,6 +93,8 @@ pub struct SandboxInfo {
   pub state : String
   pub reason : String
   pub screen_owner : String
+  pub screen_device : String
+  pub screen_active : Bool
   pub changes : Option[(Int, Int, Int)]
   pub pull : Option[CodingPull]
   pub usage : Option[CodingUsage]
@@ -131,6 +134,7 @@ pub fn read_sandbox(run : json::Json) -> Option[SandboxInfo] {
       }
     _ => None
   }
+  let screen_owner = sandbox_text(place, "screen_owner")
   Some(SandboxInfo::{
     owner: if coding { sandbox_text(repo, "owner") } else { "" },
     name: if coding { sandbox_text(repo, "name") } else { "" },
@@ -138,11 +142,23 @@ pub fn read_sandbox(run : json::Json) -> Option[SandboxInfo] {
     branch: if coding { sandbox_text(repo, "branch") } else { "" },
     state: sandbox_text(place, "state"),
     reason: sandbox_text(place, "reason"),
-    screen_owner: sandbox_text(place, "screen_owner"),
+    screen_owner,
+    // (offered to its owner alone: conversationChannel.ts reads neither where no one may see it)
+    screen_device: if screen_owner != "" { sandbox_text(place, "screen_device") } else { "" },
+    screen_active: screen_owner != "" && place.get_bool("screen_active").unwrap_or(false),
     changes,
     pull,
     usage: match decode_coding_usage(facts, "usage", "facts") { Ok(u) => u; Err(_) => None },
   })
+}
+
+///|
+/// Whether `m` is a station's Worker's message that ends its turn (conversationChannel.ts `endsTurn`): its result, or
+/// what it needs of a person, as its Session declared (`metadata.declared`: `all_done`, `need_help`).
+pub fn ends_turn(m : SalixMessage) -> Bool {
+  let md = m.raw.get("metadata").unwrap_or(json::Json::Null)
+  let declared = sandbox_text(md, "declared")
+  sandbox_text(md, "kind") == "station_task" && (declared == "all_done" || declared == "need_help")
 }
 
 ///|
@@ -807,15 +823,20 @@ pub fn workspace_file_path(group : String, conversation : String, message : Stri
 
 ///|
 /// An email or a calendar event as its preview has it (`outlookPreviewSchema`, `gmailMessagePreviewSchema`): its
-/// address, subject, sender and recipients ("" not said), when it came or starts (Unix ms, 0 not said), its text.
+/// address, subject, sender and recipients ("" not said), when it came or starts (Unix ms, 0 not said), its text; its
+/// `kind` (`outlook_message`, `outlook_event`, `gmail_message`), its excerpt, and apart when it came and when it starts.
 #derive(Eq)
 pub struct MailPreview {
+  pub kind : String
   pub href : String
   pub title : String
   pub sender : String
   pub recipients : String
   pub at_ms : Int64
   pub body : String
+  pub excerpt : String
+  pub received_ms : Int64
+  pub starts_ms : Int64
 }
 
 ///|
@@ -832,7 +853,7 @@ pub struct StillfailMessage {
 
 ///|
 /// A still.fail chat (`stillfailChatPreviewSchema`): `status` need, running, done or failed; `offline` while its station
-/// is not reached.
+/// is not reached; `updated_ms` when it last changed (Unix ms, 0 not said).
 #derive(Eq)
 pub struct StillfailPreview {
   pub href : String
@@ -841,15 +862,134 @@ pub struct StillfailPreview {
   pub status : String
   pub note : String
   pub offline : Bool
+  pub updated_ms : Int64
   pub messages : Array[StillfailMessage]
 }
 
 ///|
-/// What a link previews as, of what a tab shows.
+/// Someone a preview names (`linkPersonSchema`; a pull request's author by login): their name, and their picture: its
+/// `link-preview-avatar` file and its address ("" none).
+#derive(Eq)
+pub struct LinkPerson {
+  pub name : String
+  pub avatar_ref : String
+  pub avatar_url : String
+}
+
+///|
+/// A GitHub pull request (`pullRequestPreviewSchema`): `state` open, closed, merged or draft; its counts None not said.
+#derive(Eq)
+pub struct PullRequestPreview {
+  pub href : String
+  pub title : String
+  pub repository : String
+  pub number : Int64
+  pub state : String
+  pub author : Option[LinkPerson]
+  pub additions : Option[Int64]
+  pub deletions : Option[Int64]
+  pub changed_files : Option[Int64]
+  pub updated_ms : Int64
+}
+
+///|
+/// A Linear issue (`linearIssuePreviewSchema`): its state's color ("" not said), name and type, None not said.
+#derive(Eq)
+pub struct LinearIssuePreview {
+  pub href : String
+  pub title : String
+  pub identifier : String
+  pub state : Option[(String, String, String)]
+  pub assignee : Option[LinkPerson]
+  pub priority : Option[Int64]
+  pub priority_label : String
+  pub project : String
+  pub team : String
+  pub updated_ms : Int64
+}
+
+///|
+/// A Notion page (`notionPagePreviewSchema`): `parent` workspace, database or page; its icon "" none.
+#derive(Eq)
+pub struct NotionPagePreview {
+  pub href : String
+  pub title : String
+  pub icon : String
+  pub parent : String
+  pub archived : Bool
+  pub created_ms : Int64
+  pub updated_ms : Int64
+}
+
+///|
+/// A Google Calendar event (`calendarEventPreviewSchema`): `status` confirmed, tentative or cancelled; when it starts and
+/// ends None not said.
+#derive(Eq)
+pub struct CalendarEventPreview {
+  pub href : String
+  pub title : String
+  pub status : String
+  pub all_day : Bool
+  pub starts_ms : Option[Int64]
+  pub ends_ms : Option[Int64]
+  pub location : String
+  pub meeting_url : String
+  pub organizer : String
+  pub attendees : Option[Int64]
+  pub updated_ms : Int64
+}
+
+///|
+/// A Slack message (`slackMessagePreviewSchema`): its channel's id and name ("" not said), its words, who wrote it.
+#derive(Eq)
+pub struct SlackMessagePreview {
+  pub href : String
+  pub channel_id : String
+  pub channel : String
+  pub text : String
+  pub author : Option[LinkPerson]
+  pub posted_ms : Int64
+}
+
+///|
+/// A Google Drive file (`driveFilePreviewSchema`): `file_kind` document, spreadsheet, presentation, form, folder, pdf or
+/// file; its size in bytes None not said.
+#derive(Eq)
+pub struct DriveFilePreview {
+  pub href : String
+  pub title : String
+  pub file_kind : String
+  pub owner : Option[LinkPerson]
+  pub size : Option[Int64]
+  pub modified_ms : Int64
+}
+
+///|
+/// A public web page (`web_page`): its site's name, and its description, picture and icon ("" none).
+#derive(Eq)
+pub struct WebPagePreview {
+  pub href : String
+  pub title : String
+  pub description : String
+  pub site : String
+  pub image : String
+  pub icon : String
+}
+
+///|
+/// What a link previews as (`linkPreviewSchema`'s kinds). A tab of the sidebar shows an email or a still.fail chat; the
+/// others are a hover card's.
 #derive(Eq)
 pub enum LinkTabPreview {
   MailTab(MailPreview)
   StillfailTab(StillfailPreview)
+  PullTab(PullRequestPreview)
+  IssueTab(LinearIssuePreview)
+  NotionTab(NotionPagePreview)
+  EventTab(CalendarEventPreview)
+  SlackTab(SlackMessagePreview)
+  DriveTab(DriveFilePreview)
+  PageTab(WebPagePreview)
 }
 
 ///|
@@ -865,23 +1005,84 @@ fn ms_or_zero(v : json::Json, key : String, path : String) -> Result[Int64, Deco
   }
 }
 
+// (`z.string().min(1)`)
+fn link_some_str(v : json::Json, key : String, path : String) -> Result[String, DecodeError] {
+  let s = req_str(v, key, path)?
+  if s == "" { Err(DecodeError::new(path + "." + key, "expected words")) } else { Ok(s) }
+}
+
+// (`z.string().nullable()`, null as "")
+fn link_null_str(v : json::Json, key : String, path : String) -> Result[String, DecodeError] {
+  Ok(nullable_str(v, key, path)?.unwrap_or(""))
+}
+
+// (`z.number().nullable()`, a time in Unix ms)
+fn link_null_ms(v : json::Json, key : String, path : String) -> Result[Option[Int64], DecodeError] {
+  match v.get(key) {
+    Some(json::Json::Null) => Ok(None)
+    _ => Ok(Some(req_num(v, key, path)?.to_int64()))
+  }
+}
+
+// (`z.number().int().nullable()`; `least`: its `nonnegative()`)
+fn link_null_int(v : json::Json, key : String, path : String, least~ : Int64) -> Result[Option[Int64], DecodeError] {
+  match v.get(key) {
+    Some(json::Json::Null) => Ok(None)
+    _ => {
+      let n = req_int(v, key, path)?
+      if n < least { Err(DecodeError::new(path + "." + key, "out of bounds")) } else { Ok(Some(n)) }
+    }
+  }
+}
+
+// (an object or null; an absent key is unreadable)
+fn link_null_obj(v : json::Json, key : String, path : String) -> Result[Option[json::Json], DecodeError] {
+  match v.get(key) {
+    Some(json::Json::Null) => Ok(None)
+    Some(o) => Ok(Some(obj_of(o, path + "." + key)?))
+    None => Err(DecodeError::new(path + "." + key, "expected object or null"))
+  }
+}
+
+// (`linkPersonSchema.nullable()`; `name`: the key of their name)
+fn link_null_person(v : json::Json, key : String, path : String, name~ : String) -> Result[Option[LinkPerson], DecodeError] {
+  match link_null_obj(v, key, path)? {
+    None => Ok(None)
+    Some(p) => {
+      let at = path + "." + key
+      let kept = match nullish_str(p, "avatarRef", at)? {
+        Some("") => return Err(DecodeError::new(at + ".avatarRef", "expected words"))
+        Some(r) => r
+        None => ""
+      }
+      Ok(Some(LinkPerson::{ name: link_some_str(p, name, at)?, avatar_ref: kept, avatar_url: link_null_str(p, "avatarUrl", at)? }))
+    }
+  }
+}
+
 ///|
-/// `linkPreviewSchema` (comma/schemas.ts:2248): an email, an event or a still.fail chat; any other kind is none a tab
-/// shows (None).
+/// `linkPreviewSchema` (comma/schemas.ts:2323): what the server answers a link's preview with, by its `kind`. A kind this
+/// client does not know is none (None); one it knows that is not as the schema has it is an error: no preview either.
 pub fn decode_link_tab(v : json::Json, path : String) -> Result[Option[LinkTabPreview], DecodeError] {
   let _ = obj_of(v, path)?
   match req_str(v, "kind", path)? {
     "outlook_message" | "outlook_event" | "gmail_message" => {
+      let kind = req_str(v, "kind", path)?
       let excerpt = req_str(v, "excerpt", path)?
       let body = nullish_str(v, "body", path)?.unwrap_or("").trim(" \t\r\n").to_string()
       let came = ms_or_zero(v, "receivedAt", path)?
+      let starts = ms_or_zero(v, "startsAt", path)?
       Ok(Some(LinkTabPreview::MailTab(MailPreview::{
-        href: req_str(v, "href", path)?,
-        title: req_str(v, "title", path)?,
+        kind,
+        href: link_some_str(v, "href", path)?,
+        title: link_some_str(v, "title", path)?,
         sender: nullish_str(v, "sender", path)?.unwrap_or(""),
         recipients: nullish_str(v, "recipients", path)?.unwrap_or(""),
-        at_ms: if came > 0L { came } else { ms_or_zero(v, "startsAt", path)? },
+        at_ms: if came > 0L { came } else { starts },
         body: if body != "" { body } else { excerpt.trim(" \t\r\n").to_string() },
+        excerpt,
+        received_ms: came,
+        starts_ms: starts,
       })))
     }
     "stillfail_chat" => {
@@ -910,15 +1111,116 @@ pub fn decode_link_tab(v : json::Json, path : String) -> Result[Option[LinkTabPr
         })
       }
       Ok(Some(LinkTabPreview::StillfailTab(StillfailPreview::{
-        href: req_str(v, "href", path)?,
-        title: req_str(v, "title", path)?,
+        href: link_some_str(v, "href", path)?,
+        title: link_some_str(v, "title", path)?,
         station: nullish_str(v, "stationName", path)?.unwrap_or(""),
         status: req_enum(v, "status", path, ["need", "running", "done", "failed"])?,
         note: nullish_str(v, "note", path)?.unwrap_or(""),
         offline: req_bool(v, "offline", path)?,
+        updated_ms: ms_or_zero(v, "updatedAt", path)?,
         messages,
       })))
     }
+    "github_pull_request" => {
+      let number = req_int(v, "number", path)?
+      if number <= 0L {
+        return Err(DecodeError::new(path + ".number", "expected positive integer"))
+      }
+      Ok(Some(LinkTabPreview::PullTab(PullRequestPreview::{
+        href: link_some_str(v, "href", path)?,
+        title: link_some_str(v, "title", path)?,
+        repository: link_some_str(v, "repository", path)?,
+        number,
+        state: req_enum(v, "state", path, ["open", "closed", "merged", "draft"])?,
+        author: link_null_person(v, "author", path, name="login")?,
+        additions: link_null_int(v, "additions", path, least=0L)?,
+        deletions: link_null_int(v, "deletions", path, least=0L)?,
+        changed_files: link_null_int(v, "changedFiles", path, least=0L)?,
+        updated_ms: link_null_ms(v, "updatedAt", path)?.unwrap_or(0L),
+      })))
+    }
+    "linear_issue" => {
+      let state = match link_null_obj(v, "state", path)? {
+        None => None
+        Some(s) => {
+          let at = path + ".state"
+          Some((link_null_str(s, "color", at)?, link_some_str(s, "name", at)?, req_enum(s, "type", at, ["triage", "backlog", "unstarted", "started", "completed", "canceled"])?))
+        }
+      }
+      Ok(Some(LinkTabPreview::IssueTab(LinearIssuePreview::{
+        href: link_some_str(v, "href", path)?,
+        title: link_some_str(v, "title", path)?,
+        identifier: link_some_str(v, "identifier", path)?,
+        state,
+        assignee: link_null_person(v, "assignee", path, name="name")?,
+        priority: link_null_int(v, "priority", path, least=-9007199254740991L)?,
+        priority_label: link_null_str(v, "priorityLabel", path)?,
+        project: link_null_str(v, "project", path)?,
+        team: link_null_str(v, "team", path)?,
+        updated_ms: link_null_ms(v, "updatedAt", path)?.unwrap_or(0L),
+      })))
+    }
+    "notion_page" =>
+      Ok(Some(LinkTabPreview::NotionTab(NotionPagePreview::{
+        href: link_some_str(v, "href", path)?,
+        title: link_some_str(v, "title", path)?,
+        icon: link_null_str(v, "icon", path)?,
+        parent: req_enum(v, "parent", path, ["workspace", "database", "page"])?,
+        archived: req_bool(v, "archived", path)?,
+        created_ms: link_null_ms(v, "createdAt", path)?.unwrap_or(0L),
+        updated_ms: link_null_ms(v, "updatedAt", path)?.unwrap_or(0L),
+      })))
+    "google_calendar_event" => {
+      let organizer = match link_null_obj(v, "organizer", path)? {
+        None => ""
+        Some(o) => link_some_str(o, "name", path + ".organizer")?
+      }
+      Ok(Some(LinkTabPreview::EventTab(CalendarEventPreview::{
+        href: link_some_str(v, "href", path)?,
+        title: link_some_str(v, "title", path)?,
+        status: req_enum(v, "status", path, ["confirmed", "tentative", "cancelled"])?,
+        all_day: req_bool(v, "allDay", path)?,
+        starts_ms: link_null_ms(v, "startsAt", path)?,
+        ends_ms: link_null_ms(v, "endsAt", path)?,
+        location: link_null_str(v, "location", path)?,
+        meeting_url: link_null_str(v, "meetingUrl", path)?,
+        organizer,
+        attendees: link_null_int(v, "attendeeCount", path, least=0L)?,
+        updated_ms: link_null_ms(v, "updatedAt", path)?.unwrap_or(0L),
+      })))
+    }
+    "slack_message" => {
+      let channel = match link_null_obj(v, "channel", path)? {
+        None => return Err(DecodeError::new(path + ".channel", "expected object"))
+        Some(c) => (link_some_str(c, "id", path + ".channel")?, link_null_str(c, "name", path + ".channel")?)
+      }
+      Ok(Some(LinkTabPreview::SlackTab(SlackMessagePreview::{
+        href: link_some_str(v, "href", path)?,
+        channel_id: channel.0,
+        channel: channel.1,
+        text: req_str(v, "text", path)?,
+        author: link_null_person(v, "author", path, name="name")?,
+        posted_ms: link_null_ms(v, "postedAt", path)?.unwrap_or(0L),
+      })))
+    }
+    "google_drive_file" =>
+      Ok(Some(LinkTabPreview::DriveTab(DriveFilePreview::{
+        href: link_some_str(v, "href", path)?,
+        title: link_some_str(v, "title", path)?,
+        file_kind: req_enum(v, "fileKind", path, ["document", "spreadsheet", "presentation", "form", "folder", "pdf", "file"])?,
+        owner: link_null_person(v, "owner", path, name="name")?,
+        size: link_null_int(v, "size", path, least=0L)?,
+        modified_ms: link_null_ms(v, "modifiedAt", path)?.unwrap_or(0L),
+      })))
+    "web_page" =>
+      Ok(Some(LinkTabPreview::PageTab(WebPagePreview::{
+        href: link_some_str(v, "href", path)?,
+        title: link_some_str(v, "title", path)?,
+        description: link_null_str(v, "description", path)?,
+        site: req_str(v, "siteName", path)?,
+        image: link_null_str(v, "image", path)?,
+        icon: link_null_str(v, "icon", path)?,
+      })))
     _ => Ok(None)
   }
 }

@@ -225,6 +225,89 @@ test "tailscale: connects, reads every 3 s while the node waits, then reads the 
   debug_assert(h.core.connectors().peers.is_none(), "peers gone")
 }
 
+fn tn_seen(h : FakeHost) -> String {
+  let v = h.core.connectors()
+  match v.tailnet {
+    Some(t) => t.state + "|" + t.tailnet.unwrap_or("") + "|" + t.login_url.unwrap_or("") + "|" + t.settings.tags.join(",") + "|" + om(v.peers, fn(p : Array[comma_protocol::TailnetPeer]) { p.length() }).unwrap_or(-1).to_string()
+    None => "none"
+  }
+}
+
+// tailnet.ts `start` and `putDoc`: what was read last is shown at once at the next start, its login link never kept.
+test "tailscale: the status and devices last read are shown at once after a restart, until the server answers; a login link is not kept" {
+  let path = CX_WS + "/integrations/tailnet"
+  let h = wx_host()
+  h.cmd(cx(ConnectorCmd::Open("tailnet")))
+  debug_assert(h.respond("GET", path, 200, TN_WAIT), "waits")
+  debug_assert(tn_seen(h) == "needs_login||https://login.example.com/a/1|tag:comma|-1", "its link while it runs: " + tn_seen(h))
+  for k in h.store.keys() {
+    debug_assert(!h.store.get(k).unwrap_or("").contains("login.example.com"), "a login link written: " + k)
+  }
+  let w = lc_again(h, true)
+  w.cmd(cx(ConnectorCmd::Open("tailnet")))
+  debug_assert(tn_seen(w) == "needs_login|||tag:comma|-1", "shown, no link: " + tn_seen(w))
+  debug_assert(w.respond("GET", path, 200, TN_RUN), "runs now")
+  debug_assert(w.respond("GET", path + "/peers", 200, "{\"peers\":[{\"name\":\"box\",\"dns_name\":\"box.example.ts.net\",\"ips\":[\"100.64.0.3\"],\"os\":\"linux\",\"online\":true,\"routes\":[\"10.0.0.0/8\"]}],\"next\":0}"), "peers")
+  let r = lc_again(w, true)
+  r.cmd(cx(ConnectorCmd::Open("tailnet")))
+  debug_assert(tn_seen(r) == "running|example.ts.net||tag:comma|1", "both at once: " + tn_seen(r))
+  match r.core.connectors().peers {
+    Some(p) => debug_assert(p[0].name == "box" && p[0].dns_name == Some("box.example.ts.net") && p[0].ips == ["100.64.0.3"] && p[0].os == Some("linux") && p[0].online && p[0].routes == ["10.0.0.0/8"], "the device whole")
+    None => debug_assert(false, "devices")
+  }
+  // (a failed read says so beside what is kept)
+  debug_assert(r.respond("GET", path, 500, "{}"), "failed")
+  debug_assert(tn_seen(r) == "running|example.ts.net||tag:comma|1" && r.core.connectors().errors.contains("tailnet"), "kept, and said")
+  // (disconnected: neither its devices nor its running state come back)
+  r.cmd(cx(ConnectorCmd::DisconnectTailnet))
+  debug_assert(r.respond("DELETE", path, 200, "{\"enabled\":false,\"state\":\"disabled\",\"settings\":{\"tags\":[],\"accept_routes\":false}}"), "off")
+  let o = lc_again(r, true)
+  o.cmd(cx(ConnectorCmd::Open("tailnet")))
+  debug_assert(tn_seen(o) == "disabled||||-1", "off: " + tn_seen(o))
+}
+
+test "tailscale: what is kept is its workspace's and its account's: another's page starts empty, and signing out deletes it" {
+  let path = CX_WS + "/integrations/tailnet"
+  let h = wx_host()
+  let key = "acct:u_1:tailnet:ws_1"
+  h.cmd(cx(ConnectorCmd::Open("tailnet")))
+  debug_assert(h.respond("GET", path, 200, TN_WAIT) && h.store.contains(key), "kept")
+  h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  h.cmd(cx(ConnectorCmd::Open("tailnet")))
+  debug_assert(tn_seen(h) == "none", "another workspace's: " + tn_seen(h))
+  h.cmd(CoreCmd::SelectWorkspace("ws_1"))
+  h.cmd(cx(ConnectorCmd::Open("tailnet")))
+  debug_assert(tn_seen(h) == "needs_login|||tag:comma|-1", "back in its own: " + tn_seen(h))
+  h.cmd(CoreCmd::Extra(ExtraCmd::AddAccount))
+  pb_signed_in(h, "u_2", "kai@example.com", "bearer-2")
+  h.cmd(cx(ConnectorCmd::Open("tailnet")))
+  debug_assert(tn_seen(h) == "none" && h.store.contains(key), "another account's; the first stays signed in here")
+  h.cmd(CoreCmd::Extra(ExtraCmd::SwitchAccount("u_1")))
+  h.cmd(CoreCmd::SignOut)
+  debug_assert(!h.store.contains(key), "gone with its sign-out")
+}
+
+test "tailscale: read every 3 s while the node waits, only a change is written" {
+  let path = CX_WS + "/integrations/tailnet"
+  let key = "acct:u_1:tailnet:ws_1"
+  let h = wx_host()
+  h.cmd(cx(ConnectorCmd::Open("tailnet")))
+  debug_assert(h.respond("GET", path, 200, TN_WAIT) && h.store.contains(key), "kept")
+  h.store.remove(key)
+  h.advance(3000L)
+  debug_assert(h.respond("GET", path, 200, TN_WAIT) && !h.store.contains(key), "the same again: not written")
+  h.advance(3000L)
+  debug_assert(h.respond("GET", path, 200, TN_WAIT.replace("needs_login", "needs_approval")) && h.store.contains(key), "another state: written")
+}
+
+test "tailscale: a kept record that names another workspace or does not read is not shown" {
+  for doc in ["{\"workspace\":\"ws_9\",\"status\":" + TN_RUN + ",\"peers\":[]}", "{\"workspace\":\"ws_1\",\"status\":{},\"peers\":null}", "not json"] {
+    let h = wx_host(kept=[("acct:u_1:tailnet:ws_1", doc)])
+    h.cmd(cx(ConnectorCmd::Open("tailnet")))
+    debug_assert(tn_seen(h) == "none", doc)
+  }
+}
+
 test "inbound api: lists the keys, answers a new key's secret once, and reads the list again after each change" {
   let h = wx_host()
   h.cmd(cx(ConnectorCmd::Open("inbound")))

@@ -257,6 +257,24 @@ if config_env() == :prod do
     ]
 end
 
+if config_env() != :test do
+  proactive_reflection_enabled =
+    case System.get_env("CFT_PROACTIVE_REFLECTION_ENABLED") do
+      nil -> comma_environment == "staging"
+      value -> String.trim(value) in ["1", "true"]
+    end
+
+  config :bridge_for_teams_core, BridgeForTeams.ProactiveReflection.Worker,
+    enabled: proactive_reflection_enabled,
+    mode:
+      (case System.get_env("CFT_PROACTIVE_REFLECTION_MODE") do
+         "preset_loops" -> :preset_loops
+         "legacy" -> :legacy
+         nil when comma_environment == "staging" -> :preset_loops
+         _ -> :legacy
+       end)
+end
+
 # The local Electron launcher persists this bearer in a gitignored file so
 # Forge can relaunch Main without another login. Keep ordinary/admin support
 # Sessions bounded to their production limits; only an explicitly marked local

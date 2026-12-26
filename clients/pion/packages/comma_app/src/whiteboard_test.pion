@@ -1,0 +1,2170 @@
+// End-to-end tests + 240Hz hard render invariants (`laid == 0`, `idle_2s == 0`, `assert_ui_craft`)
+// for all 5 Comma Pion/Invar Whiteboard loops.
+
+import "comma_app_state"
+import "comma_board"
+import "comma_i18n"
+import "comma_tokens"
+import "comma_ui"
+import "pixels"
+import "signals"
+import "ui"
+import "view"
+
+fn wb_test_model() -> (comma_app_state::AppModel, Array[comma_app_state::WorkCmd]) {
+  let m = comma_app_state::AppModel::new(chat=[], tasks=[])
+  let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("whiteboardEnabled", "true"))))
+  let cmds : Array[comma_app_state::WorkCmd] = []
+  let _ = m.on_effect(fn(fx : comma_app_state::Effect) {
+    match fx {
+      comma_app_state::Effect::More(comma_app_state::MoreCmd::Work(cmd)) => cmds.push(cmd)
+      _ => ()
+    }
+  })
+  (m, cmds)
+}
+
+fn wb_test_model_with_sends() -> (comma_app_state::AppModel, Array[comma_app_state::WorkCmd], Array[(String, String)]) {
+  let m = comma_app_state::AppModel::new(chat=[], tasks=[])
+  let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("whiteboardEnabled", "true"))))
+  let cmds : Array[comma_app_state::WorkCmd] = []
+  let sends : Array[(String, String)] = []
+  let _ = m.on_effect(fn(fx : comma_app_state::Effect) {
+    match fx {
+      comma_app_state::Effect::More(comma_app_state::MoreCmd::Work(cmd)) => cmds.push(cmd)
+      comma_app_state::Effect::SendMessage(t, w) => sends.push((t, w))
+      _ => ()
+    }
+  })
+  (m, cmds, sends)
+}
+
+fn wb_set_working(m : comma_app_state::AppModel, task : String, active : Bool) -> Unit {
+  let rows : Array[comma_app_state::TaskParticipantRow] = if active {
+    [comma_app_state::TaskParticipantRow::{ conversation: task, participant_id: "p1", name: "Agent", actor_role: "worker", state: "active", vendor: "" }]
+  } else {
+    []
+  }
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskParticipants(rows))))
+}
+
+fn wb_test_node(id : String, title : String, x : Double, y : Double, w : Double, h : Double) -> comma_board::BoardNode {
+  comma_board::BoardNode::{
+    id,
+    kind: "image",
+    title,
+    x,
+    y,
+    w,
+    h,
+    natural_w: 1024,
+    natural_h: 1024,
+    z_index: 1,
+    locked: false,
+    asset: comma_board::BoardAsset::{
+      file_path: "/uploads/aaaaaaaaaaaaaaaaaaaaaa-" + id + ".png",
+      mime_type: "image/png",
+      source_conversation_id: "home",
+      source_message_id: "m1",
+      source_attachment_index: 0,
+    },
+    crop: comma_board::BoardCrop::full(),
+    video: None,
+    lineage: comma_board::BoardLineage::empty(),
+    pending_task: None,
+    updated_at_ms: 1000L,
+  }
+}
+
+fn wb_laid_total(t : ui::Tester) -> Int {
+  let mut n = 0
+  for f in t.tree_frames() {
+    n = n + f.laid
+  }
+  n
+}
+
+fn wb_mount_panel(m : comma_app_state::AppModel, board_id : String, w~ : Double = 640.0, h~ : Double = 560.0) -> ui::Tester {
+  ui::Tester::tree(
+    fn(root : view::View) {
+      let layer = comma_ui::Layer::new()
+      // (the layer first: the board pill's menu, the pickers and the tooltips are held in it)
+      comma_ui::layer_node(root, layer)
+      let f = Frame::{ model: m, layer }
+      whiteboard_panel_node(root, f, comma_app_state::BoardTab::{ board_id, title: "Design Board" })
+    },
+    w=w,
+    h=h,
+    theme=comma_ui::ui_theme,
+    platform=0,
+  )
+}
+
+test "whiteboard: 240Hz invariant laid==0 during pan, zoom, drag, Alt mid-drag clone toggle & idle_2s==0 & assert_ui_craft" {
+  let (m, _cmds) = wb_test_model()
+  let slot = m.board_slot("wb_perf", title="Design Board")
+  slot.load_state = comma_app_state::BoardLoadState::Loaded
+  let n1 = wb_test_node("n1", "hero-concept.png", 60.0, 100.0, 200.0, 160.0)
+  let n2 = wb_test_node("n2", "variant-b.png", 320.0, 100.0, 200.0, 160.0)
+  let _ = slot.engine.add_node(n1, select=true, 1000L)
+  let _ = slot.engine.add_node(n2, select=false, 1001L)
+  slot.bump_chrome()
+
+  let t = wb_mount_panel(m, "wb_perf")
+  t.run_for(300.0)
+  t.assert_ui_craft()
+
+  // Hard gate: enable check_looks(false) and verify laid == 0 across pan, zoom, drag, and live Alt clone toggle!
+  t.check_looks(false)
+  let canvas_rect = t.get(view::Role::Group, label="whiteboard-canvas:wb_perf").rect
+  let cx = canvas_rect.0 + canvas_rect.2 * 0.5
+  let cy = canvas_rect.1 + canvas_rect.3 * 0.5
+
+  // 1) Wheel pan -> laid == 0
+  t.tree_frames_from_now()
+  t.wheel(cx, cy, -40.0)
+  t.frame()
+  t.wheel(cx, cy, 40.0)
+  t.frame()
+  debug_assert(wb_laid_total(t) == 0, "pan must have laid == 0, got \{wb_laid_total(t)}")
+
+  // 2) Logarithmic Cmd+wheel zoom -> laid == 0
+  t.tree_frames_from_now()
+  t.wheel_with(cx, cy, 0.0, -18.0, ui::mod_cmd)
+  t.frame()
+  t.wheel_with(cx, cy, 0.0, 18.0, ui::mod_cmd)
+  t.frame()
+  debug_assert(wb_laid_total(t) == 0, "zoom must have laid == 0, got \{wb_laid_total(t)}")
+
+  // 3) Drag node + live Alt mid-drag clone toggle (`code == 0`, `mods = ui::mod_alt`) -> laid == 0
+  let (n1x, n1y) = slot.engine.world_to_screen(n1.x + 40.0, n1.y + 40.0)
+  let start_x = canvas_rect.0 + n1x
+  let start_y = canvas_rect.1 + n1y
+  t.press_at(start_x, start_y)
+  t.frame()
+  t.tree_frames_from_now()
+  t.move_to(start_x + 25.0, start_y + 15.0)
+  t.frame()
+  // Press Alt mid-drag (flagsChanged -> code == 0)
+  t.key(0, mods=ui::mod_alt)
+  t.frame()
+  debug_assert(slot.engine.clone_nodes.length() == 1, "Alt mid-drag spawns live clone preview (alt_down=\{slot.engine.alt_down}, drag_dx=\{slot.engine.drag_dx}, sel=\{slot.engine.selected.length()})")
+  t.move_to(start_x + 55.0, start_y + 25.0)
+  t.frame()
+  // Release Alt mid-drag -> returns to moving original without layout!
+  t.key(0, mods=0)
+  t.frame()
+  debug_assert(slot.engine.clone_nodes.length() == 0, "Releasing Alt mid-drag restores original move")
+  // Re-press Alt before pointer-up -> commits clone with 1 Undo!
+  t.key(0, mods=ui::mod_alt)
+  t.frame()
+  debug_assert(wb_laid_total(t) == 0, "drag + Alt mid-drag clone toggle must have laid == 0, got \{wb_laid_total(t)}")
+
+  let undo_before = slot.engine.undo_stack.length()
+  let nodes_before = slot.engine.doc.nodes.length()
+  t.release(start_x + 55.0, start_y + 25.0)
+  t.run_for(500.0)
+  debug_assert(slot.engine.doc.nodes.length() == nodes_before + 1, "Alt+Drag commits 1 cloned node")
+  debug_assert(slot.engine.undo_stack.length() == undo_before + 1, "Alt+Drag commits exactly 1 Undo entry")
+
+  // 4) Stationary 2s -> idle_2s == 0 (zero frames drawn, zero layout, idle_said == None)
+  debug_assert(t.idle_said() is None, "settled before 2s idle check")
+  t.tree_frames_from_now()
+  t.run_for(2000.0)
+  debug_assert(wb_laid_total(t) == 0 && t.idle_said() is None, "idle_2s must be 0 (laid=\{wb_laid_total(t)})")
+
+  t.dispose()
+}
+
+test "whiteboard: loop 1 add_image_to_board pins attachment, opens SideTab::Board, places non-overlapping, saves .cboard.json" {
+  let (m, cmds) = wb_test_model()
+  let board_id = m.add_image_to_board("conv_1", "mockup.png", "", "media:m1:0", "image/png", 1200, 800, "m1", 0, 1000L)
+  let slot = m.board_slot(board_id)
+  // Mark loaded as NotFound (new board) so save proceeds with If-Match: "none"
+  slot.load_state = comma_app_state::BoardLoadState::NotFound
+  // Opens SideTab::Board and emits PinBoardFile
+  debug_assert(m.right_sidebar_open.get(), "sidebar opened")
+  let mut saw_pin = false
+  let mut pin_key = ""
+  for c in cmds {
+    match c {
+      comma_app_state::WorkCmd::PinBoardFile(pk, conv, mid, idx) => {
+        if conv == "conv_1" && mid == "m1" && idx == 0 {
+          saw_pin = true
+          pin_key = pk
+        }
+      }
+      _ => ()
+    }
+  }
+  debug_assert(saw_pin, "PinBoardFile emitted for server attachment")
+
+  // Simulate Core completing pin -> inserts node & emits SaveBoard
+  cmds.clear()
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Work(comma_app_state::WorkFeed::Ended(comma_app_state::WorkEnd::{
+    op: "wb_pin",
+    task: "conv_1",
+    key: pin_key,
+    ok: true,
+    code: "",
+    status: 200,
+    says: [("path", "/uploads/aaaaaaaaaaaaaaaaaaaaaa-mockup.png")],
+    words: "",
+  })))))
+  debug_assert(slot.engine.doc.nodes.length() == 1, "node inserted after pin")
+  debug_assert(slot.engine.doc.nodes[0].asset.file_path == "/uploads/aaaaaaaaaaaaaaaaaaaaaa-mockup.png", "pinned path persisted")
+  let mut saw_save = false
+  for c in cmds {
+    match c {
+      comma_app_state::WorkCmd::SaveBoard(bid, _, _, _) if bid == board_id => saw_save = true
+      _ => ()
+    }
+  }
+  debug_assert(saw_save, "SaveBoard emitted after insertion")
+}
+
+test "whiteboard: Channel A concurrent image-ops (upscale + remove_bg) run in parallel, ignore deleted placeholder, replace in place & save" {
+  let (m, cmds) = wb_test_model()
+  let slot = m.board_slot("wb_ai", title="AI Board", conversation_id="t_ai")
+  slot.load_state = comma_app_state::BoardLoadState::Loaded
+  let n1 = wb_test_node("n1", "poster.png", 40.0, 120.0, 220.0, 180.0)
+  let _ = slot.engine.add_node(n1, select=true, 1000L)
+  slot.bump_chrome()
+
+  let t = wb_mount_panel(m, "wb_ai")
+  t.run_for(200.0)
+  t.assert_ui_craft()
+
+  // Trigger HD Upscale from floating pill toolbar (Channel A -> WorkCmd::BoardImageOp with action="upscale")
+  cmds.clear()
+  let upscale_label = msg("whiteboard_upscale")
+  let btn = t.get(view::Role::Button, label=upscale_label).rect
+  t.tap(btn.0 + btn.2 * 0.5, btn.1 + btn.3 * 0.5)
+  t.run_for(100.0)
+
+  // Concurrently trigger Remove BG on the same source node while upscale is still in flight!
+  let ph2_id = match m.start_board_edit_task("wb_ai", "n1", "remove_bg", "", 1100L) {
+    Some(id) => id
+    None => { debug_assert(false, "expected 2nd placeholder"); "" }
+  }
+  t.run_for(100.0)
+
+  debug_assert(slot.engine.doc.nodes.length() == 3, "two concurrent placeholder nodes created")
+  let mut up_req = ""
+  let mut up_nid = ""
+  let mut bg_req = ""
+  for c in cmds {
+    match c {
+      comma_app_state::WorkCmd::BoardImageOp("wb_ai", nid, req_id, "t_ai", "upscale", "n1", _, _) => {
+        up_req = req_id
+        up_nid = nid
+      }
+      comma_app_state::WorkCmd::BoardImageOp("wb_ai", nid, req_id, "t_ai", "remove_bg", "n1", _, _) if nid == ph2_id => bg_req = req_id
+      _ => ()
+    }
+  }
+  debug_assert(up_req != "" && bg_req != "" && up_req != bg_req, "both concurrent BoardImageOp emitted with distinct client_request_ids")
+
+  // Delete the 2nd placeholder while its request is in flight -> late reply must be ignored!
+  slot.engine.selected = [ph2_id]
+  let removed = slot.engine.delete_selected_ids(1200L)
+  m.remove_board_task_watches("wb_ai", removed)
+  slot.bump_chrome()
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Work(comma_app_state::WorkFeed::Ended(comma_app_state::WorkEnd::{
+    op: "wb_image_op",
+    task: "wb_ai",
+    key: bg_req,
+    ok: true,
+    code: "",
+    status: 200,
+    says: [("file_path", "/uploads/bbbbbbbbbbbbbbbbbbbbbb-cutout.png"), ("mime_type", "image/png"), ("name", "cutout.png")],
+    words: "",
+  })))))
+  debug_assert(slot.engine.doc.nodes.length() == 2 && slot.engine.find_node(ph2_id) is None, "late reply for deleted skeleton is ignored")
+
+  // Complete the 1st upscale image-op -> placeholder replaced in place and saved
+  cmds.clear()
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Work(comma_app_state::WorkFeed::Ended(comma_app_state::WorkEnd::{
+    op: "wb_image_op",
+    task: "wb_ai",
+    key: up_req,
+    ok: true,
+    code: "",
+    status: 200,
+    says: [("file_path", "/uploads/cccccccccccccccccccccc-upscaled.png"), ("mime_type", "image/png"), ("name", "upscaled.png")],
+    words: "",
+  })))))
+  match slot.engine.find_node(up_nid) {
+    Some(resolved) => {
+      debug_assert(resolved.pending_task is None, "placeholder cleared after image-op 200")
+      debug_assert(resolved.asset.file_path == "/uploads/cccccccccccccccccccccc-upscaled.png", "placeholder replaced with image-op output")
+    }
+    None => debug_assert(false, "expected resolved node")
+  }
+  debug_assert(m.more.whiteboard.pending_tasks.get().length() == 0, "all watches cleared")
+  t.dispose()
+}
+
+test "whiteboard: loop 4 Send to Chat stages DraftBoardSelection pill, removes on X, and composes <whiteboard_selection_context>" {
+  let (m, _cmds) = wb_test_model()
+  let slot = m.board_slot("wb_send", title="Brand Board")
+  slot.load_state = comma_app_state::BoardLoadState::Loaded
+  let n1 = wb_test_node("n1", "logo-sketch.png", 60.0, 120.0, 200.0, 150.0)
+  let _ = slot.engine.add_node(n1, select=true, 1000L)
+  slot.bump_chrome()
+
+  let t = wb_mount_panel(m, "wb_send")
+  t.run_for(200.0)
+  let send_label = msg("whiteboard_send_to_chat")
+  let btn = t.get(view::Role::Button, label=send_label).rect
+  t.tap(btn.0 + btn.2 * 0.5, btn.1 + btn.3 * 0.5)
+  t.run_for(100.0)
+
+  let sels = m.board_selections_for("home")
+  debug_assert(sels.length() == 1 && sels[0].node_id == "n1", "Send to Chat staged DraftBoardSelection")
+
+  let composed = comma_app_state::compose_with_board_selections("Make the background warmer", sels)
+  debug_assert(composed.contains("<whiteboard_selection_context"), "context tag present")
+  debug_assert(composed.contains("logo-sketch.png"), "node title present")
+  debug_assert(composed.contains("/uploads/aaaaaaaaaaaaaaaaaaaaaa-n1.png"), "file_path present")
+
+  // Mount composer pill strip and verify pill renders + X removes it
+  let pt = ui::Tester::tree(
+    fn(root : view::View) {
+      whiteboard_selection_pills_node(root, m, "home")
+    },
+    w=480.0,
+    h=80.0,
+    theme=comma_ui::ui_theme,
+    platform=0,
+  )
+  pt.run_for(200.0)
+  pt.assert_ui_craft()
+  let rm_label = msg("whiteboard_dismiss") + " logo-sketch.png"
+  let rm_btn = pt.get(view::Role::Button, label=rm_label).rect
+  pt.tap(rm_btn.0 + rm_btn.2 * 0.5, rm_btn.1 + rm_btn.3 * 0.5)
+  pt.run_for(100.0)
+  debug_assert(m.board_selections_for("home").length() == 0, "clicking X removes board selection pill")
+
+  pt.dispose()
+  t.dispose()
+}
+
+test "whiteboard: sidebar resize locks viewport center without jumping" {
+  let (m, _cmds) = wb_test_model()
+  m.route.set(comma_app_state::Route::Home)
+  m.window.set((1440.0, 900.0))
+  let slot = m.board_slot("wb_resize", title="Resize Board")
+  let n1 = wb_test_node("n1", "card.png", 100.0, 100.0, 200.0, 160.0)
+  let _ = slot.engine.add_node(n1, select=false, 1000L)
+  slot.bump_chrome()
+
+  let t = wb_mount_panel(m, "wb_resize")
+  t.run_for(200.0)
+  let old_w = m.clamped_sidebar_width()
+  let old_cam_x = slot.engine.doc.camera.x
+  let new_w = old_w + 120.0
+  m.sidebar_width.set(new_w)
+  t.run_for(100.0)
+  let clamped_new = m.clamped_sidebar_width()
+  let expected_cam_x = old_cam_x + (clamped_new - old_w) * 0.5
+  debug_assert(
+    (clamped_new - old_w).abs() > 1.0 && (slot.engine.doc.camera.x - expected_cam_x).abs() < 0.01,
+    "viewport center locked on sidebar resize (old_w=\{old_w}, new_w=\{clamped_new}, cam_x=\{slot.engine.doc.camera.x}, expected=\{expected_cam_x})",
+  )
+  t.dispose()
+}
+
+test "whiteboard: Group VFS /uploads image triggers MoreCmd::LoadMedia and resolves to mem_key on MediaHere" {
+  let (m, _cmds) = wb_test_model()
+  let load_keys : Array[String] = []
+  let _ = m.on_effect(fn(fx : comma_app_state::Effect) {
+    match fx {
+      comma_app_state::Effect::More(comma_app_state::MoreCmd::LoadMedia(k)) => load_keys.push(k)
+      _ => ()
+    }
+  })
+  let slot = m.board_slot("wb_vfs", title="VFS Board")
+  slot.load_state = comma_app_state::BoardLoadState::Loaded
+  let n1 = wb_test_node("n_vfs", "hero.png", 40.0, 80.0, 200.0, 160.0)
+  let _ = slot.engine.add_node(n1, select=false, 1000L)
+  slot.bump_chrome()
+
+  let t = wb_mount_panel(m, "wb_vfs")
+  t.run_for(120.0)
+
+  debug_assert(load_keys.contains("file:/uploads/aaaaaaaaaaaaaaaaaaaaaa-n_vfs.png"), "opening board requests MoreCmd::LoadMedia")
+
+  // Feed valid 2x2 PNG bytes as MediaHere -> wb_resolve_image_key switches to mem_key(...)
+  let rgba = FixedArray::make(2 * 2 * 4, b'\xFF')
+  let png_bytes = pixels::png(2, 2, rgba)
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Media("file:/uploads/aaaaaaaaaaaaaaaaaaaaaa-n_vfs.png", comma_app_state::MediaState::MediaHere(png_bytes, "image/png")))))
+  t.run_for(80.0)
+  let resolved = wb_resolve_image_key(m, "/uploads/aaaaaaaaaaaaaaaaaaaaaa-n_vfs.png")
+  debug_assert(resolved == mem_key("file:/uploads/aaaaaaaaaaaaaaaaaaaaaa-n_vfs.png"), "resolved image key uses mem_key after MediaHere: \{resolved}")
+
+  // Verify wb_encode_cropped_png decodes & crops non-full crop
+  let cropped = wb_encode_cropped_png(png_bytes, comma_board::BoardCrop::{ u0: 0.0, v0: 0.0, u1: 0.5, v1: 0.5 })
+  debug_assert(cropped is Some(_), "wb_encode_cropped_png encodes cropped PNG bytes")
+  t.dispose()
+}
+
+test "whiteboard: wb_load fails orphaned running placeholder without in-flight request; Retry reuses parent in-place & Delete removes failed card" {
+  let (m, cmds) = wb_test_model()
+  let src_node = wb_test_node("src_1", "scene.png", 40.0, 100.0, 200.0, 160.0)
+  let run_placeholder = comma_board::BoardNode::{
+    ..wb_test_node("ph_run", "scene.png · Upscale", 290.0, 100.0, 200.0, 160.0),
+    asset: comma_board::BoardAsset::{ ..src_node.asset, file_path: "" },
+    lineage: comma_board::BoardLineage::{ parent_node_id: Some("src_1"), source_task_id: Some("c1"), action: Some("upscale"), prompt: None },
+    pending_task: Some(comma_board::PendingTask::{ task_id: "wb-op-stale-1", action: "upscale", status: "running", prompt: None, error: None }),
+  }
+  let remote_doc = comma_board::BoardDoc::{ ..comma_board::BoardDoc::new("wb_reload", "Reload", "c1", 1000L), nodes: [src_node, run_placeholder] }
+  cmds.clear()
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Work(comma_app_state::WorkFeed::Ended(comma_app_state::WorkEnd::{
+    op: "wb_load",
+    task: "",
+    key: "wb_reload",
+    ok: true,
+    code: "",
+    status: 200,
+    says: [("board", comma_board::encode_board(remote_doc)), ("revision", "etag-v1")],
+    words: "",
+  })))))
+  // Leftover running placeholder with no local in-flight request must turn failed, never spin forever!
+  let slot = m.board_slot("wb_reload")
+  match slot.engine.find_node("ph_run") {
+    Some(ph) =>
+    match ph.pending_task {
+      Some(pt) => debug_assert(pt.status == "failed", "orphan running placeholder turns failed on wb_load: \{pt.status}")
+      None => debug_assert(false, "expected pending_task on ph_run")
+    }
+    None => debug_assert(false, "expected ph_run")
+  }
+  debug_assert(m.more.whiteboard.pending_tasks.get().length() == 0, "no phantom watch created on reload")
+
+  // Mount panel -> failed card shows Retry and Delete (and no Open task) -> click Retry -> reuses parent in-place!
+  let t = wb_mount_panel(m, "wb_reload")
+  t.run_for(120.0)
+  debug_assert(t.query(view::Role::Button, label=msg("whiteboard_retry")) is Some(_), "failed card shows Retry")
+  debug_assert(t.query(view::Role::Button, label=msg("whiteboard_delete_node")) is Some(_), "failed card shows Delete")
+  cmds.clear()
+  wb_tap_button(t, msg("whiteboard_retry"))
+  t.run_for(100.0)
+
+  debug_assert(slot.engine.doc.nodes.length() == 2, "Retry updates placeholder in-place without creating duplicate node")
+  let mut retry_req = ""
+  for c in cmds {
+    match c {
+      comma_app_state::WorkCmd::BoardImageOp("wb_reload", "ph_run", req_id, "c1", "upscale", "src_1", "/uploads/aaaaaaaaaaaaaaaaaaaaaa-src_1.png", "scene.png") => retry_req = req_id
+      _ => ()
+    }
+  }
+  debug_assert(retry_req != "", "Retry emits BoardImageOp with parent source file_path")
+
+  // Fail the retried op -> click Delete on failed card -> placeholder removed!
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Work(comma_app_state::WorkFeed::Ended(comma_app_state::WorkEnd::{
+    op: "wb_image_op",
+    task: "wb_reload",
+    key: retry_req,
+    ok: false,
+    code: "timeout",
+    status: 504,
+    says: [],
+    words: "",
+  })))))
+  t.run_for(120.0)
+  wb_tap_button(t, msg("whiteboard_delete_node"))
+  t.run_for(120.0)
+  debug_assert(slot.engine.doc.nodes.length() == 1 && slot.engine.find_node("ph_run") is None, "Delete on failed card removes placeholder")
+  t.dispose()
+}
+
+test "whiteboard: LoadState gate coalesces save during Loading, merges on 200, handles 404 NotFound and 500 LoadError" {
+  let (m, cmds) = wb_test_model()
+  // Open board -> starts in Loading and emits LoadBoard + ListBoards
+  m.open_board("wb_gate", "Gate")
+  let slot = m.board_slot("wb_gate")
+  debug_assert(slot.load_state is comma_app_state::BoardLoadState::Loading, "starts in Loading")
+  // Add a local node while still Loading -> must NOT emit SaveBoard yet!
+  cmds.clear()
+  let local_node = wb_test_node("n_local", "local.png", 10.0, 10.0, 120.0, 120.0)
+  let _ = slot.engine.add_node(local_node, select=false, 1000L)
+  m.save_board("wb_gate")
+  let mut saw_early_save = false
+  for c in cmds {
+    match c {
+      comma_app_state::WorkCmd::SaveBoard(_, _, _, _) => saw_early_save = true
+      _ => ()
+    }
+  }
+  debug_assert(!saw_early_save, "save_board MUST NOT fire PUT while Loading")
+  debug_assert(slot.save_pending, "save coalesced into save_pending")
+
+  // Remote returns 200 with existing remote node -> merges local node + flushes SaveBoard with remote revision!
+  let remote_node = wb_test_node("n_remote", "remote.png", 200.0, 10.0, 120.0, 120.0)
+  let remote_doc = comma_board::BoardDoc::{ ..comma_board::BoardDoc::new("wb_gate", "Gate", "c1", 900L), nodes: [remote_node] }
+  cmds.clear()
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Work(comma_app_state::WorkFeed::Ended(comma_app_state::WorkEnd::{
+    op: "wb_load",
+    task: "",
+    key: "wb_gate",
+    ok: true,
+    code: "",
+    status: 200,
+    says: [("board", comma_board::encode_board(remote_doc)), ("revision", "sha256rev1")],
+    words: "",
+  })))))
+  debug_assert(slot.load_state is comma_app_state::BoardLoadState::Loaded, "load_state becomes Loaded")
+  debug_assert(slot.engine.doc.nodes.length() == 2, "remote and local nodes merged")
+  let mut flushed_rev = ""
+  for c in cmds {
+    match c {
+      comma_app_state::WorkCmd::SaveBoard("wb_gate", rev, _, _) => flushed_rev = rev
+      _ => ()
+    }
+  }
+  debug_assert(flushed_rev == "sha256rev1", "flushed SaveBoard carries loaded revision")
+
+  // 404 -> NotFound allows saving with empty rev (If-Match: "none")
+  let (m2, cmds2) = wb_test_model()
+  m2.open_board("wb_404", "New")
+  let slot2 = m2.board_slot("wb_404")
+  let _ = slot2.engine.add_node(wb_test_node("n_a", "a.png", 0.0, 0.0, 100.0, 100.0), select=false, 1000L)
+  m2.save_board("wb_404")
+  cmds2.clear()
+  m2.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Work(comma_app_state::WorkFeed::Ended(comma_app_state::WorkEnd::{
+    op: "wb_load",
+    task: "",
+    key: "wb_404",
+    ok: false,
+    code: "not_found",
+    status: 404,
+    says: [],
+    words: "not found",
+  })))))
+  debug_assert(slot2.load_state is comma_app_state::BoardLoadState::NotFound, "404 sets NotFound")
+  let mut saw_none_save = false
+  for c in cmds2 {
+    match c {
+      comma_app_state::WorkCmd::SaveBoard("wb_404", "", _, _) => saw_none_save = true
+      _ => ()
+    }
+  }
+  debug_assert(saw_none_save, "NotFound flushes SaveBoard with empty rev (If-Match: none)")
+
+  // 500 -> LoadError blocks saving and exposes error_sig
+  let (m3, cmds3) = wb_test_model()
+  m3.open_board("wb_500", "Err")
+  cmds3.clear()
+  m3.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Work(comma_app_state::WorkFeed::Ended(comma_app_state::WorkEnd::{
+    op: "wb_load",
+    task: "",
+    key: "wb_500",
+    ok: false,
+    code: "server_error",
+    status: 500,
+    says: [],
+    words: "500 internal",
+  })))))
+  let slot3 = m3.board_slot("wb_500")
+  debug_assert(slot3.load_state is comma_app_state::BoardLoadState::LoadError(_), "500 sets LoadError")
+  debug_assert(slot3.error_sig.get() != "", "error_sig populated on 500")
+  cmds3.clear()
+  m3.save_board("wb_500")
+  debug_assert(cmds3.length() == 0, "LoadError blocks SaveBoard")
+}
+
+test "whiteboard: single-flight save queue preserves in-flight local edits and wb_pin failure never writes raw media_key" {
+  let (m, cmds) = wb_test_model()
+  let slot = m.board_slot("wb_sf", title="SF")
+  slot.load_state = comma_app_state::BoardLoadState::Loaded
+  slot.engine.revision = "rev_1"
+  let n1 = wb_test_node("n1", "a.png", 10.0, 10.0, 100.0, 100.0)
+  let _ = slot.engine.add_node(n1, select=false, 1000L)
+  slot.base_doc = slot.engine.doc
+
+  // First save goes in-flight
+  cmds.clear()
+  m.save_board("wb_sf")
+  debug_assert(slot.save_in_flight && cmds.length() == 1, "first save in flight")
+
+  // Local edit during in-flight save -> coalesced into save_pending, NO second PUT yet!
+  let n2 = wb_test_node("n2", "b.png", 150.0, 10.0, 100.0, 100.0)
+  let _ = slot.engine.add_node(n2, select=false, 1100L)
+  cmds.clear()
+  m.save_board("wb_sf")
+  debug_assert(slot.save_pending && cmds.length() == 0, "second save coalesced while in-flight")
+
+  // First save completes with only n1 -> MUST preserve n2 and immediately dispatch queued save!
+  let saved_doc_1 = comma_board::BoardDoc::{ ..slot.engine.doc, nodes: [n1] }
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Work(comma_app_state::WorkFeed::Ended(comma_app_state::WorkEnd::{
+    op: "wb_save",
+    task: "",
+    key: "wb_sf",
+    ok: true,
+    code: "",
+    status: 200,
+    says: [("board", comma_board::encode_board(saved_doc_1)), ("revision", "rev_2")],
+    words: "",
+  })))))
+  debug_assert(slot.engine.doc.nodes.length() == 2, "in-flight local node n2 preserved after wb_save")
+  let mut saw_follow_up = false
+  for c in cmds {
+    match c {
+      comma_app_state::WorkCmd::SaveBoard("wb_sf", "rev_2", _, _) => saw_follow_up = true
+      _ => ()
+    }
+  }
+  debug_assert(saw_follow_up, "queued save dispatched with rev_2")
+
+  // wb_pin failure NEVER writes raw media_key into asset.file_path
+  let (m2, cmds2) = wb_test_model()
+  let bid = m2.add_image_to_board("conv_x", "fail.png", "", "media:m9:0", "image/png", 400, 300, "m9", 0, 1000L)
+  let s2 = m2.board_slot(bid)
+  s2.load_state = comma_app_state::BoardLoadState::NotFound
+  let mut pk = ""
+  for c in cmds2 {
+    match c {
+      comma_app_state::WorkCmd::PinBoardFile(k, _, _, _) => pk = k
+      _ => ()
+    }
+  }
+  cmds2.clear()
+  m2.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Work(comma_app_state::WorkFeed::Ended(comma_app_state::WorkEnd::{
+    op: "wb_pin",
+    task: "conv_x",
+    key: pk,
+    ok: false,
+    code: "pin_failed",
+    status: 500,
+    says: [],
+    words: "boom",
+  })))))
+  debug_assert(s2.engine.doc.nodes.length() == 0, "failed pin does not insert raw media_key node")
+  debug_assert(s2.error_sig.get() == "whiteboard_error_pin", "failed pin surfaces whiteboard_error_pin")
+}
+
+test "whiteboard: Channel B quick_edit & split_layers send into current Task with <whiteboard_edit_context>, land images after watermark, fail on 0-image reply, 48-char board_id" {
+  // 1) 48-char deterministic board_id (1 Task = 1 whiteboard)
+  let (m, cmds, sends) = wb_test_model_with_sends()
+  let long_conv = "cnv1_0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+  let default_id = comma_app_state::default_conversation_board_id(long_conv)
+  debug_assert(default_id.length() == 3 + 48, "default board_id uses 48-char prefix: \{default_id.length()}")
+
+  // 2) quick_edit sends into current Task with <whiteboard_edit_context>, ignores pre-watermark messages, fails on 0-image reply
+  let slot = m.board_slot("wb_noimg", title="NoImg", conversation_id="t_cur")
+  slot.load_state = comma_app_state::BoardLoadState::Loaded
+  let src = wb_test_node("s1", "src.png", 0.0, 0.0, 200.0, 150.0)
+  let _ = slot.engine.add_node(src, select=true, 1000L)
+  // Pre-existing assistant message with image BEFORE watermark (must NOT resolve the new edit!)
+  m.act(comma_app_state::AppAction::ChatLoaded("t_cur", [
+    comma_app_state::Message::{ id: "old_1", from: "agent", at_ms: 900L, parts: [] },
+  ]))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatFiles([
+    comma_app_state::ChatFile::{ message: "old_1", index: 0, name: "old.png", mime: "image/png", kind: "image", path: "/uploads/aaaaaaaaaaaaaaaaaaaaaa-old.png", size: 100L, local: false, hosted: false },
+  ]))))
+
+  sends.clear()
+  let ph_id = match m.start_board_edit_task("wb_noimg", "s1", "quick_edit", "Make it warmer", 1100L) {
+    Some(id) => id
+    None => { debug_assert(false, "expected ph_id"); "" }
+  }
+  debug_assert(sends.length() == 1 && sends[0].0 == "t_cur", "quick_edit sends into current Task t_cur")
+  debug_assert(sends[0].1.contains("<whiteboard_edit_context") && sends[0].1.contains("action=\"quick_edit\"") && sends[0].1.contains("Attached files in your workspace:"), "message carries XML reminder and source attachment")
+
+  // Polling before any new assistant message must ignore old_1
+  m.poll_board_edit_tasks(1150L)
+  match slot.engine.find_node(ph_id) {
+    Some(ph) =>
+    match ph.pending_task {
+      Some(pt) => debug_assert(pt.status == "running", "pre-watermark image ignored")
+      None => debug_assert(false, "expected running pending_task")
+    }
+    None => debug_assert(false, "expected placeholder")
+  }
+
+  // New assistant reply with 0 images while agent is idle -> marks placeholder failed with whiteboard_error_no_image
+  m.act(comma_app_state::AppAction::ChatLoaded("t_cur", [
+    comma_app_state::Message::{ id: "old_1", from: "agent", at_ms: 900L, parts: [] },
+    comma_app_state::Message::{ id: "em_1", from: "agent", at_ms: 1200L, parts: [] },
+  ]))
+  m.poll_board_edit_tasks(1300L)
+  match slot.engine.find_node(ph_id) {
+    Some(ph) =>
+    match ph.pending_task {
+      Some(pt) => debug_assert(pt.status == "failed" && pt.error == Some("whiteboard_error_no_image"), "0-image reply marks failed")
+      None => debug_assert(false, "expected failed pending_task")
+    }
+    None => debug_assert(false, "expected placeholder")
+  }
+
+  // 3) split_layers in current Task with 2 output images -> replaces placeholder + inserts sibling node
+  let slot_s = m.board_slot("wb_split", title="Split", conversation_id="t_split")
+  slot_s.load_state = comma_app_state::BoardLoadState::Loaded
+  let _ = slot_s.engine.add_node(src, select=true, 1000L)
+  sends.clear()
+  let _ = match m.start_board_edit_task("wb_split", "s1", "split_layers", "", 2000L) {
+    Some(id) => id
+    None => { debug_assert(false, "expected sph"); "" }
+  }
+  debug_assert(sends.length() == 1 && sends[0].0 == "t_split" && sends[0].1.contains("action=\"split_layers\""), "split_layers sends into current Task")
+  m.act(comma_app_state::AppAction::ChatLoaded("t_split", [
+    comma_app_state::Message::{ id: "sm_1", from: "agent", at_ms: 2100L, parts: [] },
+  ]))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatFiles([
+    comma_app_state::ChatFile::{ message: "sm_1", index: 0, name: "fg.png", mime: "image/png", kind: "image", path: "/uploads/dddddddddddddddddddddd-fg.png", size: 100L, local: false, hosted: false },
+    comma_app_state::ChatFile::{ message: "sm_1", index: 1, name: "bg.png", mime: "image/png", kind: "image", path: "/uploads/eeeeeeeeeeeeeeeeeeeeee-bg.png", size: 100L, local: false, hosted: false },
+  ]))))
+  cmds.clear()
+  m.poll_board_edit_tasks(2200L)
+  let pin_keys : Array[String] = []
+  for c in cmds {
+    match c {
+      comma_app_state::WorkCmd::PinBoardFile(pk, "t_split", "sm_1", _) => pin_keys.push(pk)
+      _ => ()
+    }
+  }
+  debug_assert(pin_keys.length() == 2, "split_layers pins BOTH output images: \{pin_keys.length()}")
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Work(comma_app_state::WorkFeed::Ended(comma_app_state::WorkEnd::{
+    op: "wb_pin",
+    task: "t_split",
+    key: pin_keys[0],
+    ok: true,
+    code: "",
+    status: 200,
+    says: [("path", "/uploads/dddddddddddddddddddddd-fg.png")],
+    words: "",
+  })))))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Work(comma_app_state::WorkFeed::Ended(comma_app_state::WorkEnd::{
+    op: "wb_pin",
+    task: "t_split",
+    key: pin_keys[1],
+    ok: true,
+    code: "",
+    status: 200,
+    says: [("path", "/uploads/eeeeeeeeeeeeeeeeeeeeee-bg.png")],
+    words: "",
+  })))))
+  debug_assert(slot_s.engine.doc.nodes.length() == 3, "split_layers landed placeholder + sibling (3 total nodes): \{slot_s.engine.doc.nodes.length()}")
+}
+
+test "whiteboard: split_layers waits while current Task agent is active, lands all layers when done, and forget clears on WorkspaceSwitched/SignedOut" {
+  let (m, cmds, _sends) = wb_test_model_with_sends()
+  let slot = m.board_slot("wb_sub", title="Sub", conversation_id="t_sub")
+  slot.load_state = comma_app_state::BoardLoadState::Loaded
+  let src = wb_test_node("s1", "src.png", 0.0, 0.0, 200.0, 150.0)
+  let _ = slot.engine.add_node(src, select=true, 1000L)
+  m.open_board("wb_sub", "Sub", conversation_id="t_sub")
+
+  let _ = match m.start_board_edit_task("wb_sub", "s1", "split_layers", "", 1000L) {
+    Some(id) => id
+    None => { debug_assert(false, "expected ph"); "" }
+  }
+  // No external worker task is ever added to side_tasks!
+  debug_assert(m.side_tasks().length() == 0, "1 Task = 1 board: no external worker chat in side_tasks")
+
+  // While current Task's agent is active with 2 images, split_layers keeps waiting for turn completion!
+  wb_set_working(m, "t_sub", true)
+  m.act(comma_app_state::AppAction::ChatLoaded("t_sub", [
+    comma_app_state::Message::{ id: "sp_1", from: "agent", at_ms: 1100L, parts: [] },
+  ]))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatFiles([
+    comma_app_state::ChatFile::{ message: "sp_1", index: 0, name: "l1.png", mime: "image/png", kind: "image", path: "/uploads/aaaaaaaaaaaaaaaaaaaaaa-l1.png", size: 100L, local: false, hosted: false },
+    comma_app_state::ChatFile::{ message: "sp_1", index: 1, name: "l2.png", mime: "image/png", kind: "image", path: "/uploads/bbbbbbbbbbbbbbbbbbbbbb-l2.png", size: 100L, local: false, hosted: false },
+  ]))))
+  cmds.clear()
+  m.poll_board_edit_tasks(1150L)
+  debug_assert(cmds.length() == 0, "split_layers does NOT land prematurely while agent is active")
+
+  // 3rd layer arrives & agent turn finishes -> ALL 3 images get pinned!
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatFiles([
+    comma_app_state::ChatFile::{ message: "sp_1", index: 0, name: "l1.png", mime: "image/png", kind: "image", path: "/uploads/aaaaaaaaaaaaaaaaaaaaaa-l1.png", size: 100L, local: false, hosted: false },
+    comma_app_state::ChatFile::{ message: "sp_1", index: 1, name: "l2.png", mime: "image/png", kind: "image", path: "/uploads/bbbbbbbbbbbbbbbbbbbbbb-l2.png", size: 100L, local: false, hosted: false },
+    comma_app_state::ChatFile::{ message: "sp_1", index: 2, name: "l3.png", mime: "image/png", kind: "image", path: "/uploads/cccccccccccccccccccccc-l3.png", size: 100L, local: false, hosted: false },
+  ]))))
+  wb_set_working(m, "t_sub", false)
+  cmds.clear()
+  m.poll_board_edit_tasks(1250L)
+  let pks : Array[String] = []
+  for c in cmds {
+    match c {
+      comma_app_state::WorkCmd::PinBoardFile(pk, "t_sub", "sp_1", _) => pks.push(pk)
+      _ => ()
+    }
+  }
+  debug_assert(pks.length() == 3, "split_layers pins all 3 images once agent turn finishes: \{pks.length()}")
+
+  // WorkspaceSwitched & SignedOut clear WhiteboardState
+  m.act(comma_app_state::AppAction::WorkspaceSwitched)
+  debug_assert(m.more.whiteboard.slots.length() == 0 && m.more.whiteboard.pending_tasks.get().length() == 0, "WorkspaceSwitched forgets WhiteboardState")
+  let _ = m.board_slot("wb_temp", title="Temp")
+  m.act(comma_app_state::AppAction::SignedOut)
+  debug_assert(m.more.whiteboard.slots.length() == 0, "SignedOut forgets WhiteboardState")
+}
+
+test "whiteboard: ui::Tester p.reacts auto-triggers split_layers landing when current Task turn ends without new messages" {
+  let (m, cmds, _sends) = wb_test_model_with_sends()
+  let slot = m.board_slot("wb_react_split", title="React Split", conversation_id="t_react_split")
+  slot.load_state = comma_app_state::BoardLoadState::Loaded
+  let src = wb_test_node("s1", "src.png", 40.0, 80.0, 200.0, 150.0)
+  let _ = slot.engine.add_node(src, select=true, 1000L)
+  slot.bump_chrome()
+
+  let t = wb_mount_panel(m, "wb_react_split")
+  t.run_for(120.0)
+
+  let _ = match m.start_board_edit_task("wb_react_split", "s1", "split_layers", "", 1000L) {
+    Some(id) => id
+    None => { debug_assert(false, "expected ph"); "" }
+  }
+  // Agent is active and 3 images arrive -> p.reacts runs, must NOT pin yet!
+  wb_set_working(m, "t_react_split", true)
+  m.act(comma_app_state::AppAction::ChatLoaded("t_react_split", [
+    comma_app_state::Message::{ id: "rm_1", from: "agent", at_ms: 1100L, parts: [] },
+  ]))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatFiles([
+    comma_app_state::ChatFile::{ message: "rm_1", index: 0, name: "l1.png", mime: "image/png", kind: "image", path: "/uploads/aaaaaaaaaaaaaaaaaaaaaa-l1.png", size: 100L, local: false, hosted: false },
+    comma_app_state::ChatFile::{ message: "rm_1", index: 1, name: "l2.png", mime: "image/png", kind: "image", path: "/uploads/bbbbbbbbbbbbbbbbbbbbbb-l2.png", size: 100L, local: false, hosted: false },
+    comma_app_state::ChatFile::{ message: "rm_1", index: 2, name: "l3.png", mime: "image/png", kind: "image", path: "/uploads/cccccccccccccccccccccc-l3.png", size: 100L, local: false, hosted: false },
+  ]))))
+  cmds.clear()
+  t.run_for(120.0)
+  let mut early_pins = 0
+  for c in cmds {
+    match c {
+      comma_app_state::WorkCmd::PinBoardFile(_, "t_react_split", _, _) => early_pins += 1
+      _ => ()
+    }
+  }
+  debug_assert(early_pins == 0, "no pins while agent is active")
+  debug_assert(m.more.whiteboard.pending_tasks.get().length() == 1, "watch remains in pending_tasks while active")
+
+  // Agent turn ends (NO new messages, NO manual poll_board_edit_tasks call!)
+  wb_set_working(m, "t_react_split", false)
+  t.run_for(120.0)
+  let pks : Array[String] = []
+  for c in cmds {
+    match c {
+      comma_app_state::WorkCmd::PinBoardFile(pk, "t_react_split", "rm_1", _) => pks.push(pk)
+      _ => ()
+    }
+  }
+  debug_assert(pks.length() == 3, "p.reacts auto-triggered 3 PinBoardFile cmds when turn ended: \{pks.length()}")
+
+  // Complete all 3 pins -> all 3 layers land and watch is removed!
+  let paths = [
+    "/uploads/aaaaaaaaaaaaaaaaaaaaaa-l1.png",
+    "/uploads/bbbbbbbbbbbbbbbbbbbbbb-l2.png",
+    "/uploads/cccccccccccccccccccccc-l3.png",
+  ]
+  for i in 0..<3 {
+    m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Work(comma_app_state::WorkFeed::Ended(comma_app_state::WorkEnd::{
+      op: "wb_pin",
+      task: "t_react_split",
+      key: pks[i],
+      ok: true,
+      code: "",
+      status: 200,
+      says: [("path", paths[i])],
+      words: "",
+    })))))
+  }
+  t.run_for(120.0)
+  debug_assert(slot.engine.doc.nodes.length() == 4, "src + 3 layers landed (4 nodes): \{slot.engine.doc.nodes.length()}")
+  debug_assert(m.more.whiteboard.pending_tasks.get().length() == 0, "watch removed from pending_tasks")
+  t.dispose()
+}
+
+fn wb_saw_save(cmds : Array[comma_app_state::WorkCmd], board_id : String) -> Bool {
+  for c in cmds {
+    match c {
+      comma_app_state::WorkCmd::SaveBoard(bid, _, _, _) if bid == board_id => return true
+      _ => ()
+    }
+  }
+  false
+}
+
+fn wb_tap_button(t : ui::Tester, label : String) -> Unit {
+  let r = t.get(view::Role::Button, label~).rect
+  t.tap(r.0 + r.2 * 0.5, r.1 + r.3 * 0.5)
+}
+
+test "whiteboard: full-bleed canvas, grey ground and grid by default, grid button and G toggle it with laid==0 and save" {
+  let (m, cmds) = wb_test_model()
+  let slot = m.board_slot("wb_grid", title="Design Board")
+  slot.load_state = comma_app_state::BoardLoadState::Loaded
+  let _ = slot.engine.add_node(wb_test_node("n1", "hero.png", 80.0, 120.0, 200.0, 120.0), select=false, 1000L)
+  slot.bump_chrome()
+  debug_assert(slot.engine.doc.canvas.background == "default" && slot.engine.doc.canvas.show_grid, "a board starts on the default ground with the grid shown")
+  debug_assert(comma_board::resolve_canvas_bg("default", false) == 0xEFEFF2FFL, "default light ground is #EFEFF2")
+
+  let t = wb_mount_panel(m, "wb_grid")
+  t.run_for(300.0)
+  t.assert_ui_craft()
+  // No header bar: board title crumb at top centre, undo in the foot pill.
+  debug_assert(t.query(view::Role::Button, label="Design Board") is Some(_), "the board crumb pill is there")
+  debug_assert(t.query(view::Role::Button, label=msg("whiteboard_undo")) is Some(_), "undo in the foot pill")
+  let canvas = t.get(view::Role::Group, label="whiteboard-canvas:wb_grid").rect
+  let panel = t.get(view::Role::Group, label="whiteboard-panel:wb_grid").rect
+  debug_assert((canvas.1 - panel.1).abs() < 0.5 && (canvas.3 - panel.3).abs() < 0.5, "the canvas fills the whole panel (top \{canvas.1} of \{panel.1}, height \{canvas.3} of \{panel.3})")
+
+  t.check_looks(false)
+  cmds.clear()
+  t.tree_frames_from_now()
+  wb_tap_button(t, msg("whiteboard_grid_hide"))
+  t.frame()
+  t.frame()
+  debug_assert(!slot.engine.doc.canvas.show_grid, "the grid button hides the grid")
+  debug_assert(wb_laid_total(t) == 0, "hiding the grid lays nothing out, got \{wb_laid_total(t)}")
+  debug_assert(wb_saw_save(cmds, "wb_grid"), "hiding the grid is saved to .cboard.json")
+  debug_assert(comma_board::encode_board(slot.engine.doc).contains("\"show_grid\":false"), "the saved board says show_grid false")
+
+  // G on the canvas shows it again.
+  t.tap(canvas.0 + canvas.2 - 40.0, canvas.1 + canvas.3 * 0.5)
+  t.run_for(100.0)
+  cmds.clear()
+  t.key(ui::key_of_char('g'), mods=0)
+  t.run_for(50.0)
+  debug_assert(slot.engine.doc.canvas.show_grid, "G shows the grid again")
+  // (the first save is still in flight here, so this one waits its turn in the single-flight queue)
+  debug_assert(wb_saw_save(cmds, "wb_grid") || slot.save_pending, "G saves too")
+  t.dispose()
+}
+
+test "whiteboard: background picker swatch and #RRGGBB field change the ground with laid==0 and persist" {
+  let (m, cmds) = wb_test_model()
+  let slot = m.board_slot("wb_bg", title="Design Board")
+  slot.load_state = comma_app_state::BoardLoadState::Loaded
+  let _ = slot.engine.add_node(wb_test_node("n1", "hero.png", 80.0, 120.0, 200.0, 120.0), select=false, 1000L)
+  slot.bump_chrome()
+
+  let t = wb_mount_panel(m, "wb_bg")
+  t.run_for(300.0)
+  wb_tap_button(t, msg("whiteboard_bg_title"))
+  t.run_for(400.0)
+  t.assert_ui_craft()
+
+  t.check_looks(false)
+  cmds.clear()
+  t.tree_frames_from_now()
+  wb_tap_button(t, msg("whiteboard_bg_slate"))
+  t.frame()
+  t.frame()
+  debug_assert(slot.engine.doc.canvas.background == "slate", "the slate swatch sets the ground: \{slot.engine.doc.canvas.background}")
+  debug_assert(wb_laid_total(t) == 0, "changing the ground lays nothing out, got \{wb_laid_total(t)}")
+  debug_assert(wb_saw_save(cmds, "wb_bg"), "the ground is saved")
+  debug_assert(comma_board::encode_board(slot.engine.doc).contains("\"background\":\"slate\""), "saved as canvas.background slate")
+  debug_assert(!comma_board::is_light_color(comma_board::resolve_canvas_bg("slate", false)), "slate is a dark ground (the grid turns light)")
+
+  // The field says the ground as `#RRGGBB`, a preset's too; a typed colour, over it all, applies with Return.
+  t.check_looks(true)
+  let field = t.get(view::Role::TextField, label=msg("whiteboard_bg_title")).rect
+  t.tap(field.0 + field.2 * 0.5, field.1 + field.3 * 0.5)
+  t.run_for(100.0)
+  t.key(ui::key_of_char('a'), mods=ui::mod_cmd)
+  t.type_text("#F3EFE8")
+  t.key(ui::key_code_enter, mods=0)
+  t.run_for(100.0)
+  debug_assert(slot.engine.doc.canvas.background == "#F3EFE8", "the typed colour applies: \{slot.engine.doc.canvas.background}")
+  // A bad one is refused and leaves the ground as it was.
+  t.type_text("zz")
+  t.key(ui::key_code_enter, mods=0)
+  t.run_for(100.0)
+  debug_assert(slot.engine.doc.canvas.background == "#F3EFE8", "a bad colour changes nothing")
+  t.dispose()
+}
+
+test "whiteboard: zoom pill steps and resets to 100%, more menu duplicates, toolbar keeps icon-only on a narrow canvas" {
+  let (m, cmds) = wb_test_model()
+  let slot = m.board_slot("wb_zoom", title="Design Board")
+  slot.load_state = comma_app_state::BoardLoadState::Loaded
+  let _ = slot.engine.add_node(wb_test_node("n1", "hero.png", 80.0, 160.0, 200.0, 120.0), select=true, 1000L)
+  slot.bump_chrome()
+
+  let t = wb_mount_panel(m, "wb_zoom")
+  t.run_for(300.0)
+  t.assert_ui_craft()
+  // The `100% ▾` readout opens the zoom menu: in, out, 100%, fit.
+  wb_tap_button(t, "100%")
+  t.run_for(300.0)
+  t.assert_ui_craft()
+  t.tap_text(msg("whiteboard_zoom_in"))
+  t.run_for(800.0)
+  debug_assert((slot.engine.doc.camera.zoom - 1.4142).abs() < 0.01, "zoom in steps by root two: \{slot.engine.doc.camera.zoom}")
+  wb_tap_button(t, "141%")
+  t.run_for(300.0)
+  t.tap_text(msg("whiteboard_zoom_reset"))
+  t.run_for(800.0)
+  debug_assert((slot.engine.doc.camera.zoom - 1.0).abs() < 0.001, "the menu resets to 100%: \{slot.engine.doc.camera.zoom}")
+  wb_tap_button(t, "100%")
+  t.run_for(300.0)
+  t.tap_text(msg("whiteboard_zoom_out"))
+  t.run_for(800.0)
+  debug_assert((slot.engine.doc.camera.zoom - 0.7071).abs() < 0.01, "zoom out steps down: \{slot.engine.doc.camera.zoom}")
+
+  cmds.clear()
+  wb_tap_button(t, msg("whiteboard_more_actions"))
+  t.run_for(300.0)
+  debug_assert(t.find(msg("whiteboard_reset_crop")) is None, "no Reset crop on an uncropped image")
+  t.tap_text(msg("whiteboard_duplicate_node"))
+  t.run_for(200.0)
+  debug_assert(slot.engine.doc.nodes.length() == 2, "Duplicate adds a copy: \{slot.engine.doc.nodes.length()}")
+  debug_assert(wb_saw_save(cmds, "wb_zoom"), "the copy is saved")
+  t.dispose()
+
+  // Narrow: Remove BG and HD Upscale keep their names as tooltips, Quick edit keeps its words, the bar stays inside.
+  let tn = wb_mount_panel(m, "wb_zoom", w=420.0)
+  tn.run_for(300.0)
+  tn.assert_ui_craft()
+  debug_assert(tn.find(msg("whiteboard_upscale")) is None && tn.find(msg("whiteboard_remove_bg")) is None, "no worded one-press edits on a narrow canvas")
+  debug_assert(tn.find(msg("whiteboard_quick_edit")) is Some(_), "Quick edit keeps its words on a narrow canvas")
+  let qe = tn.get(view::Role::Button, label=msg("whiteboard_quick_edit")).rect
+  let more = tn.get(view::Role::Button, label=msg("whiteboard_more_actions")).rect
+  debug_assert(qe.0 >= 0.0 && more.0 + more.2 <= 420.0, "the toolbar fits a 420pt canvas (\{qe.0} .. \{more.0 + more.2})")
+  tn.dispose()
+}
+
+test "whiteboard: selection toolbar is AI edits | crop, download, send | more, worded while it fits, more menu grouped" {
+  let (m, _cmds, sends) = wb_test_model_with_sends()
+  let slot = m.board_slot("wb_bar", title="Design Board", conversation_id="t_bar")
+  slot.load_state = comma_app_state::BoardLoadState::Loaded
+  let _ = slot.engine.add_node(wb_test_node("n1", "hero.png", 60.0, 180.0, 200.0, 120.0), select=true, 1000L)
+  slot.bump_chrome()
+  // (a 480pt canvas: the worded bar, ~440pt in English, fits with its insets)
+  let t = wb_mount_panel(m, "wb_bar", w=480.0)
+  t.run_for(300.0)
+  t.assert_ui_craft()
+  let order = [
+    msg("whiteboard_quick_edit"),
+    msg("whiteboard_remove_bg"),
+    msg("whiteboard_upscale"),
+    msg("whiteboard_crop"),
+    msg("whiteboard_download"),
+    msg("whiteboard_send_to_chat"),
+    msg("whiteboard_more_actions"),
+  ]
+  let mut last = -1.0
+  for label in order {
+    let r = t.get(view::Role::Button, label~).rect
+    debug_assert(r.0 > last, "\{label} comes after the one before it (\{r.0} > \{last})")
+    debug_assert(r.0 >= 0.0 && r.0 + r.2 <= 480.0, "\{label} is inside the 480pt canvas (\{r.0}, \{r.2}; bar \{t.get(view::Role::Toolbar, label=msg("whiteboard_toolbar_aria")).rect.2})")
+    last = r.0
+  }
+  debug_assert(t.query(view::Role::Button, label=msg("whiteboard_split_layers")) is None, "Split layers is not on the bar")
+  for label in [msg("whiteboard_quick_edit"), msg("whiteboard_remove_bg"), msg("whiteboard_upscale")] {
+    debug_assert(t.find(label) is Some(_), "\{label} keeps its words where the bar fits")
+  }
+  // Crop, download, send and more are equal 28pt icons; the bar's buttons sit 4pt inside its 36pt height.
+  let crop = t.get(view::Role::Button, label=msg("whiteboard_crop")).rect
+  let send = t.get(view::Role::Button, label=msg("whiteboard_send_to_chat")).rect
+  let more = t.get(view::Role::Button, label=msg("whiteboard_more_actions")).rect
+  debug_assert(crop.2 == send.2 && send.2 == more.2 && crop.2 == crop.3, "the icon tools are equal squares (\{crop.2}, \{send.2}, \{more.2})")
+  let bar = t.get(view::Role::Toolbar, label=msg("whiteboard_toolbar_aria")).rect
+  debug_assert((more.0 + more.2 - (bar.0 + bar.2)).abs() <= 4.5, "more is the bar's last button (\{more.0 + more.2} of \{bar.0 + bar.2})")
+
+  // More: Split layers │ Duplicate (Reset crop on a cropped image) │ Delete.
+  wb_tap_button(t, msg("whiteboard_more_actions"))
+  t.run_for(300.0)
+  t.assert_ui_craft()
+  let split = t.get(view::Role::MenuItem, label=msg("whiteboard_split_layers")).rect
+  let dup = t.get(view::Role::MenuItem, label=msg("whiteboard_duplicate_node")).rect
+  let del = t.get(view::Role::MenuItem, label=msg("whiteboard_delete_node")).rect
+  debug_assert(split.1 < dup.1 && dup.1 < del.1, "split layers, then duplicate, then delete")
+  // (beside the bar where it is drawn, not where the bar is laid out at the canvas's top: under more, never over it)
+  debug_assert(split.1 >= more.1 + more.3, "the menu opens under more (\{split.1} vs \{more.1 + more.3})")
+  debug_assert(split.1 - (more.1 + more.3) <= 40.0, "the menu stays by more (\{split.1} vs \{more.1 + more.3})")
+  debug_assert(t.find(msg("whiteboard_reset_crop")) is None, "no Reset crop on an uncropped image")
+  sends.clear()
+  t.tap_text(msg("whiteboard_split_layers"))
+  t.run_for(200.0)
+  let mut split_sent = false
+  for s in sends {
+    if s.0 == "t_bar" && s.1.contains("action=\"split_layers\"") && s.1.contains("source_node_id=\"n1\"") {
+      split_sent = true
+    }
+  }
+  debug_assert(split_sent, "Split layers in the menu starts a split_layers edit in current Task")
+  t.dispose()
+}
+
+test "whiteboard: a running edit is a skeleton swept by a look of the clock, with no Open task button, laid==0, and idle_2s==0 once it ends" {
+  let (m, cmds) = wb_test_model()
+  let slot = m.board_slot("wb_skel", title="Design Board", conversation_id="t_skel")
+  slot.load_state = comma_app_state::BoardLoadState::Loaded
+  let _ = slot.engine.add_node(wb_test_node("n1", "poster.png", 40.0, 140.0, 300.0, 200.0), select=true, 1000L)
+  slot.bump_chrome()
+  let t = wb_mount_panel(m, "wb_skel")
+  t.run_for(300.0)
+  debug_assert(t.cycles().length() == 0, "nothing cycles on a still board: \{t.cycles().length()}")
+
+  cmds.clear()
+  wb_tap_button(t, msg("whiteboard_remove_bg"))
+  t.run_for(200.0)
+  let mut pid = ""
+  for c in cmds {
+    match c {
+      comma_app_state::WorkCmd::BoardImageOp(_, nid, _, "t_skel", "remove_bg", _, _, _) => pid = nid
+      _ => ()
+    }
+  }
+  debug_assert(pid != "", "Remove BG starts a remove_bg image-op")
+  debug_assert(t.query(view::Role::Group, label="whiteboard-skeleton:" + pid) is Some(_), "the running placeholder is a pure skeleton")
+  debug_assert(t.find(msg("whiteboard_status_removing_bg")) is None, "pure skeleton renders no visible status pill or text")
+  debug_assert(t.find("Open task") is None && t.find("查看任务") is None, "no Open task button in skeleton")
+  debug_assert(t.cycles().length() > 0, "the sweep is a look of the clock")
+  t.assert_ui_craft()
+  // While it sweeps, frames are of looks alone: nothing laid out.
+  t.check_looks(false)
+  t.tree_frames_from_now()
+  t.run_for(600.0)
+  debug_assert(wb_laid_total(t) == 0, "the sweep lays nothing out, got \{wb_laid_total(t)}")
+
+  // Once the placeholder is gone, nothing cycles and two seconds draw nothing.
+  slot.engine.selected = [pid]
+  slot.bump_chrome()
+  t.run_for(100.0)
+  let c2 = t.get(view::Role::Group, label="whiteboard-canvas:wb_skel").rect
+  t.tap(c2.0 + c2.2 - 20.0, c2.1 + c2.3 * 0.5)
+  slot.engine.selected = [pid]
+  slot.bump_chrome()
+  t.run_for(50.0)
+  t.key(ui::key_code_backspace, mods=0)
+  t.run_for(1500.0)
+  debug_assert(slot.engine.find_node(pid) is None, "the placeholder is deleted")
+  debug_assert(t.cycles().length() == 0, "no cycles once no edit runs: \{t.cycles().length()}")
+  t.tree_frames_from_now()
+  t.run_for(2000.0)
+  debug_assert(wb_laid_total(t) == 0 && t.idle_said() is None, "idle_2s must be 0 (laid=\{wb_laid_total(t)})")
+  t.dispose()
+}
+
+test "whiteboard: the colour plane and hue rail preview the ground by paint, save uppercase #RRGGBB on release" {
+  let (m, cmds) = wb_test_model()
+  let slot = m.board_slot("wb_hsv", title="Design Board")
+  slot.load_state = comma_app_state::BoardLoadState::Loaded
+  let _ = slot.engine.add_node(wb_test_node("n1", "hero.png", 80.0, 120.0, 200.0, 120.0), select=false, 1000L)
+  slot.bump_chrome()
+  let t = wb_mount_panel(m, "wb_hsv")
+  t.run_for(300.0)
+  wb_tap_button(t, msg("whiteboard_bg_title"))
+  t.run_for(400.0)
+  t.assert_ui_craft()
+  let hue = t.get(view::Role::Group, label="whiteboard-bg-hue").rect
+  let plane = t.get(view::Role::Group, label="whiteboard-bg-plane").rect
+
+  // Hue to a third of the rail (green), then the plane's middle right: a held drag previews and saves nothing.
+  t.check_looks(false)
+  t.tap(hue.0 + hue.2 / 3.0, hue.1 + hue.3 * 0.5)
+  t.run_for(100.0)
+  cmds.clear()
+  t.press_at(plane.0 + plane.2 * 0.2, plane.1 + plane.3 * 0.2)
+  t.frame()
+  t.tree_frames_from_now()
+  t.move_to(plane.0 + plane.2 * 0.6, plane.1 + plane.3 * 0.4)
+  t.frame()
+  t.move_to(plane.0 + plane.2 * 0.8, plane.1 + plane.3 * 0.5)
+  t.frame()
+  debug_assert(wb_laid_total(t) == 0, "dragging the plane lays nothing out, got \{wb_laid_total(t)}")
+  debug_assert(!wb_saw_save(cmds, "wb_hsv"), "nothing is saved while the handle is held")
+  let ground = t.get(view::Role::Group, label="whiteboard-canvas:wb_hsv")
+  let _ = ground
+  t.release(plane.0 + plane.2 * 0.8, plane.1 + plane.3 * 0.5)
+  t.run_for(200.0)
+  let bg = slot.engine.doc.canvas.background
+  debug_assert(comma_board::is_canvas_hex(bg) && comma_board::normalize_canvas_bg(bg) == bg, "saved as an upper-case #RRGGBB: \{bg}")
+  let (h, s, v) = comma_board::color_to_hsv(comma_board::resolve_canvas_bg(bg, false))
+  debug_assert((h - 120.0).abs() < 3.0 && (s - 0.8).abs() < 0.03 && (v - 0.5).abs() < 0.03, "the colour is where the handles are: h \{h} s \{s} v \{v}")
+  // (the hue tap's save may still be in flight: this one then waits its turn in the single-flight queue)
+  debug_assert(wb_saw_save(cmds, "wb_hsv") || slot.save_pending, "letting go saves the ground")
+  debug_assert(!comma_board::is_light_color(comma_board::resolve_canvas_bg(bg, false)), "a half-value green is dark: the grid turns light")
+
+  // A swatch moves the handles back: white has no saturation and full value.
+  wb_tap_button(t, msg("whiteboard_bg_white"))
+  t.run_for(200.0)
+  debug_assert(slot.engine.doc.canvas.background == "white", "the white swatch sets the ground")
+  t.dispose()
+}
+
+test "whiteboard: marquee, zoom pill spring and crop drag lay nothing out, then idle_2s==0" {
+  let (m, _cmds) = wb_test_model()
+  let slot = m.board_slot("wb_still", title="Design Board")
+  slot.load_state = comma_app_state::BoardLoadState::Loaded
+  let _ = slot.engine.add_node(wb_test_node("n1", "hero.png", 80.0, 140.0, 200.0, 120.0), select=false, 1000L)
+  let _ = slot.engine.add_node(wb_test_node("n2", "variant.png", 320.0, 140.0, 160.0, 120.0), select=false, 1001L)
+  slot.bump_chrome()
+  let t = wb_mount_panel(m, "wb_still")
+  t.run_for(300.0)
+  t.check_looks(false)
+  let c = t.get(view::Role::Group, label="whiteboard-canvas:wb_still").rect
+
+  // 1) Marquee from empty canvas over both images.
+  let (mx0, my0) = (c.0 + 40.0, c.1 + 90.0)
+  t.press_at(mx0, my0)
+  t.frame()
+  t.tree_frames_from_now()
+  t.move_to(mx0 + 120.0, my0 + 90.0)
+  t.frame()
+  t.move_to(mx0 + 480.0, my0 + 220.0)
+  t.frame()
+  debug_assert(slot.engine.mode is comma_board::TransientMode::Marquee(_, _, _, _), "dragging on the empty canvas draws a marquee")
+  debug_assert(wb_laid_total(t) == 0, "marquee lays nothing out, got \{wb_laid_total(t)}")
+  t.release(mx0 + 480.0, my0 + 220.0)
+  t.run_for(300.0)
+  debug_assert(slot.engine.selected.length() == 2, "the marquee selects both: \{slot.engine.selected.length()}")
+
+  // 2) Fit, then a flight along the dock's scrubber: the spring moves camera, readout and toolbar by paint and
+  // place alone.
+  wb_tap_button(t, msg("whiteboard_fit_view"))
+  t.frame()
+  t.tree_frames_from_now()
+  t.run_for(120.0)
+  debug_assert(wb_laid_total(t) == 0, "the fit spring lays nothing out, got \{wb_laid_total(t)}")
+  t.run_for(800.0)
+  let fit_zoom = slot.engine.doc.camera.zoom
+  slot.engine.selected = ["n2"]
+  slot.bump_chrome()
+  t.run_for(300.0)
+  wb_tap_button(t, msg("whiteboard_prev_item"))
+  t.frame()
+  t.frame()
+  t.tree_frames_from_now()
+  t.run_for(120.0)
+  debug_assert(wb_laid_total(t) == 0, "the flight to the previous item lays nothing out, got \{wb_laid_total(t)}")
+  t.run_for(800.0)
+  debug_assert(slot.engine.selected == ["n1"] && slot.engine.spring is None, "landed on n1 (zoom \{fit_zoom} -> \{slot.engine.doc.camera.zoom})")
+
+  // 3) Crop drag on one image's corner handle.
+  slot.engine.selected = ["n1"]
+  debug_assert(slot.engine.enter_crop("n1"), "enter crop")
+  slot.bump_chrome()
+  t.run_for(300.0)
+  let (hx, hy) = slot.engine.world_to_screen(280.0, 260.0)
+  t.press_at(c.0 + hx, c.1 + hy)
+  t.frame()
+  t.tree_frames_from_now()
+  t.move_to(c.0 + hx - 20.0, c.1 + hy - 14.0)
+  t.frame()
+  t.move_to(c.0 + hx - 40.0, c.1 + hy - 28.0)
+  t.frame()
+  debug_assert(wb_laid_total(t) == 0, "crop drag lays nothing out, got \{wb_laid_total(t)}")
+  t.release(c.0 + hx - 40.0, c.1 + hy - 28.0)
+  t.run_for(200.0)
+  match slot.engine.mode {
+    comma_board::TransientMode::Crop(_, crop, _) => debug_assert(crop.u1 < 1.0 && crop.v1 < 1.0, "the crop corner moved in (\{crop.u1}, \{crop.v1})")
+    _ => debug_assert(false, "still cropping after the drag")
+  }
+  slot.engine.cancel_crop()
+  slot.bump_chrome()
+  t.run_for(1500.0)
+
+  // 4) At rest: two seconds draw nothing and lay nothing out.
+  t.tree_frames_from_now()
+  t.run_for(2000.0)
+  debug_assert(wb_laid_total(t) == 0 && t.idle_said() is None, "idle_2s must be 0 (laid=\{wb_laid_total(t)})")
+  t.dispose()
+}
+
+test "whiteboard: top crumb (fit_to_view pill) and foot dock: prev/next and scrubber fly to items, counts, hover preview" {
+  let (m, _cmds) = wb_test_model()
+  let slot = m.board_slot("wb_dock", title="Design Board", conversation_id="t_dock")
+  slot.load_state = comma_app_state::BoardLoadState::Loaded
+  let _ = slot.engine.add_node(wb_test_node("n1", "hero.png", 80.0, 140.0, 200.0, 120.0), select=false, 1000L)
+  let _ = slot.engine.add_node(wb_test_node("n2", "variant.png", 900.0, 600.0, 160.0, 120.0), select=false, 1001L)
+  let _ = slot.engine.add_node(wb_test_node("n3", "detail.png", -400.0, 900.0, 120.0, 160.0), select=false, 1002L)
+  slot.bump_chrome()
+  let t = wb_mount_panel(m, "wb_dock")
+  t.run_for(300.0)
+  t.assert_ui_craft()
+  let c = t.get(view::Role::Group, label="whiteboard-canvas:wb_dock").rect
+  debug_assert(t.find("3") is Some(_), "the dock counts the items")
+
+  // The crumb and the dock both sit centred across the canvas.
+  let crumb = t.get(view::Role::Button, label="Design Board").rect
+  let crumb_mid = crumb.0 + crumb.2 * 0.5
+  let canvas_mid = c.0 + c.2 * 0.5
+  debug_assert((crumb_mid - canvas_mid).abs() < 1.0 && crumb.1 - c.1 < 24.0, "crumb top centre (\{crumb_mid} vs \{canvas_mid})")
+  let prev = t.get(view::Role::Button, label=msg("whiteboard_prev_item")).rect
+  let zoom = t.get(view::Role::Button, label="100%").rect
+  let dock_mid = (prev.0 + zoom.0 + zoom.2) * 0.5
+  debug_assert((dock_mid - canvas_mid).abs() < 8.0 && c.1 + c.3 - (zoom.1 + zoom.3) < 30.0, "dock foot centre (\{dock_mid} vs \{canvas_mid})")
+
+  // Next from nothing selected flies to the first item, then on to the second; the count follows.
+  wb_tap_button(t, msg("whiteboard_next_item"))
+  t.run_for(600.0)
+  debug_assert(slot.engine.selected == ["n1"], "next selects the first item")
+  debug_assert(t.find("1/3") is Some(_), "count 1/3")
+  let (vw, vh) = (c.2, c.3)
+  let r1 = slot.engine.effective_rect(slot.engine.doc.nodes[0])
+  let (sx, sy) = slot.engine.world_to_screen(r1.x + r1.w * 0.5, r1.y + r1.h * 0.5)
+  debug_assert((sx - vw * 0.5).abs() < 1.0 && (sy - vh * 0.5).abs() < 1.0, "the item is centred (\{sx}, \{sy})")
+  debug_assert(t.get(view::Role::Button, label="Design Board").rect.2 > crumb.2, "the crumb grows by the item's name")
+  wb_tap_button(t, msg("whiteboard_next_item"))
+  t.run_for(600.0)
+  debug_assert(slot.engine.selected == ["n2"] && t.find("2/3") is Some(_), "next again: the second item")
+  wb_tap_button(t, msg("whiteboard_prev_item"))
+  wb_tap_button(t, msg("whiteboard_prev_item"))
+  t.run_for(600.0)
+  debug_assert(slot.engine.selected == ["n3"], "previous wraps round to the last")
+
+  // The scrubber: a press on the second tick flies there; hovering a tick shows its preview card.
+  let sc = t.get(view::Role::Slider).rect
+  t.tap(sc.0 + 8.0 + 8.0 * 1.0 + 4.0, sc.1 + sc.3 * 0.5)
+  t.run_for(600.0)
+  debug_assert(slot.engine.selected == ["n2"], "a press on the second tick flies to the second item: \{slot.engine.selected.length()} selected")
+  t.move_to(sc.0 + 8.0 + 4.0, sc.1 + sc.3 * 0.5)
+  t.run_for(200.0)
+  t.assert_ui_craft()
+
+  // Clicking the pure crumb pill runs fit_to_view (no popover, no switch/delete actions).
+  let z_before = slot.engine.doc.camera.zoom
+  wb_tap_button(t, "Design Board")
+  t.run_for(600.0)
+  debug_assert((slot.engine.doc.camera.zoom - z_before).abs() > 0.01, "clicking crumb runs fit_to_view")
+  t.dispose()
+
+  // Narrow: undo and redo leave the dock, which still fits.
+  let tn = wb_mount_panel(m, "wb_dock", w=420.0)
+  tn.run_for(300.0)
+  tn.assert_ui_craft()
+  debug_assert(tn.query(view::Role::Button, label=msg("whiteboard_undo")) is None, "no undo in a narrow dock")
+  let p2 = tn.get(view::Role::Button, label=msg("whiteboard_prev_item")).rect
+  let g2 = tn.get(view::Role::Button, label=msg("whiteboard_grid_hide")).rect
+  debug_assert(p2.0 >= 0.0 && g2.0 + g2.2 + 120.0 <= 420.0, "the narrow dock stays inside the canvas")
+  tn.dispose()
+}
+
+test "whiteboard: fullscreen zoom edit triggers 300ms pair zoom-out + 280ms birth slide-out + 1150ms reveal with laid==0 and idle_2s==0" {
+  let (m, cmds) = wb_test_model()
+  let slot = m.board_slot("wb_v6", title="Design Board", conversation_id="t_v6")
+  slot.load_state = comma_app_state::BoardLoadState::Loaded
+  let _ = slot.engine.add_node(wb_test_node("n1", "hero.png", 40.0, 120.0, 300.0, 200.0), select=true, 1000L)
+  // Zoom in fullscreen so right-side derived card would be off-screen
+  slot.engine.doc = comma_board::BoardDoc::{ ..slot.engine.doc, camera: comma_board::BoardCamera::{ x: -60.0, y: -180.0, zoom: 2.2 } }
+  slot.bump_chrome()
+  let t = wb_mount_panel(m, "wb_v6")
+  t.run_for(300.0)
+
+  // Trigger Remove BG: spawns right-side skeleton, starts 300ms pair zoom-out + 280ms birth slide-out
+  cmds.clear()
+  wb_tap_button(t, msg("whiteboard_remove_bg"))
+  t.run_for(16.0)
+  let mut pid = ""
+  let mut req_id = ""
+  for c in cmds {
+    match c {
+      comma_app_state::WorkCmd::BoardImageOp(_, nid, rid, "t_v6", "remove_bg", _, _, _) => {
+        pid = nid
+        req_id = rid
+      }
+      _ => ()
+    }
+  }
+  debug_assert(pid != "" && req_id != "", "Remove BG spawned placeholder")
+  debug_assert(slot.engine.spring is Some(_), "fullscreen edit started 300ms pair zoom-out spring")
+  debug_assert(slot.engine.has_birth_anim(pid), "placeholder started 280ms birth slide-out")
+
+  // During the 300ms zoom-out & 280ms slide-out, laid == 0!
+  t.tree_frames_from_now()
+  t.run_for(400.0)
+  debug_assert(wb_laid_total(t) == 0, "zoom-out + birth slide-out lays nothing out, got \{wb_laid_total(t)}")
+  debug_assert(slot.engine.spring is None && !slot.engine.has_birth_anim(pid), "spring and birth settled")
+  debug_assert(slot.engine.doc.camera.zoom <= 1.01, "camera zoomed out to frame pair: \{slot.engine.doc.camera.zoom}")
+
+  // Async image completion resolves placeholder: camera MUST NOT move, 1150ms reveal runs with laid == 0!
+  let cam_settled = slot.engine.doc.camera
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Work(comma_app_state::WorkFeed::Ended(comma_app_state::WorkEnd::{
+    op: "wb_image_op",
+    task: "wb_v6",
+    key: req_id,
+    ok: true,
+    code: "",
+    status: 200,
+    says: [("file_path", "/uploads/cccccccccccccccccccccc-cutout.png"), ("mime_type", "image/png")],
+    words: "",
+  })))))
+  t.run_for(16.0)
+  debug_assert(slot.engine.spring is None && slot.engine.doc.camera == cam_settled, "async completion never moves camera")
+  debug_assert(slot.engine.has_reveal_anim(pid), "reveal started on image landing")
+  t.tree_frames_from_now()
+  // The card's corners ease from the skeleton's 12pt to square with the wave, never a jump; its lift's shadow keeps
+  // the same corner on screen (rr + 2), so no square shadow corner shows behind the round card.
+  let zoom = slot.engine.doc.camera.zoom
+  let mut last_r = wb_skeleton_radius()
+  let mut max_step = 0.0
+  let mut saw_mid = false
+  let mut elapsed = 0.0
+  while elapsed < 1250.0 {
+    let r = match slot.engine.find_node(pid) {
+      Some(n) => wb_node_corner_radius(slot.engine, n)
+      None => 0.0
+    }
+    debug_assert(r <= last_r + 0.0001, "reveal corner never grows: \{last_r} -> \{r}")
+    max_step = max_step.max(last_r - r)
+    if r > 2.0 && r < 10.0 {
+      saw_mid = true
+      let lift = wb_node_lift_rects(slot.engine, 640.0, 560.0, comma_tokens::palette_base_white)
+      let want = r * zoom + 2.0
+      let mut follows = false
+      for rc in lift {
+        if (rc.corners.0 - want).abs() < 0.001 {
+          follows = true
+        }
+      }
+      debug_assert(follows, "lift shadow follows the card corner \{want}")
+    }
+    last_r = r
+    t.run_for(16.0)
+    elapsed = elapsed + 16.0
+  }
+  debug_assert(saw_mid && max_step < 1.0, "reveal corner eases (largest 16ms step \{max_step}pt)")
+  debug_assert(last_r == 0.0, "square once revealed")
+  debug_assert(wb_laid_total(t) == 0, "1150ms reveal lays nothing out, got \{wb_laid_total(t)}")
+  debug_assert(!slot.engine.has_reveal_anim(pid) && !slot.engine.has_active_animations(), "reveal settled cleanly")
+  t.assert_ui_craft()
+
+  // Once settled, 2 seconds draw zero frames (idle_2s == 0)
+  t.tree_frames_from_now()
+  t.run_for(2000.0)
+  debug_assert(wb_laid_total(t) == 0 && t.idle_said() is None, "idle_2s == 0 after reveal settles")
+  t.dispose()
+  debug_assert(ui::shader_target_live_count() == 0 && ui::shader_live_count() == 0, "no GPU target or shader left behind")
+}
+
+test "whiteboard v7: video toolbar, filmstrip trim (laid==0, idle_2s==0), split + undo, extract frame, true export & drop skeleton" {
+  let (m, cmds) = wb_test_model()
+  let slot = m.board_slot("wb_v7", title="Video Board", conversation_id="t_v7")
+  slot.load_state = comma_app_state::BoardLoadState::Loaded
+  let poster_path = "/uploads/bbbbbbbbbbbbbbbbbbbbbb-poster.png"
+  let video_path = "/uploads/aaaaaaaaaaaaaaaaaaaaaa-IMG_4821.mov"
+  // Seed poster bytes in media cache so Extract frame can upload a real PNG
+  let poster_bytes = Bytes::new(64)
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Media(
+    wb_media_key_for_path(poster_path),
+    comma_app_state::MediaState::MediaHere(poster_bytes, "image/png"),
+  ))))
+  let vnode = comma_board::BoardNode::new_video(
+    "v1",
+    "IMG_4821.mov",
+    60.0,
+    130.0,
+    320.0,
+    180.0,
+    1920,
+    1080,
+    1,
+    comma_board::BoardAsset::{ ..comma_board::BoardAsset::empty(), file_path: video_path, mime_type: "video/quicktime" },
+    comma_board::BoardVideoMeta::new(12400, poster_path=Some(poster_path)),
+    1000L,
+  )
+  let _ = slot.engine.add_node(vnode, select=true, 1000L)
+  slot.bump_chrome()
+
+  let t = wb_mount_panel(m, "wb_v7", w=760.0, h=640.0)
+  t.run_for(300.0)
+  t.assert_ui_craft()
+
+  // 1) Unedited video Send to Chat takes zero-delay direct path (no ExportBoardVideo emitted)
+  cmds.clear()
+  wb_tap_button(t, msg("whiteboard_send_to_chat"))
+  t.run_for(60.0)
+  let mut saw_export = false
+  for c in cmds {
+    if c is comma_app_state::WorkCmd::ExportBoardVideo(_, _, _, _, _, _, _, _, _) { saw_export = true }
+  }
+  debug_assert(!saw_export, "unedited video skips ExportBoardVideo")
+  debug_assert(m.more.whiteboard.selections.get().length() == 1 && m.more.whiteboard.selections.get()[0].file_path == video_path, "unedited video staged directly")
+  debug_assert(m.more.whiteboard.selections.get()[0].media_key == poster_path, "its picture its poster")
+
+  // 2) Open the bottom video editor bar, verify UI craft, apply a trim -> 1 atomic Undo + SaveBoard
+  wb_tap_button(t, msg("whiteboard_video_editor"))
+  t.run_for(120.0)
+  t.assert_ui_craft()
+  let _ = t.get(view::Role::Group, label="whiteboard-video-editor")
+  // Apply trim via model & verify edited video routes through ExportBoardVideo!
+  cmds.clear()
+  debug_assert(m.apply_board_video_trim("wb_v7", "v1", 2600, 12400, 1200L), "apply trim")
+  t.run_for(60.0)
+  debug_assert(wb_saw_save(cmds, "wb_v7"), "apply trim saves board")
+
+  // 3) Edited video Send to Chat dispatches ExportBoardVideo; success stages returned trimmed .mp4!
+  cmds.clear()
+  wb_tap_button(t, msg("whiteboard_send_to_chat"))
+  t.run_for(60.0)
+  let mut exp_key = ""
+  for c in cmds {
+    match c {
+      comma_app_state::WorkCmd::ExportBoardVideo(k, bid, tcid, sp, stitle, ts, te, muted, rate) => {
+        debug_assert(bid == "wb_v7" && tcid == "t_v7" && sp == video_path && stitle == "IMG_4821.mov" && ts == 2600 && te == 12400 && !muted && (rate - 1.0).abs() < 0.01, "export payload matches")
+        exp_key = k
+      }
+      _ => ()
+    }
+  }
+  debug_assert(exp_key != "", "edited video dispatches ExportBoardVideo")
+  debug_assert(m.is_board_node_exporting("v1"), "node marked exporting")
+  let trimmed_path = "/uploads/cccccccccccccccccccccc-IMG_4821-clip.mp4"
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Work(comma_app_state::WorkFeed::Ended(comma_app_state::WorkEnd::{
+    op: "wb_video_export",
+    task: "wb_v7",
+    key: exp_key,
+    ok: true,
+    code: "",
+    status: 200,
+    says: [("file_path", trimmed_path), ("mime_type", "video/mp4"), ("duration_ms", "9800")],
+    words: "",
+  })))))
+  t.run_for(60.0)
+  debug_assert(!m.is_board_node_exporting("v1"), "exporting cleared")
+  debug_assert(m.more.whiteboard.selections.get()[0].file_path == trimmed_path, "staged trimmed mp4 path")
+  debug_assert(m.more.whiteboard.selections.get()[0].media_key == poster_path, "trimmed: its picture its poster")
+
+  // 4) Extract frame spawns derived Skeleton + uploads PNG + resolves with its reveal
+  cmds.clear()
+  wb_tap_button(t, msg("whiteboard_video_extract_frame"))
+  t.run_for(60.0)
+  // (a decoder bound: the frame at the playhead is grabbed and its PNG is the one uploaded)
+  let grabs = wb_grabs(t)
+  if grabs.length() > 0 {
+    debug_assert(t.view_said("{\"still\":{\"view\":\{grabs[grabs.length() - 1].0}},\"b\":\"89504e470d0a1a0a\"}"), "the host's frame")
+    t.run_for(60.0)
+  }
+  let mut up_key = ""
+  for c in cmds {
+    match c {
+      comma_app_state::WorkCmd::UploadBoardFile(k, _, _) => up_key = k
+      _ => ()
+    }
+  }
+  debug_assert(up_key != "" && slot.engine.doc.nodes.length() == 2, "extract frame inserts skeleton & uploads png")
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Work(comma_app_state::WorkFeed::Ended(comma_app_state::WorkEnd::{
+    op: "wb_upload",
+    task: "",
+    key: up_key,
+    ok: true,
+    code: "",
+    status: 200,
+    says: [("path", "/uploads/dddddddddddddddddddddd-frame.png")],
+    words: "",
+  })))))
+  t.run_for(260.0)
+  debug_assert(slot.engine.doc.nodes[1].pending_task is None, "extracted frame resolved")
+
+  // 5) Drop Apple HEIC -> NormalizeBoardMedia, drop .mov -> UploadBoardFileStream, unsupported -> error
+  debug_assert(wb_classify_dropped_file("IMG_001.HEIC") == ("image", "image/heic", true), "HEIC classified for normalize")
+  debug_assert(wb_classify_dropped_file("clip.MOV") == ("video", "video/quicktime", false), "MOV classified as video")
+  debug_assert(wb_classify_dropped_file("notes.exe").0 == "", "unsupported rejected")
+  cmds.clear()
+  let heic_id = m.drop_media_to_board("wb_v7", "IMG_001.HEIC", "image", "image/heic", poster_bytes, 0, 0, 0, 100.0, 400.0, true, 2000L)
+  let mov_id = m.drop_media_to_board("wb_v7", "clip.MOV", "video", "video/quicktime", poster_bytes, 1920, 1080, 5000, 500.0, 400.0, false, 2001L)
+  let _ = (heic_id, mov_id)
+  let mut saw_norm = false
+  let mut saw_stream = false
+  for c in cmds {
+    match c {
+      comma_app_state::WorkCmd::NormalizeBoardMedia(_, "wb_v7", "t_v7", "IMG_001.HEIC", "image/heic", _) => saw_norm = true
+      comma_app_state::WorkCmd::UploadBoardFileStream(_, "clip.MOV", "video/quicktime", _) => saw_stream = true
+      _ => ()
+    }
+  }
+  debug_assert(saw_norm && saw_stream, "HEIC routes to NormalizeBoardMedia and MOV routes to UploadBoardFileStream")
+
+  // Selecting a running uploading/transcoding Skeleton placeholder MUST NOT show the floating toolbar!
+  slot.engine.selected = [heic_id]
+  slot.bump_chrome()
+  t.run_for(60.0)
+  debug_assert(t.query(view::Role::Toolbar, label=msg("whiteboard_toolbar_aria")) is None, "uploading skeleton hides floating toolbar")
+
+  // Remove running placeholders so idle_2s == 0 can be verified on paused video card!
+  slot.engine.selected = [heic_id, mov_id]
+  let _ = slot.engine.delete_selected_ids(2100L)
+  slot.engine.selected = ["v1"]
+  slot.bump_chrome()
+  t.run_for(500.0)
+  // Once settled, 2 seconds draw zero frames (idle_2s == 0)
+  t.tree_frames_from_now()
+  t.run_for(2000.0)
+  debug_assert(wb_laid_total(t) == 0 && t.idle_said() is None, "paused video card has idle_2s == 0")
+  t.dispose()
+
+  // 6) Narrow canvas right-card regression: when compact shrinks the video toolbar from worded to icon-only without
+  //    extra clicks, bar_spot() reacts to wb_told_size(bar_wrap) and aligns over the right card (not stuck at left inset).
+  let (m2, _) = wb_test_model()
+  let slot2 = m2.board_slot("wb_v7_narrow", title="Video Narrow", conversation_id="t_v7_narrow")
+  slot2.load_state = comma_app_state::BoardLoadState::Loaded
+  let vleft = comma_board::BoardNode::new_video(
+    "vl",
+    "left.mov",
+    40.0,
+    180.0,
+    240.0,
+    135.0,
+    1920,
+    1080,
+    1,
+    comma_board::BoardAsset::{ ..comma_board::BoardAsset::empty(), file_path: video_path, mime_type: "video/quicktime" },
+    comma_board::BoardVideoMeta::new(5200, poster_path=Some(poster_path)),
+    1000L,
+  )
+  let vright = comma_board::BoardNode::new_video(
+    "vr",
+    "right.mov",
+    330.0,
+    180.0,
+    240.0,
+    135.0,
+    1920,
+    1080,
+    2,
+    comma_board::BoardAsset::{ ..comma_board::BoardAsset::empty(), file_path: video_path, mime_type: "video/quicktime" },
+    comma_board::BoardVideoMeta::new(7200, poster_path=Some(poster_path)),
+    1000L,
+  )
+  let _ = slot2.engine.add_node(vleft, select=false, 1000L)
+  let _ = slot2.engine.add_node(vright, select=true, 1000L)
+  slot2.bump_chrome()
+  let t2 = wb_mount_panel(m2, "wb_v7_narrow", w=632.0, h=640.0)
+  t2.run_for(300.0)
+  let tb = t2.get(view::Role::Toolbar, label=msg("whiteboard_toolbar_aria"))
+  let (tb_x, _, tb_w, _) = tb.rect
+  debug_assert(tb_x > 632.0 * 0.25 && tb_x + tb_w <= 632.0, "narrow-canvas compact toolbar reacts to shrunk width and aligns over right card, got x=\{tb_x} w=\{tb_w}")
+  t2.dispose()
+}
+
+fn wb_grabs(t : ui::Tester) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  for l in t.views() {
+    let parts = l.split(" ")
+    if parts.length() == 4 && parts[0] == "control" && parts[2] == "21" {
+      out.push((parts[1], parts[3]))
+    }
+  }
+  out
+}
+
+fn wb_video_node(id : String, title : String, x : Double, dur : Int, z : Int) -> comma_board::BoardNode {
+  comma_board::BoardNode::new_video(
+    id,
+    title,
+    x,
+    130.0,
+    300.0,
+    169.0,
+    1920,
+    1080,
+    z,
+    comma_board::BoardAsset::{ ..comma_board::BoardAsset::empty(), file_path: "/uploads/aaaaaaaaaaaaaaaaaaaaaa-" + title, mime_type: "video/quicktime" },
+    comma_board::BoardVideoMeta::new(dur, poster_path=Some("/uploads/bbbbbbbbbbbbbbbbbbbbbb-poster.png")),
+    1000L,
+  )
+}
+
+fn wb_video_board(board_id : String) -> (comma_app_state::AppModel, Array[comma_app_state::WorkCmd], comma_app_state::BoardSlot) {
+  let (m, cmds) = wb_test_model()
+  let slot = m.board_slot(board_id, title="Video Board", conversation_id="t_" + board_id)
+  slot.load_state = comma_app_state::BoardLoadState::Loaded
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Media(
+    wb_media_key_for_path("/uploads/bbbbbbbbbbbbbbbbbbbbbb-poster.png"),
+    comma_app_state::MediaState::MediaHere(Bytes::new(64), "image/png"),
+  ))))
+  (m, cmds, slot)
+}
+
+fn wb_editor_open(t : ui::Tester) -> Bool {
+  t.query(view::Role::Group, label="whiteboard-video-editor") is Some(_)
+}
+
+fn wb_dock_open(t : ui::Tester) -> Bool {
+  t.query(view::Role::Button, label=msg("whiteboard_fit_view")) is Some(_)
+}
+
+test "whiteboard video editor: double press opens it in the dock's place, scrub and trim lay nothing out, let go is one undo, split, A to B, Esc, empty canvas and delete bring the dock back, idle_2s==0" {
+  let (m, _cmds, slot) = wb_video_board("wb_ved")
+  let _ = slot.engine.add_node(wb_video_node("va", "a.mov", 40.0, 12400, 1), select=true, 1000L)
+  let _ = slot.engine.add_node(wb_video_node("vb", "b.mov", 380.0, 5200, 2), select=false, 1000L)
+  slot.bump_chrome()
+  let t = wb_mount_panel(m, "wb_ved", w=760.0, h=640.0)
+  t.run_for(300.0)
+  debug_assert(wb_dock_open(t) && !wb_editor_open(t), "the dock, no editor bar")
+  // The light toolbar: Quick edit, Video editor | Extract frame, Download, Send | More (no trim, split or mute in it).
+  debug_assert(t.query(view::Role::Button, label=msg("whiteboard_video_editor")) is Some(_), "Video editor in the toolbar")
+  debug_assert(t.query(view::Role::Button, label=msg("whiteboard_video_trim")) is None && t.query(view::Role::Button, label=msg("whiteboard_video_mute")) is None, "no trim or mute in the toolbar")
+  t.assert_ui_craft()
+
+  // A double press on the card opens the bar in the dock's place: centred, 12pt in, 14pt up, 128pt tall.
+  let canvas = t.get(view::Role::Group, label="whiteboard-canvas:wb_ved").rect
+  let (sx, sy) = slot.engine.world_to_screen(190.0, 214.0)
+  t.tap(canvas.0 + sx, canvas.1 + sy)
+  t.tap(canvas.0 + sx, canvas.1 + sy)
+  t.run_for(300.0)
+  debug_assert(wb_editor_open(t) && !wb_dock_open(t), "double press: editor bar in, dock out")
+  let ed = t.get(view::Role::Group, label="whiteboard-video-editor").rect
+  debug_assert((ed.2 - 736.0).abs() < 0.5 && (ed.3 - 128.0).abs() < 0.5, "760pt canvas: 736 x 128, got \{ed.2} x \{ed.3}")
+  debug_assert((ed.0 - canvas.0 - 12.0).abs() < 0.5 && (canvas.1 + canvas.3 - 14.0 - (ed.1 + ed.3)).abs() < 0.5, "centred, 14pt above the foot")
+  let tr = t.get(view::Role::Group, label="whiteboard-video-transport").rect
+  debug_assert((tr.0 + tr.2 * 0.5 - (ed.0 + ed.2 * 0.5)).abs() < 1.0, "the transport stands in the middle")
+  t.assert_ui_craft()
+
+  // Scrubbing lays nothing out.
+  let film = t.get(view::Role::Slider, label="whiteboard-video-filmstrip").rect
+  let fy = film.1 + film.3 * 0.5
+  t.check_looks(false)
+  t.tree_frames_from_now()
+  t.drag(film.0 + film.2 * 0.5, fy, film.0 + film.2 * 0.75, fy, steps=6)
+  debug_assert(wb_laid_total(t) == 0, "scrub: laid == 0, got \{wb_laid_total(t)}")
+
+  // The in handle held lays nothing out; let go, the trim is one undo step and saved.
+  let undo0 = slot.engine.undo_stack.length()
+  t.tree_frames_from_now()
+  t.press_at(film.0 + 5.0, fy)
+  for i in 1..=6 {
+    t.move_to(film.0 + 5.0 + film.2 * 0.25 * i.to_double() / 6.0, fy)
+    t.frame()
+  }
+  debug_assert(wb_laid_total(t) == 0, "trim handle held: laid == 0, got \{wb_laid_total(t)}")
+  t.release(film.0 + 5.0 + film.2 * 0.25, fy)
+  t.run_for(100.0)
+  let trim_of = fn(id : String) -> (Int, Int) {
+    match slot.engine.find_node(id) {
+      Some(n) => match n.video { Some(v) => v.effective_trim(); None => (-1, -1) }
+      None => (-1, -1)
+    }
+  }
+  let (ts, te) = trim_of("va")
+  debug_assert(ts > 2600 && ts < 3800 && te == 12400, "in handle to about 25%, got \{ts}..\{te}")
+  debug_assert(slot.engine.undo_stack.length() == undo0 + 1, "one undo step")
+  // Cmd+Z takes it back, Shift+Cmd+Z brings it again.
+  t.key(ui::key_of_char('z'), mods=ui::mod_cmd)
+  t.run_for(60.0)
+  debug_assert(trim_of("va") == (0, 12400), "undone: whole again")
+  t.key(ui::key_of_char('z'), mods=ui::mod_cmd | ui::mod_shift_key)
+  t.run_for(60.0)
+  debug_assert(trim_of("va") == (ts, te), "redone")
+
+  // Space plays and pauses; paused, the open bar draws nothing for 2s.
+  t.key(ui::key_space, mods=0)
+  t.run_for(200.0)
+  t.key(ui::key_space, mods=0)
+  t.run_for(300.0)
+  t.tree_frames_from_now()
+  t.run_for(2000.0)
+  debug_assert(wb_laid_total(t) == 0 && t.idle_said() is None, "paused, editor open: idle_2s == 0 (laid=\{wb_laid_total(t)}, idle=\{t.idle_said().unwrap_or("")})")
+
+  // Split at the playhead (S): two clips, the bar goes on; one undo gives the one clip back.
+  t.tap(film.0 + film.2 * 0.6, fy)
+  t.run_for(60.0)
+  t.key(ui::key_of_char('s'), mods=0)
+  t.run_for(400.0)
+  debug_assert(slot.engine.doc.nodes.length() == 3, "split: a second clip, got \{slot.engine.doc.nodes.length()}")
+  debug_assert(wb_editor_open(t) && !wb_dock_open(t), "the bar goes on with the clip")
+  wb_tap_button(t, msg("whiteboard_undo"))
+  t.run_for(400.0)
+  debug_assert(slot.engine.doc.nodes.length() == 2 && trim_of("va") == (ts, te), "undo: the one clip, as it was")
+
+  // Another video selected: the bar goes on with it.
+  slot.engine.selected = ["vb"]
+  slot.bump_chrome()
+  t.run_for(200.0)
+  debug_assert(wb_editor_open(t) && !wb_dock_open(t), "A to B: the bar on B")
+  // Esc closes it: the dock is back.
+  t.key(ui::key_escape, mods=0)
+  t.run_for(200.0)
+  debug_assert(!wb_editor_open(t) && wb_dock_open(t), "Esc: the dock back")
+  // Opened again from the toolbar, the empty canvas pressed closes it.
+  wb_tap_button(t, msg("whiteboard_video_editor"))
+  t.run_for(200.0)
+  debug_assert(wb_editor_open(t), "the toolbar's Video editor opens it")
+  t.tap(canvas.0 + 20.0, canvas.1 + 420.0)
+  t.run_for(200.0)
+  debug_assert(!wb_editor_open(t) && wb_dock_open(t), "empty canvas: the dock back")
+  // Deleted while edited and playing: the bar closes, the dock is back.
+  slot.engine.selected = ["vb"]
+  slot.bump_chrome()
+  t.run_for(100.0)
+  wb_tap_button(t, msg("whiteboard_video_editor"))
+  t.run_for(200.0)
+  t.key(ui::key_space, mods=0)
+  t.run_for(100.0)
+  t.key(ui::key_code_backspace, mods=0)
+  t.run_for(300.0)
+  debug_assert(slot.engine.find_node("vb") is None && !wb_editor_open(t) && wb_dock_open(t), "deleted: bar closed, dock back")
+  t.tree_frames_from_now()
+  t.run_for(2000.0)
+  debug_assert(t.idle_said() is None, "nothing left running after the delete")
+
+  // Dark: the open bar passes the craft audit.
+  t.set_dark(true)
+  slot.engine.selected = ["va"]
+  slot.bump_chrome()
+  t.run_for(100.0)
+  wb_tap_button(t, msg("whiteboard_video_editor"))
+  t.run_for(300.0)
+  t.assert_ui_craft()
+  t.dispose()
+}
+
+test "whiteboard video editor: a clip of no length or shorter than a trim shows, scrubs and trims nothing, and a narrow canvas keeps it whole" {
+  let (m, _cmds, slot) = wb_video_board("wb_ved0")
+  let _ = slot.engine.add_node(wb_video_node("v0", "zero.mov", 40.0, 0, 1), select=true, 1000L)
+  slot.bump_chrome()
+  let t = wb_mount_panel(m, "wb_ved0", w=360.0, h=560.0)
+  t.run_for(300.0)
+  wb_tap_button(t, msg("whiteboard_video_editor"))
+  t.run_for(300.0)
+  debug_assert(wb_editor_open(t), "opens on a clip of no length")
+  let ed = t.get(view::Role::Group, label="whiteboard-video-editor").rect
+  debug_assert((ed.2 - 340.0).abs() < 0.5, "never narrower than 340pt, got \{ed.2}")
+  let film = t.get(view::Role::Slider, label="whiteboard-video-filmstrip").rect
+  t.drag(film.0 + 4.0, film.1 + 20.0, film.0 + film.2 * 0.5, film.1 + 20.0, steps=4)
+  t.run_for(100.0)
+  match slot.engine.find_node("v0") {
+    Some(n) => debug_assert(n.video is Some(v) && !v.is_trimmed() && v.trim_start_ms is None, "no trim kept")
+    None => debug_assert(false, "still there")
+  }
+  t.assert_ui_craft()
+  // A clip shorter than the least trim: its handles hold all of it.
+  let _ = slot.engine.add_node(wb_video_node("v1", "short.mov", 40.0, 150, 2), select=true, 1001L)
+  slot.engine.selected = ["v1"]
+  slot.bump_chrome()
+  t.run_for(200.0)
+  t.drag(film.0 + 4.0, film.1 + 20.0, film.0 + film.2 * 0.8, film.1 + 20.0, steps=4)
+  t.run_for(100.0)
+  match slot.engine.find_node("v1") {
+    Some(n) => debug_assert(n.video is Some(v) && v.effective_trim() == (0, 150), "a short clip keeps all of itself")
+    None => debug_assert(false, "still there")
+  }
+  t.assert_ui_craft()
+  t.dispose()
+}
+
+test "whiteboard video editor: ruler ticks and dots hide cleanly under the floating timecode pill" {
+  // Pill at [0, 56] with 6pt clearance covers [-6, 62]: 00:00 (0..32) and 00:05 (53..85) hide, 00:10 (122..154) clears.
+  debug_assert(!wb_ruler_item_clears_pill(0.0, 32.0, 0.0, 56.0), "00:00 under pill at 0 hides")
+  debug_assert(!wb_ruler_item_clears_pill(53.0, 32.0, 0.0, 56.0), "00:05 peeking beside pill at 0 hides")
+  debug_assert(wb_ruler_item_clears_pill(122.0, 32.0, 0.0, 56.0), "00:10 well past pill clears")
+  // Pill at [60, 116] (e.g. 00:06.4) with 6pt clearance covers [54, 122]: 00:00 (0..32) clears, 00:05 (53..85) hides, 00:15 (191..223) clears.
+  debug_assert(wb_ruler_item_clears_pill(0.0, 32.0, 60.0, 56.0), "00:00 left of pill clears")
+  debug_assert(!wb_ruler_item_clears_pill(53.0, 32.0, 60.0, 56.0), "00:05 overlapping pill left edge hides")
+  debug_assert(!wb_ruler_item_clears_pill(120.0, 32.0, 60.0, 56.0), "00:10 within 6pt of pill right edge hides")
+  debug_assert(wb_ruler_item_clears_pill(191.0, 32.0, 60.0, 56.0), "00:15 right of pill clears")
+  // Exact boundary: touching lo or hi clears.
+  debug_assert(wb_ruler_item_clears_pill(22.0, 32.0, 60.0, 56.0), "right edge == pill_x - 6 clears")
+  debug_assert(wb_ruler_item_clears_pill(122.0, 32.0, 60.0, 56.0), "left edge == pill_x + pill_w + 6 clears")
+  // Midpoint dots under the pill are omitted from wb_ruler_dot_rects.
+  let dots_all = wb_ruler_dot_rects(41200, 568.0, 22.0, -200.0, 56.0)
+  let dots_at_start = wb_ruler_dot_rects(41200, 568.0, 22.0, 0.0, 56.0)
+  debug_assert(dots_at_start.length() < dots_all.length(), "dots under pill at start are hidden")
+}
+
+test "whiteboard video editor: focus-camera springs clear of editor bar with laid==0, restores on clean exit, stays put after user pan, idle_2s==0" {
+  let (m, _cmds, slot) = wb_video_board("wb_vcam")
+  // Place video near bottom-right of canvas so entering editor mode visibly springs it into the safe stage above the bar.
+  let v_off = comma_board::BoardNode::{ ..wb_video_node("va", "a.mov", 340.0, 12400, 1), y: 420.0 }
+  let _ = slot.engine.add_node(v_off, select=true, 1000L)
+  slot.engine.doc = comma_board::BoardDoc::{ ..slot.engine.doc, camera: comma_board::BoardCamera::{ x: 0.0, y: 0.0, zoom: 0.85 } }
+  slot.bump_chrome()
+  let t = wb_mount_panel(m, "wb_vcam", w=760.0, h=640.0)
+  t.run_for(300.0)
+  let cam0 = slot.engine.doc.camera
+
+  // Enter editor mode -> camera springs smoothly into safe stage above editor bar with laid == 0.
+  wb_tap_button(t, msg("whiteboard_video_editor"))
+  t.check_looks(false)
+  t.tree_frames_from_now()
+  t.run_for(400.0)
+  debug_assert(wb_laid_total(t) == 0, "enter focus spring: laid == 0, got \{wb_laid_total(t)}")
+  let cam_ed = slot.engine.doc.camera
+  debug_assert((cam_ed.x - cam0.x).abs() > 10.0 || (cam_ed.y - cam0.y).abs() > 10.0, "camera moved to focus video")
+  let (_, sy0) = slot.engine.world_to_screen(v_off.x, v_off.y)
+  let (_, sy1) = slot.engine.world_to_screen(v_off.x + v_off.w, v_off.y + v_off.h)
+  debug_assert(sy0 >= 95.0 && sy1 <= 640.0 - 155.0, "video framed clear of toolbar & editor bar: \{sy0}..\{sy1}")
+
+  // Clean exit (Esc, no manual pan / split) -> smoothly restores pre-editor camera with laid == 0, then idle_2s == 0.
+  t.key(ui::key_escape, mods=0)
+  t.tree_frames_from_now()
+  t.run_for(400.0)
+  debug_assert(wb_laid_total(t) == 0, "exit restore spring: laid == 0, got \{wb_laid_total(t)}")
+  let cam_back = slot.engine.doc.camera
+  debug_assert((cam_back.x - cam0.x).abs() < 1.0 && (cam_back.y - cam0.y).abs() < 1.0 && (cam_back.zoom - cam0.zoom).abs() < 0.02, "camera restored on clean exit")
+  t.tree_frames_from_now()
+  t.run_for(2000.0)
+  debug_assert(t.idle_said() is None, "idle_2s == 0 after restore")
+
+  // Re-enter, then user manually pans via wheel -> exit must NOT snap back to pre-editor camera.
+  wb_tap_button(t, msg("whiteboard_video_editor"))
+  t.run_for(400.0)
+  let canvas = t.get(view::Role::Group, label="whiteboard-canvas:wb_vcam").rect
+  t.wheel(canvas.0 + 200.0, canvas.1 + 200.0, 90.0)
+  t.run_for(100.0)
+  let cam_panned = slot.engine.doc.camera
+  t.key(ui::key_escape, mods=0)
+  t.run_for(400.0)
+  let cam_after = slot.engine.doc.camera
+  debug_assert((cam_after.x - cam_panned.x).abs() < 1.0 && (cam_after.y - cam_panned.y).abs() < 1.0, "manual pan suppresses camera restore on exit")
+  t.dispose()
+}
+
+test "P-711 a picture cropped again while its first crop uploads: the late answer of the first changes nothing, the second's stands" {
+  let (m, cmds) = wb_test_model()
+  let crop = fn(u1 : Double) { comma_board::BoardCrop::{ ..comma_board::BoardCrop::full(), u1 } }
+  let path = fn(n : String) { "/uploads/bbbbbbbbbbbbbbbbbbbbbb-" + n + ".png" }
+  let stage = fn(u1 : Double, pending : Bool) {
+    m.stage_board_selection(comma_app_state::DraftBoardSelection::{ thread: "home", board_id: "wb1", board_title: "Launch", node_id: "n1", title: "Logo", file_path: if pending { "" } else { path("whole") }, media_key: path("whole"), natural_w: 4, natural_h: 2, crop: crop(u1), crop_pending: pending })
+    if pending { m.upload_board_crop("chat", "wb1", "n1", "home", "Logo", "PNG".to_bytes(), 1000L) }
+  }
+  let keys = fn() -> Array[String] {
+    let out : Array[String] = []
+    for c in cmds { match c { comma_app_state::WorkCmd::UploadBoardFile(k, _, _) => out.push(k); _ => () } }
+    out
+  }
+  let answer = fn(key : String, ok : Bool, at : String) {
+    m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Work(comma_app_state::WorkFeed::Ended(comma_app_state::WorkEnd::{ op: "wb_upload", task: "", key, ok, code: "", status: if ok { 200 } else { 500 }, says: if ok { [("path", path(at))] } else { [] }, words: "" })))))
+  }
+  stage(0.5, true)
+  stage(0.25, true)
+  debug_assert(keys().length() == 2, "two crops sent")
+  answer(keys()[0], true, "first")
+  debug_assert(m.board_selections_for("home")[0].crop_pending && m.board_selections_for("home")[0].file_path == "", "the first's answer is not the second's: still waited for")
+  answer(keys()[1], true, "second")
+  debug_assert(!m.board_selections_for("home")[0].crop_pending && m.board_selections_for("home")[0].file_path == path("second"), "the second's stands")
+  stage(0.5, true)
+  stage(1.0, false)
+  answer(keys()[2], false, "")
+  let now = m.board_selections_for("home")
+  debug_assert(now.length() == 1 && now[0].file_path == path("whole"), "whole again: the crop's failure takes nothing away")
+  stage(0.5, true)
+  answer(keys()[3], false, "")
+  debug_assert(m.board_selections_for("home").length() == 0, "a crop that failed is not waited for: taken off")
+}
+
+test "P-711 a picture and a video sent to the chat together: the video's picture is its poster, none where it has none" {
+  for poster in [Some("/uploads/bbbbbbbbbbbbbbbbbbbbbb-poster.png"), None] {
+    let (m, _) = wb_test_model()
+    let slot = m.board_slot("wb_both", title="Launch")
+    slot.load_state = comma_app_state::BoardLoadState::Loaded
+    let video = "/uploads/bbbbbbbbbbbbbbbbbbbbbb-clip.mov"
+    let _ = slot.engine.add_node(wb_test_node("n1", "Logo", 60.0, 130.0, 160.0, 120.0), select=false, 1000L)
+    let _ = slot.engine.add_node(comma_board::BoardNode::new_video("v1", "Clip", 300.0, 130.0, 240.0, 135.0, 1920, 1080, 2, comma_board::BoardAsset::{ ..comma_board::BoardAsset::empty(), file_path: video, mime_type: "video/quicktime" }, comma_board::BoardVideoMeta::new(5200, poster_path=poster), 1000L), select=false, 1000L)
+    slot.engine.selected = ["n1", "v1"]
+    slot.bump_chrome()
+    let t = wb_mount_panel(m, "wb_both", w=760.0, h=640.0)
+    t.run_for(300.0)
+    wb_tap_button(t, msg("whiteboard_send_to_chat"))
+    t.run_for(100.0)
+    let sels = m.board_selections_for("home")
+    debug_assert(sels.length() == 2 && sels[0].media_key == sels[0].file_path, "both staged, the picture's own")
+    debug_assert(sels[1].file_path == video && sels[1].media_key == (match poster { Some(p) => p; None => "" }), "the video's poster: \{sels[1].media_key}")
+    t.dispose()
+  }
+}
+
+test "whiteboard video editor parity: MM:SS card duration pill and 12-frame filmstrip cache" {
+  let (m, _cmds, slot) = wb_video_board("wb_ved_parity")
+  let vnode = wb_video_node("vp", "clip.mov", 80.0, 41200, 1)
+  let _ = slot.engine.add_node(vnode, select=true, 1000L)
+  slot.bump_chrome()
+  let t = wb_mount_panel(m, "wb_ved_parity", w=760.0, h=640.0)
+  t.run_for(200.0)
+  // Card bottom-left duration pill uses MM:SS (no .d tenth-second)
+  let mut saw_mmss = false
+  let mut saw_tenths = false
+  for r in t.text_runs() {
+    if r.text == "00:41" { saw_mmss = true }
+    if r.text == "00:41.2" { saw_tenths = true }
+  }
+  debug_assert(saw_mmss, "card duration pill displays MM:SS (00:41)")
+  debug_assert(!saw_tenths, "card duration pill drops .d tenth-second")
+  // Filmstrip cache registration & fallback
+  let ck = wb_filmstrip_cache_key(m, vnode)
+  let (fb_key, fb_ded) = wb_filmstrip_tile_key(m, vnode, 3)
+  debug_assert(!fb_ded && fb_key != "", "unregistered filmstrip falls back to poster")
+  let keys : Array[String] = []
+  for i in 0..<wb_film_tiles {
+    keys.push("mem:test-film/\{i}")
+  }
+  wb_register_filmstrip_frames(ck, keys)
+  let (hit_key, hit_ded) = wb_filmstrip_tile_key(m, vnode, 3)
+  debug_assert(hit_ded && hit_key == "mem:test-film/3", "registered filmstrip tile resolves dedicated frame")
+  wb_forget_filmstrip_frames(ck)
+  let (_, after_ded) = wb_filmstrip_tile_key(m, vnode, 3)
+  debug_assert(!after_ded, "forgotten filmstrip returns to poster fallback")
+  t.dispose()
+}
+
+test "whiteboard video card hover player: appears on hover hiding pill, play/mute/scrub laid==0 without dragging card, hides when editor opens or card < 180x100, idle_2s==0" {
+  let (m, _cmds, slot) = wb_video_board("wb_card_player")
+  let vbig = wb_video_node("vbig", "hero.mov", 80.0, 41200, 1)
+  let vsmall = comma_board::BoardNode::new_video(
+    "vsmall",
+    "tiny.mov",
+    440.0,
+    130.0,
+    140.0,
+    80.0,
+    1920,
+    1080,
+    2,
+    comma_board::BoardAsset::{ ..comma_board::BoardAsset::empty(), file_path: "/uploads/aaaaaaaaaaaaaaaaaaaaaa-tiny.mov", mime_type: "video/quicktime" },
+    comma_board::BoardVideoMeta::new(10000, poster_path=Some("/uploads/bbbbbbbbbbbbbbbbbbbbbb-poster.png")),
+    1001L,
+  )
+  let _ = slot.engine.add_node(vbig, select=true, 1000L)
+  let _ = slot.engine.add_node(vsmall, select=false, 1001L)
+  slot.bump_chrome()
+  let t = wb_mount_panel(m, "wb_card_player", w=760.0, h=640.0)
+  t.run_for(250.0)
+
+  // 1) Resting (unhovered): on-card player bar is hidden, bottom-left 00:41 pill is visible
+  debug_assert(t.query(view::Role::Group, label="whiteboard-card-player") is None, "resting card hides player bar")
+  let has_text = fn(want : String) -> Bool {
+    for r in t.text_runs() {
+      if r.text == want { return true }
+    }
+    false
+  }
+  debug_assert(has_text("00:41"), "resting card shows 00:41 duration pill")
+
+  // 2) Hover over vbig (>= 180x100): on-card player bar appears, bottom-left 00:41 pill hides, ui craft passes
+  let canvas = t.get(view::Role::Group, label="whiteboard-canvas:wb_card_player").rect
+  let (vx, vy) = slot.engine.world_to_screen(230.0, 210.0)
+  t.move_to(canvas.0 + vx, canvas.1 + vy)
+  t.run_for(120.0)
+  debug_assert(t.query(view::Role::Group, label="whiteboard-card-player") is Some(_), "hover shows on-card player bar")
+  debug_assert(!has_text("00:41"), "hover hides bottom-left 00:41 duration pill to avoid duplicate timestamps")
+  t.assert_ui_craft()
+
+  // 3) Paused + hovered strictly satisfies idle_2s == 0
+  t.tree_frames_from_now()
+  t.run_for(2000.0)
+  debug_assert(wb_laid_total(t) == 0 && t.idle_said() is None, "paused hovered card player has idle_2s == 0")
+
+  // 4) Scrubbing on-card progress bar lays nothing out (laid == 0) and never moves or deselects the video card
+  let (orig_x, orig_y) = match slot.engine.find_node("vbig") {
+    Some(n) => (n.x, n.y)
+    None => (-1.0, -1.0)
+  }
+  let scrub = t.get(view::Role::Slider, label="whiteboard-card-player-scrubber").rect
+  let sy = scrub.1 + scrub.3 * 0.5
+  t.check_looks(false)
+  t.tree_frames_from_now()
+  t.move_to(scrub.0 + scrub.2 * 0.1, sy); t.frame(); let l1 = wb_laid_total(t)
+  t.press_at(scrub.0 + scrub.2 * 0.1, sy); t.frame(); let l2 = wb_laid_total(t)
+  t.move_to(scrub.0 + scrub.2 * 0.6, sy); t.frame(); let l3 = wb_laid_total(t)
+  t.release(scrub.0 + scrub.2 * 0.6, sy); t.frame(); let l4 = wb_laid_total(t)
+  let (after_x, after_y) = match slot.engine.find_node("vbig") {
+    Some(n) => (n.x, n.y)
+    None => (-99.0, -99.0)
+  }
+  debug_assert(l4 == 0, "on-card scrub laid: move1=\{l1} press=\{l2} drag=\{l3} rel=\{l4} x=\{after_x}")
+  t.check_looks(true)
+  debug_assert((after_x - orig_x).abs() < 0.01 && (after_y - orig_y).abs() < 0.01, "on-card scrub never moves video card")
+  debug_assert(slot.engine.selected == ["vbig"], "on-card scrub never deselects video card")
+
+  // 5) Mute button toggles node.video.muted without moving/deselecting card
+  wb_tap_button(t, msg("whiteboard_video_mute"))
+  t.run_for(80.0)
+  let is_muted = match slot.engine.find_node("vbig") {
+    Some(n) => match n.video { Some(v) => v.muted; None => false }
+    None => false
+  }
+  debug_assert(is_muted, "on-card mute button toggles muted")
+  debug_assert(slot.engine.selected == ["vbig"], "on-card mute keeps selection")
+
+  // 6) Play button starts playback and Pause stops it cleanly
+  wb_tap_button(t, msg("whiteboard_video_play"))
+  t.run_for(100.0)
+  debug_assert(t.query(view::Role::Button, label=msg("whiteboard_video_pause")) is Some(_), "on-card play starts playback")
+  wb_tap_button(t, msg("whiteboard_video_pause"))
+  t.run_for(120.0)
+  debug_assert(t.query(view::Role::Button, label=msg("whiteboard_video_play")) is Some(_), "on-card pause stops playback")
+
+  // 7) Moving pointer outside canvas (e.g. 10, 10) IMMEDIATELY hides on-card player bar & restores 00:41 duration pill
+  t.move_to(10.0, 10.0)
+  t.run_for(100.0)
+  debug_assert(t.query(view::Role::Group, label="whiteboard-card-player") is None, "pointer leaving canvas hides on-card player bar")
+  debug_assert(has_text("00:41"), "pointer leaving canvas restores 00:41 duration pill")
+
+  // Re-hover vbig, then open bottom Video Editor Bar -> hides on-card player bar immediately
+  t.move_to(canvas.0 + vx, canvas.1 + vy)
+  t.run_for(80.0)
+  debug_assert(t.query(view::Role::Group, label="whiteboard-card-player") is Some(_), "re-hover shows on-card player bar")
+  wb_tap_button(t, msg("whiteboard_video_editor"))
+  t.run_for(250.0)
+  debug_assert(wb_editor_open(t), "bottom video editor bar opens")
+  debug_assert(t.query(view::Role::Group, label="whiteboard-card-player") is None, "opening editor bar hides on-card player bar")
+
+  // 8) Split (S) while Editor Bar is open + pointer outside canvas -> NEITHER split clip shows on-card player bar
+  let film = t.get(view::Role::Slider, label="whiteboard-video-filmstrip").rect
+  t.tap(film.0 + film.2 * 0.5, film.1 + film.3 * 0.5)
+  t.run_for(60.0)
+  t.key(ui::key_of_char('s'), mods=0)
+  t.move_to(10.0, 10.0)
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Group, label="whiteboard-card-player") is None, "split in editor mode never shows ghost on-card player bar on either clip")
+  t.key(ui::key_escape, mods=0)
+  t.run_for(250.0)
+  debug_assert(t.query(view::Role::Group, label="whiteboard-card-player") is None, "exiting editor with pointer outside canvas keeps on-card player bar hidden")
+
+  // 9) Hovering small video card (< 180x100 on screen) does NOT show on-card player bar
+  let (sx, sy2) = slot.engine.world_to_screen(510.0, 170.0)
+  t.move_to(canvas.0 + sx, canvas.1 + sy2)
+  t.run_for(120.0)
+  debug_assert(t.query(view::Role::Group, label="whiteboard-card-player") is None, "small video card (<180x100) hides on-card player bar")
+  t.dispose()
+}
+
+test "whiteboard: video editor speed menu opens via comma_ui menu_node, checks active rate, picks 1.5x with laid==0 idle_2s==0" {
+  let (m, _cmds, slot) = wb_video_board("wb_vspeed")
+  let v = wb_video_node("v1", "clip.mp4", 120.0, 30000, 1)
+  let _ = slot.engine.add_node(v, select=true, 1000L)
+  slot.engine.doc = comma_board::BoardDoc::{ ..slot.engine.doc, camera: comma_board::BoardCamera::{ x: 0.0, y: 0.0, zoom: 1.0 } }
+  slot.bump_chrome()
+
+  let t = wb_mount_panel(m, "wb_vspeed", w=1040.0, h=680.0)
+  t.run_for(300.0)
+
+  // Open Video Editor Bar
+  wb_tap_button(t, msg("whiteboard_video_editor"))
+  t.run_for(650.0)
+  debug_assert(wb_editor_open(t), "editor bar opens")
+
+  // Tap speed button (1×) -> real comma_ui menu opens above & right-aligned with 0.5× / 1× (checked) / 1.5× / 2×
+  wb_tap_button(t, msg("whiteboard_video_speed") + " 1×")
+  t.run_for(200.0)
+  debug_assert(t.query(view::Role::Menu, label=msg("whiteboard_video_speed")) is Some(_), "real speed menu opens")
+  debug_assert(t.query(view::Role::MenuItem, label="0.5×") is Some(_), "0.5x menu item present")
+  debug_assert(t.query(view::Role::MenuItemCheckbox, label="1×", checked=view::Check::On) is Some(_), "1x menu item checked")
+  debug_assert(t.query(view::Role::MenuItem, label="1.5×") is Some(_), "1.5x menu item present")
+  debug_assert(t.query(view::Role::MenuItem, label="2×") is Some(_), "2x menu item present")
+
+  // Press Escape while menu is open -> closes menu ONLY, editor bar stays open
+  t.key(ui::key_escape, mods=0)
+  t.run_for(250.0)
+  debug_assert(t.query(view::Role::Menu, label=msg("whiteboard_video_speed")) is None, "Esc closes speed menu")
+  debug_assert(wb_editor_open(t), "Esc from speed menu keeps editor bar open")
+
+  // Re-open speed menu and pick 1.5× -> applies rate 1.5, closes menu, updates button label
+  wb_tap_button(t, msg("whiteboard_video_speed") + " 1×")
+  t.run_for(200.0)
+  let item_15 = t.get(view::Role::MenuItem, label="1.5×").rect
+  t.tap(item_15.0 + item_15.2 * 0.5, item_15.1 + item_15.3 * 0.5)
+  t.run_for(250.0)
+  debug_assert(t.query(view::Role::Menu, label=msg("whiteboard_video_speed")) is None, "picking 1.5x closes menu")
+  let rate_after = match slot.engine.find_node("v1") {
+    Some(n) => match n.video { Some(vd) => vd.playback_rate; None => 0.0 }
+    None => 0.0
+  }
+  debug_assert((rate_after - 1.5).abs() < 0.01, "video playback_rate updated to 1.5, got \{rate_after}")
+  debug_assert(t.query(view::Role::Button, label=msg("whiteboard_video_speed") + " 1.5×") is Some(_), "speed button updates to 1.5×")
+
+  // Verify 4pt spacing between speed button and loop button + ui_craft + laid==0 / idle_2s==0
+  let rate_r = t.get(view::Role::Button, label=msg("whiteboard_video_speed") + " 1.5×").rect
+  let loop_r = t.get(view::Role::Button, label=msg("whiteboard_video_loop")).rect
+  let gap_pt = loop_r.0 - (rate_r.0 + rate_r.2)
+  debug_assert((gap_pt - comma_tokens::space_xs).abs() < 0.6, "speed-to-loop gap must be 4pt (space_xs), got \{gap_pt}")
+  t.assert_ui_craft()
+  t.tree_frames_from_now()
+  t.run_for(2000.0)
+  debug_assert(wb_laid_total(t) == 0 && t.idle_said() is None, "after selecting 1.5x, laid==0 and idle_2s==0 (laid=\{wb_laid_total(t)})")
+  t.dispose()
+}

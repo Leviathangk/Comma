@@ -1,0 +1,210 @@
+// A device's screen previewed in its card in a message (ScreenLink.tsx `ScreenPeek`), over the same `ScreenWay` as the
+// sidebar's views: a view that only looks and wakes nothing (`peek`), its picture at most 640 pixels a side and about
+// twice a second at the station, open only while its card is seen. A simulator sends JPEG pictures, an Android device
+// H.264 alone; each frame shown or let go is acknowledged. One that ends, is refused or has no answer in 20 s opens
+// again after 5 s, the last picture staying meanwhile; no longer seen, its picture and its decoder go at once.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_mesh"
+import "comma_protocol"
+import "signals"
+import "ui"
+import "view"
+
+// The picture a preview asks for, in pixels a side at most: the card's width, twice over (`PEEK_SIZE`).
+let peek_side : Int = 640
+// One that could not open, or ended, opens again after this, while its card is seen (`PEEK_AGAIN_MS`).
+let peek_again_ms : Double = 5000.0
+// One with no answer from its station after this gives up (`PEEK_OPEN_MS`).
+let peek_open_ms : Double = 20000.0
+// So many previews decode video at once in the app (`videoPeeks`); one more goes, and asks again later.
+let peek_videos_most : Int = 2
+let peek_videos : signals::Ref[Int] = signals::ref_new(0)
+
+struct ScreenPeek {
+  way : ScreenWay
+  log : (String) -> Unit
+  device : String
+  screen : comma_app_state::ListedDevice
+  node : view::View
+  drawn : signals::Signal[Bool]
+  // The pictures' stream while its card is seen, and the number of that time (0: not seen).
+  mut stream : Option[ui::Stream]
+  turn : signals::Signal[Int]
+  mut turns : Int
+  // The view open now (-1 none), by the number of the one it is; its frames handed over and not done yet.
+  mut gen : Int
+  mut call : Int
+  mut reader : comma_mesh::ScreenFrameReader
+  waiting : Array[Int64]
+  mut jpeg : Bool
+  // It holds one of the app's video previews.
+  mut decoding : Bool
+  // Its decoder's breaks in a row, no frame shown between.
+  mut failures : Int
+  // What it last said of a failure: one that asks again every few seconds says the same thing once.
+  mut said : String
+  mut cancel : () -> Unit
+}
+
+// The preview of `screen` in `slot` (`ScreenPort.peek`), `log` told why one did not open.
+fn screen_peek(way : ScreenWay, log : (String) -> Unit, slot : view::View, device : String, screen : comma_app_state::ListedDevice) -> comma_app::ScreenPeeked {
+  // (without a video decoder the card keeps its mark, as ScreenPeek without `VideoDecoder`)
+  if !signals::untracked(fn() { ui::h264_here() }) { return comma_app::screen_peeked_none() }
+  let p = ScreenPeek::{
+    way, log, device, screen, node: slot, drawn: signals::signal(false), stream: None, turn: signals::signal(0), turns: 0, gen: 0, call: -1,
+    reader: comma_mesh::ScreenFrameReader::new(), waiting: [], jpeg: false, decoding: false, failures: 0, said: "", cancel: fn() { () },
+  }
+  slot.switch_by(fn() { p.turn.get() }, fn(at : view::View, _turn : Int) {
+    let _ = at.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).points(view::Live::Is(false))
+    match p.stream {
+      Some(s) => {
+        let _ = ui::stream(at, s, fit=ui::Fit::FitCoverFrom(0.5, 0.0)).over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+      }
+      None => ()
+    }
+  })
+  let _ = slot.owns(fn() { p.show(false) })
+  comma_app::ScreenPeeked::{ drawn: fn() { p.drawn.get() }, show: fn(on : Bool) { p.show(on) } }
+}
+
+fn ScreenPeek::show(self : ScreenPeek, on : Bool) -> Unit {
+  if on == (self.stream is Some(_)) { return }
+  if on {
+    self.stream = Some(ui::Stream::new(shown=fn(ts : Double) { self.frame_done(ts) }, broken=fn() { self.broke() }))
+    self.turns += 1
+    self.turn.set(self.turns)
+    self.open()
+  } else {
+    self.drop()
+    // (at once: its page left, the node that shows it stays)
+    match self.stream { Some(s) => s.close(); None => () }
+    self.stream = None
+    self.drawn.set(false)
+    self.turn.set(0)
+  }
+}
+
+fn ScreenPeek::open(self : ScreenPeek) -> Unit {
+  self.drop()
+  let gen = self.gen
+  self.reader = comma_mesh::ScreenFrameReader::new()
+  self.cancel = ui::after(self.node, peek_open_ms, fn() {
+    // (answered with nothing to show yet, it stays)
+    if !(self.way.opened)(self.call) {
+      self.failed("no answer in 20 s")
+      self.again_later()
+    }
+  })
+  let ask = comma_mesh::screen_ask(["jpeg", "h264"], false, instance=self.screen.instance, side=peek_side, peek=true)
+  let call = (self.way.open)(self.device, "", self.screen.id, ask, fn(b : Bytes) {
+    if gen == self.gen { self.bytes(b) }
+  }, fn(code : String, why : String) {
+    if gen == self.gen {
+      if code != "" { self.failed(if why != "" { why } else { code }) }
+      self.call = -1
+      self.again_later()
+    }
+  })
+  // (refused as it was asked: nothing of it is open)
+  if gen == self.gen { self.call = call }
+}
+
+// The view given up here, and what waits for it: nothing more of it is heard.
+fn ScreenPeek::drop(self : ScreenPeek) -> Unit {
+  self.gen += 1
+  (self.cancel)()
+  self.cancel = fn() { () }
+  let call = self.call
+  self.call = -1
+  self.waiting.clear()
+  self.failures = 0
+  if self.decoding {
+    self.decoding = false
+    peek_videos.v = peek_videos.v - 1
+  }
+  if call >= 0 { (self.way.close)(call) }
+}
+
+fn ScreenPeek::again_later(self : ScreenPeek) -> Unit {
+  self.drop()
+  self.cancel = ui::after(self.node, peek_again_ms, fn() { self.open() })
+}
+
+fn ScreenPeek::failed(self : ScreenPeek, why : String) -> Unit {
+  if why != self.said {
+    self.said = why
+    (self.log)("comma_desktop: screen preview of " + self.screen.id + " did not open: " + why)
+  }
+}
+
+fn ScreenPeek::write(self : ScreenPeek, b : Bytes) -> Unit {
+  if self.call >= 0 { (self.way.write)(self.call, b) }
+}
+
+fn ScreenPeek::bytes(self : ScreenPeek, b : Bytes) -> Unit {
+  let frames = match self.reader.push(b) {
+    Ok(fs) => fs
+    Err(why) => {
+      self.failed(why)
+      self.again_later()
+      return
+    }
+  }
+  let gen = self.gen
+  for f in frames {
+    // (a frame before ended the view)
+    if gen != self.gen { return }
+    match (comma_mesh::screen_event(f.0, f.1), self.stream) {
+      (Some(comma_mesh::ScreenEvent::Config(c)), Some(s)) => {
+        self.said = ""
+        self.failures = 0
+        self.jpeg = c.codec == "jpeg"
+        if !self.jpeg {
+          if !self.decoding {
+            if peek_videos.v >= peek_videos_most {
+              self.again_later()
+              return
+            }
+            peek_videos.v = peek_videos.v + 1
+            self.decoding = true
+          }
+          s.h264(comma_protocol::base64_decode(c.description).unwrap_or(Bytes::new(0)), c.width, c.height)
+        }
+      }
+      (Some(comma_mesh::ScreenEvent::Video(key, ts, data)), Some(s)) => {
+        self.waiting.push(ts)
+        if self.jpeg { s.jpeg(data, ts.to_double()) } else { s.frame(data, key, ts.to_double()) }
+      }
+      _ => ()
+    }
+  }
+}
+
+// A frame drawn or let go: acknowledged, where it is of the view open now.
+fn ScreenPeek::frame_done(self : ScreenPeek, ts : Double) -> Unit {
+  let at = ts.to_int64()
+  for i, w in self.waiting {
+    if w == at {
+      let _ = self.waiting.remove(i)
+      self.write(comma_mesh::screen_ack(at))
+      if self.stream is Some(s) && s.shown_at() == Some(ts) {
+        self.failures = 0
+        self.drawn.set(true)
+      }
+      return
+    }
+  }
+}
+
+// The decoder lost its state: a key frame asked, and at the third break in a row the view opens again after its wait.
+fn ScreenPeek::broke(self : ScreenPeek) -> Unit {
+  if self.call < 0 || self.jpeg { return }
+  self.failures += 1
+  if self.failures >= decoder_failures {
+    self.again_later()
+  } else {
+    self.write(comma_mesh::screen_keyframe())
+  }
+}

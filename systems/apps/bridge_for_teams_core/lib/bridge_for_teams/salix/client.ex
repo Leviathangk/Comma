@@ -1252,8 +1252,22 @@ defmodule BridgeForTeams.Salix.Client do
   end
 
   @callback group_coverage(binary(), atom(), list()) :: {:ok, map()} | {:error, term()}
+  @callback get_task_loops(group_id :: String.t(), conversation_ids :: [String.t()]) ::
+              {:ok, %{String.t() => map()}} | {:error, term()}
+  @callback create_preset_reflection_task(map()) :: {:ok, map()} | {:error, term()}
+  @optional_callbacks create_preset_reflection_task: 1
+  @callback install_reflection_loop(String.t(), String.t(), String.t(), map()) ::
+              {:ok, term()} | {:error, term()}
+  @optional_callbacks install_reflection_loop: 4
+
+  @callback lookup_task_create_request(
+              group_id :: String.t(),
+              request_identity :: String.t()
+            ) :: {:ok, map()} | {:error, term()}
 
   @optional_callbacks group_coverage: 3,
+                      get_task_loops: 2,
+                      lookup_task_create_request: 2,
                       servable_models: 1,
                       platform_router: 1,
                       get_signal_number: 1,

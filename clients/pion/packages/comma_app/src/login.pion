@@ -19,10 +19,6 @@ import "view"
 /// Login.tsx VERIFICATION_CODE_LENGTH.
 pub let code_length : Int = 6
 
-///|
-/// Login.tsx DEFAULT_LOGIN_COPY's resend countdown start (resendSeconds = 60).
-pub let resend_seconds : Int = 60
-
 fn ensure_app_icon(loaded : Array[String], channel : String) -> String {
   let ch = if channel == "dev" || channel == "staging" { channel } else { "prod" }
   let key = "mem:comma-app-icon/" + ch
@@ -186,7 +182,7 @@ fn code_step(parent : view::View, m : comma_app_state::AppModel, resend_left : (
   let field = ui::Field::new()
   let code = fn() { match m.login.get() { comma_app_state::LoginStage::Code(_, c) => c; _ => "" } }
   let addr = fn() { match m.login.get() { comma_app_state::LoginStage::Code(a, _) => a; _ => "" } }
-  let refused = signals::computed(fn(_last : Option[Bool]) { match m.trouble.get() { comma_app_state::LoginTrouble::CodeRejected(_) => true; _ => false } }, loc="login.pion:refused")
+  let refused = signals::computed(fn(_last : Option[Bool]) { match m.trouble.get() { comma_app_state::LoginTrouble::CodeRejected(_) | comma_app_state::LoginTrouble::CodeUnchecked(_) => true; _ => false } }, loc="login.pion:refused")
   let rejected = fn() { refused.get() }
   let waits = signals::computed(fn(_last : Option[Bool]) { m.login_busy.get() }, loc="login.pion:waits_code")
   let busy = fn() { waits.get() }
@@ -389,8 +385,11 @@ fn code_step(parent : view::View, m : comma_app_state::AppModel, resend_left : (
     })
     step.show(rejected, fn(e : view::View) -> Unit {
       let _ = e.width(view::Live::Is(Some(360.0))).gap(view::Live::Is(comma_tokens::space_md))
-      let _ = words_node(e, fn() { match m.trouble.get() { comma_app_state::LoginTrouble::CodeRejected(w) => w; _ => "" } }, comma_tokens::type_small, fn() { comma_ui::colors().text_error_primary }, wrap=true)
-      let _ = comma_ui::button_node(e, fn() { msg("auth_try_again") }, fn() { m.act(comma_app_state::AppAction::RetryCode) }, hierarchy=comma_ui::Hierarchy::LinkGray, size=comma_ui::Size::Medium, disabled=busy)
+      let _ = words_node(e, fn() { match m.trouble.get() { comma_app_state::LoginTrouble::CodeRejected(w) | comma_app_state::LoginTrouble::CodeUnchecked(w) => w; _ => "" } }, comma_tokens::type_small, fn() { comma_ui::colors().text_error_primary }, wrap=true)
+      // (LoginScreen.tsx `onRetry`: only a check that got no answer; a code the server refused is typed anew)
+      e.show(fn() { m.trouble.get() is comma_app_state::LoginTrouble::CodeUnchecked(_) }, fn(b : view::View) -> Unit {
+        let _ = comma_ui::button_node(b, fn() { msg("auth_try_again") }, fn() { m.act(comma_app_state::AppAction::RetryCode) }, hierarchy=comma_ui::Hierarchy::LinkGray, size=comma_ui::Size::Medium, disabled=busy)
+      })
     })
     // (Didn't receive the code? then the countdown till another can be asked, or Resend: link-gray sm)
     let _ = step.box(fn(r : view::View) -> Unit {
@@ -400,11 +399,12 @@ fn code_step(parent : view::View, m : comma_app_state::AppModel, resend_left : (
       // turns: the countdown's words while it runs (a still button), then Resend, link-gray sm `font-regular
       // text-primary`, under the hand `hover:text-button-tertiary-fg-hover`)
       let counting = fn() { resend_left() > 0 }
+      let longest = fn() { let (s, _) = m.resend_wait.get(); if s > comma_app_state::resend_seconds { s } else { comma_app_state::resend_seconds } }
       let words = fn() { if counting() { msg("auth_resend_countdown", args=[("seconds", resend_left().to_string())]) } else { msg("auth_resend") } }
       let _ = r.box(fn(slot : view::View) -> Unit {
         let _ = slot.box(fn(room : view::View) -> Unit {
           let _ = room.alpha(view::Live::Is(0.0)).points(view::Live::Is(false))
-          let _ = words_node(room, fn() { msg("auth_resend_countdown", args=[("seconds", resend_seconds.to_string())]) }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary })
+          let _ = words_node(room, fn() { msg("auth_resend_countdown", args=[("seconds", longest().to_string())]) }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary })
         })
         let _ = slot.box(fn(o : view::View) -> Unit {
           let _ = o.over(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Start)))
@@ -577,7 +577,7 @@ fn web_trouble_words(m : comma_app_state::AppModel) -> String {
   match m.trouble.get() {
     comma_app_state::LoginTrouble::BadEmail => msg("auth_enter_email")
     comma_app_state::LoginTrouble::Refused(w) => w
-    comma_app_state::LoginTrouble::CodeRejected(w) => w
+    comma_app_state::LoginTrouble::CodeRejected(w) | comma_app_state::LoginTrouble::CodeUnchecked(w) => w
     comma_app_state::LoginTrouble::GoogleRefused(w) => w
     _ => ""
   }
@@ -757,10 +757,9 @@ fn stage_motion(s : view::View, here : () -> Bool, enters : Bool) -> Unit {
 // cross-fade; under it the kept accounts list (P1-115), the page's message (`.app-login-message`), and the desktop
 // local compute management entry (P2-204))
 fn staged_stage(shell : view::View, m : comma_app_state::AppModel, local_compute_open : signals::Signal[Bool]) -> Unit {
-  // (Resend's countdown: from each code sent, LoginScreen.tsx `resendSeconds`; the address's wait from what the
-  // server said)
+  // (Resend's countdown and the address's wait: what the core says is left, LoginScreen.tsx `resendSeconds`)
   let resend_due = signals::signal(0.0)
-  shell.reacts(fn() { m.code_sent.get() }, fn(_n : Int) -> Unit { resend_due.set(shell.cause_at() + resend_seconds.to_double() * 1000.0) })
+  shell.reacts(fn() { m.resend_wait.get() }, fn(w : (Int, Int)) -> Unit { resend_due.set(shell.cause_at() + w.0.to_double() * 1000.0) })
   let resend_left = seconds_left(shell, fn() { resend_due.get() })
   let cool_due = signals::signal(("", 0.0))
   shell.reacts(fn() { m.login_cooldown.get() }, fn(c : (String, Int, Int)) -> Unit {
@@ -1034,7 +1033,7 @@ fn local_compute_login_modal(layer : comma_ui::Layer, m : comma_app_state::AppMo
       let _ = o.over(view::Live::Is(true)).modal(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl)))
       let menus = comma_ui::Layer::new()
       let _ = o.box(fn(sc : view::View) -> Unit {
-        let _ = sc.over(view::Live::Is(true)).on_press(close).alpha(view::Live::By(fn() { e.shown(sc) })).ground(view::Live::By(fn() { if comma_ui::is_dark() { comma_tokens::palette_alpha_black30 } else { comma_tokens::palette_alpha_black10 } }))
+        let _ = sc.over(view::Live::Is(true)).as_ground().on_press(close).alpha(view::Live::By(fn() { e.shown(sc) })).ground(view::Live::By(fn() { if comma_ui::is_dark() { comma_tokens::palette_alpha_black30 } else { comma_tokens::palette_alpha_black10 } }))
       })
       let card_at = o.box(fn(_c : view::View) -> Unit { () })
       comma_ui::layer_node(o, menus)

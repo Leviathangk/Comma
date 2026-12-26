@@ -1,0 +1,230 @@
+// The New task window over the core: a computer's model with its effort, from the station's check to the Task made and
+// back after a restart; and a coding session's repositories, read ahead of the window and shown at once from the
+// device. Made-up data.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_core"
+import "view"
+
+let ne_overview : String = "{\"profiles\":[{\"id\":\"work\",\"name\":\"Work\",\"runtimes\":[\"codex\"],\"model\":\"gpt-a\",\"models\":[\"gpt-a\",\"gpt-b\",\"gpt-c\"],\"check\":{\"modelEfforts\":{\"codex\":{\"gpt-b\":[\"low\",\"high\"],\"gpt-c\":[]}}}}]}"
+
+// (the station's `/overview` answered)
+fn ne_say(h : comma_core::FakeHost) -> Unit {
+  for a in h.mesh_asks {
+    if a.1.path == "/overview" {
+      h.mesh_done(a.0, comma_core::MeshResult::MeshAnswered(200, [], ne_overview.to_bytes()))
+      return
+    }
+  }
+  abort("no overview asked")
+}
+
+fn ne_machines(r : Run) -> Unit {
+  debug_assert(warm_answer_list(r, warm_lab) && r.app.host.respond("GET", ws_demo_path + "/devices?limit=50", 200, warm_none), "machines")
+  r.b.sync()
+}
+
+test "New task effort: a computer's model says the efforts its check reported; the one chosen makes the Task and comes back after a restart" {
+  let hold = NtHold::{ on: false }
+  let r = nt_run(hold, [], mesh=false)
+  let (t, _) = nt_window(r)
+  let h = r.app.host
+  hold.on = true
+  h.core.set_station_mesh(true)
+  r.b.sync()
+  ne_machines(r)
+  r.b.act(comma_app_state::AppAction::OpenNewTask)
+  t.run_shown(300.0)
+  cold_link(h)
+  ne_say(h)
+  r.b.sync()
+  t.run_shown(300.0)
+  let efforts : Array[String] = []
+  for x in r.b.model.new_task_computer.get().runs {
+    efforts.push(x.model + ":" + x.efforts.join(","))
+  }
+  debug_assert(efforts == ["gpt-a:minimal,low,medium,high,xhigh", "gpt-b:low,high", "gpt-c:"], "as reported, else the runtime's: " + efforts.join(" "))
+  r.b.act(comma_app_state::AppAction::NewTaskComputerRun("work\tgpt-b", "high"))
+  t.run_shown(300.0)
+  debug_assert(h.core.new_task_station_runs("") == [("st_lab", "work\tgpt-b", "high")] && h.core.new_task_choice("") is Some(("station:st_lab", _)), "kept on the device")
+  nt_type(t, "Run the tests")
+  t.click(view::Role::Button, label=comma_app::msg("common_create"))
+  t.run_shown(300.0)
+  let mut body = ""
+  for a in h.mesh_asks {
+    if a.1.path == "/sessions" { body = a.1.body.unwrap_or("") }
+  }
+  debug_assert(body.contains("\"runtime\":\"codex\",\"profile\":\"work\",\"model\":\"gpt-b\",\"effort\":\"high\""), "sent: " + body)
+  t.dispose()
+  // (a restart: the run and its effort back on the chip before the station answers)
+  let n = cold_run(h, "u_demo")
+  let (t, _) = nt_window(n)
+  n.b.act(comma_app_state::AppAction::OpenNewTask)
+  t.run_shown(16.0)
+  debug_assert(n.b.model.new_task_computer_effort_now("st_lab") == "high" && t.query(view::Role::Button, label="gpt-b high") is Some(_), "back at once")
+  t.dispose()
+}
+
+test "New task ahead: where the last Task was a coding session's, its repositories are read once as the app comes to the workspace, and shown at once from the device" {
+  let hold = NtHold::{ on: false }
+  let prior = nt_run(hold, [], mesh=false)
+  let old = prior.app.host
+  let repos = ws_demo_path + "/coding/repos?page=1"
+  hold.on = true
+  prior.b.sync()
+  debug_assert(asked(prior, "GET", repos) == 0, "no coding session here yet")
+  old.cmd(comma_core::CoreCmd::KeepNewTaskChoice("", "sandbox:example/site", ""))
+  let r = cold_run(old, "u_demo")
+  let h = r.app.host
+  let (t, _) = nt_window(r)
+  for _ in 0..<4 {
+    r.b.sync()
+    t.run_shown(300.0)
+  }
+  debug_assert(r.b.model.new_task.get() is None && asked(r, "GET", repos) == 1, "read once, the window closed: " + asked(r, "GET", repos).to_string())
+  debug_assert(h.respond("GET", repos, 200, "{\"repos\":[{\"owner\":\"example\",\"name\":\"repo\",\"default_branch\":\"main\"},{\"owner\":\"example\",\"name\":\"site\",\"default_branch\":\"trunk\"}]}"), "answered")
+  r.b.act(comma_app_state::AppAction::OpenNewTask)
+  t.run_shown(300.0)
+  debug_assert(asked(r, "GET", repos) == 2 && nt_drawn(t, "example/site"), "shown while the window reads again: \{nt_drawn_list(t)}")
+  debug_assert(h.respond("GET", ws_demo_path + "/coding/repos/example/site/branches?page=1", 200, "{\"branches\":[\"trunk\",\"dev\"]}"), "its branches")
+  t.dispose()
+  // (a restart within the minute: nothing read ahead, both lists there as the window opens)
+  let n = cold_run(h, "u_demo")
+  let (t, _) = nt_window(n)
+  debug_assert(asked(n, "GET", repos) == 0, "read a moment ago")
+  n.b.act(comma_app_state::AppAction::OpenNewTask)
+  t.run_shown(16.0)
+  n.b.sync()
+  debug_assert(match n.app.host.core.coding_repos().repos { Some(xs) => xs.length() == 2; None => false }, "the repositories at once")
+  debug_assert(n.app.host.core.coding_branches("example", "site") == Some(["trunk", "dev"]), "the branches at once")
+  t.dispose()
+}
+
+test "New task ahead: a workspace come to again is asked for again, one left alone is not" {
+  let hold = NtHold::{ on: false }
+  let r = nt_run(hold, [], mesh=false)
+  r.b.team(comma_core::TeamCmd::CreateTeam("Test", "test-team"))
+  hold.on = true
+  let h = r.app.host
+  let repos = ws_demo_path + "/coding/repos?page=1"
+  h.cmd(comma_core::CoreCmd::KeepNewTaskChoice("ws_demo", "sandbox:example/repo", ""))
+  r.b.sync()
+  debug_assert(asked(r, "GET", repos) == 0, "in the team")
+  h.cmd(comma_core::CoreCmd::SelectWorkspace("ws_demo"))
+  r.b.sync()
+  debug_assert(h.respond("GET", repos, 200, "{\"repos\":[]}"), "read as it is come to")
+  h.advance(61000L)
+  r.b.sync()
+  debug_assert(asked(r, "GET", repos) == 1, "never polled")
+  h.cmd(comma_core::CoreCmd::SelectWorkspace("ws_team"))
+  r.b.sync()
+  h.cmd(comma_core::CoreCmd::SelectWorkspace("ws_demo"))
+  r.b.sync()
+  debug_assert(asked(r, "GET", repos) == 2, "come to again")
+}
+
+test "New task effort: with a file too, the effort chosen makes the Task" {
+  let r = computer_draft_run()
+  let h = r.app.host
+  r.b.act(comma_app_state::AppAction::NewTaskSetTarget(comma_app_state::NewTaskTarget::TargetComputer("st_a")))
+  cold_link(h)
+  ne_say(h)
+  r.b.sync()
+  r.b.act(comma_app_state::AppAction::NewTaskComputerRun("work\tgpt-b", "high"))
+  r.b.attach(comma_app_state::new_task_thread, [("f", "report.pdf", "pdf".to_bytes())], true)
+  h.mesh_done(h.mesh_asks[h.mesh_asks.length() - 1].0, comma_core::MeshResult::MeshAnswered(200, [], "{\"name\":\"report.pdf\",\"path\":\"/uploads/first\",\"size\":3}".to_bytes()))
+  r.b.sync()
+  r.b.act(comma_app_state::AppAction::NewTaskType("Read it"))
+  r.b.act(comma_app_state::AppAction::NewTaskSubmit)
+  r.b.sync()
+  let mut body = ""
+  for a in h.mesh_asks {
+    if a.1.path == "/sessions" { body = a.1.body.unwrap_or("") }
+  }
+  debug_assert(body.contains("\"model\":\"gpt-b\",\"effort\":\"high\""), "sent: " + body)
+}
+
+let ne_catalog : String = "{\"sources\":{\"claude\":{\"name\":\"Claude\",\"kind\":\"subscription\"}},\"models\":[" +
+  "{\"id\":\"claude-opus-5-5\",\"name\":\"Opus 5.5\",\"family\":\"Opus\",\"vendor\":\"anthropic\",\"efforts\":[\"low\",\"high\"],\"routes\":{\"claude\":{\"model\":\"claude-opus-5-5\",\"protocol\":\"anthropic\"}}}]}"
+
+// (what a coding sandbox can run on, read: Codex alone, Claude Code on Lin's subscription, and Opus 5.5 on it)
+fn ne_models(r : Run) -> Unit {
+  let h = r.app.host
+  debug_assert(h.respond("GET", "/v1/comma/model-catalog", 200, ne_catalog), "catalog")
+  debug_assert(h.respond("GET", ws_demo_path + "/subscription-accounts", 200, "{\"accounts\":[{\"id\":\"pf_cl\",\"name\":\"Lin's Claude\",\"credential_kind\":\"subscription_oauth\",\"source\":\"claude\",\"disabled\":false,\"status\":\"active\",\"version\":\"1\"}],\"next\":\"\"}"), "profiles")
+  debug_assert(h.respond("GET", ws_demo_path + "/agent-models", 200, "{\"workspace_id\":\"ws_demo\",\"agents\":{\"router\":{\"agent_id\":\"ag_r\",\"name\":\"Comma\",\"role\":\"router\"}},\"task_model\":{\"selection\":{\"kind\":\"builtin\"}}}"), "agents")
+  r.b.sync()
+}
+
+test "New task effort: a coding sandbox's model with its effort makes the Task, again the same on Retry, and comes back after a restart" {
+  let hold = NtHold::{ on: false }
+  let r = nt_run(hold, [])
+  let h = r.app.host
+  let m = r.b.model
+  let (t, _) = nt_window(r)
+  hold.on = true
+  let coding = ws_demo_path + "/coding/sessions"
+  let repo = comma_app_state::NewTaskTarget::TargetRepo("example", "repo", "")
+  let opus = "claude\tpf_cl\tclaude-opus-5-5"
+  r.b.act(comma_app_state::AppAction::OpenNewTask)
+  r.b.act(comma_app_state::AppAction::NewTaskSetTarget(repo))
+  t.run_shown(300.0)
+  ne_models(r)
+  r.b.act(comma_app_state::AppAction::NewTaskSandboxRun(opus, "high"))
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::Button, label="Opus 5.5 high") is Some(_), "on the chip: \{nt_drawn_list(t)}")
+  debug_assert(h.core.new_task_sandbox_run("") == (opus, "high") && h.core.new_task_choice("") is Some(("sandbox:example/repo", _)), "kept on the device")
+  nt_type(t, "Fix the footer")
+  let key = match nt_draft(m) { Some(d) => d.key; None => "" }
+  t.click(view::Role::Button, label=comma_app::msg("station_task_create"))
+  t.run_shown(300.0)
+  debug_assert(h.respond("POST", coding, 500, "{\"error\":\"internal_error\"}"), "refused")
+  r.b.sync()
+  // (another chosen since: a Retry is still the Task that was sent)
+  r.b.act(comma_app_state::AppAction::NewTaskSandboxRun(opus, "low"))
+  r.b.act(comma_app_state::AppAction::NewTaskRetry(key))
+  r.b.sync()
+  let bodies = nt_bodies(r, "POST", coding)
+  debug_assert(bodies.length() == 2 && bodies[0] == bodies[1] && bodies[0].contains("\"model\":{\"provider\":\"claude\",\"model\":\"claude-opus-5-5\",\"effort\":\"high\"},\"account_id\":\"pf_cl\""), "sent: \{bodies.join(" ")}")
+  // (an effort the run does not offer is not asked for)
+  r.b.act(comma_app_state::AppAction::OpenNewTask)
+  r.b.act(comma_app_state::AppAction::NewTaskSetTarget(repo))
+  r.b.act(comma_app_state::AppAction::NewTaskSandboxRun(opus, "xhigh"))
+  r.b.act(comma_app_state::AppAction::NewTaskType("Fix the header"))
+  r.b.act(comma_app_state::AppAction::NewTaskSubmit)
+  r.b.sync()
+  let bodies = nt_bodies(r, "POST", coding)
+  debug_assert(bodies.length() == 3 && bodies[2].contains("Fix the header") && !bodies[2].contains("effort"), "at its default: \{bodies.join(" ")}")
+  t.dispose()
+  r.b.act(comma_app_state::AppAction::NewTaskSandboxRun(opus, "low"))
+  r.b.sync()
+  let n = cold_run(h, "u_demo")
+  debug_assert(n.b.model.new_task_sandbox_run.get() == (opus, "low"), "back after a restart")
+}
+
+test "New task effort: a card remembered on a coding sandbox keeps its branch, and the run and effort in effect" {
+  let hold = NtHold::{ on: false }
+  let r = nt_run(hold, [])
+  let h = r.app.host
+  hold.on = true
+  let repo = comma_app_state::NewTaskTarget::TargetRepo("example", "repo", "")
+  let keep = fn() { r.b.effect(comma_app_state::Effect::KeepNewTaskSandboxNow(repo)); r.b.sync() }
+  r.b.act(comma_app_state::AppAction::OpenNewTask)
+  r.b.act(comma_app_state::AppAction::NewTaskSetTarget(repo))
+  r.b.sync()
+  // (nothing picked: the first run; its default branch once the repositories are read)
+  keep()
+  debug_assert(h.core.new_task_sandbox_run("") == ("codex\t\t", "") && h.core.new_task_choice("") is Some(("sandbox:example/repo", _)), "the first run")
+  ne_models(r)
+  debug_assert(h.respond("GET", ws_demo_path + "/coding/repos?page=1", 200, "{\"repos\":[{\"owner\":\"example\",\"name\":\"repo\",\"default_branch\":\"trunk\"}]}"), "repositories")
+  r.b.sync()
+  let opus = "claude\tpf_cl\tclaude-opus-5-5"
+  r.b.act(comma_app_state::AppAction::NewTaskSandboxRun(opus, "high"))
+  keep()
+  debug_assert(h.core.new_task_sandbox_run("") == (opus, "high") && h.core.new_task_choice("") is Some(("sandbox:example/repo@trunk", _)), "the one chosen, on the default branch")
+  // (the run chosen is gone: what ran instead)
+  r.b.act(comma_app_state::AppAction::NewTaskSandboxRun("claude\tpf_gone\t", "high"))
+  keep()
+  debug_assert(h.core.new_task_sandbox_run("") == ("codex\t\t", "high"), "what ran instead: \{h.core.new_task_sandbox_run("").0}")
+}

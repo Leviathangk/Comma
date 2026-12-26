@@ -3,7 +3,7 @@ defmodule CommaWeb.CORS do
 
   import Plug.Conn
 
-  @allowed_headers "authorization,content-type,if-none-match,range,x-comma-session-transport,x-comma-session-lifecycle-version,x-comma-expected-auth-session-id,x-comma-client,x-comma-client-capabilities,x-comma-app-via,x-comma-app-method,x-comma-app-version"
+  @allowed_headers "authorization,content-type,if-match,if-none-match,range,x-comma-session-transport,x-comma-session-lifecycle-version,x-comma-expected-auth-session-id,x-comma-client,x-comma-client-capabilities,x-comma-app-via,x-comma-app-method,x-comma-app-version,x-whiteboard-conn-id"
   @allowed_methods "GET,POST,PATCH,PUT,DELETE,OPTIONS"
   @exposed_headers "accept-ranges,content-range,etag,retry-after,x-comma-bundle-digest,x-comma-app-version"
 
@@ -32,7 +32,8 @@ defmodule CommaWeb.CORS do
       # Single-use ticket WebSocket (never cookie-authenticated, upgraded from
       # Electron `assets://.` and web/native clients): skip first-party Origin
       # rejection without emitting any CORS allow-origin/credentials headers.
-      CommaWeb.DictationSocket.public_path?(conn.request_path) ->
+      CommaWeb.DictationSocket.public_path?(conn.request_path) or
+          CommaWeb.WhiteboardRealtimeSocket.public_path?(conn.request_path) ->
         conn
 
       true ->

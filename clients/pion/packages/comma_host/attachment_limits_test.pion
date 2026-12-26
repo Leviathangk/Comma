@@ -1,0 +1,163 @@
+// How many files a message takes (protocol.ts `MAX_ATTACHMENTS_PER_MESSAGE`, attachmentQuota.ts `pickQuota`,
+// useTaskAttachments.ts `attach`): eight uploads, a conversation's files from this computer on their own up to fifty, a
+// new Task's and a question card's files eight whatever they are; the one past them is left out and said with its bound.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_bridge"
+import "comma_i18n"
+import "hostapi"
+import "signals"
+import "ui"
+
+fn lim_drops(names : String, from : Int, to : Int, ext : String) -> Array[ui::DroppedPath] {
+  let out : Array[ui::DroppedPath] = []
+  for i in from..<to { out.push(lph_drop(names + i.to_string() + ext, 5.0)) }
+  out
+}
+
+fn lim_bytes(from : Int, to : Int) -> Array[(String, Bytes)] {
+  let out : Array[(String, Bytes)] = []
+  for i in from..<to { out.push(("up" + i.to_string() + ".txt", bytes_of(2))) }
+  out
+}
+
+// (how many of `thread`'s files are on it, and what its failed ones say)
+fn lim_held(b : comma_bridge::Bridge, thread : String) -> (Int, Array[String]) {
+  let mut n = signals::untracked(fn() { b.model.attachments_for(thread) }).length()
+  let said : Array[String] = []
+  for d in signals::untracked(fn() { b.model.pasted_for(thread) }).items {
+    match d.status {
+      comma_app_state::AttachmentStatus::AttachFailed(why) => said.push(d.name + ": " + why)
+      _ => n = n + 1
+    }
+  }
+  (n, said)
+}
+
+let lim_eight : String = "Not attached: A message can include up to 8 attachments"
+let lim_fifty : String = "Not attached: A message can include up to 50 files from this computer"
+
+test "attachment limits: eight uploads go beside fifty files from this computer; one past either is left out, its own bound said" {
+  let b = signed_in()
+  let left : Array[Refusal] = []
+  let ended = fn(_a : Bool, r : Array[Refusal]) { left.extend(r) }
+  take_dropped_paths(b, "home", lim_drops("f", 0, 12, ".zip"), ended)
+  take_files_for(b, "home", lim_bytes(0, 8), ended)
+  debug_assert(left.length() == 0 && lim_held(b, "home") == (20, []), "twelve files beside eight uploads")
+  // (the ninth upload: given as bytes, a picture from this computer, one only the host can read)
+  take_files_for(b, "home", [("ninth.txt", bytes_of(2))], ended)
+  take_dropped_paths(b, "home", [lph_drop("ninth.gif", 5.0)], ended)
+  debug_assert(left == [Refusal::TooMany("ninth.txt"), Refusal::TooMany("ninth.gif")] && refusal_words(left) == lim_eight, "said: " + refusal_words(left))
+  debug_assert(lim_held(b, "home") == (20, ["ninth.txt: " + lim_eight, "ninth.gif: " + lim_eight]), "on the message: " + lim_held(b, "home").1.join("; "))
+  // (full of uploads, it takes files from this computer still, to the fiftieth)
+  left.clear()
+  take_dropped_paths(b, "home", lim_drops("f", 12, 51, ".zip"), ended)
+  debug_assert(left == [Refusal::TooManyLocal("f50.zip")] && refusal_words(left) == lim_fifty, "the fifty-first: " + refusal_words(left))
+  debug_assert(lim_held(b, "home").0 == 58 && lim_held(b, "home").1.contains("f50.zip: " + lim_fifty), "eight and fifty")
+  let both = refusal_words([Refusal::TooMany("a"), Refusal::TooManyLocal("b")])
+  debug_assert(both.contains("up to 8 attachments") && both.contains("up to 50 files from this computer"), "both said: " + both)
+}
+
+test "attachment limits: the bounds in Chinese" {
+  comma_app::set_locale(comma_i18n::Locale::ZhCn)
+  let many = refusal_words([Refusal::TooMany("a")])
+  let local = refusal_words([Refusal::TooManyLocal("a")])
+  comma_app::set_locale(comma_i18n::Locale::En)
+  debug_assert(many == "未添加：一条消息最多包含 8 个附件" && local == "未添加：一条消息最多包含 50 个本机文件", many + " " + local)
+}
+
+test "attachment limits: a new Task and a question's card take eight files, whatever they are and however they come" {
+  for thread in [comma_app_state::new_task_thread, comma_app_state::card_thread("q1")] {
+    let b = signed_in()
+    let left : Array[Refusal] = []
+    let ended = fn(_a : Bool, r : Array[Refusal]) { left.extend(r) }
+    take_dropped_paths(b, thread, lim_drops("f", 0, 5, ".zip"), ended, by_path=true)
+    take_files_for(b, thread, lim_bytes(0, 2), ended)
+    debug_assert(left.length() == 0 && lim_held(b, thread).0 == 7 && thread_attach_count(b.model, thread) == 7, thread + ": seven, each counted")
+    take_dropped_paths(b, thread, lim_drops("g", 0, 2, ".pdf"), ended, by_path=true)
+    debug_assert(left == [Refusal::TooMany("g1.pdf")] && refusal_words(left) == lim_eight, thread + ": the ninth said")
+    take_files_for(b, thread, [("late.txt", bytes_of(2))], ended)
+    debug_assert(left.length() == 2 && lim_held(b, thread).0 == 8, thread + ": eight stay")
+    if thread == comma_app_state::new_task_thread {
+      debug_assert(lim_held(b, thread).1 == ["g1.pdf: " + lim_eight, "late.txt: " + lim_eight], "on the window: " + lim_held(b, thread).1.join("; "))
+      // (one taken off leaves its place)
+      let gone : Array[String] = []
+      for d in b.attachments().of(thread).items { if d.name == "f0.zip" || d.status is comma_app_state::AttachmentStatus::AttachFailed(_) { gone.push(d.key) } }
+      for k in gone { b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::RemoveAttachment(k)))) }
+      left.clear()
+      take_dropped_paths(b, thread, lim_drops("h", 0, 2, ".pdf"), ended, by_path=true)
+      debug_assert(left == [Refusal::TooMany("h1.pdf")] && lim_held(b, thread).0 == 8, "its place taken")
+    }
+  }
+}
+
+test "attachment limits: a new Task's files still on their way through the worker hold their places" {
+  let b = signed_in()
+  let t = blank()
+  let w = held_worker()
+  let h = install_files(b, w.worker)
+  let thread = comma_app_state::new_task_thread
+  let left : Array[Refusal] = []
+  let ended = fn(_a : Bool, r : Array[Refusal]) { left.extend(r) }
+  // (a file said to be empty is looked at first, and what came with it waits)
+  let first = [lph_drop("empty.txt", 0.0)]
+  first.extend(lim_drops("f", 0, 6, ".zip"))
+  take_dropped_paths(b, thread, first, ended, by_path=true)
+  debug_assert(files_host_pending(thread) == (7, 0, 0L) && lim_held(b, thread).0 == 0, "seven on their way, each an upload")
+  take_dropped_paths(b, thread, lim_drops("g", 0, 2, ".zip"), ended, by_path=true)
+  debug_assert(left == [Refusal::TooMany("g1.zip")], "the ninth")
+  // (more there by the time they are through: past eight none goes)
+  b.attach(thread, [("k1", "pasted.txt", bytes_of(2))], true)
+  w.answer()
+  frames(t, 6)
+  debug_assert(files_host_pending_count(thread) == 0 && !b.model.intake_in_flight(thread), "none waits on")
+  debug_assert(left == [Refusal::TooMany("g1.zip"), Refusal::TooMany("f5.zip")], "told of the one there was no place left for")
+  let (n, said) = lim_held(b, thread)
+  debug_assert(n == 8 && said.contains("g1.zip: " + lim_eight) && said.length() >= 2, "eight, the rest said: " + n.to_string() + " " + said.join("; "))
+  h.close()
+  t.dispose()
+}
+
+test "attachment limits: a conversation's files from this computer that fill while others are in the worker stop at the fiftieth" {
+  let b = signed_in()
+  let t = blank()
+  let w = held_worker()
+  let h = install_files(b, w.worker)
+  let left : Array[Refusal] = []
+  let ended = fn(_a : Bool, r : Array[Refusal]) { left.extend(r) }
+  // (its eight uploads are there: they hold none of the fifty)
+  take_files_for(b, "home", lim_bytes(0, 8), ended)
+  take_dropped_paths(b, "home", lim_drops("f", 0, 45, ".zip"), ended)
+  // (a file said to be empty is looked at first, and what came with it waits)
+  let last = [lph_drop("empty.zip", 0.0)]
+  last.extend(lim_drops("g", 0, 4, ".zip"))
+  take_dropped_paths(b, "home", last, ended)
+  debug_assert(left.length() == 0 && files_host_pending("home").1 == 5 && lim_held(b, "home") == (53, []), "five on their way: " + files_host_pending("home").1.to_string())
+  // (two more there by the time they are through)
+  b.attach_paths("home", [("k1", "k1.zip", "/fixture/k1.zip", 5L), ("k2", "k2.zip", "/fixture/k2.zip", 5L)])
+  debug_assert(lim_held(b, "home") == (55, []), "forty-seven")
+  w.answer()
+  frames(t, 6)
+  debug_assert(files_host_pending_count("home") == 0 && files_host_pending("home").1 == 0, "none waits on")
+  debug_assert(left == [Refusal::TooManyLocal("g2.zip"), Refusal::TooManyLocal("g3.zip")], "told of the two there was no place left for: " + refusal_words(left))
+  let (n, said) = lim_held(b, "home")
+  debug_assert(n == 58 && said.contains("g2.zip: " + lim_fifty) && said.contains("g3.zip: " + lim_fifty), "eight and fifty: " + n.to_string() + " " + said.join("; "))
+  h.close()
+  t.dispose()
+}
+
+test "attachment limits: picked together for a new Task, files by path and one only the host can read share the eight" {
+  let b = signed_in()
+  let t = blank()
+  t.picks_held([("held.txt", bytes_of(4), "")])
+  let thread = comma_app_state::new_task_thread
+  let picked : Array[hostapi::Picked] = []
+  for i in 0..<8 { picked.push(hostapi::Picked::{ name: "f" + i.to_string() + ".zip", bytes: Bytes::new(0), held: 0, size: 5.0, src: "/fixture/f" + i.to_string() + ".zip" }) }
+  picked.push(hostapi::Picked::{ name: "held.txt", bytes: Bytes::new(0), held: 1, size: 4.0, src: "" })
+  take_picked_attachments(b, thread, picked)
+  debug_assert(t.picked_read_calls().length() == 0, "turned away before it is read")
+  t.dispose()
+  debug_assert(lim_held(b, thread) == (8, ["held.txt: " + lim_eight]), "the ninth said: " + lim_held(b, thread).1.join("; "))
+  debug_assert(hostapi::picked_read(1, 0L, 1L) is None, "and let go")
+}

@@ -1,0 +1,45 @@
+// What a Task's switch is chosen from, as the server says it: its sandbox's models, the workspace's Task place, the
+// catalog models served. Made-up data.
+
+import "json"
+
+fn trc_json(s : String) -> json::Json {
+  match json::parse(s) {
+    Ok(v) => v
+    Err(_) => json::Json::Null
+  }
+}
+
+test "task run choices: a sandbox's models by runtime; those that cannot be read, and any other place's, are none" {
+  let run = fn(place : String) { read_task_run(trc_json("{\"place\":" + place + "}")) }
+  let of = fn(place : String) { match run(place) { Some(r) => r.task_models; None => [("unread", [])] } }
+  debug_assert(of("{\"kind\":\"sandbox\",\"state\":\"ready\",\"task_models\":{\"claude\":[\"opus\",\"sonnet\"],\"codex\":[]}}") == [("claude", ["opus", "sonnet"]), ("codex", [])], "by runtime")
+  debug_assert(of("{\"kind\":\"sandbox\",\"state\":\"stopped\"}") == [], "none said")
+  for bad in ["[]", "{\"claude\":\"opus\"}", "{\"claude\":[1]}", "null"] {
+    debug_assert(of("{\"kind\":\"sandbox\",\"task_models\":" + bad + "}") == [], "the run is still read: " + bad)
+  }
+  debug_assert(of("{\"kind\":\"station\",\"device_id\":\"d\",\"task_models\":{\"claude\":[\"opus\"]}}") == [], "a computer's are its Devices record's")
+}
+
+test "task run choices: how a Task names the Cloud VM; a server that leaves the place out, or a flag that cannot be read, says nothing" {
+  let place = fn(more : String) {
+    match decode_task_agents(trc_json("{\"workspace_id\":\"ws_1\",\"agents\":{\"router\":{\"agent_id\":\"ag_r\",\"name\":\"Comma\",\"role\":\"router\"}},\"task_model\":{\"selection\":{\"kind\":\"builtin\"}}" + more + "}"), "$") {
+      Ok(a) => (a.cloud_vm_station, a.cloud_vm_retired)
+      Err(_) => ("unread", false)
+    }
+  }
+  debug_assert(place(",\"task_place\":{\"place\":{\"kind\":\"salix\"},\"cloud_vm_station\":\"dev_vm\",\"cloud_vm_retired\":true}") == ("dev_vm", true), "both")
+  debug_assert(place("") == ("", false) && place(",\"task_place\":{\"cloud_vm_station\":3,\"cloud_vm_retired\":\"yes\"}") == ("", false), "none")
+}
+
+test "task run choices: the catalog models a usable profile serves and the catalog lists, in its order" {
+  let base = mv_catalog()
+  let named = fn(id : String, listed : Bool) { CatalogModel::{ ..base.models[1], id, name: id, listed, routes: [("codex", id, "responses")] } }
+  let c = ModelCatalog::{ ..base, models: [named("gpt-b", true), named("gpt-a", true), named("gpt-old", false)] }
+  let plan = mv_profile("plan", "codex", ["gpt-b", "gpt-a", "gpt-old"])
+  let ids = fn(ps : Array[ModelProfile]) { let out : Array[String] = []; for m in task_switch_models(c, ps) { out.push(m.id) }; out }
+  debug_assert(ids([plan]) == ["gpt-b", "gpt-a"], "served and listed: \{ids([plan]).length()}")
+  debug_assert(ids([]) == [], "none serves them")
+  debug_assert(ids([ModelProfile::{ ..plan, disabled: true }]) == [], "a profile turned off")
+  debug_assert(ids([ModelProfile::{ ..plan, disabled_models: ["gpt-b"] }]) == ["gpt-a"], "a model turned off")
+}

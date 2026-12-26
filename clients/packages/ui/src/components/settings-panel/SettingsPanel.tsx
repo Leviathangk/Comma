@@ -17,7 +17,7 @@ import { Button, SegmentedIndicator, useSegmentedIndicator } from "../Button";
 import type { BadgeColor } from "../Badge";
 import { Collapse, CollapseContent } from "../collapse";
 import { Dropdown, type DropdownItem } from "../dropdown";
-import { selectRowHeightClassName } from "../dropdown/select-primitives";
+import { selectTriggerHeightClassName } from "../dropdown/select-primitives";
 import {
   Menu,
   MenuItem,
@@ -355,9 +355,9 @@ const defaultSections: SettingsPanelSection[] = [
 
 /**
  * A labelled button in a row's trailing edge stands as tall as the row's
- * dropdown (its `sm` select row), at every font size, so the two line up.
+ * dropdown (its `sm` select trigger), at every font size, so the two line up.
  */
-const settingsButtonClassName = selectRowHeightClassName.sm;
+const settingsButtonClassName = selectTriggerHeightClassName.sm;
 
 /**
  * The compact button Drive's Transfer and the Devices pages use (`size="sm"`): 28px tall with 12px text. A
@@ -1379,7 +1379,7 @@ function SettingsSegmentedControl({
       ref={containerRef}
     >
       <SegmentedIndicator
-        className="rounded-md bg-sidebar-bg-item"
+        className="rounded-sm bg-sidebar-bg-item"
         indicatorRef={indicatorRef}
       />
       {control.items.map((item) => {
@@ -1390,7 +1390,7 @@ function SettingsSegmentedControl({
             className={cx(
               buttonClassName === settingsCompactButtonClassName
                 ? settingsCompactButtonClassName
-                : "min-h-9 px-lg",
+                : "min-h-7 px-lg",
               isCurrent
                 ? ready
                   ? "bg-transparent [--comma-button-hover-bg:transparent]"

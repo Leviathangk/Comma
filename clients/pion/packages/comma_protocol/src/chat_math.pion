@@ -1,0 +1,1174 @@
+// The math of a message (clients/packages/core/src/markdown/syntax.ts), in one place for every reader of a message:
+// - `inlineMath`: `$x$`, `$$x$$` and `\(x\)` among words, a structural rule of the parser's, tried before anything else
+//   that starts there (`chat_math_rule`): `Inline::Math(display, tex)`, `display` where `$$` is round it;
+// - `blockMath`: `$$ … $$`, `\[ … \]` or bare brackets round TeX, on lines of their own wherever a block begins, a
+//   paragraph's next line too: a paragraph of one display `Inline::Math` and nothing else (`chat_math_block`).
+//
+// The parser takes no block rule, so the source is made over before it reads it (chat_blocks.pion): a math block left as
+// a fence of our own, which cuts a paragraph as it does and keeps what is in it from being read.
+
+import "ecma_string"
+import "markdown"
+
+///|
+/// The TeX of a math block, None where `b` is another block. (`$$x$$` alone in a paragraph is always one: the core reads
+/// a block before the words in it.)
+pub fn chat_math_block(b : markdown::Block) -> Option[String] {
+  match b {
+    markdown::Block::Paragraph(xs) => chat_math_alone(xs)
+    _ => None
+  }
+}
+
+///|
+/// `chat_math_block` of a paragraph's words.
+pub fn chat_math_alone(xs : Array[markdown::Inline]) -> Option[String] {
+  if xs.length() != 1 {
+    return None
+  }
+  match xs[0] {
+    markdown::Inline::Math(true, tex) => Some(tex)
+    _ => None
+  }
+}
+
+// ---- what reads as TeX
+
+fn cm_letter(c : Int) -> Bool {
+  (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A)
+}
+
+fn cm_digit(c : Int) -> Bool {
+  c >= 0x30 && c <= 0x39
+}
+
+// (JavaScript's `\s` as the core's text has it: it hands the parser stand-ins for U+00A0 and U+202F (`STAND_INS`))
+fn cm_space(s : String, i : Int, next : Int) -> Bool {
+  let c = np_code_point(s, i, next)
+  c != 0xA0 && c != 0x202F && ecma_string::is_white_space(c)
+}
+
+fn cm_trim(s : String) -> String {
+  let n = s.length()
+  let mut a = 0
+  while a < n {
+    let k = np_next_char(s, a)
+    if !cm_space(s, a, k) {
+      break
+    }
+    a = k
+  }
+  let mut z = n
+  while z > a {
+    let mut k = z - 1
+    while k > a && np_at(s, k) >= 0x80 && np_at(s, k) < 0xC0 {
+      k -= 1
+    }
+    if !cm_space(s, k, z) {
+      break
+    }
+    z = k
+  }
+  s.slice(a, z)
+}
+
+// (`TEX`: a command of two letters or more, or a letter's sub- or superscript)
+fn cm_tex(s : String) -> Bool {
+  let n = s.length()
+  for i in 0..<n {
+    let c = np_at(s, i)
+    if c == 0x5C {
+      if i + 2 < n && cm_letter(np_at(s, i + 1)) && cm_letter(np_at(s, i + 2)) {
+        return true
+      }
+      continue
+    }
+    if !cm_letter(c) || i + 2 >= n || (np_at(s, i + 1) != 0x5F && np_at(s, i + 1) != 0x5E) {
+      continue
+    }
+    if i > 0 {
+      let b = np_at(s, i - 1)
+      if cm_letter(b) || cm_digit(b) || b == 0x5F || b == 0x5C {
+        continue
+      }
+    }
+    let d = np_at(s, i + 2)
+    if cm_letter(d) || cm_digit(d) || d == 0x5C {
+      return true
+    }
+    if d == 0x7B && i + 3 < n && np_at(s, i + 3) != 0x7D && s.slice(i + 3, n).contains("}") {
+      return true
+    }
+  }
+  false
+}
+
+// (`isInlineTex`: two words in a row with no TeX or `=` are words)
+fn cm_inline_tex(s : String) -> Bool {
+  s.contains("=") || cm_two_words(s) < 0 || cm_tex(s)
+}
+
+// (`/[A-Za-z]{2,}\s+[A-Za-z]{2,}/`: the last place it holds from, below 0 for none)
+fn cm_two_words(s : String) -> Int {
+  let n = s.length()
+  let mut run = 0
+  let mut last = -0x40000000
+  let mut i = 0
+  while i < n {
+    if cm_letter(np_at(s, i)) {
+      run += 1
+      i += 1
+      continue
+    }
+    let from = i
+    while i < n {
+      let k = np_next_char(s, i)
+      if !cm_space(s, i, k) {
+        break
+      }
+      i = k
+    }
+    if i > from {
+      if run >= 2 && i + 1 < n && cm_letter(np_at(s, i)) && cm_letter(np_at(s, i + 1)) {
+        last = from - 2
+      }
+    } else {
+      i = np_next_char(s, i)
+    }
+    run = 0
+  }
+  last
+}
+
+// (`isBareBracketMath`)
+fn cm_bracket_tex(s : String) -> Bool {
+  if s.contains("\"") {
+    return false
+  }
+  for i in 0..<s.length() {
+    if np_at(s, i) == 0x24 && (i == 0 || np_at(s, i - 1) != 0x5C) {
+      return false
+    }
+  }
+  cm_tex(s)
+}
+
+// ---- in words
+
+///|
+/// `inlineMath` as the parser takes it: code that begins with a NUL, which no source has (the parser reads one as
+/// U+FFFD), since it has no way to say `Inline::Math` itself; `cm_words` makes it that.
+/// A new one for each source: it keeps what it has looked over.
+pub fn chat_math_rule() -> markdown::StructuralRule {
+  let paren = MathParen::{ from: 0, upto: 0, shut: -1, plain: false, words: -1 }
+  markdown::StructuralRule::{ start: cm_start, scan: fn(s : String, i : Int, end : Int) -> Option[(Int, markdown::Inline)] { cm_scan(s, i, end, paren) }, triggers: "$\\" }
+}
+
+fn cm_said(display : Bool, tex : String) -> markdown::Inline {
+  markdown::Inline::Code((if display { "\u{0}=" } else { "\u{0}$" }) + tex)
+}
+
+// `xs` with its math as `Inline::Math`.
+fn cm_words(xs : Array[markdown::Inline]) -> Array[markdown::Inline] {
+  let out : Array[markdown::Inline] = Array::with_capacity(xs.length())
+  for x in xs {
+    out.push(match x {
+      markdown::Inline::Code(s) if s.starts_with("\u{0}=") => markdown::Inline::Math(true, s.slice(2, s.length()))
+      markdown::Inline::Code(s) if s.starts_with("\u{0}$") => markdown::Inline::Math(false, s.slice(2, s.length()))
+      markdown::Inline::Emphasis(c) => markdown::Inline::Emphasis(cm_words(c))
+      markdown::Inline::Strong(c) => markdown::Inline::Strong(cm_words(c))
+      markdown::Inline::Strikethrough(c) => markdown::Inline::Strikethrough(cm_words(c))
+      markdown::Inline::Link(u, t, c) => markdown::Inline::Link(u, t, cm_words(c))
+      markdown::Inline::Image(u, t, c) => markdown::Inline::Image(u, t, cm_words(c))
+      _ => x
+    })
+  }
+  out
+}
+
+fn cm_cells(row : Array[markdown::TableCell]) -> Array[markdown::TableCell] {
+  let out : Array[markdown::TableCell] = Array::with_capacity(row.length())
+  for c in row {
+    out.push(markdown::TableCell::{ ..c, inlines: cm_words(c.inlines) })
+  }
+  out
+}
+
+fn cm_start(s : String, from : Int, end : Int) -> Int {
+  let mut i = from
+  while i < end {
+    let c = np_at(s, i)
+    if c == 0x24 || (c == 0x5C && i + 1 < end && np_at(s, i + 1) == 0x28) {
+      return i
+    }
+    i += 1
+  }
+  -1
+}
+
+fn cm_scan(s : String, i : Int, end : Int, paren : MathParen) -> Option[(Int, markdown::Inline)] {
+  let hit = if np_at(s, i) == 0x5C { cm_paren(s, i, end, paren) } else if i + 1 < end && np_at(s, i + 1) == 0x24 { cm_dollars(s, i, end) } else { cm_dollar(s, i, end) }
+  match hit {
+    Some((stop, _)) if cm_in_address(s, i) || cm_leaves_label(s, i, stop) => None
+    _ => hit
+  }
+}
+
+// (the last `\)` looked for: from where, to where, where it is (-1 for nowhere), whether nothing before it is TeX, and the
+// last place two words in a row begin before it: a source of many `\(` is not read over for each)
+struct MathParen {
+  mut from : Int
+  mut upto : Int
+  mut shut : Int
+  mut plain : Bool
+  mut words : Int
+}
+
+// (`/^\\\(([\s\S]+?)\\\)/`)
+fn cm_paren(s : String, i : Int, end : Int, last : MathParen) -> Option[(Int, markdown::Inline)] {
+  let from = i + 2
+  if from >= end || np_at(s, i + 1) != 0x28 {
+    return None
+  }
+  if !(last.upto == end && last.from <= from && (last.shut < 0 || from < last.shut)) {
+    let mut j = from + 1
+    while j + 1 < end && !(np_at(s, j) == 0x5C && np_at(s, j + 1) == 0x29) {
+      j += 1
+    }
+    last.from = from
+    last.upto = end
+    last.shut = if j + 1 < end { j } else { -1 }
+    last.plain = false
+    if last.shut >= 0 {
+      let tex = s.slice(from, j)
+      last.plain = !tex.contains("=") && !cm_tex(tex)
+      last.words = from + cm_two_words(tex)
+    }
+  }
+  let shut = last.shut
+  if shut <= from || (last.plain && from <= last.words) {
+    return None
+  }
+  let tex = s.slice(from, shut)
+  if last.plain || cm_inline_tex(tex) { Some((shut + 2, cm_said(false, cm_trim(tex)))) } else { None }
+}
+
+// (`/^\$\$(?!\$)((?:\\.|[^\\$])+?)\$\$/`)
+fn cm_dollars(s : String, i : Int, end : Int) -> Option[(Int, markdown::Inline)] {
+  let from = i + 2
+  let mut j = from
+  while j < end {
+    let c = np_at(s, j)
+    if c == 0x5C {
+      if j + 1 >= end || cm_line_end(s, j + 1) {
+        return None
+      }
+      j = np_next_char(s, j + 1)
+    } else if c == 0x24 {
+      return if j > from && j + 1 < end && np_at(s, j + 1) == 0x24 { Some((j + 2, cm_said(true, cm_trim(s.slice(from, j))))) } else { None }
+    } else {
+      j += 1
+    }
+  }
+  None
+}
+
+// (`/^\$(?![\s$])((?:\\.|[^\\\n$])*?[^\\\s$])\$(?!\d)/`: a price, `$5 and $10`, opens but does not close)
+fn cm_dollar(s : String, i : Int, end : Int) -> Option[(Int, markdown::Inline)] {
+  let from = i + 1
+  if from >= end || cm_space(s, from, np_next_char(s, from)) {
+    return None
+  }
+  let mut j = from
+  // (what the last character is: one that may stand before the closing `$`)
+  let mut closes = false
+  while j < end {
+    let c = np_at(s, j)
+    if c == 0x0A {
+      return None
+    }
+    if c == 0x24 {
+      if !closes || (j + 1 < s.length() && cm_digit(np_at(s, j + 1))) {
+        return None
+      }
+      let tex = s.slice(from, j)
+      return if cm_inline_tex(tex) { Some((j + 1, cm_said(false, tex))) } else { None }
+    }
+    if c == 0x5C {
+      if j + 1 >= end || cm_line_end(s, j + 1) {
+        return None
+      }
+      j = np_next_char(s, j + 1)
+      closes = false
+    } else {
+      let k = np_next_char(s, j)
+      closes = !cm_space(s, j, k)
+      j = k
+    }
+  }
+  None
+}
+
+// (what a `.` does not take)
+fn cm_line_end(s : String, i : Int) -> Bool {
+  let c = np_at(s, i)
+  c == 0x0A || c == 0x0D || (c == 0xE2 && i + 2 < s.length() && np_at(s, i + 1) == 0x80 && (np_at(s, i + 2) == 0xA8 || np_at(s, i + 2) == 0xA9))
+}
+
+// (how far back an address or a link's label that `$` may be in is looked for)
+let CM_BACK_MAX : Int = 2048
+
+// Whether the `$` at `i` is within a bare address (`https://x.test/?a=$b$c`): the core reads that where it starts
+// (`bareUrl`), and it starts before.
+fn cm_in_address(s : String, i : Int) -> Bool {
+  let floor = if i > CM_BACK_MAX { i - CM_BACK_MAX } else { 0 }
+  let mut a = i
+  while a > floor {
+    let c = np_at(s, a - 1)
+    // (what an address may hold: `[A-Za-z0-9\-._~:/?#[\]@!$&'()*+,;=%]`)
+    if c <= 0x20 || c >= 0x7F || c == 0x22 || c == 0x3C || c == 0x3E || c == 0x5C || c == 0x5E || c == 0x60 || (c >= 0x7B && c <= 0x7D) {
+      break
+    }
+    a -= 1
+  }
+  if a == i {
+    return false
+  }
+  let run = ascii_lower(s.slice(a, i))
+  let mut k = run.index_of("://")
+  let mut at = -1
+  // (one that is a link's destination, `[a](https://x.test)$b$`, ends with the link)
+  while k >= 0 && at < 0 {
+    for scheme in ["https", "http", "ftp"] {
+      if run.slice(0, k).ends_with(scheme) {
+        at = k - scheme.length()
+        break
+      }
+    }
+    if at < 0 || k + 3 >= run.length() || (at > 1 && np_at(run, at - 1) == 0x28 && np_at(run, at - 2) == 0x5D) {
+      at = -1
+      let next = run.slice(k + 3, run.length()).index_of("://")
+      k = if next < 0 { -1 } else { k + 3 + next }
+    }
+  }
+  if at >= 0 {
+    return true
+  }
+  match run.index_of("www.") {
+    -1 => false
+    w => a + w + 4 < i && !(w > 1 && np_at(run, w - 1) == 0x28 && np_at(run, w - 2) == 0x5D)
+  }
+}
+
+// Whether what is from `i` to `stop` runs out of the label of a link that began before it (`[a $b](u) c$`): the core
+// reads the link where it starts.
+fn cm_leaves_label(s : String, i : Int, stop : Int) -> Bool {
+  let mut open = 0
+  let mut out = false
+  let mut j = i
+  while j < stop {
+    match np_at(s, j) {
+      0x5C => j += 1
+      0x5B => open += 1
+      0x5D => {
+        if open == 0 {
+          out = j + 1 < stop && np_at(s, j + 1) == 0x28
+          break
+        }
+        open -= 1
+      }
+      _ => ()
+    }
+    j += 1
+  }
+  if !out {
+    return false
+  }
+  let floor = if i > CM_BACK_MAX { i - CM_BACK_MAX } else { 0 }
+  let mut shut = 0
+  let mut k = i - 1
+  while k >= floor {
+    let c = np_at(s, k)
+    if (c == 0x5B || c == 0x5D) && !(k > 0 && np_at(s, k - 1) == 0x5C) {
+      if c == 0x5D {
+        shut += 1
+      } else if shut == 0 {
+        return true
+      } else {
+        shut -= 1
+      }
+    } else if c == 0x0A && k > 0 && np_at(s, k - 1) == 0x0A {
+      return false
+    }
+    k -= 1
+  }
+  false
+}
+
+// ---- on lines of its own
+
+// (the source's lines with their math made over, the fence's mark ("" where there is none), and which of the lines it had
+// the first math block at the document's root that nothing closes yet opens on, -1 for none)
+struct MathLines {
+  lines : Array[ChatLine]
+  mark : String
+  open : Int
+}
+
+// (what a block is in: a quote, or a list's item, its words so many columns in)
+enum MathIn {
+  Quote
+  Item(Int)
+}
+
+// (a math block found: the lines `from` until `upto`, and what they are made)
+struct MathHit {
+  from : Int
+  upto : Int
+  lines : Array[ChatLine]
+}
+
+// (what one reading of a stretch finds, in order)
+enum MathRead {
+  // (its first block goes on past the stretch, or it cannot be read: more of it is to be)
+  Longer
+  // (its math, and how many of its lines are done with)
+  Through(Array[MathHit], Int)
+  // (the last math block holds lines that were other blocks' to the parser, so what is after it is read again: on its
+  // own where it was at the root (-1), else with what is from this line on)
+  Again(Array[MathHit], Int)
+}
+
+// (how many lines are read at once, first and at most; how often a quote or an item is read again, each time from its
+// start: past it `$$` and brackets in it stay words)
+let CM_STRETCH : Int = 32
+let CM_STRETCH_MAX : Int = 2048
+let CM_AGAIN_MAX : Int = 64
+
+// The source still to read: `head`, what a quote or an item was made, then `all` from `next` on. A line's place is the
+// one it has in that.
+struct MathSource {
+  all : Array[ChatLine]
+  ends : MathEnds
+  mut next : Int
+  mut head : Array[ChatLine]
+  mut head_ends : MathEnds
+  // (where in `all` what `head` was made of began)
+  mut base : Int
+}
+
+fn MathSource::count(self : MathSource) -> Int {
+  self.head.length() + self.all.length() - self.next
+}
+
+fn MathSource::line(self : MathSource, i : Int) -> ChatLine {
+  let h = self.head.length()
+  if i < h { self.head[i] } else { self.all[i - h + self.next] }
+}
+
+fn MathSource::set_said(self : MathSource, i : Int, said : String) -> Unit {
+  let h = self.head.length()
+  if i < h {
+    self.head[i] = ChatLine::{ ..self.head[i], said }
+  } else {
+    self.all[i - h + self.next] = ChatLine::{ ..self.all[i - h + self.next], said }
+  }
+}
+
+// (`i` in `all`; -1 in `head`)
+fn MathSource::at_all(self : MathSource, i : Int) -> Int {
+  let h = self.head.length()
+  if i < h { -1 } else { i - h + self.next }
+}
+
+// (the first line from `i` on that closes as `kind` does (`MathEnds`), -1 for none)
+fn MathSource::closes(self : MathSource, kind : Int, i : Int) -> Int {
+  let h = self.head.length()
+  if i < h {
+    return self.head_ends.at[kind][i]
+  }
+  let k = i - h + self.next
+  let end = if k < self.all.length() { self.ends.at[kind][k] } else { -1 }
+  if end < 0 { -1 } else { end - self.next + h }
+}
+
+// (lines `a` until `b` as written)
+fn MathSource::wrote(self : MathSource, a : Int, b : Int) -> String {
+  let lines : Array[ChatLine] = []
+  for i in a..<b {
+    lines.push(self.line(i))
+  }
+  cb_wrote(lines, 0, lines.length())
+}
+
+// (lines `a` until `b` onto `out`, the math of `hits` in them made over)
+fn MathSource::made(self : MathSource, a : Int, b : Int, hits : Array[MathHit], out : Array[ChatLine]) -> Unit {
+  let mut i = a
+  for h in hits {
+    if h.from < a || h.upto > b {
+      continue
+    }
+    while i < h.from {
+      out.push(self.line(i))
+      i += 1
+    }
+    out.extend(h.lines)
+    i = h.upto
+  }
+  while i < b {
+    out.push(self.line(i))
+    i += 1
+  }
+}
+
+// (what is from line `i` on is left, `head` before it)
+fn MathSource::go_on(self : MathSource, i : Int, head : Array[ChatLine], base : Int) -> Unit {
+  let h = self.head.length()
+  for k in i..<h {
+    head.push(self.head[k])
+  }
+  if i > h {
+    self.next += i - h
+  }
+  self.head = head
+  self.base = base
+  self.head_ends = MathEnds::of(head, fn(kind : Int) -> Int {
+    let end = if self.next < self.all.length() { self.ends.at[kind][self.next] } else { -1 }
+    if end < 0 { -1 } else { end - self.next + head.length() }
+  })
+}
+
+// `lines` with each math block (`mathBlockAt`) a fence, its info the mark. Its first line has all it was written as: a
+// container's contents are read as they are written.
+fn cm_lines(lines : Array[ChatLine]) -> MathLines {
+  if !cm_may_open(lines) {
+    return MathLines::{ lines, mark: "", open: -1 }
+  }
+  let mut mark = "\u{E001}math"
+  for l in lines {
+    while l.said.contains(mark) {
+      mark = "\u{E001}" + mark
+    }
+  }
+  let source = MathSource::{ all: lines, ends: MathEnds::of(lines, fn(_) { -1 }), next: 0, head: [], head_ends: MathEnds::of([], fn(_) { -1 }), base: 0 }
+  let find = MathFind::{ source, open: -1, shut: (-1, -1), no_tex: (-1, -1), colons: 0, boxed: false }
+  let done : Array[ChatLine] = Array::with_capacity(lines.length())
+  let mut any = false
+  let mut stretch = CM_STRETCH
+  let mut again = 0
+  while source.count() > 0 && again < CM_AGAIN_MAX {
+    let n = if stretch + source.head.length() < source.count() { stretch + source.head.length() } else { source.count() }
+    match cm_read(find, n, mark) {
+      MathRead::Longer => {
+        if n == source.count() {
+          break
+        }
+        stretch = stretch * 2
+      }
+      MathRead::Through(hits, upto) => {
+        any = any || hits.length() > 0
+        source.made(0, upto, hits, done)
+        source.go_on(upto, [], source.base)
+        stretch = if stretch < CM_STRETCH_MAX { stretch * 2 } else { CM_STRETCH_MAX }
+        again = 0
+      }
+      MathRead::Again(hits, from) => {
+        any = true
+        let upto = hits[hits.length() - 1].upto
+        if from < 0 {
+          source.made(0, upto, hits, done)
+          source.go_on(upto, [], source.base)
+          again = 0
+        } else {
+          let head : Array[ChatLine] = []
+          source.made(0, from, hits, done)
+          source.made(from, upto, hits, head)
+          let base = source.at_all(from)
+          source.go_on(upto, head, if base < 0 { source.base } else { base })
+          again = if from > 0 { 1 } else { again + 1 }
+        }
+        stretch = CM_STRETCH
+      }
+    }
+  }
+  source.made(0, source.count(), [], done)
+  MathLines::{ lines: done, mark: if any { mark } else { "" }, open: find.open }
+}
+
+// (whether a line may begin a math block, whatever it is in)
+fn cm_may_open(lines : Array[ChatLine]) -> Bool {
+  for l in lines {
+    let s = l.said
+    let n = s.length()
+    let mut i = 0
+    while i < n {
+      let c = np_at(s, i)
+      if c == 0x20 || c == 0x09 || c == 0x3E || c == 0x2D || c == 0x2A || c == 0x2B || c == 0x2E || c == 0x29 || cm_digit(c) {
+        i += 1
+      } else {
+        break
+      }
+    }
+    if i >= n {
+      continue
+    }
+    if cm_opens(s, i) {
+      return true
+    }
+    // (or after a paragraph's first character)
+    i = np_next_char(s, i)
+    while i < n && np_at(s, i) == 0x20 {
+      i += 1
+    }
+    if i < n && cm_opens(s, i) {
+      return true
+    }
+  }
+  false
+}
+
+fn cm_opens(s : String, i : Int) -> Bool {
+  let n = s.length()
+  let c = np_at(s, i)
+  if (c == 0x24 && i + 1 < n && np_at(s, i + 1) == 0x24) || (c == 0x5C && i + 1 < n && np_at(s, i + 1) == 0x5B) {
+    return true
+  }
+  if c != 0x5B {
+    return false
+  }
+  let t = np_trim_end(s)
+  t.length() == i + 1 || t.ends_with("]")
+}
+
+// (for each line, the first from it on that ends in what closes a math block, `$$`, `\]`, a `]` alone, or closes a
+// container, `:::`; `past` where none of them does)
+struct MathEnds {
+  at : Array[Array[Int]]
+}
+
+let CM_DOLLARS : Int = 0
+let CM_BRACKET : Int = 1
+let CM_BARE : Int = 2
+let CM_COLONS : Int = 3
+
+fn MathEnds::of(lines : Array[ChatLine], past : (Int) -> Int) -> MathEnds {
+  let n = lines.length()
+  let at : Array[Array[Int]] = []
+  for kind in 0..<4 {
+    at.push(Array::make(n, -1))
+    let mut next = past(kind)
+    let mut i = n - 1
+    while i >= 0 {
+      let t = np_trim_end(lines[i].said)
+      let closes = match kind {
+        0 => t.ends_with("$$")
+        1 => t.ends_with("\\]")
+        2 => t.ends_with("]") && t.trim("> \t]") == ""
+        _ => t.trim(" \t") == ":::"
+      }
+      if closes {
+        next = i
+      }
+      at[kind][i] = next
+      i -= 1
+    }
+  }
+  MathEnds::{ at }
+}
+
+// The math blocks of the next `n` lines, up to the first that holds other blocks' lines.
+fn cm_read(find : MathFind, n : Int, mark : String) -> MathRead {
+  let source = find.source
+  let lines : Array[ChatLine] = Array::with_capacity(n)
+  for i in 0..<n {
+    lines.push(source.line(i))
+  }
+  let text = cb_text(lines)
+  let doc = markdown::parse_blocks(text, cb_options)
+  if doc.src != text {
+    // (a NUL in it, or a character cut short: as the parser has it)
+    let said = cb_plain_lines(doc.src)
+    if said.length() != n {
+      return MathRead::Longer
+    }
+    for i, l in said {
+      source.set_said(i, l.said)
+      lines[i] = l
+    }
+  }
+  let starts = cb_starts(lines)
+  let begins = cm_begins(doc, lines, starts)
+  // (the last of a stretch may go on past it)
+  let limit = if n == source.count() { n } else if begins.length() > 0 { begins[begins.length() - 1] } else { 0 }
+  if limit == 0 {
+    return MathRead::Longer
+  }
+  find.shut = (-1, -1)
+  let hits : Array[MathHit] = []
+  // (each block still to look at, the next last: what a line of it opens with, what it is in)
+  let left : Array[(Int, String, Array[MathIn])] = [(0, "", [])]
+  while true {
+    match left.pop() {
+      None => break
+      Some((b, prefix, within)) => {
+        let m = doc.meta[b]
+        match m.kf & 15 {
+          4 | 5 => {
+            let own = cm_own(doc, b, starts)
+            if own.length() > 0 && own[0].0 >= limit {
+              break
+            }
+            if cm_block(find, own, (m.kf & 15) == 5, b, prefix, within, mark, hits) {
+              let mut from = -1
+              if within.length() > 0 {
+                from = 0
+                for x in begins {
+                  if x <= own[0].0 {
+                    from = x
+                  }
+                }
+              }
+              return MathRead::Again(hits, from)
+            }
+          }
+          k => {
+            // (no reader's nesting: each level's opening is written out again)
+            if prefix.length() > 256 {
+              continue
+            }
+            let (prefix, within) = match k {
+              1 => {
+                let w = within.copy()
+                w.push(MathIn::Quote)
+                (prefix + "> ", w)
+              }
+              3 => {
+                let w = within.copy()
+                w.push(MathIn::Item(m.extra))
+                (prefix + cb_times(" ", m.extra), w)
+              }
+              _ => (prefix, within)
+            }
+            let first = left.length()
+            let mut c = doc.tree[b].first_child
+            while c >= 0 {
+              left.push((c, prefix, within))
+              c = doc.tree[c].next_sibling
+            }
+            let mut z = left.length() - 1
+            let mut a = first
+            while a < z {
+              let x = left[a]
+              left[a] = left[z]
+              left[z] = x
+              a += 1
+              z -= 1
+            }
+          }
+        }
+      }
+    }
+  }
+  MathRead::Through(hits, limit)
+}
+
+// The lines, past the first, that what is from there on can be read from by itself: where a paragraph, a heading or a
+// quote at the root begins, or an item of a list there.
+fn cm_begins(doc : markdown::BlockDoc, lines : Array[ChatLine], starts : Array[Int]) -> Array[Int] {
+  let out : Array[Int] = []
+  let look = fn(b : Int, item : Bool) {
+    let mut leaf = b
+    while (doc.meta[leaf].kf & 15) < 4 && doc.tree[leaf].first_child >= 0 {
+      leaf = doc.tree[leaf].first_child
+    }
+    let kind = doc.meta[leaf].kf & 15
+    if kind == 4 || kind == 5 {
+      let own = cm_own(doc, leaf, starts)
+      // (an item whose words begin on the line after its mark begins there)
+      if own.length() > 0 && own[0].0 > 0 && (!item || lines[own[0].0].said.slice(0, own[0].1).trim(" \t") != "") {
+        out.push(own[0].0)
+      }
+    }
+  }
+  let mut c = doc.tree[0].first_child
+  while c >= 0 {
+    if (doc.meta[c].kf & 15) == 2 {
+      let mut it = doc.tree[c].first_child
+      while it >= 0 {
+        look(it, true)
+        it = doc.tree[it].next_sibling
+      }
+    } else {
+      look(c, false)
+    }
+    c = doc.tree[c].next_sibling
+  }
+  out
+}
+
+// (block `b`'s lines: which, and where on each its words begin; none for one the parser wrote out itself)
+fn cm_own(doc : markdown::BlockDoc, b : Int, starts : Array[Int]) -> Array[(Int, Int)] {
+  let m = doc.meta[b]
+  let own : Array[(Int, Int)] = Array::with_capacity(m.line_len)
+  for k in 0..<m.line_len {
+    let s = doc.all_lines[m.line_start + k]
+    if s.pad < 0 {
+      return []
+    }
+    let i = cb_line_of(starts, s.start)
+    own.push((i, s.start - starts[i]))
+  }
+  own
+}
+
+struct MathFind {
+  source : MathSource
+  mut open : Int
+  // (a block and a closing line that is not in what holds it; a closing `]`, and the last line from which brackets it
+  // closes hold no TeX: so that a source of many openings is not read over for each)
+  mut shut : (Int, Int)
+  mut no_tex : (Int, Int)
+  // (how far its containers are looked at, and whether one is open there)
+  mut colons : Int
+  mut boxed : Bool
+}
+
+// Whether what is from line `from` to `last` runs over the `:::` of a container open there: that ends it whatever is
+// in it (`preprocessTokens` reads the source of what it holds).
+fn MathFind::leaves_box(self : MathFind, from : Int, last : Int) -> Bool {
+  let here = self.source.at_all(from)
+  let from_all = if here < 0 { self.source.base } else { here }
+  while self.colons < from_all {
+    let l = self.source.all[self.colons].wrote
+    if l.starts_with(":::") {
+      self.boxed = l.trim(": \t") != "" && !l.starts_with("::::")
+    }
+    self.colons += 1
+  }
+  let shut = self.source.closes(CM_COLONS, from + 1)
+  self.boxed && shut >= 0 && shut <= last
+}
+
+// The math blocks that begin in the paragraph or heading `own`. True where the last goes on past it.
+fn cm_block(find : MathFind, own : Array[(Int, Int)], heading : Bool, b : Int, prefix : String, within : Array[MathIn], mark : String, hits : Array[MathHit]) -> Bool {
+  let n = own.length()
+  if n == 0 || (heading && find.source.line(own[0].0).said.slice(0, own[0].1).contains("#")) {
+    return false
+  }
+  let mut k = 0
+  // (the line a paragraph begins on: past a math block another does)
+  let mut fresh = 0
+  while k < n {
+    // (a heading of two lines is read before what cuts a paragraph)
+    if heading && k > 0 {
+      break
+    }
+    let (at, off) = own[k]
+    let line = find.source.line(at).said
+    if k > 0 && cm_columns(line, off) - prefix.length() > 3 {
+      k += 1
+      continue
+    }
+    let mut hit = find.at(own, k, b, within)
+    // (marked looks for what cuts a paragraph from its second UTF-16 unit on, as if a line began there:
+    // `令 $$x$$` is its first character and a block; an item's own words are no paragraph to it)
+    let mut alone = 0
+    let begins = off == 0 || np_at(line, off - 1) == 0x3E || (off > 1 && np_at(line, off - 1) == 0x20 && np_at(line, off - 2) == 0x3E)
+    if hit is None && k == fresh && begins && !heading && !(within.length() > 0 && within[within.length() - 1] is MathIn::Item(_)) {
+      let two = np_next_char(line, off)
+      let mut from = two
+      while from < line.length() && from - two < 4 && np_at(line, from) == 0x20 {
+        from += 1
+      }
+      if two - off < 4 && from - two < 4 && from < line.length() {
+        own[k] = (at, from)
+        hit = find.at(own, k, b, within)
+        own[k] = (at, off)
+        alone = if hit is Some(_) { two } else { 0 }
+      }
+    }
+    match hit {
+      Some((last, _)) if last > at && find.leaves_box(at, last) => k += 1
+      None => k += 1
+      Some((last, tex)) => {
+        let wrote = find.source.wrote(at, last + 1)
+        let made = if alone == 0 { cm_fence(tex, mark, if k == 0 { line.slice(0, off) } else { prefix }, prefix, wrote) } else {
+          // (as itself, whatever a line of nothing else would be)
+          let c = np_at(line, off)
+          let said = if c < 0x80 && !cm_letter(c) && !cm_digit(c) { "\\" + line.slice(off, alone) } else { line.slice(off, alone) }
+          let out = [ChatLine::{ said: line.slice(0, off) + said, wrote, added: false }]
+          for l in cm_fence(tex, mark, prefix, prefix, "") {
+            out.push(ChatLine::{ ..l, added: true })
+          }
+          out
+        }
+        hits.push(MathHit::{ from: at, upto: last + 1, lines: made })
+        if within.length() == 0 && last > at {
+          // (a `:::` in it opens none)
+          find.colons = find.source.at_all(last) + 1
+        }
+        // (what is left of a heading of two lines is a block of its own, whatever that is)
+        if last > own[n - 1].0 || (heading && last < own[n - 1].0) {
+          return true
+        }
+        k += last - at + 1
+        fresh = k
+        if k < n && prefix != "" {
+          // (a line that is not in under its quote or item goes on what was there: a paragraph of its own, set in)
+          let (next, from) = own[k]
+          let l = find.source.line(next).said
+          let far = cm_columns(l, from) - prefix.length()
+          let lead = prefix + cb_times(" ", if far > 0 { far } else { 0 })
+          find.source.set_said(next, lead + l.slice(from, l.length()))
+          own[k] = (next, lead.length())
+        }
+      }
+    }
+  }
+  false
+}
+
+fn cm_columns(line : String, upto : Int) -> Int {
+  let mut col = 0
+  for i in 0..<upto {
+    col = if np_at(line, i) == 0x09 { col + 4 - col % 4 } else { col + 1 }
+  }
+  col
+}
+
+fn cm_fence(tex : String, mark : String, lead : String, prefix : String, wrote : String) -> Array[ChatLine] {
+  let words : Array[String] = []
+  np_split_into(tex, words)
+  let mut most = 2
+  let mut run = 0
+  for i in 0..<tex.length() {
+    run = if np_at(tex, i) == 0x7E { run + 1 } else { 0 }
+    if run > most {
+      most = run
+    }
+  }
+  let fence = cb_times("~", most + 1)
+  let out : Array[ChatLine] = [ChatLine::{ said: lead + fence + mark, wrote, added: false }]
+  if tex != "" {
+    for w in words {
+      out.push(cb_added(prefix + w))
+    }
+  }
+  out.push(cb_added(prefix + fence))
+  out
+}
+
+// (`mathBlockAt` from line `k` of `own`: its last line and its TeX)
+fn MathFind::at(self : MathFind, own : Array[(Int, Int)], k : Int, b : Int, within : Array[MathIn]) -> Option[(Int, String)] {
+  let (at, off) = own[k]
+  let line = self.source.line(at).said
+  let rest = np_trim_end(line.slice(off, line.length()))
+  let (ends, close) = if rest.starts_with("$$") { (CM_DOLLARS, "$$") } else if rest.starts_with("\\[") { (CM_BRACKET, "\\]") } else if rest.starts_with("[") { return self.bare_at(rest, own, k, b, within) } else { return None }
+  let first = rest.slice(2, rest.length())
+  if first.length() > 2 && first.ends_with(close) {
+    return Some((at, cm_trim(first.slice(0, first.length() - 2))))
+  }
+  let last = self.source.closes(ends, at + 1)
+  match self.held(own, k, b, last, within) {
+    None => None
+    Some(held) => {
+      let end = np_trim_end(held[held.length() - 1])
+      if !end.ends_with(close) {
+        return None
+      }
+      held[held.length() - 1] = end.slice(0, end.length() - 2)
+      Some((last, cm_trim(line.slice(off + 2, line.length()) + "\n" + held.join("\n"))))
+    }
+  }
+}
+
+fn MathFind::bare_at(self : MathFind, rest : String, own : Array[(Int, Int)], k : Int, b : Int, within : Array[MathIn]) -> Option[(Int, String)] {
+  let at = own[k].0
+  if rest.length() > 1 {
+    let tex = rest.slice(1, rest.length() - 1)
+    return if rest.ends_with("]") && tex != "" && np_at(tex, 0) != 0x5E && !tex.contains("]") && cm_bracket_tex(tex) { Some((at, cm_trim(tex))) } else { None }
+  }
+  let mut last = self.source.closes(CM_BARE, at + 2)
+  if last == at + 2 && self.source.line(at + 1).said.trim("> ") == "" {
+    last = self.source.closes(CM_BARE, at + 3)
+  }
+  if last >= 0 && self.no_tex.0 >= 0 && self.no_tex.0 == self.source.at_all(last) && self.source.at_all(at) <= self.no_tex.1 {
+    return None
+  }
+  match self.held(own, k, b, last, within) {
+    None => None
+    Some(held) => {
+      if np_trim_end(held[held.length() - 1]).trim(" ") != "]" {
+        return None
+      }
+      let _ = held.pop()
+      let tex = held.join("\n")
+      if cm_bracket_tex(tex) {
+        return Some((last, cm_trim(tex)))
+      }
+      let mut from = last
+      let mut i = held.length() - 1
+      while i >= 0 {
+        if held[i].contains("\"") || held[i].contains("$") {
+          from = at + 1 + i
+          break
+        }
+        i -= 1
+      }
+      self.no_tex = (self.source.at_all(last), self.source.at_all(from))
+      None
+    }
+  }
+}
+
+// (the lines after line `k` of `own` through `last`, as what holds the block has them; None where one is not in it, and
+// where nothing closes it (`last` < 0), what is at the root open from there)
+fn MathFind::held(self : MathFind, own : Array[(Int, Int)], k : Int, b : Int, last : Int, within : Array[MathIn]) -> Option[Array[String]] {
+  let at = own[k].0
+  if last < 0 {
+    if within.length() == 0 && self.open < 0 {
+      self.open = self.source.at_all(at)
+    }
+    return None
+  }
+  if self.shut.0 == b && self.shut.1 == last {
+    return None
+  }
+  let out : Array[String] = []
+  // (a quote reads what goes on without its `>` by itself (marked's `blockquote`): no math runs on into it)
+  let quoted = within.length() > 0 && within[within.length() - 1] is MathIn::Quote
+  let mut deep = 0
+  for w in within {
+    if w is MathIn::Quote {
+      deep += 1
+    }
+  }
+  let mut marked = cm_marks(self.source.line(at).said, own[k].1) >= deep
+  for i in (at + 1)..=last {
+    let line = self.source.line(i).said
+    let q = k + i - at
+    let inside = cm_inside(line, within)
+    marked = marked || inside is Some(_)
+    if inside is None && q < own.length() {
+      let mut from = own[q].1
+      let goes_on = cm_marks(line, from) >= deep
+      if quoted && marked && !goes_on {
+        self.shut = (b, last)
+        return None
+      }
+      marked = goes_on
+      while from > 0 && (np_at(line, from - 1) == 0x20 || np_at(line, from - 1) == 0x09) && !(from > 1 && np_at(line, from - 2) == 0x3E) {
+        from -= 1
+      }
+      out.push(line.slice(from, line.length()))
+      continue
+    }
+    match inside {
+      Some(s) => out.push(s)
+      None => {
+        self.shut = (b, last)
+        return None
+      }
+    }
+  }
+  Some(out)
+}
+
+// (how many `>` are before `upto`)
+fn cm_marks(line : String, upto : Int) -> Int {
+  let mut n = 0
+  for i in 0..<upto {
+    if np_at(line, i) == 0x3E {
+      n += 1
+    }
+  }
+  n
+}
+
+// (`line` as what is in `within` has it, None where it is not in it)
+fn cm_inside(line : String, within : Array[MathIn]) -> Option[String] {
+  let mut i = 0
+  let mut col = 0
+  let n = line.length()
+  for w in within {
+    match w {
+      MathIn::Quote => {
+        let mut j = i
+        while j < n && j - i < 3 && np_at(line, j) == 0x20 {
+          j += 1
+        }
+        if j >= n || np_at(line, j) != 0x3E {
+          return None
+        }
+        i = if j + 1 < n && np_at(line, j + 1) == 0x20 { j + 2 } else { j + 1 }
+        col = 0
+      }
+      MathIn::Item(width) => {
+        if np_trim_end(line.slice(i, n)) == "" {
+          return Some("")
+        }
+        col = 0
+        while col < width {
+          if i >= n || (np_at(line, i) != 0x20 && np_at(line, i) != 0x09) {
+            return None
+          }
+          col = if np_at(line, i) == 0x09 { col + 4 - col % 4 } else { col + 1 }
+          i += 1
+        }
+      }
+    }
+  }
+  Some(line.slice(i, n))
+}
+
+// ---- what the parser made of it
+
+// `blocks` with each fence of ours the math it stands for, and the math among their words.
+fn cm_blocks(blocks : Array[markdown::Block], mark : String) -> Array[markdown::Block] {
+  let out : Array[markdown::Block] = Array::with_capacity(blocks.length())
+  for b in blocks {
+    out.push(match b {
+      markdown::Block::CodeBlock(_, info, code) if mark != "" && info == mark =>
+        markdown::Block::Paragraph([markdown::Inline::Math(true, if code.ends_with("\n") { code.slice(0, code.length() - 1) } else { code })])
+      markdown::Block::Paragraph(xs) => markdown::Block::Paragraph(cm_words(xs))
+      markdown::Block::Heading(n, xs) => markdown::Block::Heading(n, cm_words(xs))
+      markdown::Block::Table(aligns, head, rows) => {
+        let made : Array[Array[markdown::TableCell]] = Array::with_capacity(rows.length())
+        for row in rows {
+          made.push(cm_cells(row))
+        }
+        markdown::Block::Table(aligns, cm_cells(head), made)
+      }
+      markdown::Block::BlockQuote(xs) => markdown::Block::BlockQuote(cm_blocks(xs, mark))
+      markdown::Block::FootnoteDefinition(name, xs) => markdown::Block::FootnoteDefinition(name, cm_blocks(xs, mark))
+      markdown::Block::List(start, tight, items) => {
+        let made : Array[markdown::ListItem] = Array::with_capacity(items.length())
+        for it in items {
+          made.push(markdown::ListItem::{ ..it, blocks: cm_blocks(it.blocks, mark) })
+        }
+        markdown::Block::List(start, tight, made)
+      }
+      _ => b
+    })
+  }
+  out
+}
+
+///|
+/// How many bytes of `src` there are from the first math block not closed yet, 0 where there is none: `$$`, `\[` or a
+/// lone `[` that begins a block at the document's root, whose end may still come, blank lines and all.
+pub fn chat_math_open(src : String) -> Int {
+  if !src.contains("$$") && !src.contains("[") {
+    return 0
+  }
+  let lines = cb_plain_lines(cb_parted(cb_eols(src)))
+  let open = cm_lines(lines).open
+  if open < 0 {
+    return 0
+  }
+  let mut n = 0
+  for i in open..<lines.length() {
+    n += lines[i].wrote.length() + 1
+  }
+  n
+}

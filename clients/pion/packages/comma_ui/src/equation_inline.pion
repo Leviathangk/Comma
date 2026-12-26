@@ -1,0 +1,266 @@
+// Math among words, as MarkdownStream's MemoMathInlineNode draws it: KaTeX's inline layout (equation.pion) as a drawing
+// in the line of words (`text::InlineDrawing`), so it wraps with them, takes their ink and stands where its box does:
+// `.math-inline { display: inline-block; vertical-align: middle }`, the middle of its box half the words' x-height over
+// their baseline, a tall one making its line taller.
+
+import "comma_tokens"
+import "signals"
+import "svg"
+import "text"
+import "texmath_outline"
+
+// (Inter's reach over and under its baseline and its x-height, KaTeX's faces' in `line-height: 1.2`, in ems of each)
+let equation_words_up : Double = 0.96875
+let equation_words_down : Double = 0.2412
+let equation_words_x : Double = 0.546
+let equation_letters_up : Double = 0.89
+let equation_letters_down : Double = 0.373
+
+// (how near a curve its flattened line is, in points, and the most lines one is made of)
+let equation_flat : Double = 0.02
+let equation_curve_most : Int = 32
+
+// (an equation wider than this may go on on the next line after a relation or an operator, as KaTeX's `.base`s do in a
+// box as wide as its room; in at most so many pieces)
+let equation_wraps_from : Double = 240.0
+let equation_pieces_most : Int = 64
+
+// (`.katex-error`: KaTeX's own `errorColor`)
+let equation_error_ink : Int64 = 0xCC0000FFL
+
+// (each equation laid out once for its size: a reply that grows says all its words again at every chunk)
+let equation_kept : Map[String, Array[text::Run]] = Map::new()
+let equation_kept_most : Int = 1024
+
+///|
+/// `tex` in a line of words of `role`: the drawing, saying `tex` where the words are read or copied; `display`: between
+/// `$$`, its limits over and under and its room of `1em` over and under (`.katex-display`). One that cannot be drawn is
+/// as it is written, in KaTeX's error colour where it reads as no TeX.
+pub fn equation_runs(tex : String, role : comma_tokens::TypeRole, display~ : Bool = false) -> Array[text::Run] {
+  let key = "\{display} \{role.size} \{role.line} \{tex}"
+  match equation_kept.get(key) {
+    Some(runs) => return runs
+    None => ()
+  }
+  let runs = match equation_laid(tex, role.size * equation_scale, display) {
+    Ok((d, _)) => equation_pieces(d, tex, role, display)
+    Err(EquationWritten::NotTex) => [text::span(tex, color=equation_error_ink)]
+    Err(EquationWritten::NotDrawn) => [text::plain(tex)]
+  }
+  if equation_kept.length() >= equation_kept_most {
+    equation_kept.clear()
+  }
+  equation_kept.set(key, runs)
+  runs
+}
+
+fn equation_pieces(d : texmath_outline::DisplayList, tex : String, role : comma_tokens::TypeRole, display : Bool) -> Array[text::Run] {
+  let em = role.size
+  let letters = em * equation_scale
+  // (how far its box goes over and under its own baseline: the letters', the words' it is in, `.katex-display`'s margins;
+  // the browser takes a face's reach, and what is over the words' baseline, in whole points)
+  let words_up = ((role.line + (em * equation_words_up).round() - (em * equation_words_down).round()) / 2.0).floor()
+  let (up, down) = if display {
+    (em + larger(d.height, letters * equation_letters_up), em + larger(d.depth, letters * equation_letters_down))
+  } else {
+    (larger(d.height, words_up), larger(larger(d.depth, letters * equation_letters_down), role.line - words_up))
+  }
+  let lower = (up - down) / 2.0 - em * equation_words_x / 2.0
+  // (its line's own reach over and under the words' baseline, `leading-5`'s, wherever its box stands in it)
+  let over = larger(up - lower, words_up)
+  let under = larger(down + lower, role.line - words_up)
+  let at_y = over + lower - d.height
+  let cuts = if d.width > equation_wraps_from { equation_cuts(tex, letters, display, d.width) } else { [] }
+  let out : Array[text::Run] = []
+  for i in 0..=cuts.length() {
+    let from = if i == 0 { 0.0 } else { cuts[i - 1].1 }
+    let upto = if i < cuts.length() { cuts[i].1 } else { d.width }
+    let said = tex.slice(if i == 0 { 0 } else { cuts[i - 1].0 }, if i < cuts.length() { cuts[i].0 } else { tex.length() })
+    // (its marks of each colour, the words' own first)
+    let inks : Array[String] = [""]
+    let marks : Array[Array[Array[(Array[Double], Bool)]]] = [[]]
+    let mark = fn(ink : String, left : Double, outlines : Array[(Array[Double], Bool)]) {
+      if outlines.length() == 0 || (i > 0 && left < from) || (i < cuts.length() && left >= upto) {
+        return
+      }
+      let mut k = 0
+      while k < inks.length() && inks[k] != ink {
+        k += 1
+      }
+      if k == inks.length() {
+        inks.push(ink)
+        marks.push([])
+      }
+      let base = if k == 0 { from } else { upto }
+      for o in outlines {
+        for j in 0..<(o.0.length() / 2) {
+          o.0[2 * j] = (o.0[2 * j] - base) / em
+          o.0[2 * j + 1] = (o.0[2 * j + 1] + at_y) / em
+        }
+      }
+      marks[k].push(outlines)
+    }
+    for r in d.rects {
+      let (x1, y1) = (r.x + r.width, r.y + r.height)
+      mark(r.color, r.x, [([r.x, r.y, x1, r.y, x1, y1, r.x, y1], true)])
+    }
+    for p in d.paths {
+      let (left, outlines) = equation_outlines(p.commands)
+      mark(p.color, left, outlines)
+    }
+    for k, ink in inks {
+      // (a colour's marks after the piece they are in, with no width of their own: held to it, drawn back over it)
+      let width = if k == 0 { larger(upto - from, 0.0) / em } else { 0.0 }
+      let drawing = text::InlineDrawing::{ width, height: (over + under) / em, baseline: over / em, paths: marks[k], words: [] }
+      out.push(text::span(if k == 0 { said } else { "" }, color=if k == 0 { 0L } else { equation_ink(ink) }, drawing=Some(drawing)))
+    }
+  }
+  out
+}
+
+// (a glyph's outlines as lines, and how far left they reach)
+fn equation_outlines(commands : Array[texmath_outline::PathCmd]) -> (Double, Array[(Array[Double], Bool)]) {
+  let out : Array[(Array[Double], Bool)] = []
+  let mut pts : Array[Double] = []
+  let mut x = 0.0
+  let mut y = 0.0
+  let mut left = 1.0e9
+  let steps = fn(bend : Double) -> Int {
+    let n = (bend / (4.0 * equation_flat)).sqrt().ceil().to_int()
+    if n < 1 { 1 } else if n > equation_curve_most { equation_curve_most } else { n }
+  }
+  let bend = fn(ax : Double, ay : Double, bx : Double, by : Double, cx : Double, cy : Double) -> Double {
+    larger((ax - 2.0 * bx + cx).abs(), (ay - 2.0 * by + cy).abs())
+  }
+  let to = fn(nx : Double, ny : Double) {
+    pts.push(nx)
+    pts.push(ny)
+    if nx < left {
+      left = nx
+    }
+  }
+  let shut = fn() {
+    if pts.length() >= 6 {
+      out.push((pts, true))
+    }
+    pts = []
+  }
+  for c in commands {
+    match c {
+      texmath_outline::PathCmd::MoveTo(nx, ny) => {
+        shut()
+        to(nx, ny)
+        x = nx
+        y = ny
+      }
+      texmath_outline::PathCmd::LineTo(nx, ny) => {
+        to(nx, ny)
+        x = nx
+        y = ny
+      }
+      texmath_outline::PathCmd::QuadTo(ax, ay, nx, ny) => {
+        let n = steps(bend(x, y, ax, ay, nx, ny))
+        for i in 1..=n {
+          let t = i.to_double() / n.to_double()
+          let u = 1.0 - t
+          to(u * u * x + 2.0 * u * t * ax + t * t * nx, u * u * y + 2.0 * u * t * ay + t * t * ny)
+        }
+        x = nx
+        y = ny
+      }
+      texmath_outline::PathCmd::CubicTo(ax, ay, bx, by, nx, ny) => {
+        let n = steps(3.0 * larger(bend(x, y, ax, ay, bx, by), bend(ax, ay, bx, by, nx, ny)))
+        for i in 1..=n {
+          let t = i.to_double() / n.to_double()
+          let u = 1.0 - t
+          to(u * u * u * x + 3.0 * u * u * t * ax + 3.0 * u * t * t * bx + t * t * t * nx, u * u * u * y + 3.0 * u * u * t * ay + 3.0 * u * t * t * by + t * t * t * ny)
+        }
+        x = nx
+        y = ny
+      }
+      texmath_outline::PathCmd::Close => shut()
+    }
+  }
+  shut()
+  (left, out)
+}
+
+// (a colour as TeX names it, `red`, `#f00`, as the `$$` block's drawing has it; the words' own where it is none)
+fn equation_ink(name : String) -> Int64 {
+  let dot = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1\" height=\"1\" viewBox=\"0 0 1 1\"><rect width=\"1\" height=\"1\" fill=\"\{texmath_outline::xml_escape_attr(name)}\"/></svg>"
+  match svg::rasterize(dot.to_bytes(), 1) {
+    Some((_, _, px)) if px.length() >= 4 => {
+      let mut ink = 0L
+      for i in 0..<4 {
+        ink = (ink << 8) | px[i].to_int().to_int64()
+      }
+      ink
+    }
+    _ => 0L
+  }
+}
+
+// (the relations and operators KaTeX's line may break after, by name)
+let equation_breaks : Array[String] = [
+  "cdot", "times", "div", "pm", "mp", "ast", "star", "circ", "bullet", "cup", "cap", "setminus", "wedge", "vee", "land", "lor",
+  "oplus", "ominus", "otimes", "odot", "le", "leq", "ge", "geq", "ne", "neq", "lt", "gt", "ll", "gg", "approx", "equiv", "sim",
+  "simeq", "cong", "propto", "in", "ni", "notin", "subset", "supset", "subseteq", "supseteq", "mid", "parallel", "perp", "to",
+  "gets", "rightarrow", "leftarrow", "Rightarrow", "Leftarrow", "leftrightarrow", "Leftrightarrow", "longrightarrow",
+  "Longrightarrow", "implies", "iff", "mapsto", "coloneqq", "models", "vdash", "prec", "succ", "preceq", "succeq", "doteq",
+]
+
+// Where the equation may go on on another line: after each relation or operator that is in no group, `\left … \right` or
+// environment, as (the byte of `tex`, how far along it is).
+fn equation_cuts(tex : String, letters : Double, display : Bool, width : Double) -> Array[(Int, Double)] {
+  let n = tex.length()
+  let out : Array[(Int, Double)] = []
+  let mut deep = 0
+  // (what is before an operator is an operand: `-x` and `x^+` hold none to break after)
+  let mut operand = false
+  let mut i = 0
+  while i < n && out.length() + 1 < equation_pieces_most {
+    let c = tex.code_unit_at(i)
+    let mut next = i + 1
+    let mut breaks = false
+    if c == 0x5C {
+      while next < n && ((tex.code_unit_at(next) >= 0x41 && tex.code_unit_at(next) <= 0x5A) || (tex.code_unit_at(next) >= 0x61 && tex.code_unit_at(next) <= 0x7A)) {
+        next += 1
+      }
+      let name = tex.slice(i + 1, next)
+      if name == "" {
+        next = if next < n { next + 1 } else { next }
+      } else if name == "left" || name == "begin" {
+        deep += 1
+      } else if name == "right" || name == "end" {
+        deep -= 1
+      } else {
+        breaks = equation_breaks.contains(name)
+      }
+    } else if c == 0x7B {
+      deep += 1
+    } else if c == 0x7D {
+      deep -= 1
+    } else {
+      breaks = c == 0x2B || c == 0x2D || c == 0x2A || c == 0x3D || c == 0x3C || c == 0x3E || c == 0x3A
+    }
+    if breaks {
+      if deep == 0 && operand {
+        // (`{}`: what follows takes its space as an operand does)
+        match equation_laid(tex.slice(0, next) + "{}", letters, display) {
+          Ok((d, _)) => {
+            let last = if out.length() > 0 { out[out.length() - 1].1 } else { 0.0 }
+            if d.width > last && d.width < width {
+              out.push((next, d.width))
+            }
+          }
+          Err(_) => ()
+        }
+      }
+      operand = false
+    } else if c != 0x20 && c != 0x0A && c != 0x09 {
+      operand = c != 0x5E && c != 0x5F
+    }
+    i = next
+  }
+  out
+}

@@ -1,0 +1,103 @@
+// The top left cells of a workbook's first visible sheet, as a chat card shows them (OfficeCover.tsx, `drawSheet` in
+// SheetFilePreview.tsx): `cover_rows` rows and `cover_columns` columns at the widths the file gives them, hidden ones
+// left out, merged cells spanning, each value as its format says it: the sheet as its preview reads it
+// (sheet_read.pion, with its bounds), no more of it than the cover's own rows. Read off the render thread (`OfficeAsk`),
+// so all of it can cross (`ImmArray`); drawn by attachment_preview.pion.
+
+import "zip"
+
+///|
+/// What a card shows of a sheet.
+pub let cover_rows : Int = 30
+
+///|
+/// What a card shows of a sheet.
+pub let cover_columns : Int = 12
+
+///|
+/// A cell of the cover: which of the columns shown it begins at, how many it spans of the rows and the columns shown, its
+/// words, whether it is a number or a date (set to the right), and whether it is a link.
+#derive(Eq)
+pub struct CoverCell {
+  at : Int
+  down : Int
+  across : Int
+  words : String
+  number : Bool
+  link : Bool
+}
+
+///|
+/// The cover: each column's letters and width, and each row's number and cells.
+#derive(Eq)
+pub struct SheetCover {
+  columns : ImmArray[(String, Double)]
+  rows : ImmArray[(String, ImmArray[CoverCell])]
+}
+
+///|
+/// The cover of the workbook `z`; None where it has no visible sheet, or is not one.
+pub fn read_sheet_cover(z : zip::ZipReader, gone : () -> Bool) -> Option[SheetCover] {
+  let s = read_sheets(z, gone, cover_rows, cover_columns, true)?[0]
+  // (a sheet of no cells has its first)
+  let end_row = if s.used.0 > 0 { if s.used.0 < cover_rows { s.used.0 } else { cover_rows } } else { 1 }
+  let end_column = if s.used.1 > 0 { s.used.1 } else { 1 }
+  let numbers : Map[Int, Bool] = Map::new()
+  for k in s.right {
+    numbers.set(k, true)
+  }
+  let links : Map[Int, Bool] = Map::new()
+  for l in s.links {
+    links.set(l.0, true)
+  }
+  let shown : Array[Int] = []
+  let columns : Array[(String, Double)] = []
+  for c in 0..<end_column {
+    let width = if c < s.widths.length() { s.widths[c] } else { sheet_col_default }
+    if width >= 0 {
+      shown.push(c)
+      columns.push((column_name(c), width.to_double()))
+    }
+  }
+  let row_shown = fn(r : Int) -> Bool { !s.hidden_rows.contains(r) }
+  let rows : Array[(String, ImmArray[CoverCell])] = []
+  for r in 0..<end_row {
+    if !row_shown(r) {
+      continue
+    }
+    let cells : Array[CoverCell] = []
+    for at, c in shown {
+      let mut covered = false
+      let mut down = 1
+      let mut across = 1
+      for m in s.merges {
+        let (top, left, bottom, right) = m
+        if r >= top && r <= bottom && c >= left && c <= right {
+          if r == top && c == left {
+            down = 0
+            for k in r..<(if bottom + 1 < end_row { bottom + 1 } else { end_row }) {
+              if row_shown(k) {
+                down = down + 1
+              }
+            }
+            across = 0
+            for k in shown {
+              if k >= left && k <= right {
+                across = across + 1
+              }
+            }
+          } else {
+            covered = true
+          }
+        }
+      }
+      if covered {
+        continue
+      }
+      let key = r * sheet_cols_max + c
+      cells.push(CoverCell::{ at, down, across, words: sheet_words(s, r, c), number: numbers.get(key) is Some(_), link: links.get(key) is Some(_) && sheet_words(s, r, c) != "" })
+    }
+    rows.push(("\{r + 1}", cells.to_imm()))
+  }
+  Some(SheetCover::{ columns: columns.to_imm(), rows: rows.to_imm() })
+}

@@ -69,13 +69,12 @@ test "a menu command chosen: New Task opens the new Task panel, Keyboard Shortcu
   debug_assert(signals::untracked(fn() { m.new_task.get() }) != None, "New Task opens the new Task panel")
 }
 
-test "Voice samples: played by afplay with its process kept, a stop marked before it starts ends it, only afplay ended" {
+test "Voice samples: played by afplay with its process kept, a stop marked before it starts ends it" {
   let play = sample_play_command("/d/sample-1.mp3", sample_pid_file("/d/sample-1.mp3"), sample_stop_file("/d/sample-1.mp3"))
   debug_assert(play[0] == "/bin/sh" && play[2].contains("\"$4\" \"$1\"") && play[4] == "/d/sample-1.mp3" && play[5] == "/d/sample-1.mp3.pid" && play[6] == "/d/sample-1.mp3.stop" && play[7] == "/usr/bin/afplay", "afplay, its pid and stop mark")
   debug_assert(play[2].contains("[ -f \"$3\" ] && kill") && play[2].contains("rm -f \"$2\" \"$3\""), "a stop marked before its number was kept ends it; both files go")
   let stop = sample_stop_command(sample_pid_file("/d/sample-1.mp3"), sample_stop_file("/d/sample-1.mp3"))
-  debug_assert(stop[2].starts_with(": > \"$2\"") && stop[3] == "comma-voice-sample-stop" && stop[4] == "/d/sample-1.mp3.pid" && stop[5] == "/d/sample-1.mp3.stop" && stop[6] == "afplay", "the stop marked first")
-  debug_assert(stop[2].contains("-gt 1") && stop[2].contains("grep -Fq \"$3\""), "its own afplay only, never 0 or 1 or a number used again")
+  debug_assert(stop[2].starts_with(": > \"$2\"") && stop[3] == "comma-voice-sample-stop" && stop[4] == "/d/sample-1.mp3.pid" && stop[5] == "/d/sample-1.mp3.stop", "the stop marked first")
   debug_assert(sample_ext("audio/mpeg") == ".mp3" && sample_ext("audio/wav") == ".wav" && sample_ext("audio/aac") == ".m4a" && sample_ext("application/x") == ".audio", "file types")
 }
 
@@ -99,6 +98,58 @@ test "Voice samples: a stop before the player starts marks it, and the player th
   debug_assert(said.length() == 1 && (match said[0] { SampleEv::Ended(1, true) => true; _ => false }), "ended unplayed, never Playing")
   debug_assert(!fs_exists(w, file) && !fs_exists(w, sample_stop_file(file)), "its files gone")
   let _ = proc_exec_capture(w, ["/bin/rm", "-rf", dir])
+}
+
+test "Voice samples: a stop that comes while the player's process is still the shell starting it ends it" (w : World) {
+  if desktop_os() == DesktopOs::Windows {
+    return
+  }
+  let dir = join_path(comma_store::temp_dir(), "comma-sample-start-" + compute_uuid())
+  let _ = fs_mkdir_private(dir)
+  let file = dir + "/sample-1.mp3"
+  let player = dir + "/player.sh"
+  // (a player that never becomes another program: it says it is up, then waits to be let go on)
+  let _ = fs_write(w, player, "#!/bin/sh\necho up > \"${1%/*}/up\"\nread _ < \"${1%/*}/on\"\n")
+  debug_assert(fs_chmod(w, player, 448), "the player written")
+  debug_assert(proc_exec_capture(w, ["/usr/bin/mkfifo", dir + "/up", dir + "/on"]) is Ok(_), "its two pipes")
+  let ended = AtomicInt::new(0)
+  let through = AtomicInt::new(0)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      sample_step_with(w, SampleCmd::Play(1, file, "YWJj"), fn(e : SampleEv) {
+        match e {
+          SampleEv::Ended(_, ok) => {
+            ended.store(1)
+            if ok { through.store(1) }
+          }
+          _ => ()
+        }
+      }, play_cmd=fn(f, pf, sf) { sample_play_command_with(player, f, pf, sf) })
+    })
+    let _ = proc_exec_capture(w, ["/bin/cat", dir + "/up"])
+    sample_stop_step(w, SampleStopCmd::Stop(file), fn(_e : SampleEv) { () })
+    // (one the stop left goes on now, to its end)
+    let _ = proc_exec_capture(w, ["/bin/sh", "-c", "echo on 1<>\"$1\"", "on", dir + "/on"])
+  })
+  let left = fs_exists(w, file) || fs_exists(w, sample_pid_file(file)) || fs_exists(w, sample_stop_file(file))
+  let _ = proc_exec_capture(w, ["/bin/rm", "-rf", dir])
+  debug_assert(ended.load() == 1 && through.load() == 0, "ended by the stop, not played through")
+  debug_assert(!left, "its files gone")
+}
+
+test "Voice samples: a stop never ends a process that is not its player's, its number kept from before" (w : World) {
+  if desktop_os() == DesktopOs::Windows {
+    return
+  }
+  let dir = join_path(comma_store::temp_dir(), "comma-sample-other-" + compute_uuid())
+  let _ = fs_mkdir_private(dir)
+  let file = dir + "/sample-1.mp3"
+  let other = match proc_exec_capture(w, ["/bin/sh", "-c", "sleep 60 >/dev/null 2>&1 & echo $!"]) { Ok(o) => o.trim().to_string(); Err(_) => "" }
+  let _ = fs_write(w, sample_pid_file(file), other + "\n")
+  sample_stop_step(w, SampleStopCmd::Stop(file), fn(_e : SampleEv) { () })
+  let ended_it = proc_exec_capture(w, ["/bin/sh", "-c", "[ \"$1\" -gt 1 ] && kill \"$1\"", "end", other]) is Err(_)
+  let _ = proc_exec_capture(w, ["/bin/rm", "-rf", dir])
+  debug_assert(!ended_it, "the other program goes on")
 }
 
 // (every action the menus' items send back, in their order)

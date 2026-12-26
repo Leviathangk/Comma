@@ -98,7 +98,9 @@ pub struct ProactivePreviewWindowModel {
   status : signals::Signal[ProactivePreviewStatus]
   draft : signals::Signal[Option[ProactivePreviewDraftModel]]
   local_run : signals::Signal[ProactivePreviewLocalRunModel]
+  // (where the Task runs: `settle_target` works it out of what the person picked and the tools offered)
   selected_target : signals::Signal[ProactiveTaskTarget]
+  chosen_target : signals::Signal[Option[ProactiveTaskTarget]]
   local_panel_open : signals::Signal[Bool]
   // (each opening or closing of the local panel: what was asked in one never reaches the next)
   local_panel_gen : signals::Signal[Int]
@@ -147,6 +149,46 @@ pub fn ProactivePreviewWindowModel::set_local_panel_open(self : ProactivePreview
   }
 }
 
+///|
+/// Where the Task runs, by what the person picked (`chosen`, ProactiveDraftPreview.tsx) while it can run there, else the
+/// remembered tool, else the cloud. Asked again as the tools offered change: a pick of the cloud outlives them all.
+pub fn ProactivePreviewWindowModel::settle_target(self : ProactivePreviewWindowModel) -> Unit {
+  let lr = self.local_run.untracked()
+  let offered = fn(runtime : String) -> Bool {
+    for o in lr.runtimes { if o.runtime == runtime { return true } }
+    false
+  }
+  let target = match self.chosen_target.untracked() {
+    Some(ProactiveTaskTarget::Sandbox) => ProactiveTaskTarget::Sandbox
+    Some(ProactiveTaskTarget::Station(r)) if offered(r) => ProactiveTaskTarget::Station(r)
+    _ => match lr.remembered_runtime { Some(r) => ProactiveTaskTarget::Station(r); None => ProactiveTaskTarget::Sandbox }
+  }
+  if self.selected_target.untracked() != target {
+    self.selected_target.set(target)
+  }
+}
+
+///|
+/// The person picks where the Task runs (None: nothing picked, as a draft opens).
+pub fn ProactivePreviewWindowModel::choose_target(self : ProactivePreviewWindowModel, target : Option[ProactiveTaskTarget]) -> Unit {
+  self.chosen_target.set(target)
+  self.settle_target()
+}
+
+///|
+/// The local panel closed, its tool the target's (else the remembered one, else the first offered) and its folder the
+/// remembered one: what it opens with next.
+pub fn ProactivePreviewWindowModel::reset_local_panel(self : ProactivePreviewWindowModel) -> Unit {
+  let lr = self.local_run.untracked()
+  self.picked_runtime.set(match (self.selected_target.untracked(), lr.remembered_runtime) {
+    (ProactiveTaskTarget::Station(r), _) | (ProactiveTaskTarget::Sandbox, Some(r)) => r
+    _ => if lr.runtimes.length() > 0 { lr.runtimes[0].runtime } else { "" }
+  })
+  self.picked_dir.set(lr.remembered_dir)
+  self.local_error.set("")
+  self.set_local_panel_open(false)
+}
+
 // (the tools offered, as one key)
 fn preview_runtimes_key(lr : ProactivePreviewLocalRunModel) -> String {
   let sb = StringBuilder::new()
@@ -179,6 +221,7 @@ pub fn ProactivePreviewWindowModel::new(
     draft: signals::signal(draft),
     local_run: signals::signal(local_run),
     selected_target: signals::signal(default_target),
+    chosen_target: signals::signal(None),
     local_panel_open: signals::signal(false),
     local_panel_gen: signals::signal(0),
     sources_expanded: signals::signal(false),
@@ -442,93 +485,6 @@ fn preview_spacer(parent : view::View) -> Unit {
   })
 }
 
-fn render_preview_markdown_lines(parent : view::View, body : String, quiet~ : Bool = false) -> Unit {
-  let _ = parent.box(fn(col : view::View) -> Unit {
-    let _ = col.fills_across(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_sm))
-    for raw_line in body.split("\n") {
-      let line = raw_line.trim().to_string()
-      if line == "" {
-        continue
-      }
-      if line.starts_with("![") && line.contains("](http") {
-        let close_alt = line.index_of("]")
-        let alt = if close_alt > 2 { line.slice(2, close_alt).to_string() } else { "" }
-        let blocked_text = if alt != "" {
-          msg("ui_proactive_draft_blocked_image_named", args=[("alt", alt)])
-        } else {
-          msg("ui_proactive_draft_blocked_image")
-        }
-        let _ = col.box(fn(r : view::View) -> Unit {
-          let _ = r.fills_across(view::Live::Is(true))
-            .row(view::Live::Is(true))
-            .lines_up(view::Live::Is(Some(view::Along::Start)))
-            .gap(view::Live::Is(comma_tokens::space_xs))
-            .padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_sm)))
-          comma_ui::face(
-            r,
-            fn() { comma_tokens::radius_md },
-            fn() { comma_ui::colors().bg_secondary },
-            edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) },
-          )
-          let _ = comma_ui::icon_node(r, ic("ExclamationTriangleIcon"), 14.0, fn() { comma_ui::colors().text_tertiary })
-          let _ = comma_ui::text_node(
-            r,
-            fn() { blocked_text },
-            role=comma_tokens::type_scale_text_xs,
-            ink=fn() { comma_ui::colors().text_tertiary },
-          ).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-        })
-      } else if line.starts_with("## ") {
-        let heading = line.slice(3, line.length()).to_string()
-        let _ = comma_ui::text_node(
-          col,
-          fn() { heading },
-          role=if quiet { comma_tokens::type_scale_text_sm } else { comma_tokens::type_scale_text_md },
-          weight=if quiet { comma_tokens::weight_medium } else { comma_tokens::weight_semibold },
-          ink=fn() { if quiet { comma_ui::colors().text_secondary } else { comma_ui::colors().text_primary } },
-        ).fills_across(view::Live::Is(true))
-      } else if line.starts_with("### ") {
-        let heading = line.slice(4, line.length()).to_string()
-        let _ = comma_ui::text_node(
-          col,
-          fn() { heading },
-          role=comma_tokens::type_scale_text_sm,
-          weight=if quiet { comma_tokens::weight_medium } else { comma_tokens::weight_semibold },
-          ink=fn() { if quiet { comma_ui::colors().text_secondary } else { comma_ui::colors().text_primary } },
-        ).fills_across(view::Live::Is(true))
-      } else if line.starts_with("- ") || line.starts_with("* ") {
-        let item = line.slice(2, line.length()).to_string()
-        let _ = col.box(fn(r : view::View) -> Unit {
-          let _ = r.fills_across(view::Live::Is(true))
-            .row(view::Live::Is(true))
-            .lines_up(view::Live::Is(Some(view::Along::Start)))
-            .gap(view::Live::Is(comma_tokens::space_sm))
-          let _ = comma_ui::text_node(
-            r,
-            fn() { "•" },
-            role=comma_tokens::type_scale_text_sm,
-            ink=fn() { comma_ui::colors().text_tertiary },
-            one_line=true,
-          ).shrink(view::Live::Is(0.0))
-          let _ = comma_ui::text_node(
-            r,
-            fn() { item },
-            role=comma_tokens::type_scale_text_sm,
-            ink=fn() { comma_ui::colors().text_secondary },
-          ).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-        })
-      } else {
-        let _ = comma_ui::text_node(
-          col,
-          fn() { line },
-          role=comma_tokens::type_scale_text_sm,
-          ink=fn() { comma_ui::colors().text_secondary },
-        ).fills_across(view::Live::Is(true))
-      }
-    }
-  })
-}
-
 fn render_runtime_icon(parent : view::View, runtime : String, side : Double) -> Unit {
   match proactive_local_cli_brand(runtime) {
     Some(brand) => {
@@ -764,11 +720,7 @@ fn render_local_run_panel(
           fn() { msg("ui_local_cli_consent_cancel") },
           fn() {
             // (called off: the panel's tool back to the target's)
-            comma_ui::cause(fn() {
-              if model.selected_target.untracked() is ProactiveTaskTarget::Station(r) { model.picked_runtime.set(r) }
-              model.picked_dir.set(model.local_run.untracked().remembered_dir)
-              model.set_local_panel_open(false)
-            })
+            comma_ui::cause(fn() { model.reset_local_panel() })
           },
           hierarchy=comma_ui::Hierarchy::SecondaryGray,
           size=comma_ui::Size::Small,
@@ -781,7 +733,7 @@ fn render_local_run_panel(
             if dir != "" {
               let rt = model.picked_runtime.get()
               comma_ui::cause(fn() {
-                model.selected_target.set(ProactiveTaskTarget::Station(rt))
+                model.choose_target(Some(ProactiveTaskTarget::Station(rt)))
                 model.set_local_panel_open(false)
               })
               (cb.on_convert_to_task)(ProactiveTaskTarget::Station(rt), dir, true)
@@ -794,6 +746,54 @@ fn render_local_run_panel(
       })
     }
   })
+}
+
+// (`folderName`: the last part of a folder's path)
+fn proactive_folder_name(path : String) -> String {
+  let parts = path.split("/")
+  let mut name = path
+  for p in parts { if p != "" { name = p.to_string() } }
+  name
+}
+
+// (the rows of where the Task runs (ProactiveDraftPreview.tsx `MenuTrigger`): the cloud always first; then the remembered
+// tool with its folder and a way to change them, or, with none remembered, every tool this Mac offers)
+fn preview_target_rows(model : ProactivePreviewWindowModel) -> Array[comma_ui::MenuRow] {
+  let lr = model.local_run.get()
+  let target = model.selected_target.get()
+  let row = fn(label : String, note : String, chosen : Bool, icon : (view::View) -> Unit, act : () -> Unit) -> comma_ui::MenuRow {
+    comma_ui::menu_item(label, fn() {
+      if model.busy_action.untracked() == "" { comma_ui::cause(act) }
+    }, leading=icon, note~, checked=chosen, mark=comma_ui::MenuMark::MarkCheck)
+  }
+  let choose = fn(t : ProactiveTaskTarget) -> Unit {
+    model.choose_target(Some(t))
+    model.reset_local_panel()
+  }
+  let icon_side = comma_ui::tw(3.5)
+  let rows = [
+    row(msg("ui_proactive_draft_sandbox"), if lr.remembered_runtime is None { msg("ui_proactive_draft_sandbox_note") } else { "" }, target is ProactiveTaskTarget::Sandbox, fn(v : view::View) {
+      render_target_icon(v, ProactiveTaskTarget::Sandbox, icon_side)
+    }, fn() { choose(ProactiveTaskTarget::Sandbox) }),
+  ]
+  match lr.remembered_runtime {
+    Some(rt) => {
+      rows.push(row(proactive_local_cli_runtime_name(rt), proactive_folder_name(lr.remembered_dir), target is ProactiveTaskTarget::Station(_), fn(v : view::View) { render_runtime_icon(v, rt, icon_side) }, fn() { choose(ProactiveTaskTarget::Station(rt)) }))
+      // (its words start where every other row's do)
+      rows.push(row(msg("ui_proactive_draft_change_local"), "", false, fn(v : view::View) { let _ = gap_node(v, w=icon_side) }, fn() {
+        model.reset_local_panel()
+        model.picked_runtime.set(rt)
+        model.set_local_panel_open(true)
+      }))
+    }
+    None => {
+      for o in lr.runtimes {
+        let rt = o.runtime
+        rows.push(row(msg("ui_proactive_draft_on_mac", args=[("runtime", proactive_local_cli_runtime_name(rt))]), msg("ui_proactive_draft_on_mac_note"), target == ProactiveTaskTarget::Station(rt), fn(v : view::View) { render_runtime_icon(v, rt, icon_side) }, fn() { choose(ProactiveTaskTarget::Station(rt)) }))
+      }
+    }
+  }
+  rows
 }
 
 ///|
@@ -810,7 +810,11 @@ pub fn proactivity_preview_window_node(
       fn() { 0.0 },
       fn() { comma_ui::colors().bg_primary },
     )
-    root.switch_by(
+    // (the page's box before the layer: what floats is drawn over it)
+    let page = root.box(fn(p : view::View) -> Unit { let _ = p.fill() })
+    let layer = comma_ui::Layer::new()
+    comma_ui::layer_node(root, layer)
+    page.switch_by(
       fn() {
         let st = model.status.get()
         let d = model.draft.get()
@@ -1283,7 +1287,7 @@ pub fn proactivity_preview_window_node(
                           .min_width(view::Live::Is(Some(0.0)))
                           .gap(view::Live::Is(comma_tokens::space_md))
                           .padding(view::Live::Is((comma_tokens::space_2xl, comma_tokens::space_sm, comma_tokens::space_2xl, comma_tokens::space_xl)))
-                        render_preview_markdown_lines(doc, draft.body_markdown)
+                        draft_markdown_node(doc, draft.body_markdown, draft.title, layer, cb.on_open_source)
                       })
                     })
                   }
@@ -1398,7 +1402,7 @@ pub fn proactivity_preview_window_node(
                             .says(view::Live::Is(Some(view::said(view::Role::ScrollArea, label="proactive-image-caption"))))
                           let _ = cap_outer.scrolls(view::Scroll::new(), fn(cap : view::View) -> Unit {
                             let _ = cap.fills_across(view::Live::Is(true))
-                            render_preview_markdown_lines(cap, draft.body_markdown, quiet=true)
+                            draft_markdown_node(cap, draft.body_markdown, draft.title, layer, cb.on_open_source, quiet=true)
                           }, slop=ui::touch_slop())
                         })
                       }
@@ -1462,7 +1466,7 @@ pub fn proactivity_preview_window_node(
                             .says(view::Live::Is(Some(view::said(view::Role::ScrollArea, label="proactive-demo-notes"))))
                           let _ = notes_outer.scrolls(view::Scroll::new(), fn(notes : view::View) -> Unit {
                             let _ = notes.fills_across(view::Live::Is(true))
-                            render_preview_markdown_lines(notes, draft.body_markdown, quiet=true)
+                            draft_markdown_node(notes, draft.body_markdown, draft.title, layer, cb.on_open_source, quiet=true)
                           }, slop=ui::touch_slop())
                         })
                       }
@@ -1598,18 +1602,9 @@ pub fn proactivity_preview_window_node(
                   .padding(view::Live::Is((comma_tokens::space_2xl, comma_tokens::space_md, comma_tokens::space_2xl, comma_tokens::space_md)))
                 comma_ui::face(footer, fn() { 0.0 }, fn() { comma_ui::colors().bg_primary })
                 footer.switch_by(
-                  fn() {
-                    let target = model.selected_target.get()
-                    let lr = model.local_run.get()
-                    let target_tag = match target {
-                      ProactiveTaskTarget::Sandbox => "sandbox"
-                      ProactiveTaskTarget::Station(r) => "station:" + r
-                    }
-                    target_tag + "|" + preview_runtimes_key(lr)
-                  },
-                  fn(fslot : view::View, _fkey : String) -> Unit {
+                  fn() { model.local_run.get().runtimes.length() > 0 },
+                  fn(fslot : view::View, has_tools : Bool) -> Unit {
                     let _ = fslot.fills_across(view::Live::Is(true))
-                    let lr = model.local_run.untracked()
                     let is_busy = fn() { model.busy_action.get() != "" }
                     let _ = fslot.box(fn(row : view::View) -> Unit {
                       let _ = row.fills_across(view::Live::Is(true))
@@ -1642,18 +1637,16 @@ pub fn proactivity_preview_window_node(
                           .wraps(view::Live::Is(Some(comma_tokens::space_sm)))
                           .shrink(view::Live::Is(1.0))
                           .min_width(view::Live::Is(Some(0.0)))
-                        if lr.runtimes.length() > 0 {
-                          let target_now = model.selected_target.untracked()
-                          let _ = comma_ui::plain_button_node(
+                        if has_tools {
+                          let menu_open = signals::signal(false)
+                          let target_btn = comma_ui::plain_button_node(
                             actions_group,
                             fn() { proactive_target_a11y_label(model.selected_target.get()) },
                             fn() {
                               if model.busy_action.untracked() != "" {
                                 return
                               }
-                              comma_ui::cause(fn() {
-                                model.set_local_panel_open(!model.local_panel_open.get())
-                              })
+                              comma_ui::cause(fn() { menu_open.set(!menu_open.untracked()) })
                             },
                             fn(btn : view::View) -> Unit {
                               let _ = btn.height(view::Live::Is(Some(comma_ui::Size::Small.height())))
@@ -1663,7 +1656,11 @@ pub fn proactivity_preview_window_node(
                                 .gap(view::Live::Is(comma_tokens::space_sm))
                                 .padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, 0.0)))
                                 .alpha(view::Live::By(fn() { if is_busy() { 0.45 } else { 1.0 } }))
-                              render_target_icon(btn, target_now, comma_tokens::space_xl)
+                              let _ = btn.box(fn(mark : view::View) -> Unit {
+                                mark.switch_by(fn() { model.selected_target.get() }, fn(slot : view::View, now : ProactiveTaskTarget) -> Unit {
+                                  render_target_icon(slot, now, comma_tokens::space_xl)
+                                })
+                              })
                               let _ = comma_ui::text_node(
                                 btn,
                                 fn() { proactive_target_label(model.selected_target.get()) },
@@ -1684,6 +1681,8 @@ pub fn proactivity_preview_window_node(
                             hover_ground=true,
                             radius=fn() { comma_tokens::radius_md },
                           )
+                          // (`placement="top end"`, `w-fit min-w-60`)
+                          comma_ui::menu_node(layer, target_btn, menu_open, fn() { preview_target_rows(model) }, label=msg("ui_proactive_draft_where"), fits=fn() { (comma_ui::tw(60.0), comma_ui::tw(120.0)) }, side=view::Side::Top, along=view::Along::End, ground_first=true, live=true)
                         }
                         // Quiet Save button via comma_ui::button_node (SecondaryGray Xs)
                         let _ = comma_ui::button_node(

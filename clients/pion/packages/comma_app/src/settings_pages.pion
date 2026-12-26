@@ -2437,6 +2437,8 @@ fn host_perm_row_status(m : comma_app_state::AppModel, id : String) -> comma_app
           comma_app_state::PermStatus::PermUnreadable
         } else if hp.accessibility == comma_app_state::PermStatus::PermDenied || hp.screen_recording == comma_app_state::PermStatus::PermDenied {
           comma_app_state::PermStatus::PermDenied
+        } else if hp.accessibility == comma_app_state::PermStatus::PermChecking || hp.screen_recording == comma_app_state::PermStatus::PermChecking {
+          comma_app_state::PermStatus::PermChecking
         } else {
           comma_app_state::PermStatus::PermUnknown
         }
@@ -2465,6 +2467,25 @@ fn permissions_category(c : view::View, f : Frame) -> Unit {
     ("calendar", msg("plugins_mac_app_calendar"), msg("settings_mini_app_calendar_hint")),
     ("computerUse", msg("settings_permission_computer_use"), msg("settings_permission_computer_use_description")),
   ]
+  if !signals::untracked(fn() { m.can(comma_app_state::web_sign_in) }) {
+    read_grants_while_shown(c, m)
+  }
+  // (the grant whose Allow opened nothing says so until the next press: AppSettingsRoute.tsx `grantFailedId`; each
+  // answer is told once, the newest first)
+  let failed = signals::signal("")
+  let mine : Array[String] = []
+  c.reacts(fn() { m.host_permission_asked.get() }, fn(all : Array[comma_app_state::HostPermissionAsk]) {
+    if all.length() > 0 && mine.contains(all[0].id) && !all[0].opened {
+      comma_ui::cause(fn() { failed.set(all[0].id) })
+    }
+  }, at_start=false)
+  let grant = fn(id : String) {
+    if !mine.contains(id) {
+      mine.push(id)
+    }
+    comma_ui::cause(fn() { failed.set("") })
+    m.act(comma_app_state::AppAction::RequestHostPermission(id))
+  }
   section(c, "", fn(card : view::View) {
     for i, r in rows {
       let id = r.0
@@ -2485,7 +2506,7 @@ fn permissions_category(c : view::View, f : Frame) -> Unit {
           let is_web = m.can(comma_app_state::web_sign_in)
           let st = if is_web { comma_app_state::PermStatus::PermUnknown } else { host_perm_row_status(m, id) }
           let pending = !is_web && m.pref("permissionPending", "") == id
-          let checking = !is_web && !m.host_permissions.get().available && st == comma_app_state::PermStatus::PermUnknown && id != "location" && id != "notifications"
+          let checking = !is_web && !m.host_permissions.get().available && st == comma_app_state::PermStatus::PermUnknown && id != "location" && id != "notifications" || st == comma_app_state::PermStatus::PermChecking
           (st, pending, checking)
         }, fn(b : view::View, k : (comma_app_state::PermStatus, Bool, Bool)) -> Unit {
           let (st, pending, checking) = k
@@ -2496,21 +2517,21 @@ fn permissions_category(c : view::View, f : Frame) -> Unit {
             comma_app_state::PermStatus::PermUnreadable => ()
             comma_app_state::PermStatus::PermDenied => {
               row_button(b, fn() { if pending { msg("settings_permission_waiting") } else { msg("settings_permission_open_settings") } }, fn() {
-                m.act(comma_app_state::AppAction::RequestHostPermission(id))
+                grant(id)
               }, busy=fn() { pending || checking })
             }
-            comma_app_state::PermStatus::PermUnknown => {
+            comma_app_state::PermStatus::PermUnknown | comma_app_state::PermStatus::PermChecking => {
               row_button(b, fn() { if pending { msg("settings_permission_waiting") } else { msg("settings_permission_allow") } }, fn() {
                 if signals::untracked(fn() { m.can(comma_app_state::web_sign_in) }) {
                   ask_desktop("permissions")
                 } else {
-                  m.act(comma_app_state::AppAction::RequestHostPermission(id))
+                  grant(id)
                 }
               }, busy=fn() { pending || checking })
             }
           }
         })
-      }, last=i == rows.length() - 1)
+      }, last=i == rows.length() - 1, error_under=fn() { if failed.get() == id { msg("settings_permission_open_failed") } else { "" } })
     }
   })
 }
@@ -3471,6 +3492,9 @@ pub fn task_request_refusal_words(code : String) -> String {
   if code == "task_request_edit_not_allowed" || code == "task_requests_edit_not_allowed" {
     return msg("task_requests_edit_not_allowed")
   }
+  if code == "github_not_connected" {
+    return msg("coding_github_not_connected")
+  }
   if code == "task_run_refused" || code.starts_with("task_run_refused:") {
     // NewStationTaskDialog.runRefusedMessage describes creation, not a model switch.
     let parts : Array[String] = []
@@ -3996,6 +4020,7 @@ fn debug_switches() -> Array[(String, String, String, String, Bool)] {
     // (`debug.router-threads`: Router chat threads, off by default)
     ("settings_debug_router_threads_title", "settings_debug_router_threads", "settings_debug_router_threads_description", comma_app_state::router_threads_pref, false),
     ("settings_debug_people_title", "settings_debug_people", "settings_debug_people_description", "peopleEnabled", false),
+    ("settings_debug_whiteboard_title", "settings_debug_whiteboard", "settings_debug_whiteboard_description", "whiteboardEnabled", false),
   ]
 }
 
@@ -5755,8 +5780,8 @@ let avatar_bytes_max : Int = 2097152
 ///|
 /// The square of `side` (px) the crop (`x`, `y`, `size`, in the picture's pixels) of an RGBA picture `w` × `h` covers,
 /// each pixel the mean of the picture's under it, over white where it is clear (avatarImage.ts draws on a white
-/// canvas before a JPEG).
-pub fn avatar_square(w : Int, h : Int, rgba : FixedArray[Byte], x : Double, y : Double, size : Double, side : Int) -> FixedArray[Byte] {
+/// canvas before a JPEG), or as clear as it is (`clear`: what goes up as a WebP).
+pub fn avatar_square(w : Int, h : Int, rgba : FixedArray[Byte], x : Double, y : Double, size : Double, side : Int, clear~ : Bool = false) -> FixedArray[Byte] {
   let out : FixedArray[Byte] = FixedArray::make(side * side * 4, b'\x00')
   let step = size / side.to_double()
   for oy in 0..<side {
@@ -5771,19 +5796,36 @@ pub fn avatar_square(w : Int, h : Int, rgba : FixedArray[Byte], x : Double, y : 
       let mut g = 0
       let mut b = 0
       let mut n = 0
+      let mut seen = 0
       for sy in (if ya < 0 { 0 } else { ya })..<(if yb > h { h } else if yb <= ya { ya + 1 } else { yb }) {
         for sx in (if xa < 0 { 0 } else { xa })..<(if xb > w { w } else if xb <= xa { xa + 1 } else { xb }) {
           if sx < w && sy < h {
             let i = (sy * w + sx) * 4
             let a = rgba[i + 3].to_int()
-            r += (rgba[i].to_int() * a + 255 * (255 - a)) / 255
-            g += (rgba[i + 1].to_int() * a + 255 * (255 - a)) / 255
-            b += (rgba[i + 2].to_int() * a + 255 * (255 - a)) / 255
+            if clear {
+              r += rgba[i].to_int() * a
+              g += rgba[i + 1].to_int() * a
+              b += rgba[i + 2].to_int() * a
+              seen += a
+            } else {
+              r += (rgba[i].to_int() * a + 255 * (255 - a)) / 255
+              g += (rgba[i + 1].to_int() * a + 255 * (255 - a)) / 255
+              b += (rgba[i + 2].to_int() * a + 255 * (255 - a)) / 255
+            }
             n += 1
           }
         }
       }
       let o = (oy * side + ox) * 4
+      if clear {
+        if seen > 0 {
+          out[o] = (r / seen).to_byte()
+          out[o + 1] = (g / seen).to_byte()
+          out[o + 2] = (b / seen).to_byte()
+          out[o + 3] = (seen / n).to_byte()
+        }
+        continue
+      }
       if n > 0 {
         out[o] = (r / n).to_byte()
         out[o + 1] = (g / n).to_byte()
@@ -5802,14 +5844,16 @@ pub fn avatar_square(w : Int, h : Int, rgba : FixedArray[Byte], x : Double, y : 
 ///|
 /// The picture sent for an avatar cropped at (`x`, `y`, `size`) of `src` (avatarImage.ts `encodeAvatar`): the original
 /// as it is where it is already a small whole square (not a GIF, at most 512 px and 200 KB); else the crop at most 512
-/// px a side as a JPEG (the engine has no WebP encoder: avatarImage.ts's own fallback), the quality and then the side
-/// stepped down until it is 200 KB or less; None where the picture cannot be read or stays over 2 MB. (bytes, type).
+/// px a side as a JPEG (the engine has no lossy WebP encoder: avatarImage.ts's own fallback), the quality and then the
+/// side stepped down until it is 200 KB or less; None where the picture cannot be read or stays over 2 MB. A GIF, and a
+/// WebP that moves, is its first frame: `avatar_motion` keeps them moving. (bytes, type).
 pub fn avatar_upload(src : Bytes, x : Double, y : Double, size : Double) -> Option[(Bytes, String)] {
   let kind = comma_app_state::image_kind(src)
   let decoded = match kind {
     "image/jpeg" => pixels::decode_jpeg(src)
     "image/png" => pixels::decode_png(src)
-    "image/webp" => pixels::decode_webp(src)
+    "image/webp" => match pixels::decode_webp(src) { Some(d) => Some(d); None => motion_first(src) }
+    "image/gif" => motion_first(src)
     _ => None
   }
   let (w, h, rgba) = match decoded {
@@ -5817,7 +5861,7 @@ pub fn avatar_upload(src : Bytes, x : Double, y : Double, size : Double) -> Opti
     None => return None
   }
   let whole = x <= 0.0 && y <= 0.0 && (size - (if w < h { w } else { h }).to_double()).abs() < 0.5
-  if w == h && w <= avatar_side_max && whole && src.length() <= avatar_target_bytes {
+  if kind != "image/gif" && w == h && w <= avatar_side_max && whole && src.length() <= avatar_target_bytes {
     return Some((src, kind))
   }
   let first = size.round().to_int()
@@ -5891,9 +5935,17 @@ pub fn avatar_crop_at(w : Int, h : Int, x : Double, y : Double, size : Double) -
   (if x < 0.0 { 0.0 } else if x > mx { mx } else { x }, if y < 0.0 { 0.0 } else if y > my { my } else { y })
 }
 
+// (a key that types `+`, `=` or `-`: 1000 and its character)
+let key_typed_plus : Int = 1000 + 0x2B
+
+let key_typed_equals : Int = 1000 + 0x3D
+
+let key_typed_minus : Int = 1000 + 0x2D
+
 // (AvatarCropDialog.tsx: the picture in a 280 × 280 frame (`size-[280px]`), dragged to move it and zoomed by the wheel
-// or the slider (100% to its limit, said as `${value}%`), a circle showing what the avatar keeps; Save sends the crop,
-// a picture that cannot be read said in it)
+// or the slider (100% to its limit, said as `${value}%`), or with the focus on the frame by the arrows, `+` and `-`; a
+// circle showing what the avatar keeps; Save sends the crop, a picture that cannot be read said in it. While one that
+// moves is made, a frame at a time, it is closed by Escape alone, and nothing is sent then)
 fn avatar_crop_dialog(f : Frame) -> Unit {
   let m = f.model
   let open = signals::signal(false)
@@ -5904,6 +5956,14 @@ fn avatar_crop_dialog(f : Frame) -> Unit {
   let zoom = signals::signal(100.0)
   let corner = signals::signal((0.0, 0.0))
   let unreadable = signals::signal(false)
+  // (an avatar that moves is being made; what stops it)
+  let pending = signals::signal(false)
+  let making : signals::Ref[Option[() -> Unit]] = signals::ref_new(None)
+  let stop_making = fn() {
+    match making.v { Some(stop) => stop(); None => () }
+    making.v = None
+    pending.set(false)
+  }
   let held : signals::Ref[Option[(Double, Double, Double, Double)]] = signals::ref_new(None)
   let side = fn() { let (w, h) = dims.get(); (if w < h { w } else { h }).to_double() * 100.0 / zoom.get() }
   let scale = fn() { let s = side(); if s <= 0.0 { 1.0 } else { frame / s } }
@@ -5921,7 +5981,10 @@ fn avatar_crop_dialog(f : Frame) -> Unit {
   let _ = f.layer.node().reacts(source, fn(s : Option[(String, Bytes)]) -> Unit {
     match s {
       Some((_, bytes)) => {
-        let (w, h) = pixels::image_size(bytes).unwrap_or((0, 0))
+        // (a GIF's sides are its header's: read only where its first frame is)
+        let broken = comma_app_state::image_kind(bytes) == "image/gif" && motion_first(bytes) is None
+        let (w, h) = if broken { (0, 0) } else { pixels::image_size(bytes).unwrap_or((0, 0)) }
+        stop_making()
         dims.set((w, h))
         zoom.set(100.0)
         let short = (if w < h { w } else { h }).to_double()
@@ -5938,32 +6001,64 @@ fn avatar_crop_dialog(f : Frame) -> Unit {
       open_dialog(m, comma_app_state::SettingsDialog::NoDialog)
     }
   }, at_start=false)
+  let send = fn(name : String, out : Bytes, kind : String) {
+    let target_ws = signals::untracked(fn() { team_icon_picking.get() })
+    if target_ws != "" {
+      team_icon_picking.set("")
+      open_dialog(m, comma_app_state::SettingsDialog::NoDialog)
+      // Guard against workspace switch between pick and save (P1 #1).
+      if target_ws == signals::untracked(fn() { team_admin_now(m).workspace }) {
+        act_do(m, comma_app_state::SettingsCmd::SaveTeamIcon(Some((out, kind))))
+      }
+    } else {
+      act_do(m, comma_app_state::SettingsCmd::UploadAvatar(out, kind, avatar_file_name(name, kind)))
+    }
+  }
+  let failed = fn() { comma_ui::cause(fn() { unreadable.set(true) }) }
   let save = fn() {
     match signals::untracked(source) {
-      Some((name, bytes)) => {
+      Some((name, bytes)) if !signals::untracked(fn() { pending.get() }) => {
         let (x, y) = signals::untracked(fn() { corner.get() })
-        match avatar_upload(bytes, x, y, signals::untracked(side)) {
-          Some((out, kind)) => {
-            let target_ws = signals::untracked(fn() { team_icon_picking.get() })
-            if target_ws != "" {
-              team_icon_picking.set("")
-              open_dialog(m, comma_app_state::SettingsDialog::NoDialog)
-              // Guard against workspace switch between pick and save (P1 #1).
-              if target_ws == signals::untracked(fn() { team_admin_now(m).workspace }) {
-                act_do(m, comma_app_state::SettingsCmd::SaveTeamIcon(Some((out, kind))))
+        let size = signals::untracked(side)
+        comma_ui::cause(fn() { unreadable.set(false) })
+        if motion_as_it_is(bytes, size) {
+          send(name, bytes, "image/webp")
+          return
+        }
+        match avatar_motion(bytes, x, y, size) {
+          Some(motion) => {
+            pending.set(true)
+            let next : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
+            next.v = fn() {
+              match motion.step() {
+                MotionStep::MotionGoesOn => making.v = Some(ui::after(f.layer.node(), 1.0, fn() { (next.v)() }))
+                MotionStep::MotionMade(out) => {
+                  stop_making()
+                  send(name, out, "image/webp")
+                }
+                MotionStep::MotionUnreadable => {
+                  stop_making()
+                  failed()
+                }
               }
-            } else {
-              act_do(m, comma_app_state::SettingsCmd::UploadAvatar(out, kind, avatar_file_name(name, kind)))
             }
+            making.v = Some(ui::after(f.layer.node(), 1.0, fn() { (next.v)() }))
           }
-          None => comma_ui::cause(fn() { unreadable.set(true) })
+          None =>
+            match avatar_upload(bytes, x, y, size) {
+              Some((out, kind)) => send(name, out, kind)
+              None => failed()
+            }
         }
       }
-      None => ()
+      _ => ()
     }
   }
   // Reset `team_icon_picking` on any crop dialog close path (Cancel, Esc, scrim click, P1 #1).
   f.layer.node().reacts(fn() { open.get() }, fn(is_open : Bool) {
+    if !is_open {
+      stop_making()
+    }
     if !is_open && signals::untracked(fn() { team_icon_picking.get() }) != "" {
       team_icon_picking.set("")
     }
@@ -5979,6 +6074,41 @@ fn avatar_crop_dialog(f : Frame) -> Unit {
       .ground(view::Live::By(fn() { comma_ui::colors().bg_secondary }))
       .cursor(view::Live::Is(Some(view::Cursor::Grab)))
       .says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("settings_profile_crop_avatar_area")))))
+      // (`focus-visible:shadow-focus-gray-shadow-xs`)
+      .focusable(view::Live::Is(true), keys=0)
+      .ring(view::Live::By(fn() { if area.focus_shown() { (comma_ui::focus_ring_width(), 0.0, comma_ui::focus_ink_gray()) } else { (0.0, 0.0, 0L) } }))
+      .on_key(fn(k : view::Key) -> Bool {
+        // (a chord is the app's: ⌘= and ⌘- zoom the window)
+        if !area.focused() || (k.mods & (ui::mod_cmd | ui::mod_ctrl | ui::mod_alt)) != 0 {
+          return false
+        }
+        // (`keyboardStep`: 10 points of the frame)
+        let step = 10.0 / signals::untracked(scale)
+        let pan = fn(dx : Double, dy : Double) {
+          let (w, h) = signals::untracked(fn() { dims.get() })
+          let (x, y) = signals::untracked(fn() { corner.get() })
+          corner.set(avatar_crop_at(w, h, x + dx, y + dy, signals::untracked(side)))
+          true
+        }
+        let z = signals::untracked(fn() { zoom.get() })
+        if k.code == ui::key_code_left {
+          pan(-step, 0.0)
+        } else if k.code == ui::key_code_right {
+          pan(step, 0.0)
+        } else if k.code == ui::key_code_up {
+          pan(0.0, -step)
+        } else if k.code == ui::key_code_down {
+          pan(0.0, step)
+        } else if k.code == key_typed_plus || k.code == key_typed_equals {
+          zoom_to(z * 1.1)
+          true
+        } else if k.code == key_typed_minus {
+          zoom_to(z / 1.1)
+          true
+        } else {
+          false
+        }
+      })
       let _ = area.box(fn(pic : view::View) -> Unit {
         let _ = pic
         .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
@@ -5996,8 +6126,11 @@ fn avatar_crop_dialog(f : Frame) -> Unit {
       let _ = area.on_drag(fn(d : view::Drag) -> Unit {
         match d.kind {
           view::DragIs::Down => {
-            let (x, y) = signals::untracked(fn() { corner.get() })
-            held.v = Some((d.wx, d.wy, x, y))
+            let _ = area.ask_focus()
+            if !signals::untracked(fn() { pending.get() }) {
+              let (x, y) = signals::untracked(fn() { corner.get() })
+              held.v = Some((d.wx, d.wy, x, y))
+            }
           }
           view::DragIs::Moved =>
             match held.v {
@@ -6011,14 +6144,18 @@ fn avatar_crop_dialog(f : Frame) -> Unit {
           _ => held.v = None
         }
       }, whole=true, captures=true)
-      let _ = area.on_wheel(fn(w : view::Wheel) { zoom_to(signals::untracked(fn() { zoom.get() }) * dmath::exp(-w.dy * 0.002)) })
+      let _ = area.on_wheel(fn(w : view::Wheel) {
+        if !signals::untracked(fn() { pending.get() }) {
+          zoom_to(signals::untracked(fn() { zoom.get() }) * dmath::exp(-w.dy * 0.002))
+        }
+      })
     })
     let slider_at = signals::signal(100.0)
     b.reacts(fn() { zoom.get() }, fn(z : Double) { slider_at.set(z) })
     b.reacts(fn() { slider_at.get() }, fn(z : Double) { if z != signals::untracked(fn() { zoom.get() }) { zoom_to(z) } }, at_start=false)
     let _ = b.box(fn(z : view::View) -> Unit {
       let _ = z.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md))
-      let _ = comma_ui::slider_node(z, slider_at, fn() { slider_at.get().round().to_int().to_string() + "%" }, least=100.0, most=signals::untracked(fn() { let (w, h) = dims.get(); avatar_zoom_max(w, h) * 100.0 }), step=1.0, width=comma_ui::tw(56.0), disabled=fn() { let (w, h) = dims.get(); avatar_zoom_max(w, h) <= 1.0 })
+      let _ = comma_ui::slider_node(z, slider_at, fn() { slider_at.get().round().to_int().to_string() + "%" }, least=100.0, most=signals::untracked(fn() { let (w, h) = dims.get(); avatar_zoom_max(w, h) * 100.0 }), step=1.0, width=comma_ui::tw(56.0), disabled=fn() { let (w, h) = dims.get(); pending.get() || avatar_zoom_max(w, h) <= 1.0 })
       let _ = words_node(z, fn() { slider_at.get().round().to_int().to_string() + "%" }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, tabular=true)
     })
     b.show(fn() { unreadable.get() }, fn(e : view::View) -> Unit {
@@ -6029,9 +6166,10 @@ fn avatar_crop_dialog(f : Frame) -> Unit {
     let _ = comma_ui::dialog_action_node(a, fn() { msg("settings_profile_cancel") }, fn() {
       team_icon_picking.set("")
       open_dialog(m, comma_app_state::SettingsDialog::NoDialog)
-    })
-    let _ = comma_ui::dialog_action_node(a, fn() { msg("settings_profile_save") }, save, hierarchy=comma_ui::Hierarchy::Primary, disabled=fn() { unreadable.get() || dims.get().0 <= 0 })
-  })
+    }, disabled=fn() { pending.get() })
+    // (never disabled as it works: the focus on it would go (AvatarCropDialog.tsx))
+    let _ = comma_ui::dialog_action_node(a, fn() { msg("settings_profile_save") }, save, hierarchy=comma_ui::Hierarchy::Primary, disabled=fn() { dims.get().0 <= 0 })
+  }, dismiss_while=fn() { !pending.get() }, escape_by=fn() { Some(fn() { comma_ui::cause(fn() { open.set(false) }) }) })
 }
 
 // --- The plan change's confirmation (useUsageBillingCategory.tsx `changeQuote`) --------------------------------------

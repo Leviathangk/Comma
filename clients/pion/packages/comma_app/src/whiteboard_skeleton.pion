@@ -1,0 +1,547 @@
+// The whiteboard's running placeholder and its reveal on the GPU (skeleton-shader-spec: the Electron board draws the
+// same model): one portable fragment shader over a pre-generated seamless normal + height map
+// (`whiteboard_normal_made.pion`, from `clients/shared/assets/whiteboard-skeleton-normal.png`).
+//
+// - Loading (`mode = 0`): drifting frosted normal-map clouds with a wave of light rising every 2.8 s, drawn
+//   into a fixed target of at most 192 × 192 pixels by the card's aspect (never resized as the board zooms) and
+//   stretched over the card by the GPU's bilinear filter. The light is Comma's brand scale (brand.25 #E1F9FF to
+//   brand.500 #1040F2) blended in OKLCH in the fragment, as the Electron board's.
+// - Reveal (`mode = 1`): the resolved picture (its crop and the checkerboard under a transparent one) captured once
+//   into a snapshot, uncovered by a refracting wave from the bottom to the top over 1150 ms
+//   (`comma_board::reveal_anim_duration_ms`), then let go so the plain image draws again.
+//
+// One kit per whiteboard (`WbSkelKit`): the compiled pass, the normal map's texture (decoded once per process,
+// uploaded once per GPU surface epoch) and one beat every card draws on, stopped as soon as no card runs. Where the
+// host draws no layers (the Tester) none of it is made: the board keeps its flat skeleton and its sweep.
+
+import "comma_protocol"
+import "hostapi"
+import "pixels"
+import "signals"
+import "ui"
+import "view"
+
+///|
+/// The loading skeleton's target edge in pixels (cap 1.0): low-frequency clouds, so a small target stretched over the
+/// card looks the same at a fraction of the fill and memory.
+pub let wb_skel_load_edge : Double = 192.0
+
+///|
+/// The reveal's longest logical edge (cap 2.0: at most 768 pixels).
+pub let wb_skel_reveal_edge : Double = 384.0
+
+///|
+/// The shared beat's period, as `mesh_avatar_node`'s wave.
+pub let wb_skel_beat_ms : Double = 16.0
+
+///|
+/// A card smaller than this on screen (points) is not drawn.
+pub let wb_skel_min_screen : Double = 4.0
+
+let wb_normal_rgba_cache : signals::Ref[Option[Bytes]] = signals::ref_new(None)
+
+///|
+/// The normal map's RGBA8 pixels (`R`, `G`: the normal's x and y, `B`: height, `A`: 255), decoded once.
+pub fn wb_normal_map_rgba() -> Option[Bytes] {
+  match wb_normal_rgba_cache.v {
+    Some(b) => return Some(b)
+    None => ()
+  }
+  let sb = StringBuilder::new()
+  for chunk in wb_normal_map_b64 {
+    sb.write_string(chunk)
+  }
+  let png = match comma_protocol::base64_decode(sb.to_string()) {
+    Some(b) => b
+    None => return None
+  }
+  match pixels::decode_png(png) {
+    Some((w, h, px)) => {
+      if w != wb_normal_map_width || h != wb_normal_map_height || px.length() < w * h * 4 {
+        return None
+      }
+      let out = Bytes::new(w * h * 4)
+      for i in 0..<(w * h * 4) {
+        out[i] = px[i]
+      }
+      wb_normal_rgba_cache.v = Some(out)
+      Some(out)
+    }
+    None => None
+  }
+}
+
+///|
+/// The portable GLSL ES 3.00 body (`ui::GpuPass::portable`): uniforms in `invar_u(0..3)` as `wb_skel_fill` packs them,
+/// the normal map in `invar_tex0`, the revealed picture in `invar_tex1`. Every sample takes level 0 explicitly, so the
+/// zone early-outs stay valid where derivatives in branches are not (WGSL).
+pub fn wb_skeleton_shader() -> String {
+  "vec3 wb_oklch_to_srgb(float L, float C, float H_deg) {\n" +
+  "  float rad = H_deg * 0.01745329252;\n" +
+  "  float a = C * cos(rad);\n" +
+  "  float b = C * sin(rad);\n" +
+  "  float l_ = L + 0.3963377774 * a + 0.2158037573 * b;\n" +
+  "  float m_ = L - 0.1055613458 * a - 0.0638541728 * b;\n" +
+  "  float s_ = L - 0.0894841775 * a - 1.2914855480 * b;\n" +
+  "  float l = l_ * l_ * l_;\n" +
+  "  float m = m_ * m_ * m_;\n" +
+  "  float s = s_ * s_ * s_;\n" +
+  "  vec3 lin = clamp(vec3(\n" +
+  "    4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,\n" +
+  "    -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,\n" +
+  "    -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s\n" +
+  "  ), vec3(0.0), vec3(1.0));\n" +
+  "  vec3 lo = lin * 12.92;\n" +
+  "  vec3 hi = 1.055 * pow(max(lin, vec3(0.0031308)), vec3(1.0 / 2.4)) - 0.055;\n" +
+  "  return mix(lo, hi, step(vec3(0.0031308), lin));\n" +
+  "}\n" +
+  "vec3 wb_brand_oklch(float s, float spec_lift) {\n" +
+  "  float x = clamp(s, 0.0, 1.0) * 6.0;\n" +
+  "  vec3 k0 = vec3(0.9664, 0.0264, 214.4);\n" +
+  "  vec3 k1 = vec3(0.8822, 0.0612, 246.3);\n" +
+  "  vec3 k2 = vec3(0.7934, 0.1064, 254.5);\n" +
+  "  vec3 k3 = vec3(0.7021, 0.1565, 259.3);\n" +
+  "  vec3 k4 = vec3(0.6172, 0.2065, 262.3);\n" +
+  "  vec3 k5 = vec3(0.5478, 0.2497, 264.2);\n" +
+  "  vec3 k6 = vec3(0.4889, 0.2645, 264.6);\n" +
+  "  vec3 lch = mix(k5, k6, x - 5.0);\n" +
+  "  if (x < 1.0) { lch = mix(k0, k1, x); }\n" +
+  "  else if (x < 2.0) { lch = mix(k1, k2, x - 1.0); }\n" +
+  "  else if (x < 3.0) { lch = mix(k2, k3, x - 2.0); }\n" +
+  "  else if (x < 4.0) { lch = mix(k3, k4, x - 3.0); }\n" +
+  "  else if (x < 5.0) { lch = mix(k4, k5, x - 4.0); }\n" +
+  "  float L = clamp(lch.x + spec_lift * 0.14, 0.0, 0.985);\n" +
+  "  float C = lch.y * (1.0 - spec_lift * 0.28);\n" +
+  "  return wb_oklch_to_srgb(L, C, lch.z);\n" +
+  "}\n" +
+  "vec3 wb_nh(vec2 p) {\n" +
+  "  vec2 h = fract(p * 0.5);\n" +
+  "  vec2 q = abs(h * 2.0 - 1.0);\n" +
+  "  vec2 sg = 2.0 * step(vec2(0.5), h) - 1.0;\n" +
+  "  vec4 raw = invar_tex0_lod(q, 0.0);\n" +
+  "  return vec3((raw.rg * 2.0 - 1.0) * sg, raw.b);\n" +
+  "}\n" +
+  "vec3 wb_img(vec2 q, vec2 c0, vec2 c1) {\n" +
+  "  return invar_tex1_lod(mix(c0, c1, clamp(q, vec2(0.0), vec2(1.0))), 0.0).rgb;\n" +
+  "}\n" +
+  "vec4 invar_frag(vec2 uv) {\n" +
+  "  vec4 u0 = invar_u(0);\n" +
+  "  vec4 u1 = invar_u(1);\n" +
+  "  vec4 u2 = invar_u(2);\n" +
+  "  vec4 u3 = invar_u(3);\n" +
+  "  float t = u0.x;\n" +
+  "  float aspect = clamp(u0.w, 0.25, 4.0);\n" +
+  "  vec3 bg = u1.rgb;\n" +
+  "  float dark = u1.w;\n" +
+  "  float seed = u2.x;\n" +
+  "  float rm = u2.y;\n" +
+  "  vec2 c0 = u2.zw;\n" +
+  "  vec2 c1 = u3.xy;\n" +
+  "  vec2 auv = vec2(uv.x * aspect, uv.y);\n" +
+  "  if (aspect > 1.0) { auv = auv / sqrt(aspect); }\n" +
+  "  vec3 nh1 = wb_nh(auv * 0.78 + vec2(t * 0.055 + seed * 1.7, -t * 0.072 + seed * 0.9));\n" +
+  "  vec3 nh2 = wb_nh(auv * 1.38 + vec2(-t * 0.042 + seed * 2.3 + 0.37, -t * 0.058 + seed * 1.4 + 0.61));\n" +
+  "  vec2 nxy = nh1.xy * 0.62 + nh2.xy * 0.38;\n" +
+  "  float nz = sqrt(max(0.08, 1.0 - dot(nxy, nxy)));\n" +
+  "  vec3 nrm = normalize(vec3(nxy, nz));\n" +
+  "  float hgt = nh1.z * 0.68 + nh2.z * 0.32;\n" +
+  "  float dif = dot(nrm, normalize(vec3(-0.32, -0.52, 0.79)));\n" +
+  "  vec3 frosted = dark < 0.5\n" +
+  "    ? mix(bg, vec3(0.915, 0.922, 0.942), 0.52) + vec3((hgt - 0.5) * 0.11 + dif * 0.045 - 0.035)\n" +
+  "    : mix(bg, vec3(0.165, 0.173, 0.200), 0.60) + vec3((hgt - 0.5) * 0.075 + dif * 0.035);\n" +
+  "  float rim = pow(max(0.0, 1.0 - nrm.z), 1.8);\n" +
+  "  vec3 sheen = wb_brand_oklch(0.16 + 0.32 * hgt, 0.25) * rim * (dark < 0.5 ? 0.035 : 0.028);\n" +
+  "  if (u0.y < 0.5) {\n" +
+  "    if (rm > 0.5) { return vec4(clamp(frosted, 0.0, 1.0), 1.0); }\n" +
+  "    float cyc = fract((t + seed * 2.8) / 2.8);\n" +
+  "    float usw = clamp(cyc / 0.80, 0.0, 1.0);\n" +
+  "    float eu = usw * usw * (3.0 - 2.0 * usw);\n" +
+  "    float wy = mix(1.42, -0.44, eu);\n" +
+  "    float wd = (uv.y - wy) + nrm.x * 0.065 + (hgt - 0.5) * 0.13;\n" +
+  "    float env = exp(-(wd * wd) / (0.29 * 0.29)) * smoothstep(0.0, 0.12, usw) * (1.0 - smoothstep(0.84, 1.0, usw));\n" +
+  "    vec3 lv = normalize(vec3(0.24 * sin(t * 0.7), clamp(wy - uv.y, -0.6, 0.6) - 0.22, 0.78));\n" +
+  "    vec3 hv = normalize(lv + vec3(0.0, 0.0, 1.0));\n" +
+  "    float spec = pow(max(dot(nrm, hv), 0.0), 8.0);\n" +
+  "    vec3 col;\n" +
+  "    if (dark < 0.5) {\n" +
+  "      float sp_l = clamp(0.12 + eu * 0.56 - wd * 0.55 + (nrm.x * 0.48 - nrm.y * 0.36) * 0.32 + (uv.x - 0.5) * 0.12, 0.0, 0.80);\n" +
+  "      vec3 pl = wb_brand_oklch(sp_l, 0.35 + 0.65 * spec);\n" +
+  "      float aw = env * (0.48 + 0.24 * spec + 0.14 * rim);\n" +
+  "      col = mix(frosted, pl, clamp(aw, 0.0, 0.72)) + vec3(0.03, 0.045, 0.06) * spec * env;\n" +
+  "    } else {\n" +
+  "      float sp_d = clamp(0.92 - eu * 0.55 + wd * 0.55 - (nrm.x * 0.45 - nrm.y * 0.35) * 0.30, 0.12, 1.0);\n" +
+  "      vec3 pd = wb_brand_oklch(sp_d, 0.20 + 0.80 * spec);\n" +
+  "      col = frosted + pd * (env * (0.36 + 0.28 * spec + 0.16 * rim)) * (1.0 - frosted * 0.45);\n" +
+  "    }\n" +
+  "    return vec4(clamp(col + sheen, 0.0, 1.0), 1.0);\n" +
+  "  }\n" +
+  "  float rp = clamp(u0.z, 0.0, 1.0);\n" +
+  "  if (rm > 0.5) { return vec4(clamp(mix(frosted, wb_img(uv, c0, c1), rp), 0.0, 1.0), 1.0); }\n" +
+  "  float pe = 1.0 - pow(1.0 - rp, 2.35);\n" +
+  "  float wy = mix(1.30, -0.42, pe);\n" +
+  "  float d = (uv.y - wy) + nrm.x * 0.055 + (hgt - 0.5) * 0.095;\n" +
+  "  float rev = smoothstep(-0.18, 0.14, d);\n" +
+  "  float on = smoothstep(0.0, 0.10, rp);\n" +
+  "  float crest = exp(-(d * d) / (0.23 * 0.23)) * on * (1.0 - smoothstep(0.80, 1.0, rp));\n" +
+  "  float dv = d + 0.03;\n" +
+  "  float veil = exp(-(dv * dv) / (0.28 * 0.28)) * on * (1.0 - smoothstep(0.76, 1.0, rp));\n" +
+  "  vec3 img = frosted;\n" +
+  "  if (rev >= 0.002) {\n" +
+  "    float blur = (1.0 - smoothstep(-0.02, 0.30, d)) * 0.020 * smoothstep(-0.25, 0.05, d) + crest * 0.011;\n" +
+  "    if (blur < 0.001 && crest < 0.002) {\n" +
+  "      img = wb_img(uv, c0, c1);\n" +
+  "    } else {\n" +
+  "      vec2 refr = nrm.xy * (0.022 * crest + 0.010 * (1.0 - rev) * smoothstep(-0.32, 0.0, d));\n" +
+  "      vec2 ur = clamp(uv + refr, vec2(0.0), vec2(1.0));\n" +
+  "      float k = blur * 0.7071;\n" +
+  "      vec3 acc = wb_img(ur, c0, c1) * 0.36\n" +
+  "        + (wb_img(ur + vec2(k, k), c0, c1) + wb_img(ur + vec2(-k, -k), c0, c1)\n" +
+  "        + wb_img(ur + vec2(k, -k), c0, c1) + wb_img(ur + vec2(-k, k), c0, c1)) * 0.16;\n" +
+  "      if (crest >= 0.002) {\n" +
+  "        vec2 ch = nrm.xy * 0.0075 * crest;\n" +
+  "        float cr = wb_img(ur + ch, c0, c1).r;\n" +
+  "        float cb = wb_img(ur - ch, c0, c1).b;\n" +
+  "        acc = mix(acc, vec3(cr, acc.g, cb), crest * 0.85);\n" +
+  "      }\n" +
+  "      img = acc;\n" +
+  "    }\n" +
+  "  }\n" +
+  "  vec3 hv2 = normalize(normalize(vec3(0.2, clamp(wy - uv.y, -0.5, 0.5) - 0.25, 0.8)) + vec3(0.0, 0.0, 1.0));\n" +
+  "  float spec2 = pow(max(dot(nrm, hv2), 0.0), 7.0);\n" +
+  "  vec3 base = mix(frosted + sheen * (1.0 - rev), img, rev);\n" +
+  "  vec3 col2;\n" +
+  "  if (dark < 0.5) {\n" +
+  "    float sp_rl = clamp(0.10 + pe * 0.62 - dv * 0.62 + (nrm.x * 0.45 - nrm.y * 0.35) * 0.32 + (uv.x - 0.5) * 0.12, 0.0, 0.82);\n" +
+  "    vec3 vc = wb_brand_oklch(sp_rl, 0.30 + 0.70 * spec2);\n" +
+  "    col2 = mix(base, vc, clamp(veil * (0.72 + 0.20 * spec2), 0.0, 0.86));\n" +
+  "  } else {\n" +
+  "    float sp_rd = clamp(0.92 - pe * 0.58 + dv * 0.58 - (nrm.x * 0.45 - nrm.y * 0.35) * 0.30, 0.08, 1.0);\n" +
+  "    vec3 vd = wb_brand_oklch(sp_rd, 0.25 + 0.75 * spec2);\n" +
+  "    col2 = base + vd * (veil * (0.50 + 0.28 * spec2)) * (1.0 - base * 0.45);\n" +
+  "  }\n" +
+  "  return vec4(clamp(col2, 0.0, 1.0), 1.0);\n" +
+  "}\n"
+}
+
+///|
+/// A card's deterministic shader seed in `[0, 1)` (FNV-1a of its id), so cards loading together are out of step.
+pub fn wb_skel_seed(id : String) -> Double {
+  let mut h = 2166136261L
+  let b = id.to_bytes()
+  for i in 0..<b.length() {
+    h = ((h ^ b[i].to_int().to_int64()) * 16777619L) & 0xFFFFFFFFL
+  }
+  (h % 10007L).to_double() / 10007.0
+}
+
+///|
+/// The loading target's size in pixels for a card `w × h` (world units): its longest edge `wb_skel_load_edge`, the
+/// other by its aspect. It depends on the card's shape only, so panning and zooming never resize the target.
+pub fn wb_skel_load_px(w : Double, h : Double) -> (Double, Double) {
+  let e = wb_skel_load_edge
+  if w <= 0.0 || h <= 0.0 {
+    return (1.0, 1.0)
+  }
+  if w >= h {
+    (e, (e * h / w).round().max(1.0))
+  } else {
+    ((e * w / h).round().max(1.0), e)
+  }
+}
+
+///|
+/// The reveal's logical scale for a card `w × h` at `zoom`: its size on screen, its longest edge at most
+/// `wb_skel_reveal_edge` (768 pixels at cap 2.0).
+pub fn wb_skel_reveal_scale(w : Double, h : Double, zoom : Double) -> Double {
+  let edge = w.max(h)
+  if edge <= 0.0 {
+    return 1.0
+  }
+  zoom.min(wb_skel_reveal_edge / edge).max(0.01)
+}
+
+///|
+/// Writes the 16 uniforms in place (the spec's slots `u0..u15`): time (s, mod 600), mode, reveal progress, aspect;
+/// the ground's RGB and whether it is dark; seed, reduced motion, the crop (`0, 0, 1, 1`: the snapshot is already cropped)
+/// and the checker tiles (`0, 0`: the snapshot already holds the checkerboard).
+pub fn wb_skel_fill(
+  u : Array[Double],
+  t_ms : Double,
+  mode : Double,
+  reveal_p : Double,
+  aspect : Double,
+  ground : Int64,
+  dark : Bool,
+  seed : Double,
+  reduced : Bool,
+) -> Unit {
+  let ts = t_ms / 1000.0
+  u[0] = ts - (ts / 600.0).floor() * 600.0
+  u[1] = mode
+  u[2] = reveal_p.max(0.0).min(1.0)
+  u[3] = aspect.max(0.25).min(4.0)
+  u[4] = ((ground >> 24) & 0xFFL).to_double() / 255.0
+  u[5] = ((ground >> 16) & 0xFFL).to_double() / 255.0
+  u[6] = ((ground >> 8) & 0xFFL).to_double() / 255.0
+  u[7] = if dark { 1.0 } else { 0.0 }
+  u[8] = seed
+  u[9] = if reduced { 1.0 } else { 0.0 }
+  u[10] = 0.0
+  u[11] = 0.0
+  u[12] = 1.0
+  u[13] = 1.0
+  u[14] = 0.0
+  u[15] = 0.0
+}
+
+///|
+/// One whiteboard's GPU kit: the compiled pass and the normal map's texture, both bound to the board's canvas (gone
+/// with it), and the one beat every running card draws on.
+pub struct WbSkelKit {
+  owner : view::View
+  pub pass : ui::GpuPass
+  pub beat : signals::Signal[Int]
+  mut normal : Option[ui::ShaderTarget]
+  mut normal_epoch : Int
+  mut users : Int
+  mut stop : Option[() -> Unit]
+}
+
+///|
+pub fn WbSkelKit::new(owner : view::View) -> WbSkelKit {
+  WbSkelKit::{
+    owner,
+    pass: ui::GpuPass::portable(wb_skeleton_shader()),
+    beat: signals::signal(0),
+    normal: None,
+    normal_epoch: -1,
+    users: 0,
+    stop: None,
+  }
+}
+
+///|
+/// Whether the host draws layers and runs custom shaders (no kit work happens where it does not: the Tester, whose
+/// fake host has layers but no shader hooks).
+pub fn wb_skel_gpu_able() -> Bool {
+  hostapi::layer_supported() && hostapi::shader_supported()
+}
+
+///|
+/// The normal map's texture id, uploaded on first ask and again after a GPU reset; `0` where it cannot be.
+pub fn WbSkelKit::normal_texture(self : WbSkelKit) -> Int {
+  if !wb_skel_gpu_able() || !self.owner.alive() {
+    return 0
+  }
+  let ep = signals::untracked(fn() { ui::gpu_surface_epoch() })
+  match self.normal {
+    Some(t) if t.is_alive() && self.normal_epoch == ep => return t.texture_id()
+    _ => ()
+  }
+  let rgba = match wb_normal_map_rgba() {
+    Some(b) => b
+    None => return 0
+  }
+  let target = match self.normal {
+    Some(t) if t.is_alive() => t
+    _ => {
+      let t = ui::ShaderTarget::new(wb_normal_map_width, wb_normal_map_height)
+      if !t.is_alive() {
+        return 0
+      }
+      t.bind(self.owner)
+      self.normal = Some(t)
+      t
+    }
+  }
+  if !target.upload_rgba(rgba, wb_normal_map_width, wb_normal_map_height) {
+    return 0
+  }
+  self.normal_epoch = ep
+  // (the pass compiled for the board's canvas, so a card's layer going never takes it)
+  let _ = self.pass.get(self.owner)
+  target.texture_id()
+}
+
+///|
+/// Joins the beat (started with its first user) and returns what leaves it; the last to leave stops it at once.
+pub fn WbSkelKit::join(self : WbSkelKit) -> () -> Unit {
+  self.users = self.users + 1
+  if self.stop is None {
+    self.tick()
+  }
+  let left = signals::ref_new(false)
+  fn() {
+    if left.v {
+      return
+    }
+    left.v = true
+    self.users = self.users - 1
+    if self.users <= 0 {
+      self.users = 0
+      match self.stop {
+        Some(f) => f()
+        None => ()
+      }
+      self.stop = None
+    }
+  }
+}
+
+fn WbSkelKit::tick(self : WbSkelKit) -> Unit {
+  if self.users <= 0 || !self.owner.alive() {
+    self.stop = None
+    return
+  }
+  self.stop = Some(ui::after(self.owner, wb_skel_beat_ms, fn() {
+    self.stop = None
+    if self.users > 0 {
+      self.beat.set(self.beat.untracked() + 1)
+      self.tick()
+    }
+  }, later=true))
+}
+
+///|
+/// Whether the beat runs now (some card is loading or revealing).
+pub fn WbSkelKit::beating(self : WbSkelKit) -> Bool {
+  self.stop is Some(_)
+}
+
+///|
+/// A running card's loading skeleton on the GPU, filling `parent`: drawn on the kit's beat while the card is on
+/// screen (`on_screen`), once only under reduced motion. `ok` is set false where it cannot draw, so the board shows
+/// its flat skeleton's sweep instead.
+pub fn wb_skeleton_gpu_layer(
+  parent : view::View,
+  kit : WbSkelKit,
+  nid : String,
+  size : () -> (Double, Double),
+  ground : () -> Int64,
+  dark : () -> Bool,
+  on_screen : () -> Bool,
+  ok : signals::Signal[Bool],
+) -> Unit {
+  let _ = parent.box(fn(g : view::View) -> Unit {
+    let _ = g.over(view::Live::Is(true)).points(view::Live::Is(false))
+    let canvas = ui::GpuCanvas::new(g, cap=1.0)
+    let _ = canvas.show_in(g)
+    let seed = wb_skel_seed(nid)
+    let uniforms : Array[Double] = Array::make(16, 0.0)
+    let inputs : Array[Int] = [0]
+    let reduced = signals::untracked(fn() { ui::reduced_motion() })
+    let draw = fn() -> Bool {
+      let tex = kit.normal_texture()
+      if tex == 0 {
+        return false
+      }
+      inputs[0] = tex
+      let (w, h) = size()
+      let (pw, ph) = wb_skel_load_px(w, h)
+      wb_skel_fill(uniforms, g.cause_at(), 0.0, 0.0, w / h.max(1.0), ground(), dark(), seed, reduced)
+      canvas.draw(kit.pass, pw, ph, uniforms~, inputs~)
+    }
+    let fail = fn() {
+      if ok.untracked() {
+        ok.set(false)
+      }
+    }
+    if reduced {
+      if !signals::untracked(fn() { draw() }) {
+        fail()
+      }
+      return
+    }
+    g.owns(kit.join())
+    g.reacts(fn() { kit.beat.get() }, fn(_b : Int) {
+      if on_screen() && !draw() {
+        fail()
+      }
+    }, at_start=true)
+  })
+}
+
+///|
+/// A resolving card's reveal on the GPU, filling `parent`: the picture as `face` builds it (`w × h`, world units)
+/// captured once, revealed by the prism wave at `progress` on the kit's beat. `drawn` is true while the wave is what
+/// shows (the plain image hidden under it); until the snapshot is whole, or where it cannot draw, it stays false and
+/// the image fades in as before.
+pub fn wb_reveal_gpu_layer(
+  parent : view::View,
+  kit : WbSkelKit,
+  nid : String,
+  w : Double,
+  h : Double,
+  zoom : Double,
+  face : (view::View) -> Unit,
+  progress : () -> Option[Double],
+  ground : () -> Int64,
+  dark : () -> Bool,
+  on_screen : () -> Bool,
+  drawn : signals::Signal[Bool],
+) -> Unit {
+  let _ = parent.box(fn(g : view::View) -> Unit {
+    let _ = g.over(view::Live::Is(true)).points(view::Live::Is(false))
+    let canvas = ui::GpuCanvas::new(g, cap=2.0)
+    let _ = canvas.show_in(g)
+    let k = wb_skel_reveal_scale(w, h, zoom)
+    let cw = (w * k).max(1.0)
+    let ch = (h * k).max(1.0)
+    let seed = wb_skel_seed(nid)
+    let uniforms : Array[Double] = Array::make(16, 0.0)
+    let inputs : Array[Int] = [0, 0]
+    let snap : signals::Ref[Option[ui::FrameSnapshot]] = signals::ref_new(None)
+    let set_drawn = fn(on : Bool) {
+      if drawn.untracked() != on {
+        drawn.set(on)
+      }
+    }
+    g.owns(fn() {
+      match snap.v {
+        Some(s) => s.release()
+        None => ()
+      }
+      snap.v = None
+      set_drawn(false)
+    })
+    // (the picture once, whole: a snapshot taken before its image decoded is let go and taken again next beat)
+    let whole = fn() -> Option[ui::FrameSnapshot] {
+      match snap.v {
+        Some(s) if s.is_live() && s.complete() => return Some(s)
+        Some(s) => s.release()
+        None => ()
+      }
+      snap.v = ui::capture_subtree_snapshot(w, h, face, scale=2.0 * k)
+      match snap.v {
+        Some(s) if s.complete() => Some(s)
+        _ => None
+      }
+    }
+    g.owns(kit.join())
+    g.reacts(fn() { kit.beat.get() }, fn(_b : Int) {
+      let p = match progress() {
+        Some(p) => p
+        None => return
+      }
+      if !on_screen() {
+        return
+      }
+      let tex = kit.normal_texture()
+      let s = match whole() {
+        Some(s) => s
+        None => {
+          set_drawn(false)
+          return
+        }
+      }
+      if tex == 0 {
+        set_drawn(false)
+        return
+      }
+      inputs[0] = tex
+      inputs[1] = s.texture_id()
+      wb_skel_fill(uniforms, g.cause_at(), 1.0, p, w / h.max(1.0), ground(), dark(), seed, false)
+      set_drawn(canvas.draw(kit.pass, cw, ch, uniforms~, inputs~))
+    }, at_start=true)
+  })
+}

@@ -83,6 +83,111 @@ function postHost(H, channel, payload) {
   }
 }
 
+/** The longest edge of an area's picture, and the scale past which it only grows blurrier (`pdfRegionEdit.ts`). */
+const PDF_REGION_MAX_EDGE = 1568;
+const PDF_REGION_MAX_SCALE = 4;
+
+/** `region` of `page` drawn straight from the PDF, as a PNG; undefined where the browser makes none. */
+export async function pdfRegionPicture(page, region) {
+  const scale = Math.min(PDF_REGION_MAX_SCALE, PDF_REGION_MAX_EDGE / Math.max(region.width, region.height));
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.max(1, Math.round(region.width * scale));
+  canvas.height = Math.max(1, Math.round(region.height * scale));
+  const viewport = page.getViewport({ scale, offsetX: -region.x * scale, offsetY: -region.y * scale });
+  await page.render({ canvasContext: canvas.getContext("2d"), viewport }).promise;
+  const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
+  canvas.width = 0;
+  canvas.height = 0;
+  return blob ? new Uint8Array(await blob.arrayBuffer()) : undefined;
+}
+
+/** The PDF text whose glyph boxes meet `region`, in the order the page lists it. */
+export async function pdfRegionText(page, region) {
+  const viewport = page.getViewport({ scale: 1 });
+  const content = await page.getTextContent();
+  let text = "";
+  for (const item of content.items) {
+    if (!("str" in item) || !item.str) continue;
+    // `width` along the run's baseline and `height` up from it, in the directions its matrix gives.
+    const [a, b, c, d, e, f] = item.transform;
+    const along = Math.hypot(a, b) || 1;
+    const up = Math.hypot(c, d) || 1;
+    const height = item.height || up;
+    const across = [(a / along) * item.width, (b / along) * item.width];
+    const rise = [(c / up) * height, (d / up) * height];
+    const corners = [
+      [e, f],
+      [e + across[0], f + across[1]],
+      [e + rise[0], f + rise[1]],
+      [e + across[0] + rise[0], f + across[1] + rise[1]],
+    ].map(([x, y]) => viewport.convertToViewportPoint(x, y));
+    const xs = corners.map(([x]) => x);
+    const ys = corners.map(([, y]) => y);
+    if (
+      Math.min(...xs) > region.x + region.width ||
+      Math.max(...xs) < region.x ||
+      Math.min(...ys) > region.y + region.height ||
+      Math.max(...ys) < region.y
+    )
+      continue;
+    text += item.str + (item.hasEOL ? "\n" : " ");
+  }
+  return text.replace(/[ \t]+\n/g, "\n").trim();
+}
+
+/**
+ * Answers the app's `__pdf_region:` calls (comma_web web_views.pion): an area of a page of a PDF it opened, read as the
+ * Electron app reads it, told on `comma.pdf_region` with its picture's bytes. The app knows a PDF by the number
+ * `H.pdfOpen` gives; `provider.open` is given the same bytes, which is how its handle is found.
+ */
+export function installPdfRegions(H, provider) {
+  const opening = new Map();
+  const handles = new Map();
+  H.pdfProvider = {
+    ...provider,
+    async open(bytes, opts) {
+      const opened = await provider.open(bytes, opts);
+      const doc = opening.get(bytes);
+      opening.delete(bytes);
+      if (doc) handles.set(doc, opened.handle);
+      return opened;
+    },
+  };
+  const openPdf = H.pdfOpen;
+  H.pdfOpen = (bytes) => {
+    const doc = openPdf(bytes);
+    if (doc) opening.set(bytes, doc);
+    return doc;
+  };
+  const closePdf = H.pdfClose;
+  H.pdfClose = (doc) => {
+    handles.delete(doc);
+    for (const [bytes, waiting] of opening) if (waiting === doc) opening.delete(bytes);
+    return closePdf(doc);
+  };
+  const env = H.env;
+  H.env = (name) => {
+    if (!name.startsWith("__pdf_region:")) return env(name);
+    let ask;
+    try {
+      ask = JSON.parse(name.slice("__pdf_region:".length));
+    } catch {
+      return "";
+    }
+    const handle = handles.get(ask.doc);
+    if (handle === undefined) return "";
+    const told = (result, bytes) => {
+      H.post("comma.pdf_region", JSON.stringify({ id: ask.id, ...result }), bytes);
+      H.requestFrame?.();
+    };
+    provider.region(handle, ask.page, ask.region).then(
+      ({ text, picture }) => told({ ok: true, text }, picture),
+      () => told({ ok: false })
+    );
+    return "1";
+  };
+}
+
 function createPdfProvider() {
   let pdfjsPromise = null;
   let nextHandle = 0;
@@ -179,6 +284,14 @@ function createPdfProvider() {
       } finally {
         page.cleanup();
       }
+    },
+
+    async region(handle, pageIndex, region) {
+      const entry = docs.get(handle);
+      if (!entry) throw new Error("PDF closed");
+      const page = await entry.doc.getPage((pageIndex | 0) + 1);
+      const [picture, text] = await Promise.all([pdfRegionPicture(page, region), pdfRegionText(page, region)]);
+      return { picture, text };
     },
 
     close(handle) {
@@ -682,7 +795,7 @@ export function installWebViews(H) {
   H.__commaWebViewsInstalled = true;
 
   // 1. Pluggable lazy pdfjs-dist provider for Invar's H.pdfOpen / H.pdfPageLoad / H.pdfClose.
-  H.pdfProvider = createPdfProvider();
+  installPdfRegions(H, createPdfProvider());
 
   // 2. Managed NativeView (kind === 3) wrapper for Captcha, MiniApp, and HTML preview iframes.
   const origOpen = H.viewOpen;

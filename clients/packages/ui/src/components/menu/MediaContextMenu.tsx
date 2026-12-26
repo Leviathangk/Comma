@@ -3,7 +3,12 @@ import { Menu, MenuItem, MenuPopover, MenuSeparator } from "./Menu";
 import type { MenuPointerOffsets } from "./pointerPosition";
 import { menuCompactClasses } from "./styles";
 
-export type MediaContextMenuAction = "add-to-context" | "copy" | "copy-frame" | "save";
+export type MediaContextMenuAction =
+  | "add-to-context"
+  | "add-to-whiteboard"
+  | "copy"
+  | "copy-frame"
+  | "save";
 
 /* oxlint-disable jsx-a11y/no-autofocus -- Context menus receive keyboard focus when opened. */
 export const MediaContextMenu = memo(function MediaContextMenu({
@@ -13,6 +18,7 @@ export const MediaContextMenu = memo(function MediaContextMenu({
   pointerOffsets,
   labels,
   canAttach,
+  canAddToWhiteboard = false,
   canCopy = true,
   canCopyFrame = false,
   onAction,
@@ -24,12 +30,14 @@ export const MediaContextMenu = memo(function MediaContextMenu({
   labels: {
     ariaLabel: string;
     addToContext: string;
+    addToWhiteboard?: string;
     copy: string;
     copyFrame?: string;
     copyUnavailable?: string;
     save: string;
   };
   canAttach: boolean;
+  canAddToWhiteboard?: boolean;
   canCopy?: boolean;
   canCopyFrame?: boolean;
   onAction: (action: MediaContextMenuAction) => void;
@@ -56,6 +64,11 @@ export const MediaContextMenu = memo(function MediaContextMenu({
         <MenuItem id="add-to-context" isDisabled={!canAttach}>
           {labels.addToContext}
         </MenuItem>
+        {labels.addToWhiteboard ? (
+          <MenuItem id="add-to-whiteboard" isDisabled={!canAddToWhiteboard}>
+            {labels.addToWhiteboard}
+          </MenuItem>
+        ) : null}
         <MenuSeparator />
         <MenuItem
           id="copy"

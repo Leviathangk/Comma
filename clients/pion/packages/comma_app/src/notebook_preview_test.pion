@@ -1,0 +1,824 @@
+// A notebook's preview (notebook_preview.pion, notebook_html.pion) against NotebookFilePreview.tsx and notebook.ts: what
+// is read of a file, what Electron's sanitizer leaves of an output's HTML (the values here are its own, asked of it in
+// Chrome), where each part stands, and the same view in Drive and in the Chat Sidebar.
+
+import "base64"
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "pixels"
+import "text"
+import "ui"
+import "view"
+
+let nbt_esc : String = "\u{1b}"
+
+fn nbt_bytes(n : Int, b : Byte) -> FixedArray[Byte] {
+  FixedArray::make(n, b)
+}
+
+fn nbt_times(s : String, n : Int) -> String {
+  let out = StringBuilder::new()
+  for _ in 0..<n {
+    out.write_string(s)
+  }
+  out.to_string()
+}
+
+fn nbt_json(s : String) -> String {
+  let out = StringBuilder::new()
+  json_write(out, JsonValue::JStr(s), 0)
+  out.to_string()
+}
+
+fn nbt_code(n : String, source : String, outputs : Array[String]) -> String {
+  "{\"cell_type\":\"code\",\"execution_count\":" + n + ",\"source\":" + nbt_json(source) + ",\"outputs\":[" + outputs.join(",") + "]}"
+}
+
+fn nbt_data(kinds : Array[(String, String)]) -> String {
+  let parts : Array[String] = []
+  for k in kinds {
+    parts.push(nbt_json(k.0) + ":" + nbt_json(k.1))
+  }
+  "{\"output_type\":\"display_data\",\"data\":{" + parts.join(",") + "}}"
+}
+
+fn nbt_book(cells : Array[String]) -> String {
+  "{\"nbformat\":4,\"metadata\":{\"language_info\":{\"name\":\"python\",\"file_extension\":\".py\"}},\"cells\":[" + cells.join(",") + "]}"
+}
+
+fn nbt_read(text : String) -> Notebook {
+  match notebook_read(text) {
+    Some(n) => n
+    None => {
+      debug_assert(false, "a notebook: " + text)
+      Notebook::{ cells: [], cut: false, extension: "" }
+    }
+  }
+}
+
+// (what is read of the cells, a line each)
+fn nbt_said(n : Notebook) -> String {
+  let out : Array[String] = []
+  for c in n.cells {
+    match c {
+      NotebookCell::CellMarkdown(s) => out.push("md " + s)
+      NotebookCell::CellRaw(s) => out.push("raw " + s)
+      NotebookCell::CellCode(s, count, os) => {
+        out.push("code[" + count.unwrap_or("-") + "] " + s)
+        for o in os {
+          out.push(match o {
+            NotebookOutput::OutputStream(w, err) => (if err { "  err " } else { "  out " }) + w
+            NotebookOutput::OutputPicture(b) => "  picture \{b.length()}"
+            NotebookOutput::OutputDrawing(_) => "  svg"
+            NotebookOutput::OutputHtml(p) => "  html " + html_words_of(p)
+            NotebookOutput::OutputMarkdown(w) => "  markdown " + w
+            NotebookOutput::OutputText(w) => "  text " + w
+            NotebookOutput::OutputError(a, b, t) => "  error " + a + "|" + b + "|" + t
+            NotebookOutput::OutputMore => "  more"
+          })
+        }
+      }
+    }
+  }
+  out.join("\n")
+}
+
+test "P-624 a notebook's cells: nbformat 4 and 3, a heading, words in parts, what is no cell left out" {
+  let four = nbt_read("{\"cells\":[{\"cell_type\":\"markdown\",\"source\":[\"# A\\n\",\"b\",3]},{\"cell_type\":\"heading\",\"source\":\"H\"},null,\"x\",7,{\"cell_type\":\"raw\",\"source\":\"r\"},{\"cell_type\":\"widget\",\"source\":\"w\"},[],{\"cell_type\":\"code\",\"source\":null,\"input\":\"old\",\"execution_count\":null,\"prompt_number\":4,\"outputs\":{}},{\"cell_type\":\"code\",\"source\":\"\",\"input\":\"old\",\"execution_count\":2}]}")
+  debug_assert(nbt_said(four) == "md # A\nb\nmd H\nraw r\nraw w\nraw \ncode[4] old\ncode[2] ", nbt_said(four))
+  let three = nbt_read("{\"nbformat\":3,\"worksheets\":[{\"cells\":[{\"cell_type\":\"code\",\"input\":[\"print 1\"],\"prompt_number\":9,\"outputs\":[{\"output_type\":\"stream\",\"text\":\"1\"}]}]},{\"cells\":[]}]}")
+  debug_assert(nbt_said(three) == "code[9] print 1\n  out 1", nbt_said(three))
+  for no in ["", "[]", "{}", "3", "{\"cells\":{}}", "{\"worksheets\":[]}", "{\"worksheets\":[{}]}", "{\"cells\":["] {
+    debug_assert(notebook_read(no) is None, "no notebook: " + no)
+  }
+  debug_assert(nbt_said(nbt_read("{\"cells\":[{\"cell_type\":\"raw\",\"source\":\"a\"}],\"cells\":[{\"cell_type\":\"raw\",\"source\":\"b\"}]}")) == "raw b", "a name said twice: the last, as JSON.parse keeps it")
+}
+
+test "P-624 a notebook's language is its file's extension, else its name's, else its kernel's, else Python" {
+  let ext = fn(meta : String) -> String { nbt_read("{\"metadata\":" + meta + ",\"cells\":[]}").extension }
+  debug_assert(ext("{\"language_info\":{\"name\":\"R\",\"file_extension\":\".Py\"}}") == "py", "its extension, small letters")
+  debug_assert(ext("{\"language_info\":{\"name\":\"TypeScript\"},\"kernelspec\":{\"language\":\"rust\"}}") == "ts", "its name before its kernel's")
+  debug_assert(ext("{\"kernelspec\":{\"language\":\"C++\"}}") == "cpp" && ext("{}") == "py" && ext("null") == "py", "its kernel's; none said")
+  for x in [("python3", "py"), ("javascript", "js"), ("julia", "jl"), ("rust", "rs"), ("bash", "sh"), ("shell", "sh"), ("ruby", "rb"), ("kotlin", "kt"), ("go", "go"), ("haskell", "haskell")] {
+    debug_assert(ext("{\"language_info\":{\"name\":\"" + x.0 + "\"}}") == x.1, x.0)
+  }
+}
+
+test "P-624 a terminal's escapes are taken out as Electron takes them out" {
+  let e = nbt_esc
+  for x in [
+    (e + "[0;31mred" + e + "[0m", "red"),
+    (e + "]8;;https://x" + e + "\\link" + e + "]8;;\u{7}.", "link."),
+    (e + "[?25lhid" + e + "M" + e + "(B", "hid" + e + "(B"),
+    (e + "[38;5;124m\"c\"" + e + "[39m", "\"c\""),
+    ("a" + e + "b", "a" + e + "b"),
+    (e + "[31", e + "[31"),
+    (e + "]open", "open"),
+    (e + "[1;2 q!", "!"),
+    ("plain", "plain"),
+    (e, e),
+  ] {
+    debug_assert(strip_ansi(x.0) == x.1, x.1 + " from " + nbt_json(x.0) + ": " + nbt_json(strip_ansi(x.0)))
+  }
+}
+
+test "P-624 an output is the richest of what it carries; what is none is left out" {
+  let png = "iVBORw0KGgo="
+  let one = fn(o : String) -> String {
+    let s = nbt_said(nbt_read(nbt_book([nbt_code("1", "x", [o])])))
+    if s.length() > 10 { s.slice(10, s.length()).to_string() } else { "" }
+  }
+  debug_assert(one(nbt_data([("text/plain", "p"), ("text/html", "<b>h</b>"), ("image/svg+xml", "<svg/>"), ("image/jpeg", "/9j/"), ("image/png", png)])) == "  picture 8", "a PNG first")
+  debug_assert(one(nbt_data([("image/webp", "AAAA"), ("image/gif", "R0lG\nODlh"), ("text/plain", "p")])) == "  picture 6", "a GIF, its base64 in lines")
+  debug_assert(one(nbt_data([("image/png", "not*base64"), ("image/svg+xml", " <svg/> "), ("text/plain", "p")])) == "  svg", "what is not base64 passed over")
+  debug_assert(one(nbt_data([("image/svg+xml", " "), ("text/html", "<i>h</i>"), ("text/markdown", "m")])) == "  html h", "HTML before Markdown")
+  debug_assert(one(nbt_data([("text/html", "<script>x</script>"), ("text/markdown", "**m**"), ("text/plain", "p")])) == "  markdown **m**", "HTML with nothing left passed over")
+  debug_assert(one(nbt_data([("text/html", "<div><script>x</script></div>"), ("text/plain", "p")])) == "  html ", "an empty box is something")
+  debug_assert(one(nbt_data([("text/markdown", " \n"), ("text/plain", nbt_esc + "[1mp" + nbt_esc + "[0m")])) == "  text p", "its plain words, no escapes")
+  debug_assert(one("{\"output_type\":\"execute_result\",\"execution_count\":1,\"data\":{\"text/plain\":[\"4\",\"2\"]}}") == "  text 42", "what a cell's last line gives")
+  debug_assert(one(nbt_data([("application/json", "{}")])) == "", "a kind not drawn")
+  debug_assert(one("{\"output_type\":\"stream\",\"name\":\"stderr\",\"text\":[\"a\",\"" + "\\u001b[31mb" + "\"]}") == "  err ab" && one("{\"output_type\":\"stream\",\"text\":\"\"}") == "", "a stream")
+  debug_assert(one("{\"output_type\":\"error\",\"ename\":\"KeyError\",\"evalue\":\"\\u001b[1m'x'\",\"traceback\":[\"\\u001b[31ma\\u001b[0m\",4,\"b\"]}") == "  error KeyError|'x'|a\nb" && one("{\"output_type\":\"error\"}") == "  error Error||", "an error")
+  let big = StringBuilder::new()
+  for _i in 0..<(notebook_svg_max / 16 + 1) {
+    big.write_string("<!-- padding -->")
+  }
+  debug_assert(one(nbt_data([("image/svg+xml", "<svg>" + big.to_string() + "</svg>"), ("text/plain", "p")])) == "  text p", "an SVG past what is drawn")
+}
+
+fn nbt_html(s : String) -> String {
+  match html_read(s) { Some(p) => html_words_of(p); None => "(none)" }
+}
+
+test "P-624 an output's HTML as Electron's sanitizer leaves it" {
+  for tag in ["script", "style", "template", "title", "iframe", "noscript", "audio", "video", "noembed", "noframes", "xmp", "annotation-xml"] {
+    debug_assert(nbt_html("a<" + tag + ">in<b>x</b></" + tag + ">z") == "az", tag + " goes with what it holds: " + nbt_html("a<" + tag + ">in<b>x</b></" + tag + ">z"))
+  }
+  for tag in ["object", "select", "button", "form", "font", "center", "canvas", "marquee", "kbd", "tt", "strike", "label", "x-y"] {
+    debug_assert(nbt_html("a<" + tag + ">in<b>x</b></" + tag + ">z") == "ainxz", tag + " leaves its words: " + nbt_html("a<" + tag + ">in<b>x</b></" + tag + ">z"))
+  }
+  debug_assert(nbt_html("a<svg><text>in</text></svg>z") == "az" && nbt_html("a<math><mi>x</mi></math>z") == "az", "a drawing and a formula")
+  debug_assert(nbt_html("a<!-- c -->b") == "ab" && nbt_html("&lt;b&gt; &amp; &nbsp;x") == "<b> & \u{a0}x", "a comment; entities")
+  debug_assert(nbt_html("<p>a<div>b</div>c</p>") == "a\nb\nc" && nbt_html("<td>a</td><td>b</td>") == "ab", "blocks are lines; cells out of a table are words")
+  debug_assert(nbt_html("<script>1</script>") == "(none)" && nbt_html(" \n ") == "(none)" && nbt_html("<div id=\"g\"></div>") == "", "nothing left; a box with nothing in it")
+  debug_assert(nbt_html(" <p>  one \n two <b> three</b></p> <p>four</p>") == "one two three\nfour" && nbt_html("<pre>a  b\n  c\n</pre>") == "a  b\n  c" && nbt_html("a<br>b<br>") == "a\nb", "spaces and breaks as a page lays them out")
+  let deep = StringBuilder::new()
+  for _i in 0..<1000 {
+    deep.write_string("<div>")
+  }
+  debug_assert(nbt_html(deep.to_string() + "x") == "(none)", "one nested past what is read is not read")
+}
+
+fn nbt_runs(s : String) -> Array[text::Run] {
+  match html_read(s) {
+    Some(p) if p.length() == 1 => match p[0] { HtmlPart::HtmlWords(r, _) => r; _ => [] }
+    _ => []
+  }
+}
+
+test "P-624 words in an output's HTML: their look is their element's, a link only to the web or mail" {
+  let look = fn(s : String) -> text::Run { let r = nbt_runs(s); debug_assert(r.length() == 1 && r[0].text == "w", s); r[0] }
+  debug_assert(look("<b>w</b>").weight == comma_tokens::weight_bold && look("<strong>w</strong>").weight == comma_tokens::weight_bold && look("<h1>w</h1>").weight == 0, "bold; a heading is a line")
+  debug_assert(look("<i>w</i>").italic && look("<em>w</em>").italic && look("<u>w</u>").underline && look("<ins>w</ins>").underline && look("<s>w</s>").strike && look("<del>w</del>").strike, "slanted, under, struck")
+  debug_assert(look("<code>w</code>").mono && look("<abbr title=\"t\">w</abbr>").underline && !look("<abbr>w</abbr>").underline, "code; an abbreviation that says what it is")
+  debug_assert(look("<small>w</small>").scale == 0.8 && look("<sup>w</sup>").scale == 0.75 && look("<sub>w</sub>").scale == 0.75, "small")
+  debug_assert(look("<mark>w</mark>").bg == html_mark_ground && look("<mark>w</mark>").color == html_mark_ink, "marked")
+  debug_assert(look("<b style=\"color:red\" class=\"c\">w</b>").color == 0L, "no style of its own")
+  for x in [("HTTPS://A.b/c?d=1&amp;e", "HTTPS://A.b/c?d=1&e"), ("mailto:lin@example.com", "mailto:lin@example.com"), (" https://sp.ace ", "https://sp.ace")] {
+    debug_assert(look("<a href=\"" + x.0 + "\">w</a>").link == x.1, "opens: " + x.0)
+  }
+  for no in ["javascript:x()", "//x.y", "comma:task/t1", "file:///etc/hosts", ""] {
+    let r = look("<a href=\"" + no + "\">w</a>")
+    debug_assert(r.link == "" && r.color == html_link_ink, "opens nothing: " + no)
+  }
+}
+
+fn nbt_table(s : String) -> HtmlTable {
+  match html_read(s) {
+    Some(p) => {
+      for x in p {
+        match x {
+          HtmlPart::HtmlGrid(t) => return t
+          _ => ()
+        }
+      }
+    }
+    None => ()
+  }
+  debug_assert(false, "a table: " + s)
+  HtmlTable::{ caption: [], rows: [], columns: 0, rows_cut: false, columns_cut: false }
+}
+
+test "P-624 a table's rows: its head's, its body's, its foot's; a cell takes one column; past the bounds left out and said" {
+  let t = nbt_table("<table><caption>Cap</caption><tfoot><tr><th>sum</th><td>6</td></tr></tfoot><thead><tr><th></th><th colspan=\"2\">2025</th></tr></thead><tr><th rowspan=\"2\">N</th><td>1</td><td>2</td></tr><tr><td>3</td></tr></table>")
+  debug_assert(html_words_of([HtmlPart::HtmlGrid(t)]) == "Cap\n\t2025\nN\t1\t2\n3\nsum\t6", html_words_of([HtmlPart::HtmlGrid(t)]))
+  debug_assert(t.columns == 3 && t.rows.length() == 4 && t.rows[0].section == HtmlSection::HtmlHead && t.rows[1].section == HtmlSection::HtmlBody && t.rows[3].section == HtmlSection::HtmlFoot, "its sections")
+  debug_assert(t.rows[0].last && !t.rows[1].last && t.rows[2].last && t.rows[3].last && t.rows[1].cells[0].head && !t.rows[1].cells[1].head, "the last of each; a head cell")
+  let many = StringBuilder::new()
+  for i in 0..<(csv_rows_max + 3) {
+    many.write_string("<tr><td>\{i}</td></tr>")
+  }
+  let t = nbt_table("<table>" + many.to_string() + "</table>")
+  debug_assert(t.rows.length() == csv_rows_max && t.rows_cut && !t.columns_cut, "its rows bounded")
+  let wide = StringBuilder::new()
+  for i in 0..<(csv_columns_max + 1) {
+    wide.write_string("<td>\{i}</td>")
+  }
+  let t = nbt_table("<table><tr>" + wide.to_string() + "</tr></table>")
+  debug_assert(t.columns == csv_columns_max && t.columns_cut && !t.rows_cut, "its columns bounded")
+}
+
+test "P-624 a picture in an output's HTML is only one it carries; details open as they say" {
+  let png = base64::encode(pixels::png(2, 1, nbt_bytes(8, (200).to_byte())))
+  let kinds = fn(s : String) -> String {
+    let out : Array[String] = []
+    for p in html_read(s).unwrap_or([]) {
+      out.push(match p {
+        HtmlPart::HtmlPicture(b, alt) => "picture " + alt + (if picture_sides(b) == Some((2, 1)) { "!" } else { "?" })
+        HtmlPart::HtmlDetails(a, b, open) => (if open { "open " } else { "shut " }) + html_words_of(a) + "/" + html_words_of(b)
+        HtmlPart::HtmlRule => "rule"
+        HtmlPart::HtmlWords(_, kept) => if kept { "pre" } else { "words" }
+        HtmlPart::HtmlGrid(_) => "table"
+        HtmlPart::HtmlMore => "more"
+      })
+    }
+    out.join(",")
+  }
+  debug_assert(kinds("a<img alt=\"p\" src=\"data:image/png;base64," + png + "\">b<hr>") == "words,picture p!,words,rule", "its own picture is a block")
+  debug_assert(kinds("<img src=\"https://example.com/z.png\"><img src=\"data:image/svg+xml;base64,AAAA\"><img src=\"data:image/png;base64,A*\"><img>x") == "words", "no other")
+  debug_assert(kinds("<img src=\"DATA:image/jpg;base64,AA AA\">") == "picture ?", "one that is no picture")
+  debug_assert(kinds("<details open><summary>s</summary>b</details><details open=\"open\"><summary>s</summary>b</details><details>b</details>") == "open s/b,shut s/b,shut " + msg("home_review_task_details") + "/b", kinds("<details>b</details>"))
+  debug_assert(kinds("<pre>a</pre><p>b</p><pre><b>c</b></pre>") == "pre,words,pre", "a pre keeps its lines")
+}
+
+test "P-624 how big an SVG is drawn: its own sides in any unit, else its box's" {
+  let near = fn(a : (Double, Double), w : Double, h : Double) -> Bool { (a.0 - w).abs() < 0.01 && (a.1 - h).abs() < 0.01 }
+  debug_assert(near(svg_natural("<?xml version=\"1.0\"?>\n<!DOCTYPE svg>\n<svg\n width=\"200pt\"\n height='100pt' viewBox=\"0 0 9 9\"><rect width=\"5\" height=\"5\"/></svg>"), 266.667, 133.333), "points, as matplotlib says them")
+  debug_assert(near(svg_natural("<svg width=\"1in\" height=\"96px\">"), 96.0, 96.0) && near(svg_natural("<svg width=\"2.54cm\" height=\"25.4mm\">"), 96.0, 96.0), "inches, centimetres")
+  debug_assert(near(svg_natural("<svg width=\"50\" viewBox=\"0 0 100 40\">"), 50.0, 20.0) && near(svg_natural("<svg height=\"50\" viewBox=\"0 0 100 40\">"), 125.0, 50.0), "one of them and its shape")
+  debug_assert(near(svg_natural("<svg width=\"100%\" viewBox=\"0,0,100,40\"><rect width=\"5\"/>"), 100.0, 40.0) && near(svg_natural("<svg><rect width=\"5\" height=\"5\"/>"), 300.0, 150.0), "its box; nothing said")
+}
+
+// --- Drawn -------------------------------------------------------------------------------------------------------
+
+let nbt_wide : Double = 620.0
+
+// (a panel 620 by 812, the one Electron's page was measured in)
+fn nbt_open(text : String) -> (comma_app_state::AppModel, ui::Tester) {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  comma_ui::set_dark(Some(false))
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.box(fn(b : view::View) -> Unit {
+      let _ = b.fill()
+      let _ = comma_ui::scroll_area_node(b, fn(s : view::View) {
+        let _ = s.min_height(view::Live::Is(Some(812.0)))
+        notebook_node(s, m, "a.ipynb", text.to_bytes())
+      }, label="a.ipynb", fades=false)
+    })
+  }, w=nbt_wide, h=812.0, scale=2.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(300.0)
+  (m, t)
+}
+
+fn nbt_right(r : (Double, Double, Double, Double)) -> Double {
+  r.0 + r.2
+}
+
+test "P-624 a code cell: its number in the gutter beside its first line, what it printed under it" {
+  let (_, t) = nbt_open(nbt_book([
+    nbt_code("3", "total\nmore", ["{\"output_type\":\"stream\",\"name\":\"stdout\",\"text\":\"14\\n\"}", "{\"output_type\":\"stream\",\"name\":\"stderr\",\"text\":\"warned\"}", nbt_data([("text/plain", "plain")])]),
+    nbt_code("null", "later", []),
+    "{\"cell_type\":\"raw\",\"source\":\"kept\"}",
+    "{\"cell_type\":\"markdown\",\"source\":\"Words.\"}",
+  ]))
+  let n = dpg_at(t, "[3]")
+  let src = dpg_at(t, "total")
+  // (`pl-md` and the gutter's `spacing-4xl`, then `gap-x-md`: 8, 40, 48)
+  debug_assert(n.0 > 8.0 + comma_tokens::space_sm && dpg_near(nbt_right(n), 40.0), "against the gutter's right: \{nbt_right(n)}")
+  debug_assert(dpg_near(n.1 + n.3 / 2.0, src.1 + src.3 / 2.0), "beside the first line: \{n.1 + n.3 / 2.0} \{src.1 + src.3 / 2.0}")
+  debug_assert(src.0 > 48.0 + comma_tokens::space_md && dpg_near(src.1, 16.0 + 6.0), "in its box: \{src.0} \{src.1}")
+  let out = dpg_at(t, "14")
+  debug_assert(dpg_near(out.0, 56.0) && dpg_near(out.1, 16.0 + 53.0 + 6.0) && dpg_near(out.3, 18.0), "a line under the box, its break no line: \{out.0} \{out.1} \{out.3}")
+  let err = dpg_at(t, "warned")
+  debug_assert(dpg_near(err.0, 66.0) && dpg_near(err.1, out.1 + 24.0), "stderr in from its bar: \{err.0} \{err.1}")
+  debug_assert(dpg_near(dpg_at(t, "plain").0, 56.0), "a result's words")
+  let next = dpg_at(t, "[\u{a0}]")
+  debug_assert(dpg_near(nbt_right(next), 40.0) && dpg_near(dpg_at(t, "later").1, dpg_at(t, "plain").1 + 18.0 + 16.0 + 6.0), "one never run; `gap-xl` between cells")
+  debug_assert(dpg_near(dpg_at(t, "kept").0, 56.0) && dpg_near(dpg_at(t, "Words.").0, 48.0), "a raw cell in its box, Markdown at the cells' edge")
+  debug_assert(t.query(view::Role::Text, label="In [3]") is Some(_), "read as In [3]")
+  t.dispose()
+}
+
+test "P-624 an error's name and words, then where it came from, no escapes" {
+  let e = "\\u001b"
+  let (_, t) = nbt_open(nbt_book([nbt_code("4", "x", ["{\"output_type\":\"error\",\"ename\":\"KeyError\",\"evalue\":\"'cost'\",\"traceback\":[\"" + e + "[0;31mTraceback" + e + "[0m\",\"line 1\"]}"])]))
+  let name = dpg_at(t, "KeyError: 'cost'")
+  let trace = dpg_at(t, "Traceback\nline 1")
+  debug_assert(dpg_near(name.0, 66.0) && dpg_near(trace.0, 66.0) && dpg_near(trace.1, name.1 + 18.0 + comma_tokens::space_xs), "one under the other: \{name.0} \{name.1} \{trace.1}")
+  for d in t.drawn() {
+    if d.words == "KeyError: 'cost'" {
+      debug_assert(d.ink == comma_ui::colors().text_error_primary, "in red")
+    }
+  }
+  t.dispose()
+  let (_, t) = nbt_open(nbt_book([nbt_code("5", "x", ["{\"output_type\":\"error\",\"ename\":\"KeyboardInterrupt\",\"evalue\":\"\",\"traceback\":[]}"])]))
+  debug_assert(dpg_near(dpg_at(t, "KeyboardInterrupt").0, 66.0), "one that says nothing more, its name alone")
+  t.dispose()
+}
+
+test "P-624 a picture on its white paper: no wider than its cell, no taller than 480, a broken one an empty paper" {
+  let pic = fn(w : Int, h : Int) -> String { nbt_code("1", "x", [nbt_data([("image/png", base64::encode(pixels::png(w, h, nbt_bytes(w * h * 4, (90).to_byte()))))])]) }
+  for x in [(100, 50, 100.0, 50.0), (1080, 108, 527.0, 52.7), (100, 960, 50.0, 480.0)] {
+    let (w, h, dw, dh) = x
+    let (_, t) = nbt_open(nbt_book([pic(w, h)]))
+    let r = t.get(view::Role::Image).rect
+    debug_assert(dpg_near(r.0, 56.0 + 6.5) && dpg_near(r.2, dw) && dpg_near(r.3, dh), "\{w} by \{h}: \{r.0}, \{r.2} by \{r.3}")
+    t.dispose()
+  }
+  let (_, t) = nbt_open(nbt_book([nbt_code("1", "x", [nbt_data([("image/png", "iVBORw0KGgo="), ("text/plain", "<Figure>")])]), "{\"cell_type\":\"raw\",\"source\":\"next\"}"]))
+  debug_assert(t.query(view::Role::Image) is None && dpg_near(dpg_at(t, "next").1, 16.0 + 33.0 + 6.0 + 13.0 + 16.0 + 6.5), "a broken one: \{dpg_at(t, "next").1}")
+  t.dispose()
+  let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"60pt\" height=\"30pt\"><rect width=\"9\" height=\"9\"/></svg>"
+  let (_, t) = nbt_open(nbt_book([nbt_code("1", "x", [nbt_data([("image/svg+xml", svg)])])]))
+  let r = t.get(view::Role::Image).rect
+  debug_assert(dpg_near(r.2, 80.0) && dpg_near(r.3, 40.0), "an SVG: \{r.2} by \{r.3}")
+  t.dispose()
+}
+
+test "P-624 a notebook's pictures are let go of with it, one drawn twice held once" {
+  let png = nbt_data([("image/png", base64::encode(pixels::png(3, 3, nbt_bytes(36, (70).to_byte()))))])
+  let was = drive_images_held()
+  let (_, t) = nbt_open(nbt_book([nbt_code("1", "x", [png, png])]))
+  debug_assert(drive_images_held() == was + 1, "held once: \{drive_images_held() - was}")
+  t.dispose()
+  debug_assert(drive_images_held() == was, "let go of: \{drive_images_held() - was}")
+}
+
+let nbt_frame : String = "<div><style scoped>.dataframe{}</style><table border=\"1\" class=\"dataframe\"><thead><tr style=\"text-align: right;\"><th></th><th>region</th><th>orders</th></tr></thead><tbody><tr><th>0</th><td>North</td><td>128</td></tr><tr><th>90</th><td>South</td><td>94</td></tr></tbody></table><p>2 rows</p></div>"
+
+test "P-624 a pandas table: its columns as wide as their widest words, numbers to the right, its index to the left" {
+  let (_, t) = nbt_open(nbt_book([nbt_code("1", "df", [nbt_data([("text/html", nbt_frame)])])]))
+  let table = t.get(view::Role::Table).rect
+  debug_assert(dpg_near(table.0, 56.0) && dpg_near(table.3, 0.5 + 3.0 * 30.5), "its place and its height: \{table.0} \{table.3}")
+  let (region, north, south) = (dpg_at(t, "region"), dpg_at(t, "North"), dpg_at(t, "South"))
+  debug_assert(dpg_near(nbt_right(region), nbt_right(north)) && dpg_near(nbt_right(north), nbt_right(south)), "a column's words end together: \{nbt_right(region)} \{nbt_right(north)}")
+  debug_assert(dpg_near(dpg_at(t, "0").0, 64.5) && dpg_near(dpg_at(t, "90").0, 64.5), "the index from the left: \{dpg_at(t, "0").0} \{dpg_at(t, "90").0}")
+  let (orders, n128) = (dpg_at(t, "orders"), dpg_at(t, "128"))
+  debug_assert(dpg_near(nbt_right(orders), nbt_right(n128)) && dpg_near(orders.0, nbt_right(region) + 16.5), "as wide as its widest: \{orders.0} \{nbt_right(region)}")
+  debug_assert(dpg_near(nbt_right(table), nbt_right(orders) + 8.5), "and the table no wider")
+  debug_assert(dpg_near(dpg_at(t, "2 rows").1, table.1 + table.3) && !shows_part(t, "dataframe"), "what is under it right under it; no style's words")
+  // (a row under the pointer)
+  let ground = fn(words : String) -> Int64 {
+    let at = dpg_at(t, words)
+    let mut g = 0L
+    for b in t.drawn() {
+      if b.ground != 0L && b.x <= at.0 && b.x + b.w >= nbt_right(at) && b.y <= at.1 && b.y + b.h >= at.1 + at.3 && b.h < 40.0 {
+        g = b.ground
+      }
+    }
+    g
+  }
+  debug_assert(ground("North") == comma_ui::colors().bg_primary && ground("region") == comma_ui::colors().bg_secondary && ground("90") == comma_ui::colors().bg_secondary, "its grounds: \{ground("North")} \{ground("region")} \{ground("90")}, \{comma_ui::colors().bg_primary} \{comma_ui::colors().bg_secondary}")
+  t.move_to(north.0 + 2.0, north.1 + 2.0)
+  t.run_for(300.0)
+  debug_assert(ground("North") == comma_ui::colors().bg_secondary_hover && ground("128") == comma_ui::colors().bg_secondary_hover && ground("South") == comma_ui::colors().bg_primary, "its row lit whole, no other: \{ground("North")} \{ground("128")} \{ground("South")}, \{comma_ui::colors().bg_secondary_hover}")
+  t.dispose()
+}
+
+test "P-624 a table wider than its cell scrolls sideways, what is around it as wide as the cell" {
+  let long = nbt_times("wide ", 60)
+  let (_, t) = nbt_open(nbt_book([nbt_code("1", "df", [nbt_data([("text/html", "<table><tr><td>first</td><td>" + long + "</td></tr></table><p>" + long + "</p>")])])]))
+  debug_assert(t.get(view::Role::Table).rect.2 > 1000.0, "as wide as its words")
+  let was = dpg_at(t, "first")
+  let words = nbt_times("wide ", 59) + "wide"
+  let mut wrapped = false
+  for d in t.drawn() {
+    if d.words == words && d.w < 541.0 && d.h > 30.0 {
+      wrapped = true
+    }
+  }
+  debug_assert(wrapped, "the words under it wrap in the cell")
+  for f in t.drawn_fades_across() {
+    debug_assert(f.3 == 0.0 && f.5 == 0.0, "cut sharp at its sides")
+  }
+  t.wheel_with(was.0 + 4.0, was.1 + 4.0, 200.0, 0.0, 0)
+  t.run_for(600.0)
+  debug_assert(dpg_at(t, "first").0 < was.0 - 100.0, "moved across: \{was.0} \{dpg_at(t, "first").0}")
+  t.dispose()
+}
+
+test "P-624 a `<pre>` keeps its lines, one under another" {
+  let (_, t) = nbt_open(nbt_book([nbt_code("1", "x", [nbt_data([("text/html", "<p>over</p><pre>one  two\n  three</pre><p>under</p>")])])]))
+  let at = dpg_at(t, "one  two")
+  debug_assert(dpg_near(at.1, dpg_at(t, "over").1 + 18.0) && dpg_near(dpg_at(t, "  three").1, at.1 + 18.0) && dpg_near(dpg_at(t, "under").1, at.1 + 36.0), "lines of 18: \{at.1} \{dpg_at(t, "  three").1} \{dpg_at(t, "under").1}")
+  t.dispose()
+}
+
+test "P-624 a `<pre>` longer than its cell scrolls sideways; a picture that is none shows its words" {
+  let long = nbt_times("wide ", 60) + "end"
+  let (_, t) = nbt_open(nbt_book([nbt_code("1", "x", [nbt_data([("text/html", "<pre>" + long + "</pre>")]), nbt_data([("text/html", "<p>over</p><img alt=\"Cost by month\" src=\"data:image/png;base64,AAAA\">")])])]))
+  let was = dpg_at(t, long)
+  t.wheel_with(was.0 + 4.0, was.1 + 4.0, 200.0, 0.0, 0)
+  t.run_for(600.0)
+  debug_assert(dpg_at(t, long).0 < was.0 - 100.0, "moved across: \{was.0} \{dpg_at(t, long).0}")
+  debug_assert(dpg_near(dpg_at(t, "Cost by month").1, dpg_at(t, "over").1 + 18.0), "its `alt` in its place")
+  t.dispose()
+}
+
+test "P-624 a table past its bounds says how much of it is shown" {
+  let rows = StringBuilder::new()
+  for i in 0..<(csv_rows_max + 3) {
+    rows.write_string("<tr><td>r\{i}</td></tr>")
+  }
+  let (_, t) = nbt_open(nbt_book([nbt_code("1", "df", [nbt_data([("text/html", "<table>" + rows.to_string() + "</table>")])])]))
+  t.wheel(300.0, 400.0, 100000000.0)
+  t.run_for(800.0)
+  debug_assert(shows(t, "r\{csv_rows_max - 1}") && shows(t, msg("file_preview_csv_truncated_rows", args=[("rows", "\{csv_rows_max}")])), "said under its last row")
+  t.dispose()
+}
+
+// (a table of `rows` by `columns`, its head's row and its index column more, as pandas writes one)
+fn nbt_frame(rows : Int, columns : Int) -> String {
+  let out = StringBuilder::new()
+  out.write_string("<div><style scoped>.dataframe {}</style><table class=\"dataframe\"><thead><tr><th></th>")
+  for c in 0..<columns {
+    out.write_string("<th>c\{c}</th>")
+  }
+  out.write_string("</tr></thead><tbody>")
+  for r in 0..<rows {
+    out.write_string("<tr><th>\{r}</th>")
+    for c in 0..<columns {
+      out.write_string("<td>\{r}.\{c}</td>")
+    }
+    out.write_string("</tr>")
+  }
+  out.write_string("</tbody></table><p>\{rows} rows</p></div>")
+  out.to_string()
+}
+
+fn nbt_grids(parts : Array[HtmlPart]) -> Int {
+  let mut n = 0
+  for p in parts {
+    match p {
+      HtmlPart::HtmlGrid(t) => {
+        for r in t.rows {
+          n += r.cells.length()
+          for c in r.cells {
+            n += nbt_grids(c.parts)
+          }
+        }
+      }
+      HtmlPart::HtmlDetails(a, b, _) => n += nbt_grids(a) + nbt_grids(b)
+      _ => ()
+    }
+  }
+  n
+}
+
+test "P-624 a notebook of many large tables draws a bounded part of them, and says what is left out; what is after them still shows" {
+  let more = msg("file_preview_notebook_output_truncated")
+  let picture = nbt_code("9", "last", [nbt_data([("text/plain", "after them all")])])
+  for x in [(199, 60, 20), (10, 500, 49)] {
+    let (n, rows, columns) = x
+    let cells : Array[String] = []
+    let frame = nbt_data([("text/html", nbt_frame(rows, columns)), ("text/plain", "p")])
+    for i in 0..<n {
+      cells.push(nbt_code("\{i + 1}", "df", [frame]))
+    }
+    cells.push(picture)
+    let text = nbt_book(cells)
+    let mut grids = 0
+    let mut notes = 0
+    let mut words = 0
+    for c in nbt_read(text).cells {
+      match c {
+        NotebookCell::CellCode(_, _, os) => {
+          for o in os {
+            match o {
+              NotebookOutput::OutputHtml(parts) => {
+                grids += nbt_grids(parts)
+                for p in parts {
+                  match p {
+                    HtmlPart::HtmlMore => notes += 1
+                    HtmlPart::HtmlWords(_, _) => words += 1
+                    _ => ()
+                  }
+                }
+              }
+              _ => ()
+            }
+          }
+        }
+        _ => ()
+      }
+    }
+    debug_assert(grids <= html_room_max && grids > html_room_max - columns - 2, "\{n} tables of \{rows}: \{grids} cells")
+    // (the tables none of whose rows fit; the words under every table)
+    debug_assert(notes == n - (if n == 199 { 3 } else { 1 }) && words == n, "\{notes} said to be left out, \{words} under them")
+    let root : Array[view::View] = []
+    let m = comma_app_state::AppModel::new(tasks=[])
+    let t = ui::Tester::tree(fn(r : view::View) {
+      root.push(r)
+      let _ = comma_ui::scroll_area_node(r, fn(s : view::View) { notebook_node(s, m, "a.ipynb", text.to_bytes()) }, label="a.ipynb", fades=false)
+    }, w=nbt_wide, h=812.0, theme=comma_ui::ui_theme, platform=0)
+    let made = op_nodes(root[0])
+    debug_assert(made < 24000, "\{made} nodes in all")
+    t.wheel(300.0, 400.0, 100000000.0)
+    t.run_for(800.0)
+    debug_assert(shows(t, "after them all") && shows(t, more), "to its end")
+    t.dispose()
+  }
+}
+
+test "P-624 lines and blocks of HTML out of tables are bounded too, a cell's one line not counted; outputs as well" {
+  let count = fn(html : String) -> (Int, Int, Bool) {
+    let mut lines = 0
+    let mut parts = 0
+    let mut more = false
+    for p in html_read(html).unwrap_or([]) {
+      match p {
+        HtmlPart::HtmlWords(runs, kept) => {
+          parts += 1
+          lines += if kept { html_lines(runs).length() } else { 1 }
+        }
+        HtmlPart::HtmlMore => more = true
+        _ => parts += 1
+      }
+    }
+    (parts, lines, more)
+  }
+  let n = html_room_max
+  debug_assert(count(nbt_times("<p>x</p>", n)) == (n, n, false) && count(nbt_times("<p>x</p>", n + 1)) == (n, n, true), "blocks")
+  debug_assert(count("<pre>" + nbt_times("x\n", n) + "</pre>") == (1, n, false) && count("<pre>" + nbt_times("x\n", n) + "y</pre>") == (1, n, true), "a pre's lines")
+  debug_assert(count("<hr>" + nbt_times("<hr>", n)) == (n, 0, true), "rules")
+  debug_assert(count(nbt_frame(100, 20) + nbt_times("<p>x</p>", n - 2)) == (n, n - 1, false), "a table is one, its cells none")
+  let t = nbt_table("<table><tr><td>" + nbt_times("a<br>", n) + "b</td></tr></table>")
+  debug_assert(t.rows[0].cells[0].parts.length() == 1 && html_words_of(t.rows[0].cells[0].parts).split("\n").length() == n, "a cell's lines after its first")
+  let mut opened = 0
+  for p in html_read("<details><summary>s</summary>" + nbt_times("<p>x</p>", n) + "</details>").unwrap_or([]) {
+    match p {
+      HtmlPart::HtmlDetails(_, body, _) => opened += body.length()
+      _ => ()
+    }
+  }
+  debug_assert(opened == n - 2, "\{opened} blocks in what opens")
+  let stops = nbt_table("<table><tbody>" + nbt_times("<tr>" + nbt_times("<td>x</td>", 10) + "</tr>", n / 10 - 1) + "<tr>" + nbt_times("<td>y</td>", 20) + "</tr></tbody><tfoot><tr><td>sum</td></tr></tfoot></table>")
+  debug_assert(stops.rows.length() == n / 10 - 1 && stops.rows_cut, "\{stops.rows.length()} rows: none after the first with no room")
+  let room = HtmlRoom::new()
+  let ends_cut = fn(html : String) -> Bool {
+    match html_read(html, room~).unwrap_or([]).pop() {
+      Some(HtmlPart::HtmlMore) => true
+      _ => false
+    }
+  }
+  debug_assert(ends_cut(nbt_frame(400, 10) + nbt_frame(5, 5)) && !ends_cut("<p>x</p>"), "an output all shown says nothing of one before it")
+  let nested = nbt_table("<table><tr><td>" + nbt_frame(400, 10) + "</td></tr></table>")
+  debug_assert(nbt_grids([HtmlPart::HtmlGrid(nested)]) <= n, "a table in a cell")
+  // (outputs, over every cell)
+  let one = "{\"output_type\":\"stream\",\"text\":\"o\"}"
+  let outs = fn(k : Int) -> Array[String] {
+    let xs : Array[String] = []
+    for _ in 0..<k {
+      xs.push(one)
+    }
+    xs
+  }
+  let half = 1000
+  let said = nbt_said(nbt_read(nbt_book([nbt_code("1", "a", outs(half)), nbt_code("2", "b", outs(half + 1)), nbt_code("3", "c", [one])]))).split("\n")
+  let mut shown = 0
+  let mut more = 0
+  for l in said {
+    if l.to_string() == "  out o" {
+      shown += 1
+    } else if l.to_string() == "  more" {
+      more += 1
+    }
+  }
+  debug_assert(shown == 2000 && more == 2, "\{shown} outputs, \{more} said to be left out")
+  let (_, t) = nbt_open(nbt_book([nbt_code("1", "a", outs(2001))]))
+  t.wheel(300.0, 400.0, 100000000.0)
+  t.run_for(800.0)
+  debug_assert(shows(t, msg("file_preview_notebook_output_truncated")), "said under the last of them")
+  t.dispose()
+}
+
+test "P-624 a table's columns past the fiftieth take no room, and a row that takes the last of it is shown" {
+  let row = "<tr>" + nbt_times("<td>x</td>", csv_columns_max + 10) + "</tr>"
+  let n = html_room_max / csv_columns_max
+  let whole = nbt_table("<table>" + nbt_times(row, n) + "</table>")
+  debug_assert(whole.rows.length() == n && !whole.rows_cut && whole.columns_cut, "\{whole.rows.length()} rows of \{n}")
+  let over = nbt_table("<table>" + nbt_times(row, n + 1) + "</table>")
+  debug_assert(over.rows.length() == n && over.rows_cut, "\{over.rows.length()} rows, one left out")
+}
+
+// (a notebook's tree, how many views it is made of, scrolled to its end)
+fn nbt_ends(text : String) -> (Int, ui::Tester) {
+  let root : Array[view::View] = []
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let t = ui::Tester::tree(fn(r : view::View) {
+    root.push(r)
+    let _ = comma_ui::scroll_area_node(r, fn(s : view::View) { notebook_node(s, m, "a.ipynb", text.to_bytes()) }, label="a.ipynb", fades=false)
+  }, w=nbt_wide, h=812.0, theme=comma_ui::ui_theme, platform=0)
+  let made = op_nodes(root[0])
+  t.wheel(300.0, 400.0, 100000000.0)
+  t.run_for(800.0)
+  (made, t)
+}
+
+test "P-624 a notebook of much code draws a bounded part of it line by line, the rest whole as plain words" {
+  // (forty cells of 250 KB, ten megabytes: short lines, then few long ones full of what is coloured)
+  for x in [("x = 1\n", 41000), (nbt_times("x=1;", 400) + "\n", 80)] {
+    let cells : Array[String] = []
+    let source = nbt_times(x.0, x.1)
+    for i in 0..<40 {
+      cells.push(nbt_code("\{i + 1}", source + "last \{i + 1}", []))
+    }
+    cells.push(nbt_code("41", "one\ntwo", []))
+    let (made, t) = nbt_ends(nbt_book(cells))
+    debug_assert(made < 50000, "\{made} views in all")
+    let mut ends = false
+    for d in t.drawn() {
+      if d.words.ends_with("last 40") {
+        ends = true
+      }
+    }
+    debug_assert(ends, "the last large cell to its end")
+    // (a small one after them still has its numbers)
+    debug_assert(dpg_near(dpg_at(t, "1").1, dpg_at(t, "one").1) && dpg_near(dpg_at(t, "2").1, dpg_at(t, "two").1), "numbered")
+    t.dispose()
+  }
+}
+
+test "P-624 what room code cells have together: all of it numbered up to the last line and byte, a cell past it as one piece" {
+  let taken = fn(sources : Array[String]) -> Array[Bool] {
+    let room = CodeRoom::{ lines: notebook_lines_max, bytes: notebook_colored_max }
+    let out : Array[Bool] = []
+    for s in sources {
+      out.push(room.takes(s))
+    }
+    out
+  }
+  let lines = fn(n : Int) -> String { nbt_times("\n", n - 1) }
+  let l = notebook_lines_max
+  debug_assert(taken([lines(l - 1), "a", "b"]) == [true, true, false], "to the last line")
+  debug_assert(taken([lines(l - 2), lines(3), "a\nb"]) == [true, false, true], "one too long takes none of it")
+  let b = nbt_times("0123456789abcdef", notebook_colored_max / 32)
+  debug_assert(taken([b, b, "", "a"]) == [true, true, true, false], "to the last byte")
+  // (an ordinary notebook: 200 cells of forty lines)
+  let cell = nbt_times("frame = frame.dropna()  # forty bytes or so\n", 40)
+  let many : Array[String] = []
+  for _ in 0..<200 {
+    many.push(cell)
+  }
+  debug_assert(!taken(many).contains(false), "an ordinary notebook whole")
+}
+
+test "P-624 a Markdown cell's and a Markdown output's table: its words in rows and columns" {
+  let table = "| name | score |\n|---|---|\n| Ada | 91 |\n| Lin | 88 |\n"
+  for book in [nbt_book(["{\"cell_type\":\"markdown\",\"source\":" + nbt_json(table) + "}"]), nbt_book([nbt_code("1", "t", [nbt_data([("text/markdown", table)])])])] {
+    let (_, t) = nbt_open(book)
+    let (name, score, ada, lin) = (dpg_at(t, "name"), dpg_at(t, "score"), dpg_at(t, "Ada"), dpg_at(t, "Lin"))
+    debug_assert(dpg_near(name.0, ada.0) && dpg_near(ada.0, lin.0) && dpg_near(score.0, dpg_at(t, "91").0) && score.0 > nbt_right(name), "columns")
+    debug_assert(name.1 < ada.1 && ada.1 < lin.1 && dpg_near(ada.1, dpg_at(t, "91").1) && dpg_near(lin.1, dpg_at(t, "88").1), "rows")
+    t.dispose()
+  }
+}
+
+test "P-624 links in a notebook open; details open and close" {
+  let (m, t) = nbt_open(nbt_book([nbt_code("1", "x", [nbt_data([("text/html", "<a href=\"https://example.com/docs\">Docs</a><details><summary>More</summary>hidden</details>")])]), "{\"cell_type\":\"markdown\",\"source\":\"[Guide](https://example.com/guide)\"}"]))
+  let fx = effects_of(m)
+  let press = fn(words : String) {
+    let r = dpg_at(t, words)
+    t.tap(r.0 + 4.0, r.1 + r.3 / 2.0)
+    t.run_for(300.0)
+  }
+  press("Docs")
+  press("Guide")
+  let opened : Array[String] = []
+  for x in m.ui.browser_tabs.get() {
+    opened.push(x.url)
+  }
+  for e in fx {
+    match e {
+      comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::OpenUrl(u)) => opened.push(u)
+      _ => ()
+    }
+  }
+  debug_assert(opened.contains("https://example.com/docs") && opened.contains("https://example.com/guide"), "both opened: " + opened.join(" "))
+  debug_assert(!shows(t, "hidden"), "shut at first")
+  t.click(view::Role::Button, label="More")
+  t.run_for(300.0)
+  debug_assert(shows(t, "hidden"), "opened")
+  t.click(view::Role::Button, label="More")
+  t.run_for(300.0)
+  debug_assert(!shows(t, "hidden"), "and shut again")
+  t.dispose()
+}
+
+test "P-624 past 200 cells the rest are left out, said over them and held there as they scroll; a notebook of none says so" {
+  let cells = fn(n : Int) -> String {
+    let out : Array[String] = []
+    for i in 0..<n {
+      out.push("{\"cell_type\":\"raw\",\"source\":\"cell \{i + 1}\"}")
+    }
+    nbt_book(out)
+  }
+  let notice = msg("file_preview_notebook_truncated", args=[("count", "200")])
+  let (_, t) = nbt_open(cells(201))
+  let at = t.get(view::Role::Status, label=notice).rect
+  debug_assert(dpg_near(at.0, 0.0) && dpg_near(at.1, 0.0) && dpg_near(at.2, nbt_wide) && dpg_near(at.3, 30.0), "over the cells, edge to edge: \{at.0} \{at.1} \{at.2} \{at.3}")
+  debug_assert(dpg_near(dpg_at(t, "cell 1").1, at.3 + 16.0 + 6.5), "the first cell under it")
+  t.wheel(300.0, 400.0, 100000.0)
+  t.run_for(800.0)
+  let last = dpg_at(t, "cell 200")
+  debug_assert(last.1 > 700.0 && last.1 + last.3 < 812.0 && !shows(t, "cell 201"), "at the last cell drawn: \{last.1}")
+  let at = t.get(view::Role::Status, label=notice).rect
+  debug_assert(dpg_near(at.1, 0.0), "held at the top: \{at.1}")
+  t.dispose()
+  let (_, t) = nbt_open(cells(200))
+  debug_assert(t.query(view::Role::Status) is None, "nothing left out, nothing said")
+  t.dispose()
+  let (_, t) = nbt_open(nbt_book([]))
+  let (x, y, w, h) = dpg_at(t, msg("file_preview_notebook_empty"))
+  // (Electron: 223 to 389 across, 396 to 416 down in 812)
+  debug_assert((x + w / 2.0 - 306.0).abs() < 1.5 && (y + h / 2.0 - 406.0).abs() < 1.5, "in the middle of its room: \{x + w / 2.0} \{y + h / 2.0}")
+  t.dispose()
+  let (_, t) = nbt_open("{}")
+  debug_assert(t.query(view::Role::Alert, label=msg("file_preview_failed")) is Some(_), "what is no notebook")
+  t.dispose()
+}
+
+test "P-624 an output or a cell past 256 KB shows its start and says so" {
+  let long = nbt_times("0123456789abcde\n", text_preview_max / 16 + 1)
+  let count = fn(text : String) -> Int {
+    let (_, t) = nbt_open(text)
+    t.wheel(300.0, 400.0, 100000000.0)
+    t.run_for(800.0)
+    let n = if shows(t, msg("file_preview_text_truncated")) { 1 } else { 0 }
+    t.dispose()
+    n
+  }
+  debug_assert(count(nbt_book([nbt_code("1", "x", ["{\"output_type\":\"stream\",\"text\":" + nbt_json(long) + "}"])])) == 1, "cut, and said")
+  debug_assert(count(nbt_book([nbt_code("1", long, [])])) == 1, "a cell's source too")
+  debug_assert(count(nbt_book([nbt_code("1", "x", ["{\"output_type\":\"stream\",\"text\":" + nbt_json(long.slice(0, 4096).to_string()) + "}"])])) == 0, "a short one whole")
+}
+
+test "P-624 Drive's preview and the Chat Sidebar draw the same notebook, sharp at its top and foot" {
+  let cells = [nbt_code("7", "same", ["{\"output_type\":\"stream\",\"text\":\"printed\"}"])]
+  for i in 0..<80 {
+    cells.push("{\"cell_type\":\"raw\",\"source\":\"line \{i}\"}")
+  }
+  let nb = nbt_book(cells)
+  let place = fn(t : ui::Tester, name : String, area : String) -> (Double, Double, Double) {
+    let g = t.get(view::Role::Group, label="notebook:" + name).rect
+    let (n, s, o) = (dpg_at(t, "[7]"), dpg_at(t, "same"), dpg_at(t, "printed"))
+    let where = (nbt_right(n) - g.0, s.1 - g.1, o.0 - g.0)
+    // (scrolled partway, what goes on over its top is as sharp there as the rest)
+    let room = t.get(view::Role::ScrollArea, label=area).rect
+    t.wheel(room.0 + room.2 / 2.0, room.1 + room.3 / 2.0, 500.0)
+    t.run_for(800.0)
+    debug_assert(t.get(view::Role::Group, label="notebook:" + name).rect.1 < g.1 - 100.0, area + " scrolled")
+    let mut high = 0
+    for f in t.drawn_fades() {
+      if f.1 >= room.1 && f.1 < room.1 + comma_tokens::space_3xl {
+        high += 1
+        debug_assert(f.4 == 0.0, area + " faded at its top: \{f.1} \{f.4}")
+      }
+    }
+    debug_assert(high > 0, "rows at its top")
+    where
+  }
+  let (_, c) = cfp_open("same.ipynb", "application/json", nb.to_bytes())
+  let chat = place(c, "same.ipynb", "same.ipynb")
+  c.dispose()
+  let (sm, s) = dpg_sidebar([("same.ipynb", nb)])
+  sm.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::PreviewOpen("same.ipynb")))
+  s.run_for(600.0)
+  let side = place(s, "same.ipynb", "same.ipynb")
+  s.dispose()
+  let (m, _, d) = dpp_drive(files=[dpp_file("same.ipynb", "same.ipynb")])
+  set_file_reader(Some(fn(_id : String) -> Option[Result[Bytes, String]] { Some(Ok(nb.to_bytes())) }))
+  m.act(comma_app_state::AppAction::PreviewFile(Some("same.ipynb")))
+  d.run_for(600.0)
+  let drive = place(d, "same.ipynb", msg("drive_preview_sidebar"))
+  debug_assert(dpg_near(chat.0, drive.0) && dpg_near(chat.1, drive.1) && dpg_near(chat.2, drive.2) && dpg_near(chat.0, side.0) && dpg_near(chat.1, side.1) && dpg_near(chat.2, side.2), "the same: \{side.0} \{side.1} \{side.2}, \{chat.0} \{chat.1} \{chat.2}, \{drive.0} \{drive.1} \{drive.2}")
+  d.dispose()
+  set_file_reader(None)
+}
+
+test "P-624 a notebook of no cells says so down the middle of the Chat Sidebar, a chat's file or Drive's" {
+  let low = fn(t : ui::Tester, name : String, where : String) {
+    let area = t.get(view::Role::ScrollArea, label=name).rect
+    let (_, y, _, h) = dpg_at(t, msg("file_preview_notebook_empty"))
+    debug_assert((y + h / 2.0 - area.1 - area.3 / 2.0).abs() < comma_tokens::space_xl, where + ": \{y} in \{area.1} to \{area.1 + area.3}")
+    t.dispose()
+  }
+  let (_, c) = cfp_open("none.ipynb", "application/json", nbt_book([]).to_bytes())
+  low(c, "none.ipynb", "a chat's")
+  let (m, s) = dpg_sidebar([("none.ipynb", nbt_book([]))])
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::PreviewOpen("none.ipynb")))
+  s.run_for(600.0)
+  low(s, "none.ipynb", "Drive's")
+  set_file_reader(None)
+}

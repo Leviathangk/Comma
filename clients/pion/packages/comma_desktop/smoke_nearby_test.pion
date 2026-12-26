@@ -1,0 +1,119 @@
+// The smoke test's local network steps (src/smoke_nearby.pion), which run in the program on Windows alone, run here on
+// whatever system the tests do; and what they say of native code that is broken, and of a network that is only deaf.
+
+struct SmokeSaid {
+  marks : Array[String]
+  failures : Array[String]
+  said : Array[(String, String)]
+}
+
+fn ss_new() -> SmokeSaid {
+  SmokeSaid::{ marks: [], failures: [], said: [] }
+}
+
+fn SmokeSaid::mark(self : SmokeSaid) -> (String) -> Unit {
+  fn(x : String) { self.marks.push(x) }
+}
+
+// (what was said of `key`, "" nothing)
+fn SmokeSaid::of(self : SmokeSaid, key : String) -> String {
+  for x in self.said {
+    if x.0 == key { return x.1 }
+  }
+  ""
+}
+
+// (the handles of `key` were counted, and none was kept each round)
+fn SmokeSaid::no_warning(self : SmokeSaid, key : String) -> Bool {
+  let x = self.of(key)
+  x.contains(" more after 32 rounds") && !x.starts_with("warning")
+}
+
+fn SmokeSaid::told(self : SmokeSaid) -> String {
+  let said : Array[String] = []
+  for x in self.said { said.push(x.0 + "=" + x.1) }
+  "marks: " + self.marks.join(",") + "; failures: " + self.failures.join(",") + "; said: " + said.join(",")
+}
+
+test "nearby smoke: the listener takes connections on every interface and keeps no handle" (w : World) {
+  let r = ss_new()
+  smoke_lan_listener(w, os_listen_any, smoke_has_ipv6(), r.mark(), r.failures, r.said)
+  debug_assert(r.failures.length() == 0 && (r.marks == ["nearby_listener"] || !smoke_has_ipv6()), r.told())
+  debug_assert(!smoke_has_ipv6() || r.no_warning("nearby_listener_handles"), r.told())
+}
+
+test "nearby smoke: a listener that keeps a handle each time is said with a warning and fails nothing" (w : World) {
+  let kept : Array[Int] = []
+  let leaks = ss_new()
+  // (one more socket each time, as a listener whose first try was not closed)
+  smoke_lan_listener(w, fn() { kept.push(tcp_listen(w, "127.0.0.1", 0)); smoke_v4(w) }, true, leaks.mark(), leaks.failures, leaks.said)
+  for fd in kept { tcp_close(w, fd) }
+  debug_assert(leaks.marks == ["nearby_listener"] && leaks.failures.length() == 0, leaks.told())
+  debug_assert(leaks.of("nearby_listener_handles").starts_with("warning: 3"), leaks.told())
+  debug_assert(smoke_lan_handles(100, 115) == "15 more after 32 rounds (100 before)", smoke_lan_handles(100, 115))
+  debug_assert(smoke_lan_handles(100, 116) == "warning: 16 more after 32 rounds (100 before)", smoke_lan_handles(100, 116))
+  debug_assert(smoke_lan_handles(100, 90) == "-10 more after 32 rounds (100 before)", smoke_lan_handles(100, 90))
+  debug_assert(smoke_lan_handles(-1, 90) == "warning: not counted" && smoke_lan_handles(90, -1) == "warning: not counted", "not counted")
+}
+
+test "nearby smoke: a listener that gives a wrong port, or takes nobody, fails" (w : World) {
+  let port = ss_new()
+  smoke_lan_listener(w, fn() { smoke_v4(w, told=0) }, true, port.mark(), port.failures, port.said)
+  debug_assert(port.marks.length() == 0 && port.failures.length() == 1 && port.failures[0].contains("its port is 0"), port.told())
+  // (connected to, but it is another listener that would take it)
+  let other = tcp_listen(w, "127.0.0.1", 0)
+  let deaf = ss_new()
+  smoke_lan_listener(w, fn() { smoke_v4(w, told=tcp_local_port(w, other)) }, true, deaf.mark(), deaf.failures, deaf.said)
+  tcp_close(w, other)
+  debug_assert(deaf.marks.length() == 0 && deaf.failures.length() == 1 && deaf.failures[0].contains("took no connection"), deaf.told())
+}
+
+test "nearby smoke: no listener is a failure with IPv6 on, and only said without it" (w : World) {
+  let on = ss_new()
+  smoke_lan_listener(w, fn() { None }, true, on.mark(), on.failures, on.said)
+  debug_assert(on.failures.length() == 1 && on.marks.length() == 0, on.told())
+  let off = ss_new()
+  smoke_lan_listener(w, fn() { None }, false, off.mark(), off.failures, off.said)
+  debug_assert(off.failures.length() == 0 && off.marks.length() == 0 && off.said.length() == 1 && off.said[0].0 == "nearby_listener", off.told())
+}
+
+test "nearby smoke: the receiver takes an invite, answers it, and ends with its stop" (w : World) {
+  let r = ss_new()
+  smoke_lan_served(w, r.mark(), r.failures)
+  debug_assert(r.failures.length() == 0 && r.marks == ["nearby_receiver_served"], r.told())
+}
+
+test "nearby smoke: mDNS over this computer's loop is heard, the receiver found by its browse, both ended" (w : World) {
+  let r = ss_new()
+  let port = match smoke_lan_loop(w, 0x7F000001L, r.mark(), r.failures, r.said) {
+    Some(p) => p
+    None => panic(r.told())
+  }
+  debug_assert(r.failures.length() == 0 && r.marks == ["nearby_mdns_socket", "nearby_mdns_group"], r.told())
+  smoke_lan_self(w, port, r.mark(), r.failures, r.said)
+  debug_assert(r.no_warning("nearby_mdns_handles") && r.said.length() == 1, r.told())
+  debug_assert(r.failures.length() == 0 && r.marks.contains("nearby_mdns_stopped") && r.marks.contains("nearby_mdns_self"), r.told())
+}
+
+test "nearby smoke: a network that carries no multicast is said and fails nothing" (w : World) {
+  // (an address no interface here has: the group is not joined, the socket itself is well)
+  let r = ss_new()
+  let _ = smoke_lan_loop(w, 0xC0000201L, r.mark(), r.failures, r.said)
+  debug_assert(r.failures.length() == 0 && r.marks == ["nearby_mdns_socket"] && r.of("nearby_mdns_group") != "", r.told())
+  let v = ss_new()
+  smoke_lan_verdict(false, 120L, v.mark(), v.failures, v.said)
+  debug_assert(v.failures.length() == 0 && v.marks == ["nearby_mdns_stopped"] && v.said.length() == 1 && v.said[0].1.contains("firewall"), v.told())
+}
+
+test "nearby smoke: a stop that is not taken fails, whatever was found" {
+  let v = ss_new()
+  smoke_lan_verdict(true, SMOKE_LAN_STOP_MS + 1L, v.mark(), v.failures, v.said)
+  debug_assert(v.marks.length() == 0 && v.failures.length() == 1 && v.failures[0].contains("after its stop"), v.told())
+}
+
+// (a listener of IPv4 alone; `told` the port it gives, its own where -1)
+fn smoke_v4(w : World, told~ : Int = -1) -> Option[(Int, Int)] {
+  let fd = tcp_listen(w, "127.0.0.1", 0)
+  let _ = tcp_set_nonblock(w, fd, true)
+  Some((fd, if told < 0 { tcp_local_port(w, fd) } else { told }))
+}

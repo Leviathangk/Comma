@@ -1,0 +1,277 @@
+// Team › Plugins (TeamSettingsPluginsTab.tsx, TeamPluginConfiguration.tsx): its list's rows and an installed plugin's
+// page, over `AppModel`: what each shows, what each press asks, and what is told of the page shown.
+
+fn tpp_plugin(id : String, more : (comma_app_state::Plugin) -> comma_app_state::Plugin) -> comma_app_state::Plugin {
+  more(comma_app_state::Plugin::{ ..comma_app_state::fixture_plugins()[0], id, name: "Tool " + id, summary: "What " + id + " does", description: "Long words of " + id, tools: [], skills: [] })
+}
+
+fn tpp_list(ps : Array[comma_app_state::Plugin]) -> (comma_app_state::AppModel, ui::Tester, Array[comma_app_state::Effect]) {
+  set_locale(comma_i18n::Locale::En)
+  settings_clear_subpages()
+  let (m, t, fx) = opened(comma_app_state::SettingsTab::TeamPlugins)
+  m.plugins.set(ps)
+  st_team_admin(m, st_base_admin())
+  t.run_for(300.0)
+  (m, t, fx)
+}
+
+fn tpp_page(p : comma_app_state::Plugin) -> (comma_app_state::AppModel, ui::Tester, Array[comma_app_state::Effect]) {
+  let (m, t, fx) = tpp_list([p])
+  t.act(view::Role::Button, view::Action::Activate, label=msg("plugins_manage"))
+  t.run_for(300.0)
+  (m, t, fx)
+}
+
+fn tpp_busy(m : comma_app_state::AppModel, t : ui::Tester, id : String, b : Option[comma_app_state::TeamPluginBusy]) -> Unit {
+  st_team_admin(m, comma_app_state::TeamAdminView::{ ..st_base_admin(), plugins_busy: match b { Some(x) => [(id, x)]; None => [] } })
+  t.run_for(300.0)
+}
+
+// (where `w` is drawn: its left and its top)
+fn tpp_at(t : ui::Tester, w : String) -> Option[(Double, Double)] {
+  for d in t.drawn() {
+    if d.words == w && d.alpha > 0.5 {
+      return Some((d.x, d.y))
+    }
+  }
+  None
+}
+
+fn tpp_y(t : ui::Tester, w : String) -> Double {
+  match tpp_at(t, w) {
+    Some(p) => p.1
+    None => {
+      debug_assert(false, "not shown: " + w)
+      -1.0
+    }
+  }
+}
+
+// (what the pages told of the plugin shown, in order)
+fn tpp_told(fx : Array[comma_app_state::Effect]) -> Array[String] {
+  let out : Array[String] = []
+  for e in fx {
+    match e {
+      comma_app_state::Effect::More(comma_app_state::MoreCmd::TeamPluginPage(id)) => out.push(id)
+      _ => ()
+    }
+  }
+  out
+}
+
+fn tpp_feed(id : String) -> comma_app_state::PluginDetailFeed {
+  comma_app_state::PluginDetailFeed::{ ..no_detail(id), stations_loaded: true }
+}
+
+fn tpp_fed(m : comma_app_state::AppModel, t : ui::Tester, d : comma_app_state::PluginDetailFeed) -> Unit {
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PluginDetail(d))))
+  t.run_for(300.0)
+}
+
+fn tpp_source(kind : String, id : String, state : String, mcp_ids~ : Array[String] = []) -> comma_app_state::PluginSourceRow {
+  comma_app_state::PluginSourceRow::{
+    connection_id: id,
+    binding_id: "",
+    toolkit: "gmail",
+    kind,
+    state,
+    selected_account_id: "",
+    account_labels: [],
+    accounts: [],
+    candidates: [],
+    mcp_ids,
+    missing_scopes: [],
+    ccu_balance: None,
+    active_vm_count: 0,
+    account: None,
+  }
+}
+
+test "Team plugin page: MCPs, Skills, the key, tool groups, then sources; every ask names the team's workspace" {
+  let p = tpp_plugin("kit", fn(p : comma_app_state::Plugin) { comma_app_state::Plugin::{ ..p, tools: ["Alpha MCP"], mcp_ids: ["m1"], skills: ["Beta skill"], tool_groups: true, credential: "Bearer Token" } })
+  let (m, t, fx) = tpp_page(p)
+  tpp_fed(m, t, comma_app_state::PluginDetailFeed::{
+    ..tpp_feed("kit"),
+    tool_groups: [comma_app_state::PluginToolGroupRow::{ id: "g1", name: "Insights", category: "Analytics", enabled: true }],
+    sources: [tpp_source("native_mcp_oauth", "c-grant", "ready", mcp_ids=["m1"]), tpp_source("composio", "c-gmail", "needs_reauthorization")],
+  })
+  let ys = [
+    tpp_y(t, "Tool kit"),
+    tpp_y(t, "What kit does"),
+    tpp_y(t, msg("plugins_mcps")),
+    tpp_y(t, "Alpha MCP"),
+    tpp_y(t, msg("plugins_skills")),
+    tpp_y(t, "Beta skill"),
+    tpp_y(t, msg("plugins_credentials_update")),
+    tpp_y(t, msg("plugins_tool_groups")),
+    tpp_y(t, "Insights"),
+    tpp_y(t, msg("plugins_personal_sources")),
+    tpp_y(t, "Gmail"),
+  ]
+  for i in 1..<ys.length() {
+    debug_assert(ys[i - 1] < ys[i], "in order at \{i}")
+  }
+  debug_assert(!st_has_word(t, "Long words of kit"), "its long description is Plugins' own page's")
+  // One Update key for the plugin, none on its MCP, whose grant has its Reconnect instead.
+  debug_assert(t.all(view::Role::Button, label=msg("plugins_credentials_update")).length() == 1, "one key")
+  // A skill's mark is the plugin's own: as many of its marks as MCPs and skills, no cube.
+  let mut cubes = 0
+  for d in t.drawn() {
+    if d.tint == comma_ui::colors().fg_tertiary && d.w == 14.0 && (d.y - tpp_y(t, "Beta skill")).abs() < 10.0 {
+      cubes = cubes + 1
+    }
+  }
+  debug_assert(cubes == 0, "no cube beside the skill")
+  fx.clear()
+  let grant = msg("plugins_reconnect_named", args=[("name", source_display_name(tpp_source("native_mcp_oauth", "c-grant", "ready"), "Tool kit"))])
+  t.act(view::Role::Button, view::Action::Activate, label=grant)
+  t.act(view::Role::Button, view::Action::Activate, label=msg("plugins_reconnect_named", args=[("name", "Gmail")]))
+  t.act(view::Role::Button, view::Action::Activate, label=msg("plugins_credentials_update"))
+  t.act(view::Role::Switch, view::Action::Activate, label=msg("plugins_tool_group_toggle_named", args=[("name", "Insights")]))
+  t.run_for(100.0)
+  let ws = "ws-team-1"
+  debug_assert(m.ui.workspace_id.get() != ws, "not the window's own workspace")
+  debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::ReauthorizePluginSource(ws, "kit", "c-grant", ""))), "the grant")
+  debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::ReauthorizePluginSource(ws, "kit", "c-gmail", ""))), "the source")
+  debug_assert(fx.contains(comma_app_state::Effect::InstallPlugin("kit", "plugins", ws)), "the key")
+  debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::SetPluginToolGroup(ws, "kit", "g1", false))), "the group")
+  t.dispose()
+}
+
+test "Team plugin page: a plugin with nothing to set has its head alone, and one with no key typed has no Update key" {
+  let (_m, t, _) = tpp_page(tpp_plugin("bare", fn(p : comma_app_state::Plugin) { p }))
+  debug_assert(st_has_word(t, "What bare does") && t.query(view::Role::Button, label=msg("plugins_uninstall")) is Some(_), "its head")
+  for w in [msg("plugins_mcps"), msg("plugins_skills"), msg("plugins_tool_groups"), msg("plugins_personal_sources"), "Long words of bare"] {
+    debug_assert(tpp_at(t, w) is None, "nothing else: " + w)
+  }
+  debug_assert(t.query(view::Role::Button, label=msg("plugins_credentials_update")) is None, "no key")
+  t.dispose()
+}
+
+test "Team plugin page: Update key waits on anything under way, Uninstall on all but a sign-in in the browser" {
+  let (m, t, _) = tpp_page(tpp_plugin("kit", fn(p : comma_app_state::Plugin) { comma_app_state::Plugin::{ ..p, credential: "Bearer Token" } }))
+  let off = fn(w : String) { t.get(view::Role::Button, label=w).disabled }
+  let key = msg("plugins_credentials_update")
+  let out = msg("plugins_uninstall")
+  debug_assert(!off(key) && !off(out), "at rest: both")
+  tpp_busy(m, t, "kit", Some(comma_app_state::TeamPluginBusy::BusySigningIn))
+  debug_assert(off(key) && !off(out), "signing in: Uninstall alone")
+  for b in [comma_app_state::TeamPluginBusy::BusyInstalling, comma_app_state::TeamPluginBusy::BusyReconnecting, comma_app_state::TeamPluginBusy::BusyUninstalling] {
+    tpp_busy(m, t, "kit", Some(b))
+    debug_assert(off(key) && off(out), "under way: neither")
+  }
+  tpp_busy(m, t, "other", Some(comma_app_state::TeamPluginBusy::BusyInstalling))
+  debug_assert(!off(key) && !off(out), "another plugin's is not this one's")
+  t.dispose()
+}
+
+test "Team plugin page: Uninstall and Update key are 28 tall, their border around their words and padding" {
+  let (_m, t, _) = tpp_page(tpp_plugin("kit", fn(p : comma_app_state::Plugin) { comma_app_state::Plugin::{ ..p, credential: "Bearer Token" } }))
+  for w in ["plugins_uninstall", "plugins_credentials_update"] {
+    let h = t.get(view::Role::Button, label=msg(w)).rect.3
+    debug_assert(h == comma_ui::tw(7.0), w + ": " + h.to_string())
+  }
+  t.dispose()
+}
+
+test "Team plugin page: Uninstall asks at once, Colab's first; locked has none; the list shows once the plugin is out" {
+  let ws = "ws-team-1"
+  let (m, t, fx) = tpp_page(tpp_plugin("kit", fn(p : comma_app_state::Plugin) { p }))
+  t.act(view::Role::Button, view::Action::Activate, label=msg("plugins_uninstall"))
+  t.run_for(300.0)
+  debug_assert(fx.contains(comma_app_state::Effect::UninstallPlugin("kit", ws)) && t.query(view::Role::Dialog, label=msg("plugins_colab_uninstall_title")) is None, "asked of the server, no question")
+  debug_assert(settings_detail_open(comma_app_state::SettingsTab::TeamPlugins), "its page stays while it is asked")
+  m.plugins.set([tpp_plugin("kit", fn(p : comma_app_state::Plugin) { comma_app_state::Plugin::{ ..p, installed: false, status: comma_app_state::PluginStatus::Available } })])
+  t.run_for(300.0)
+  debug_assert(!settings_detail_open(comma_app_state::SettingsTab::TeamPlugins) && t.query(view::Role::Button, label=msg("team_settings_plugins_install")) is Some(_), "out: the list, to be added again")
+  t.dispose()
+  let (_c, ct, cfx) = tpp_page(tpp_plugin("google-colab", fn(p : comma_app_state::Plugin) { p }))
+  ct.act(view::Role::Button, view::Action::Activate, label=msg("plugins_uninstall"))
+  ct.run_for(300.0)
+  debug_assert(!cfx.contains(comma_app_state::Effect::UninstallPlugin("google-colab", ws)), "Colab: nothing sent")
+  let asked = ct.get(view::Role::Dialog, label=msg("plugins_colab_uninstall_title"))
+  ct.click(view::Role::Button, label=msg("plugins_uninstall"), within=asked)
+  ct.run_for(300.0)
+  debug_assert(cfx.contains(comma_app_state::Effect::UninstallPlugin("google-colab", ws)), "then sent")
+  ct.dispose()
+  let (_l, lt, _) = tpp_page(tpp_plugin("core", fn(p : comma_app_state::Plugin) { comma_app_state::Plugin::{ ..p, locked: true } }))
+  debug_assert(st_has_word(lt, "What core does") && lt.query(view::Role::Button, label=msg("plugins_uninstall")) is None, "locked: none")
+  lt.dispose()
+}
+
+test "Team plugins list: a row says what it is at and holds its button, but not for a sign-in; its title opens it too" {
+  let (m, t, _) = tpp_list([
+    tpp_plugin("kit", fn(p : comma_app_state::Plugin) { p }),
+    tpp_plugin("new", fn(p : comma_app_state::Plugin) { comma_app_state::Plugin::{ ..p, installed: false, status: comma_app_state::PluginStatus::Available } }),
+  ])
+  let manage = fn() { t.get(view::Role::Button, label=msg("plugins_manage")).disabled }
+  let install = fn() { t.get(view::Role::Button, label=msg("team_settings_plugins_install")).disabled }
+  debug_assert(!manage() && !install(), "at rest")
+  for x in [
+    (comma_app_state::TeamPluginBusy::BusyInstalling, "team_settings_plugins_installing", true),
+    (comma_app_state::TeamPluginBusy::BusySigningIn, "team_settings_plugins_signing_in", false),
+    (comma_app_state::TeamPluginBusy::BusyReconnecting, "team_settings_plugins_reconnecting", true),
+    (comma_app_state::TeamPluginBusy::BusyUninstalling, "team_settings_plugins_uninstalling", true),
+  ] {
+    tpp_busy(m, t, "kit", Some(x.0))
+    debug_assert(tpp_at(t, msg(x.1)) is Some(_) && manage() == x.2 && !install(), "installed: " + x.1)
+    tpp_busy(m, t, "new", Some(x.0))
+    debug_assert(tpp_at(t, msg(x.1)) is Some(_) && install() == x.2 && !manage(), "available: " + x.1)
+  }
+  tpp_busy(m, t, "", None)
+  debug_assert(tpp_at(t, msg("team_settings_plugins_uninstalling")) is None, "at rest: no word")
+  debug_assert(t.query(view::Role::Button, label="Tool new") is None, "one not added has no page")
+  t.act(view::Role::Button, view::Action::Activate, label="Tool kit")
+  t.run_for(300.0)
+  debug_assert(settings_subpage_now(comma_app_state::SettingsTab::TeamPlugins) == Some(SettingsSubpage::TeamPluginDetail("kit")), "its title opens its page")
+  t.dispose()
+}
+
+test "Team plugin page: it is told as it shows, once for a language changed, and as it goes: back, another category, closed" {
+  let kit = fn() { tpp_plugin("kit", fn(p : comma_app_state::Plugin) { p }) }
+  let (m, t, fx) = tpp_page(kit())
+  debug_assert(tpp_told(fx) == ["kit"], "shown")
+  set_locale(comma_i18n::Locale::ZhCn)
+  t.run_for(300.0)
+  debug_assert(tpp_told(fx)[tpp_told(fx).length() - 1] == "kit", "another language: still this one's")
+  set_locale(comma_i18n::Locale::En)
+  t.run_for(300.0)
+  fx.clear()
+  t.act(view::Role::Button, view::Action::Activate, label=msg("plugins_back"))
+  t.run_for(300.0)
+  debug_assert(tpp_told(fx) == [""], "back")
+  t.act(view::Role::Button, view::Action::Activate, label=msg("plugins_manage"))
+  t.run_for(300.0)
+  fx.clear()
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::TeamMembers))
+  t.run_for(300.0)
+  debug_assert(tpp_told(fx) == [""], "another category")
+  t.dispose()
+  let (n, nt, nfx) = tpp_page(kit())
+  nfx.clear()
+  n.act(comma_app_state::AppAction::CloseSettings)
+  nt.run_for(600.0)
+  debug_assert(tpp_told(nfx) == [""], "Settings closed")
+  nt.dispose()
+}
+
+test "Team plugin page: a source's mark and buttons stand in the middle of its words, one line of them or two" {
+  let (m, t, _) = tpp_page(tpp_plugin("google", fn(p : comma_app_state::Plugin) { p }))
+  let account = comma_app_state::PluginSourceAccountRow::{ id: "a1", label: "lin@example.com", state: "ready" }
+  tpp_fed(m, t, comma_app_state::PluginDetailFeed::{
+    ..tpp_feed("google"),
+    sources: [
+      comma_app_state::PluginSourceRow::{ ..tpp_source("composio", "c-gmail", "ready"), accounts: [account] },
+      comma_app_state::PluginSourceRow::{ ..tpp_source("composio", "c-drive", "needs_reauthorization"), toolkit: "googledrive" },
+    ],
+  })
+  // (how far a button's middle is under where its source's name is drawn)
+  let under = fn(button : String, name : String) {
+    let b = t.get(view::Role::Button, label=msg(button, args=[("name", name)])).rect
+    b.1 + b.3 * 0.5 - tpp_y(t, name)
+  }
+  let two = comma_tokens::type_small.line + comma_tokens::space_xxs
+  let more = under("plugins_reconnect_named", "Google Drive") - under("plugins_add_account_named", "Gmail")
+  debug_assert((more - two * 0.5).abs() < 0.6, "half a line lower than beside one line: \{more}")
+  t.dispose()
+}

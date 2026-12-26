@@ -1,0 +1,139 @@
+// The Tasks messages mention reach their capsules' cards and menus through the bridge: what their summaries say, the
+// previews their open cards read, and their archiving, which always comes to an end.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_core"
+import "comma_protocol"
+
+fn trb_named(id : String, more~ : String = "") -> String {
+  "{\"type\":\"conversation_ref\",\"kind\":\"agent_task\",\"conversation_id\":\"\{id}\",\"title\":\"Budget\",\"status\":\"in_progress\",\"activity_status\":\"thinking\",\"updated_at\":9\{more}}"
+}
+
+fn trb_row(id : String, status : String, more~ : String = "") -> String {
+  "{\"kind\":\"agent_task\",\"group_id\":\"g_ws_p\",\"id\":\"\{id}\",\"title\":\"Budget\",\"status\":\"\{status}\",\"updated_at\":42\{more}}"
+}
+
+fn trb_preview(id : String, status : String, updated : Int) -> String {
+  "{\"activity_status\":\"working\",\"freshness\":{\"state\":\"fresh\"},\"id\":\"\{id}\",\"group_id\":\"g_ws_p\",\"kind\":\"agent_task\",\"status\":\"\{status}\",\"title\":\"Budget 2\",\"labels\":[\"l_2\"],\"updated_at\":\{updated}}"
+}
+
+let TRB_CONV : String = "/v1/comma/groups/g_ws_p/conversations/"
+
+fn trb_do(b : Bridge, c : comma_app_state::MoreCmd) -> Unit {
+  b.model.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(c)))
+}
+
+fn trb_archive(b : Bridge, id : String) -> Unit {
+  b.model.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::ArchiveTask(id))))
+}
+
+fn trb_notice(b : Bridge) -> String {
+  match b.model.ui.notice.untracked() { Some(n) => n.title; None => "" }
+}
+
+// (one Task mentioned, its summary read: finished, may be archived, labelled)
+fn trb_boot(more~ : String = ",\"labels\":[\"l_1\"],\"archive_availability\":{\"allowed\":true}") -> (comma_core::FakeHost, comma_core::CoreSignals, Bridge) {
+  let (h, s, b) = summary_fixture_boot()
+  b.record_task_ref_snapshots(Some(summary_fixture_chat("g_ws_p", trb_named("t1"))))
+  let before = b.model.task_mention_facts_of("t1")
+  debug_assert(match before { Some(x) => x.meta is None && x.said_ms == 9000L && x.said_activity == "thinking" && !x.can_archive; None => false }, "only what the message says")
+  debug_assert(ctw_respond_exact(h, "GET", summary_fixture_path + "t1", 200, ctw_page([trb_row("t1", "completed", more~)])), "summary")
+  ctw_sync(h, s, b)
+  (h, s, b)
+}
+
+test "mentioned Tasks: what the summary says of one, kept while it is read again and let go once it is gone" {
+  let (h, s, b) = trb_boot()
+  let facts = fn() -> String {
+    match b.model.task_mention_facts_of("t1") {
+      Some(x) => (match x.meta { Some(t) => t.labels.join(","); None => "none" }) + (if x.can_archive { " may" } else { " may not" })
+      None => "not told"
+    }
+  }
+  debug_assert(facts() == "l_1 may" && b.model.task_ref_archivable("t1"), facts())
+  h.cmd(comma_core::CoreCmd::RefreshTasks)
+  for r in h.waiting() {
+    if r.req.path.contains("conversations?") { h.answer_id(r.id, 200, [], "{\"data\":[],\"has_more\":false}".to_bytes()) }
+  }
+  ctw_sync(h, s, b)
+  debug_assert(h.has_request("GET", summary_fixture_path + "t1"), "read again")
+  debug_assert(facts() == "l_1 may", "while it is read again: \{facts()}")
+  debug_assert(ctw_respond_exact(h, "GET", summary_fixture_path + "t1", 200, ctw_page([])), "gone")
+  ctw_sync(h, s, b)
+  debug_assert(facts() == "none may not" && !b.model.task_ref_archivable("t1"), "gone: \{facts()}")
+  // (the server's no, or none said, is a no)
+  for more in ["", ",\"archive_availability\":{\"allowed\":false,\"reason\":\"not_finished\"}"] {
+    let (_, _, b2) = trb_boot(more~)
+    debug_assert(!b2.model.task_ref_archivable("t1"), "may not: \{more}")
+  }
+}
+
+test "mentioned Tasks: an open card's preview, its read, its failure, no longer this person's, and let go" {
+  let (h, s, b) = trb_boot(more=",\"loop\":{\"state\":\"active\",\"started_at\":1,\"wake_count\":2,\"cadence\":{\"type\":\"cron\",\"cron\":\"0 9 * * *\",\"timezone\":\"UTC\"}}")
+  let said = fn() -> String {
+    match b.model.task_ref_preview_of("t1") {
+      None => "none"
+      Some(comma_app_state::TaskRefPreview::RefLoading) => "loading"
+      Some(comma_app_state::TaskRefPreview::RefFailed) => "failed"
+      Some(comma_app_state::TaskRefPreview::RefRevoked) => "revoked"
+      Some(comma_app_state::TaskRefPreview::RefReady(t, m, archived)) => "\{t.title} \{t.updated_ms} \{m.activity} \{m.labels.join(",")} \{m.repeats is Some(_)} \{t.state == comma_app_state::TaskState::Loops} \{archived}"
+    }
+  }
+  let path = TRB_CONV + "t1/preview"
+  trb_do(b, comma_app_state::MoreCmd::ShowTaskRef("t1"))
+  ctw_sync(h, s, b)
+  debug_assert(said() == "loading", said())
+  debug_assert(ctw_respond_exact(h, "GET", path, 200, trb_preview("t1", "in_progress", 50)), "asked in its Group")
+  ctw_sync(h, s, b)
+  debug_assert(said() == "Budget 2 50000 working l_2 true true false", "its Loop the summary's: \{said()}")
+  trb_do(b, comma_app_state::MoreCmd::LeaveTaskRef("t1"))
+  ctw_sync(h, s, b)
+  debug_assert(said() == "none", "let go")
+  for want in [(500, "failed"), (404, "revoked")] {
+    h.advance(20001L)
+    trb_do(b, comma_app_state::MoreCmd::ShowTaskRef("t1"))
+    debug_assert(ctw_respond_exact(h, "GET", path, want.0, "{}"), "asked again")
+    ctw_sync(h, s, b)
+    debug_assert(said() == want.1, "\{want.0}: \{said()}")
+    trb_do(b, comma_app_state::MoreCmd::LeaveTaskRef("t1"))
+  }
+  b.assert_current()
+}
+
+test "mentioned Tasks: archived by its summary, its capsule at once; refused, unanswered or signed out of, it ends" {
+  let (h, s, b) = trb_boot()
+  let path = TRB_CONV + "t1/archive"
+  trb_archive(b, "t1")
+  ctw_sync(h, s, b)
+  debug_assert(b.model.task_archiving("t1") && trb_notice(b) == "", "on its way, nothing said")
+  debug_assert(ctw_respond_exact(h, "POST", path, 409, "{\"error\":\"conflict\"}"), "refused")
+  ctw_sync(h, s, b)
+  debug_assert(!b.model.task_archiving("t1") && trb_notice(b) == comma_app::msg("tasks_archive_failed"), "over: \{trb_notice(b)}")
+  trb_archive(b, "t1")
+  h.advance(comma_protocol::REQUEST_TIMEOUT_MS + 1L)
+  ctw_sync(h, s, b)
+  debug_assert(!b.model.task_archiving("t1"), "never answered: over")
+  trb_archive(b, "t1")
+  debug_assert(ctw_respond_exact(h, "POST", path, 200, "{}"), "taken")
+  ctw_sync(h, s, b)
+  debug_assert(!b.model.task_archiving("t1") && trb_notice(b) == comma_app::msg("tasks_archive_success"), "done: \{trb_notice(b)}")
+  debug_assert(b.model.more.task_ref_archived.get() == ["t1"] && !b.model.task_ref_archivable("t1"), "its capsule says so")
+  // (one nobody knows is refused, never waited for)
+  trb_archive(b, "t_unknown")
+  ctw_sync(h, s, b)
+  debug_assert(!b.model.task_archiving("t_unknown"), "unknown: over")
+  // (one the core no longer knows was asked: its session went; over, and said as not done)
+  trb_archive(b, "t1")
+  ctw_sync(h, s, b)
+  debug_assert(b.model.task_archiving("t1"), "asked")
+  h.core.task_archives.clear()
+  h.core.extra.ver += 1
+  ctw_sync(h, s, b)
+  debug_assert(!b.model.task_archiving("t1") && b.extra.archiving.length() == 0 && trb_notice(b) == comma_app::msg("tasks_archive_failed"), "forgotten: over")
+  let (h2, s2, b2) = trb_boot()
+  trb_archive(b2, "t1")
+  h2.cmd(comma_core::CoreCmd::SignOut)
+  ctw_sync(h2, s2, b2)
+  debug_assert(!b2.model.task_archiving("t1") && b2.model.task_mention_facts_of("t1") is None, "signed out: nothing waits, nothing is kept")
+}

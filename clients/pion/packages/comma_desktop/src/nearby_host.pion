@@ -211,6 +211,8 @@ pub struct NearbyHost {
   // (browses asked and not yet answered, and how many of those a session change left behind: theirs are dropped)
   mut browses : Int
   mut browses_stale : Int
+  // (the browse this process makes itself)
+  mut browse_link : Option[ChildLink]
   // (receivers asked for on the Serve lane, and how many have said they serve)
   mut serves : Int
   mut servings : Int
@@ -280,6 +282,7 @@ pub fn NearbyHost::new(model : comma_app_state::AppModel, ports : NearbyPorts, d
     posts: Map::new(),
     browses: 0,
     browses_stale: 0,
+    browse_link: None,
     serves: 0,
     servings: 0,
     lan_id: (ports.random)(),
@@ -297,11 +300,12 @@ pub fn NearbyHost::new(model : comma_app_state::AppModel, ports : NearbyPorts, d
 
 ///|
 /// The helpers as the desk probed them (desk.pion `DeskHost::helper_program`): OpenDropKit, the mDNS tool
-/// (`dns-sd` on a Mac, `avahi-browse` on Linux), curl. Nearby is available once either way to look is.
+/// (`dns-sd` on a Mac, `avahi-browse` on Linux) or `NEARBY_IN_PROCESS` (`nearby_way`), curl. Nearby is available once
+/// either way to look is.
 pub fn NearbyHost::helpers(self : NearbyHost, odk~ : String, mdns~ : String, curl~ : String) -> Unit {
   self.odk = odk
   self.mdns = mdns
-  self.advertiser = if mdns.ends_with("dns-sd") { mdns } else if mdns.ends_with("avahi-browse") { mdns.slice(0, mdns.length() - 12) + "avahi-publish-service" } else { "" }
+  self.advertiser = if mdns.ends_with("dns-sd") || mdns == NEARBY_IN_PROCESS { mdns } else if mdns.ends_with("avahi-browse") { mdns.slice(0, mdns.length() - 12) + "avahi-publish-service" } else { "" }
   self.curl = curl
   self.publish()
   self.sync_lan()
@@ -329,6 +333,7 @@ pub fn NearbyHost::heard(self : NearbyHost, lane : NearbyLane, ev : NearbyEv) ->
     (NearbyLane::Send, NearbyEv::ChildLine(tag, line)) => self.sender_line(tag, line)
     (NearbyLane::Send, NearbyEv::ChildEnded(tag, code, err)) => self.sender_ended(tag, code, err)
     (NearbyLane::Send, NearbyEv::Prepared(tag, said)) => self.prepared(tag, said)
+    (NearbyLane::Browse, NearbyEv::Found(said)) => self.browse_found(said)
     (NearbyLane::Browse, NearbyEv::Browsed(ok, said)) => self.browsed(ok, said)
     (NearbyLane::Browse, NearbyEv::Stated(id, said)) => self.stated(id, said)
     (NearbyLane::Browse, NearbyEv::Previewed(id, index, png, w, h)) => self.previewed(id, index, png, w, h)
@@ -383,6 +388,11 @@ pub fn NearbyHost::reset(self : NearbyHost) -> Unit {
   }
   self.posts.clear()
   self.browses_stale = self.browses
+  match self.browse_link {
+    Some(l) => l.end()
+    None => ()
+  }
+  self.browse_link = None
   self.queued.clear()
   // (sender.ts `reset`: the running operation cancelled, the scan forgotten)
   // (its slot freed at once and who waits for it told: what its helper says as it ends is no one's)
@@ -1082,7 +1092,14 @@ pub fn NearbyHost::find(self : NearbyHost) -> Unit {
   if self.mdns != "" {
     self.scanning_lan = true
     self.browses += 1
-    let _ = (self.ports.run)(NearbyLane::Browse, NearbyCmd::Browse(self.mdns, self.lan_id))
+    let cmd = if self.mdns == NEARBY_IN_PROCESS {
+      let link = ChildLink::new()
+      self.browse_link = Some(link)
+      NearbyCmd::BrowseLan(self.lan_id, link)
+    } else {
+      NearbyCmd::Browse(self.mdns, self.lan_id)
+    }
+    let _ = (self.ports.run)(NearbyLane::Browse, cmd)
   }
   self.peers_changed()
 }
@@ -1099,25 +1116,38 @@ fn NearbyHost::browsed(self : NearbyHost, ok : Bool, said : String) -> Unit {
   if !self.scanning_lan {
     return
   }
+  self.browse_link = None
   if ok {
-    match json::parse(said) {
-      Ok(json::Json::Array(xs)) => {
-        for x in xs {
-          let id = x.get_str("id").unwrap_or("")
-          let addrs : Array[String] = []
-          for a in x.get_array("addresses").unwrap_or([]) {
-            addrs.push(a.as_str().unwrap_or(""))
-          }
-          if id != "" && id != self.lan_id && addrs.length() > 0 && !lan_known(self.lan_peers, id) {
-            self.lan_peers.push(LanService::{ id, name: x.get_str("name").unwrap_or(""), air_drop: x.get_str("airDrop").unwrap_or(""), addresses: addrs, port: x.get_i64("port").unwrap_or(0L).to_int() })
-          }
-        }
-      }
-      _ => ()
-    }
+    self.lan_take(said)
   }
   self.scanning_lan = false
   self.peers_changed()
+}
+
+// (receivers a browse still listening has heard: shown as they come (nearby.ts `find`), unless its session is gone)
+fn NearbyHost::browse_found(self : NearbyHost, said : String) -> Unit {
+  if self.browses_stale == 0 && self.scanning_lan {
+    self.lan_take(said)
+    self.peers_changed()
+  }
+}
+
+fn NearbyHost::lan_take(self : NearbyHost, said : String) -> Unit {
+  match json::parse(said) {
+    Ok(json::Json::Array(xs)) => {
+      for x in xs {
+        let id = x.get_str("id").unwrap_or("")
+        let addrs : Array[String] = []
+        for a in x.get_array("addresses").unwrap_or([]) {
+          addrs.push(a.as_str().unwrap_or(""))
+        }
+        if id != "" && id != self.lan_id && addrs.length() > 0 && !lan_known(self.lan_peers, id) {
+          self.lan_peers.push(LanService::{ id, name: x.get_str("name").unwrap_or(""), air_drop: x.get_str("airDrop").unwrap_or(""), addresses: addrs, port: x.get_i64("port").unwrap_or(0L).to_int() })
+        }
+      }
+    }
+    _ => ()
+  }
 }
 
 // (one row a receiver: a local network one whose AirDrop id this round's AirDrop scan found is that same row; AirDrop
@@ -1725,7 +1755,7 @@ pub fn local_drive_root(m : comma_app_state::AppModel) -> String {
 
 // (electron-main.module.ts `syncLanNearby`: on while signed in and shown nearby (Show in AirDrop, on unless turned
 // off), whether or not this Mac has an AirDrop receiver, under the AirDrop name and naming that receiver's id once it
-// has one; restarted when either changes, off otherwise; nothing where the system has no mDNS tool to advertise with)
+// has one; restarted when either changes, off otherwise; nothing before a way to advertise is known)
 fn NearbyHost::sync_lan(self : NearbyHost) -> Unit {
   if self.stopped {
     return
@@ -1796,7 +1826,8 @@ fn NearbyHost::serving(self : NearbyHost, port : Int) -> Unit {
   self.lan_port = port
   let tag = self.next_tag
   self.next_tag += 1
-  // (macOS: in-process Bonjour via DNSServiceRegister; Linux: Avahi's `avahi-publish-service`)
+  // (macOS: in-process Bonjour via DNSServiceRegister; Linux: Avahi's `avahi-publish-service`; Windows, and Linux
+  // without Avahi: this process, nearby_lan.pion)
   if self.advertiser.ends_with("dns-sd") {
     self.adv_in_process = true
     let _ = (self.ports.run)(NearbyLane::Advertise, NearbyCmd::Advertise(tag, self.lan_name, port, self.lan_id, self.lan_air))
@@ -1804,6 +1835,10 @@ fn NearbyHost::serving(self : NearbyHost, port : Int) -> Unit {
   }
   let link = ChildLink::new()
   self.adv_link = Some(link)
+  if self.advertiser == NEARBY_IN_PROCESS {
+    let _ = (self.ports.run)(NearbyLane::Advertise, NearbyCmd::AdvertiseLan(self.lan_name, port, self.lan_id, self.lan_air, link))
+    return
+  }
   let txt = ["v=1", "id=" + self.lan_id]
   if self.lan_air != "" {
     txt.push("airdrop=" + self.lan_air)
@@ -2012,7 +2047,7 @@ pub fn install_nearby(bridge : comma_bridge::Bridge, desk : DeskHost, workers : 
     }
   })
   desk.on_probed(fn(_said : String) {
-    host.helpers(odk=desk.helper_program("opendropkit"), mdns=desk.helper_program("nearby"), curl=if desktop_os() == DesktopOs::MacOS { "/usr/bin/curl" } else { "curl" })
+    host.helpers(odk=desk.helper_program("opendropkit"), mdns=nearby_way(desktop_os(), desk.helper_program("nearby")), curl=if desktop_os() == DesktopOs::MacOS { "/usr/bin/curl" } else { "curl" })
   })
   // (a session change: another account, or none)
   let seen = signals::ref_new("")

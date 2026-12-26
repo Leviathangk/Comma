@@ -1,0 +1,600 @@
+// A finished meeting recording made the file it is kept as (meeting_save.pion): encoded, named and put in its folder on
+// a real disk, never over a file there, nothing half made left whatever ends it; and MoreHost keeping each recording so
+// before its Task has it: in the person's Drive where the workspace has one, else on this device.
+
+import "comma_app_state"
+import "comma_bridge"
+import "comma_core"
+import "comma_net"
+import "comma_protocol"
+import "comma_store"
+import "fs"
+import "signals"
+import "ui"
+import "view"
+
+fn sv_dir(w : World) -> String {
+  let d = join_path(comma_store::temp_dir(), "comma-meeting-save-" + comma_net::os_random_i64().abs().to_string())
+  let _ = fs_mkdir_p(w, d + "/recordings")
+  let _ = fs_mkdir_p(w, d + "/drive")
+  d
+}
+
+fn sv_done(w : World, d : String) -> Unit {
+  if fs_is_dir(w, d) {
+    for name in fs_list_dir(w, d) {
+      if name != "." && name != ".." {
+        sv_done(w, d + "/" + name)
+      }
+    }
+    if ls_fs_rmdir_empty(d) {
+      return
+    }
+  }
+  // (a file, or a link to a folder)
+  let _ = fs_remove(w, d)
+}
+
+fn sv_ls(w : World, dir : String) -> String {
+  let xs = fs_list_dir(w, dir)
+  xs.sort()
+  xs.join("|")
+}
+
+fn sv_ask(d : String, taken~ : Array[String] = []) -> MeetingSaveAsk {
+  MeetingSaveAsk::{ id: 7, wav: d + "/recordings/recording-1-1.wav", root: d + "/drive", day: "2026-10-09", stem: "Zoom 2026-10-09 14.30-15.15", taken: taken.to_imm() }
+}
+
+fn sv_said(ev : MeetingSaveEv) -> String {
+  match ev {
+    MeetingSaveEv::Kept(id, path, name, size, why) => "kept \{id} \{path} \{name} \{size} " + (if why == "" { "m4a" } else { "wav: " + why })
+    MeetingSaveEv::Failed(id, _) => "failed \{id}"
+    MeetingSaveEv::Stopped(id) => "stopped \{id}"
+  }
+}
+
+// (the one answer to one ask)
+fn sv_save(w : World, ask : MeetingSaveAsk, stop : AtomicInt, encoder : RecordingEncoder, now : () -> Int64) -> String {
+  let out : Array[String] = []
+  meeting_save_step(w, MeetingSaveCmd::Save(ask, stop), fn(ev : MeetingSaveEv) { out.push(sv_said(ev)) }, encoder~, now_ms=now)
+  debug_assert(out.length() == 1, "one answer: " + out.join(", "))
+  out[0]
+}
+
+fn sv_encoder(run : (String, String, () -> Bool) -> Result[Unit, String]) -> RecordingEncoder {
+  RecordingEncoder::{ here: true, run }
+}
+
+fn sv_still() -> Int64 {
+  0L
+}
+
+// (the day's folder in `d`'s Drive, named as the app joins it)
+fn sv_folder(d : String) -> String {
+  d + "/drive" + px_sep() + "recording" + px_sep() + "2026-10-09"
+}
+
+let SV_STEM : String = "Zoom 2026-10-09 14.30-15.15"
+
+test "meeting save: this system's own encoder makes a mono AAC M4A of the recording, or the WAV is kept where there is none" (w : World) {
+  let d = sv_dir(w)
+  let ask = sv_ask(d)
+  match WavSink::open_at(ask.wav, 16000, 2) {
+    Ok(sink) => {
+      for i in 0..<100 {
+        sink.write(scripted_frames(i * 320, 320))
+      }
+      debug_assert(sink.finalize_file() is Ok(_), "a WAV of 2 s")
+    }
+    Err(e) => debug_assert(false, "the WAV: " + e)
+  }
+  let wav_size = fs_size(w, ask.wav)
+  let enc = system_recording_encoder()
+  debug_assert(enc.here == (desktop_os() == DesktopOs::MacOS), "macOS has one")
+  let said = sv_save(w, ask, AtomicInt::new(0), enc, sv_still)
+  let folder = sv_folder(d)
+  if enc.here {
+    let kept = folder + px_sep() + SV_STEM + ".m4a"
+    let size = fs_size(w, kept)
+    debug_assert(said == "kept 7 \{kept} \{SV_STEM}.m4a \{size} m4a", said)
+    debug_assert(size > 1000L && size < wav_size / 2L, "smaller by far than its WAV: \{size} of \{wav_size}")
+    // (read back by the system's own reader)
+    let info = proc_exec_capture(w, ["afinfo", kept]).unwrap_or("")
+    debug_assert(info.contains("1 ch") && info.contains("16000 Hz") && info.contains("aac"), "mono AAC at the recording's rate: " + info)
+    debug_assert(info.contains("estimated duration: 2.0") || info.contains("estimated duration: 1.9"), "all of it: " + info)
+  } else {
+    debug_assert(said.starts_with("kept 7 \{folder}\{px_sep()}\{SV_STEM}.wav \{SV_STEM}.wav \{wav_size} wav"), said)
+  }
+  debug_assert(sv_ls(w, d + "/recordings") == "recording-1-1.wav", "the WAV left for the journal, nothing beside it: " + sv_ls(w, d + "/recordings"))
+  // (a file that is no recording: kept as it is)
+  let _ = fs_write(w, ask.wav, "not a sound")
+  let said = sv_save(w, ask, AtomicInt::new(0), enc, sv_still)
+  debug_assert(said.starts_with("kept 7 \{folder}\{px_sep()}\{SV_STEM} (2).wav \{SV_STEM} (2).wav 11 wav"), said)
+  debug_assert(sv_ls(w, d + "/recordings") == "recording-1-1.wav", "nothing half made left: " + sv_ls(w, d + "/recordings"))
+  sv_done(w, d)
+}
+
+test "meeting save: an encode that fails, writes nothing or takes more than 120 s keeps the WAV under the same name" (w : World) {
+  let runs : Array[(String, (signals::Ref[Int64]) -> RecordingEncoder)] = [
+    ("fails", fn(_c : signals::Ref[Int64]) { sv_encoder(fn(_from : String, to : String, _goes : () -> Bool) -> Result[Unit, String] { let _ = fs_write(w, to, "half"); Err("the encoder failed") }) }),
+    ("empty", fn(_c : signals::Ref[Int64]) { sv_encoder(fn(_from : String, _to : String, _goes : () -> Bool) -> Result[Unit, String] { Ok(()) }) }),
+    ("slow", fn(c : signals::Ref[Int64]) {
+      sv_encoder(fn(_from : String, to : String, goes : () -> Bool) -> Result[Unit, String] {
+        let _ = fs_write(w, to, "half")
+        let mut steps = 0
+        while goes() {
+          c.v = c.v + 1000L
+          steps = steps + 1
+          debug_assert(steps <= 121, "ended by its time")
+        }
+        debug_assert(steps == 120, "each second of its 120 s its own: \{steps}")
+        Err("stopped")
+      })
+    }),
+  ]
+  for run in runs {
+    let d = sv_dir(w)
+    let ask = sv_ask(d)
+    let _ = fs_write(w, ask.wav, "RIFF sound")
+    let clock : signals::Ref[Int64] = signals::ref_new(5000L)
+    let said = sv_save(w, ask, AtomicInt::new(0), (run.1)(clock), fn() { clock.v })
+    let folder = sv_folder(d)
+    debug_assert(said.starts_with("kept 7 \{folder}\{px_sep()}\{SV_STEM}.wav \{SV_STEM}.wav 10 wav"), run.0 + ": " + said)
+    debug_assert(fs_read(w, folder + "/" + SV_STEM + ".wav").unwrap_or("") == "RIFF sound", run.0 + ": its sound")
+    debug_assert(sv_ls(w, folder) == SV_STEM + ".wav" && sv_ls(w, d + "/recordings") == "recording-1-1.wav", run.0 + ": nothing half made: " + sv_ls(w, folder) + " " + sv_ls(w, d + "/recordings"))
+    sv_done(w, d)
+  }
+}
+
+test "meeting save: never over a file: the first name no recording or output there has, on this disk or another device's" (w : World) {
+  let d = sv_dir(w)
+  let folder = sv_folder(d)
+  let _ = fs_mkdir_p(w, folder)
+  let _ = fs_write(w, folder + "/" + SV_STEM + ".wav", "older")
+  // (an output whose recording is gone; a recording only another device holds)
+  let _ = fs_write(w, folder + "/" + SV_STEM + " (2).summary.md", "older summary")
+  let ask = sv_ask(d, taken=[SV_STEM + " (3).m4a"])
+  let _ = fs_write(w, ask.wav, "RIFF new")
+  let made = sv_encoder(fn(from : String, to : String, _goes : () -> Bool) -> Result[Unit, String] {
+    let _ = fs_write(w, to, "M4A of " + fs_read(w, from).unwrap_or(""))
+    Ok(())
+  })
+  let said = sv_save(w, ask, AtomicInt::new(0), made, sv_still)
+  debug_assert(said == "kept 7 \{folder}\{px_sep()}\{SV_STEM} (4).m4a \{SV_STEM} (4).m4a 15 m4a", said)
+  debug_assert(fs_read(w, folder + "/" + SV_STEM + " (4).m4a").unwrap_or("") == "M4A of RIFF new", "the encoded file")
+  debug_assert(fs_read(w, folder + "/" + SV_STEM + ".wav").unwrap_or("") == "older" && fs_read(w, folder + "/" + SV_STEM + " (2).summary.md").unwrap_or("") == "older summary", "those there untouched")
+  sv_done(w, d)
+}
+
+test "meeting save: told to stop before, during or as it ends, nothing is kept but the WAV" (w : World) {
+  for at in ["before", "during", "end"] {
+    let d = sv_dir(w)
+    let ask = sv_ask(d)
+    let _ = fs_write(w, ask.wav, "RIFF sound")
+    let stop = AtomicInt::new(if at == "before" { 1 } else { 0 })
+    let ran : signals::Ref[Int] = signals::ref_new(0)
+    let enc = sv_encoder(fn(_from : String, to : String, goes : () -> Bool) -> Result[Unit, String] {
+      ran.v = ran.v + 1
+      let _ = fs_write(w, to, "M4A")
+      debug_assert(goes(), "going on")
+      stop.store(1)
+      if at == "during" {
+        debug_assert(!goes(), "told between two steps")
+        Err("stopped")
+      } else {
+        Ok(())
+      }
+    })
+    let said = sv_save(w, ask, stop, enc, sv_still)
+    debug_assert(said == "stopped 7", at + ": " + said)
+    debug_assert(ran.v == (if at == "before" { 0 } else { 1 }), at + ": nothing begun once told")
+    debug_assert(sv_ls(w, d + "/recordings") == "recording-1-1.wav" && fs_read(w, ask.wav).unwrap_or("") == "RIFF sound", at + ": the WAV alone: " + sv_ls(w, d + "/recordings"))
+    debug_assert(!fs_exists(w, d + "/drive/recording"), at + ": nothing in the Drive folder")
+    sv_done(w, d)
+  }
+}
+
+test "meeting save: a Drive folder that is gone, or a link out of it, keeps nothing and leaves the WAV" (w : World) {
+  let d = sv_dir(w)
+  let ask = sv_ask(d)
+  let _ = fs_write(w, ask.wav, "RIFF sound")
+  let none = RecordingEncoder::{ here: false, run: fn(_a : String, _b : String, _g : () -> Bool) -> Result[Unit, String] { abort("no encoder here") } }
+  // (making a link takes a right on Windows a test may lack)
+  if desktop_os() != DesktopOs::Windows {
+    let _ = fs_mkdir_p(w, d + "/outside")
+    debug_assert(fs::symlink_dir(w, d + "/outside", d + "/drive/recording") is Ok(_), "a link out")
+    debug_assert(sv_save(w, ask, AtomicInt::new(0), none, sv_still) == "failed 7", "not through a link")
+    debug_assert(sv_ls(w, d + "/outside") == "", "nothing written outside: " + sv_ls(w, d + "/outside"))
+  }
+  let gone = MeetingSaveAsk::{ ..ask, root: d + "/unplugged" }
+  debug_assert(sv_save(w, gone, AtomicInt::new(0), none, sv_still) == "failed 7" && !fs_exists(w, gone.root), "the folder not made up")
+  debug_assert(fs_read(w, ask.wav).unwrap_or("") == "RIFF sound", "its WAV where it was")
+  sv_done(w, d)
+}
+
+test "meeting save: a scratch file a kill left is replaced; what is no longer named is removed" (w : World) {
+  let d = sv_dir(w)
+  let ask = sv_ask(d)
+  let _ = fs_write(w, ask.wav, "RIFF sound")
+  let _ = fs_write(w, ask.wav + ".partial.m4a", "of a run killed")
+  let seen : signals::Ref[Bool] = signals::ref_new(true)
+  let enc = sv_encoder(fn(_from : String, to : String, _goes : () -> Bool) -> Result[Unit, String] {
+    seen.v = fs_exists(w, to)
+    let _ = fs_write(w, to, "M4A")
+    Ok(())
+  })
+  debug_assert(sv_save(w, ask, AtomicInt::new(0), enc, sv_still).ends_with(" 3 m4a") && !seen.v, "made afresh")
+  debug_assert(sv_ls(w, d + "/recordings") == "recording-1-1.wav", "gone after: " + sv_ls(w, d + "/recordings"))
+  meeting_save_step(w, MeetingSaveCmd::Discard([ask.wav, d + "/recordings/none.wav"].to_imm()), fn(_e : MeetingSaveEv) { debug_assert(false, "nothing to say") })
+  debug_assert(sv_ls(w, d + "/recordings") == "", "removed")
+  sv_done(w, d)
+}
+
+test "meeting save: a copy goes whole over many steps, stops between two, and never replaces a file" (w : World) {
+  let d = sv_dir(w)
+  let from = d + "/from.wav"
+  let mut part = "0123456789abcdef"
+  for _ in 0..<17 {
+    part = part + part
+  }
+  debug_assert(part.length() == 2097152 && (fs_write(w, from, part + "tail") is Ok(_)), "2 MB and a tail")
+  debug_assert(copy_file(from, d + "/to.wav", fn() { false }) is Ok(_) && fs_read(w, d + "/to.wav") == fs_read(w, from), "whole")
+  debug_assert(copy_file(from, d + "/to.wav", fn() { false }) is Err(_), "one there is not replaced")
+  let steps : signals::Ref[Int] = signals::ref_new(0)
+  debug_assert(copy_file(from, d + "/half.wav", fn() { steps.v = steps.v + 1; steps.v == 2 }) is Err(_) && steps.v == 2, "stopped between two steps")
+  let a = d + "/a"
+  let b = d + "/b"
+  let _ = fs_write(w, a, "a")
+  let _ = fs_write(w, b, "b")
+  debug_assert((unsafe { comma_recording_rename(a.as_cstr(), b.as_cstr()) }) == 1 && (unsafe { comma_recording_link(a.as_cstr(), b.as_cstr()) }) == 1, "a name taken is told")
+  let c = d + "/c"
+  debug_assert((unsafe { comma_recording_rename(a.as_cstr(), c.as_cstr()) }) == 0, "a free one is taken")
+  let _ = a.length() + b.length() + c.length()
+  debug_assert(fs_read(w, b).unwrap_or("") == "b" && fs_read(w, c).unwrap_or("") == "a" && !fs_exists(w, a), "renamed, the other untouched")
+  sv_done(w, d)
+}
+
+test "meeting save: when a capture began is read from its file's name; the app a file is named after" {
+  debug_assert(capture_started_ms("/d/recording-1791556200000-3.wav") == 1791556200000L, "its start")
+  debug_assert(capture_started_ms("/d/recording-3.wav") == 0L && capture_started_ms("/d/Zoom 1.wav") == 0L && capture_started_ms("/d/recording-1791556200000.wav") == 0L, "none said")
+  debug_assert(meeting_file_platform("app:zoom", "Zoom") == "Zoom" && meeting_file_platform("manual:1:1", "") == "Meeting", "its app, or Meeting")
+  debug_assert(meeting_file_platform("browser:1", "Google Chrome") == "Meeting", "a browser is no platform")
+}
+
+// MoreHost over a saver whose answers wait for the test, and a Drive as the test says it.
+struct SvRig {
+  app : comma_bridge::DemoApp
+  b : comma_bridge::Bridge
+  audio : AudioHost
+  mh : MoreHost
+  t : ui::Tester
+  files : Map[String, Int64]
+  written : Array[String]
+  asks : Array[(MeetingSaveAsk, AtomicInt, (MeetingSaveEv) -> Unit)]
+  discarded : Array[String]
+  took : Array[String]
+  at : signals::Ref[RecordingDriveAt]
+  listed : Array[String]
+}
+
+let SV_WAV : String = "/data/recordings/recording-1791556200000-1.wav"
+
+fn sv_wire(mh : MoreHost, asks : Array[(MeetingSaveAsk, AtomicInt, (MeetingSaveEv) -> Unit)], discarded : Array[String], took : Array[String], at : signals::Ref[RecordingDriveAt], listed : Array[String]) -> Unit {
+  let saver : ui::Worker[MeetingSaveCmd, MeetingSaveEv] = ui::Worker::inline(fn(cmd : MeetingSaveCmd, emit : (MeetingSaveEv) -> Unit) {
+    match cmd {
+      MeetingSaveCmd::Save(ask, stop) => asks.push((ask, stop, emit))
+      MeetingSaveCmd::Discard(paths) => {
+        for p in paths.to_array() {
+          discarded.push(p)
+        }
+      }
+    }
+  })
+  mh.keeps_with(saver, RecordingDrive::{
+    at: fn() { at.v },
+    names: fn(day : String) -> Array[String] { if day == "2026-10-09" { listed.copy() } else { ["asked of " + day] } },
+    took: fn(space : String, rel : String, name : String, size : Int64) { took.push("\{space}:\{rel}:\{name}:\{size}") },
+  })
+}
+
+fn sv_rig(at~ : RecordingDriveAt = RecordingDriveAt::DriveAt("comma-drive", "/drive")) -> SvRig {
+  let files : Map[String, Int64] = Map::new()
+  files.set(SV_WAV, 1920044L)
+  let written : Array[String] = []
+  let (app, b, audio, mh, _, t) = lane_rig(files, written)
+  let r = SvRig::{ app, b, audio, mh, t, files, written, asks: [], discarded: [], took: [], at: signals::ref_new(at), listed: ["Other.m4a"] }
+  sv_wire(mh, r.asks, r.discarded, r.took, r.at, r.listed)
+  // (the meeting's day, as its entry and its names say it: 9 October 2026, 14:30 UTC)
+  app.host.now = 1791558900000L
+  b.model.clock.set(app.host.now)
+  r
+}
+
+fn SvRig::entry(self : SvRig) -> comma_protocol::MeetingEntry {
+  let es = self.b.ports.core.meeting_entries()
+  debug_assert(es.length() == 1, "one meeting: " + lane_debug(self.app, self.b, self.mh))
+  es[0]
+}
+
+fn SvRig::answer(self : SvRig, ev : MeetingSaveEv) -> Unit {
+  let (_, _, emit) = self.asks[self.asks.length() - 1]
+  emit(ev)
+  frames(self.t)
+  self.mh.sync_lane()
+  frames(self.t)
+}
+
+// (its upload and its Task's answer; the finalize's body)
+fn SvRig::sent(self : SvRig, occ : String, name : String, size : Int64) -> String {
+  let up = "/v1/comma/groups/g_demo/uploads"
+  debug_assert(self.app.host.respond("POST", up, 201, "{\"upload_id\":\"up_s\",\"part_size\":8388608}"), "begun: " + lane_debug(self.app, self.b, self.mh))
+  debug_assert(self.app.host.respond("PUT", up + "/up_s/parts/1", 200, "{\"etag\":\"a\"}"), "part")
+  debug_assert(self.app.host.respond("POST", up + "/up_s/complete", 201, "{\"path\":\"/uploads/AbCdEfGhIjKlMnOpQrStUv-x\",\"name\":\"\{name}\",\"size\":\{size}}"), "completed")
+  let task = "/v1/comma/groups/g_demo/meeting-tasks/" + occ
+  let body = match self.app.host.find("POST", task) {
+    Some(q) => q.req.body.unwrap_or("")
+    None => abort("the finalize: " + lane_debug(self.app, self.b, self.mh))
+  }
+  debug_assert(self.app.host.respond("POST", task, 200, lane_receipt(occ, "processing", 2)), "taken")
+  self.mh.sync_lane()
+  body
+}
+
+test "MoreHost: a meeting of a personal workspace is kept in the person's Drive under its name, then sent, its outputs beside it" {
+  let r = sv_rig()
+  let occ = lane_record(r.app, r.b, r.audio, r.mh, SV_WAV, r.t)
+  debug_assert(r.asks.length() == 1, "asked once: " + lane_debug(r.app, r.b, r.mh))
+  let (ask, stop, _) = r.asks[0]
+  let day = r.entry().archive_date
+  debug_assert(ask.wav == SV_WAV && ask.root == "/drive" && ask.day == day && day == "2026-10-09" && stop.load() == 0, "into the day's folder of Drive: " + ask.root + " " + ask.day)
+  debug_assert(ask.stem == "Meeting 2026-10-09 14.30-15.15", "named by its app and its times: " + ask.stem)
+  debug_assert(ask.taken.to_array() == r.listed, "beside what Drive lists there")
+  // (still being saved: not sent, not lost)
+  debug_assert(r.mh.saving == MeetingSave::Inspecting && recorder(r.b) == comma_app_state::MeetingRecorder::Uploading(60000L), "saving")
+  debug_assert(lane_count(r.app, "POST", "/v1/comma/groups/g_demo/uploads") == 0 && r.entry().final_.is_none(), "nothing sent of a file not kept yet")
+  debug_assert(r.discarded.length() == 0, "its WAV kept meanwhile")
+  let name = ask.stem + ".m4a"
+  let kept = "/drive/recording/" + day + "/" + name
+  let rel = "recording/" + day + "/" + name
+  r.app.host.files.set(kept, 500000L)
+  r.answer(MeetingSaveEv::Kept(ask.id, kept, name, 500000L, ""))
+  debug_assert(r.took == ["comma-drive:\{rel}:\{name}:500000"], "Drive told of it: " + r.took.join(", "))
+  debug_assert(r.discarded == [SV_WAV], "its WAV removed once the journal names the file: " + r.discarded.join(", "))
+  let f = match r.entry().final_ {
+    Some(f) => f
+    None => abort("finalized")
+  }
+  debug_assert(f.recording.space == "comma-drive" && f.recording.path == rel && f.recording.media_type == "audio/mp4" && f.recording.file_name == name && f.recording.size == 500000L && f.recording.duration_ms == 60000L, "its Drive place, name and type: " + f.recording.space + " " + f.recording.path)
+  let feed = signals::untracked(fn() { r.b.model.more.meeting_pending_syncs.get() })
+  debug_assert(feed.length() == 1 && feed[0].cloud_path == rel && feed[0].local_path == kept, "Settings shows where it is")
+  let (n, names) = mh_toast(r.b)
+  debug_assert(names.contains("ui_meeting_recorder_show_in_drive") && !names.contains("settings_meeting_recovery_open_folder"), "shown in Drive: " + names.join(","))
+  for a in n.actions {
+    if a.0 == "ui_meeting_recorder_show_in_drive" {
+      debug_assert(a.1 == comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::ShowInDrive("comma-drive", rel)), "that file")
+    }
+  }
+  let body = r.sent(occ, name, 500000L)
+  debug_assert(body.contains("\"action\":\"finalize\"") && body.contains(name) && body.contains("audio/mp4"), "sent so: " + body)
+  debug_assert(recorder(r.b) == comma_app_state::MeetingRecorder::Saved("task:ws_demo:t_meet"), "Saved")
+  let (n, names) = mh_toast(r.b)
+  debug_assert(n.said_args == [("name", name)] && names.contains("ui_meeting_recorder_show_in_drive"), "said by its name, still shown in Drive: " + names.join(","))
+  debug_assert(signals::untracked(fn() { r.b.model.more.meeting_local_path.get() }) == kept, "the kept file shown, not the WAV")
+  // (an output of it: in Drive, beside it)
+  let out = ask.stem + ".summary.md"
+  let task = "{\"status\":\"active\",\"title\":\"x\",\"messages\":[{\"message_id\":\"m1\",\"seq\":3,\"actor_type\":\"agent\",\"content\":[{\"type\":\"file\",\"file_name\":\"\{out}\"}]}]}"
+  debug_assert(r.app.host.respond("GET", "/v1/comma/groups/g_demo/conversations/t_meet", 200, task), "Task read")
+  debug_assert(r.app.host.respond("GET", "/v1/comma/groups/g_demo/conversations/t_meet/messages/m1/attachments/0", 200, "Notes"), "output read")
+  r.mh.sync_lane()
+  frames(r.t)
+  debug_assert(r.written == ["/drive/recording/\{day}/\{out}=Notes"], "written beside it: " + r.written.join(", "))
+  debug_assert(r.took.length() == 2 && r.took[1] == "comma-drive:recording/\{day}/\{out}:\{out}:5", "and Drive told: " + r.took.join(", "))
+  r.t.dispose()
+}
+
+test "MoreHost: a Drive that is starting is waited for 20 s; one that is away, or too slow, keeps the recording on this device" {
+  for way in ["ready", "slow", "away"] {
+    let r = sv_rig(at=if way == "away" { RecordingDriveAt::DriveAway } else { RecordingDriveAt::DriveStarting })
+    let _ = lane_record(r.app, r.b, r.audio, r.mh, SV_WAV, r.t)
+    if way != "away" {
+      debug_assert(r.asks.length() == 0, "waits")
+      r.mh.look_keeping(100000L)
+      r.mh.look_keeping(119999L)
+      debug_assert(r.asks.length() == 0, "waits its 20 s")
+      if way == "ready" {
+        r.at.v = RecordingDriveAt::DriveAt("comma-drive", "/drive")
+      }
+      r.mh.look_keeping(if way == "ready" { 119999L } else { 120000L })
+    }
+    frames(r.t)
+    debug_assert(r.asks.length() == 1, way + ": asked once")
+    let ask = r.asks[0].0
+    debug_assert(ask.root == (if way == "ready" { "/drive" } else { "/data/recordings" }), way + ": " + ask.root)
+    // (looked at again while the thread has it)
+    r.mh.look_keeping(500000L)
+    frames(r.t)
+    debug_assert(r.asks.length() == 1, way + ": never twice")
+    let day = r.entry().archive_date
+    let name = ask.stem + ".m4a"
+    let kept = ask.root + "/recording/" + day + "/" + name
+    r.app.host.files.set(kept, 500000L)
+    r.answer(MeetingSaveEv::Kept(ask.id, kept, name, 500000L, ""))
+    let space = match r.entry().final_ {
+      Some(f) => f.recording.space
+      None => "none"
+    }
+    debug_assert(space == (if way == "ready" { "comma-drive" } else { "local:ws_demo" }), way + ": " + space)
+    debug_assert(r.took.length() == (if way == "ready" { 1 } else { 0 }), way + ": Drive told of its own only")
+    let (_, names) = mh_toast(r.b)
+    debug_assert(names.contains(if way == "ready" { "ui_meeting_recorder_show_in_drive" } else { "settings_meeting_recovery_open_folder" }), way + ": " + names.join(","))
+    r.t.dispose()
+  }
+}
+
+test "MoreHost: a recording that could not be kept under its name is sent as the WAV it is, which stays" {
+  let r = sv_rig()
+  let occ = lane_record(r.app, r.b, r.audio, r.mh, SV_WAV, r.t)
+  r.answer(MeetingSaveEv::Failed(r.asks[0].0.id, "the disk is full"))
+  let f = match r.entry().final_ {
+    Some(f) => f
+    None => abort("finalized")
+  }
+  debug_assert(f.source_path == SV_WAV && f.recording.space == "local:ws_demo" && f.recording.media_type == "audio/wav", "the WAV on this device: " + f.source_path + " " + f.recording.space)
+  debug_assert(r.took.length() == 0 && r.discarded.length() == 0, "Drive told nothing, nothing removed")
+  let _ = r.sent(occ, "recording-1791556200000-1.wav", 1920044L)
+  debug_assert(recorder(r.b) == comma_app_state::MeetingRecorder::Saved("task:ws_demo:t_meet") && r.discarded.length() == 0, "Saved, its WAV there")
+  r.t.dispose()
+}
+
+test "MoreHost: signed out while a recording is being kept: told to stop, a file made late removed, its WAV left to recover" {
+  let r = sv_rig()
+  let _ = lane_record(r.app, r.b, r.audio, r.mh, SV_WAV, r.t)
+  let (ask, stop, emit) = r.asks[0]
+  r.b.act(comma_app_state::AppAction::SignOut)
+  r.mh.check_session_isolation()
+  debug_assert(stop.load() == 1, "told to stop")
+  emit(MeetingSaveEv::Kept(ask.id, "/drive/late.m4a", "late.m4a", 5L, ""))
+  frames(r.t)
+  debug_assert(r.discarded == ["/drive/late.m4a"], "the late file alone removed: " + r.discarded.join(", "))
+  debug_assert(r.took.length() == 0 && r.entry().final_.is_none() && r.mh.saving == MeetingSave::NotSaving, "nothing told or sent of it")
+  let wav = r.entry().capture_path
+  r.files.set(wav, 1920044L)
+  // (signed in again: recovered from its WAV, which nothing removed, and stopped by nothing)
+  r.b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  r.b.act(comma_app_state::AppAction::SubmitEmail)
+  r.b.act(comma_app_state::AppAction::TypeCode("424242"))
+  r.mh.check_session_isolation()
+  frames(r.t)
+  r.mh.look_keeping(1000L)
+  frames(r.t)
+  debug_assert(r.asks.length() == 2, "kept again: " + r.asks.length().to_string() + " " + lane_debug(r.app, r.b, r.mh))
+  let (again, stop2, _) = r.asks[1]
+  debug_assert(again.wav == wav, "its WAV: " + again.wav)
+  debug_assert(stop2.load() == 0 && again.root == "/drive", "of the new session")
+  r.t.dispose()
+}
+
+test "MoreHost: a recording a crash left goes the same way: kept in Drive, its Task the one it began, its WAV removed after" {
+  let r = restarted()
+  let asks : Array[(MeetingSaveAsk, AtomicInt, (MeetingSaveEv) -> Unit)] = []
+  let discarded : Array[String] = []
+  let took : Array[String] = []
+  sv_wire(r.mh, asks, discarded, took, signals::ref_new(RecordingDriveAt::DriveAt("comma-drive", "/drive")), [])
+  r.answer()
+  r.answer()
+  r.mh.look_keeping(1000L)
+  frames(r.t)
+  debug_assert(asks.length() == 1 && asks[0].0.wav == "/data/recordings/crash.wav", "asked: " + asks.length().to_string())
+  debug_assert(r.entry(r.crash).final_.is_none() && r.entry(r.crash).action == "recording", "not closed as one that left nothing: " + r.said())
+  debug_assert(discarded.length() == 0, "its WAV there")
+  let (ask, _, emit) = asks[0]
+  let name = ask.stem + ".m4a"
+  let kept = "/drive/recording/" + ask.day + "/" + name
+  r.app.host.files.set(kept, 90000L)
+  emit(MeetingSaveEv::Kept(ask.id, kept, name, 90000L, ""))
+  frames(r.t)
+  r.mh.sync_lane()
+  frames(r.t)
+  match r.entry(r.crash).final_ {
+    Some(f) => debug_assert(f.recording.space == "comma-drive" && f.source_path == kept && f.recording.duration_ms == 20000L, "recovered in Drive: " + f.recording.space + " " + f.source_path)
+    None => debug_assert(false, "recovered: " + r.said())
+  }
+  debug_assert(took.length() == 1 && discarded == ["/data/recordings/crash.wav"], "Drive told, its WAV removed: " + discarded.join(", "))
+  r.t.dispose()
+}
+
+test "MoreHost: a recording asked for again while it is being kept makes one file; its WAV stays while the journal cannot be written" {
+  let r = sv_rig()
+  let _ = lane_record(r.app, r.b, r.audio, r.mh, SV_WAV, r.t)
+  let key = r.mh.meeting_key
+  r.audio.heard(AudioEv::Inspected("finalize:" + r.mh.host_epoch.to_string() + ":" + key, [(SV_WAV, WavInspect::Valid(1920044L, 16000, 1, 1920000L))].to_imm()))
+  frames(r.t)
+  debug_assert(r.asks.length() == 1, "one file: \{r.asks.length()}")
+  r.app.host.store_fails = true
+  let ask = r.asks[0].0
+  let name = ask.stem + ".m4a"
+  let kept = "/drive/recording/" + ask.day + "/" + name
+  r.app.host.files.set(kept, 500000L)
+  r.answer(MeetingSaveEv::Kept(ask.id, kept, name, 500000L, ""))
+  debug_assert(r.discarded.length() == 0, "the journal still names the WAV: " + r.discarded.join(", "))
+  r.t.dispose()
+}
+
+test "MoreHost: an output kept apart from its recording in Drive is written in this device's recordings, never beside it" {
+  let wr = fn(apart : Bool, path : String) -> comma_core::MeetingWrite {
+    comma_core::MeetingWrite::{ id: 1, source_path: "/drive/recording/2026-10-09/Zoom.m4a", extension: "summary.md", bytes: "x".to_bytes(), space: "", path, apart }
+  }
+  debug_assert(output_place("/data/recordings", wr(false, "recording/2026-10-09/Zoom.m4a")) == Some("/drive/recording/2026-10-09/Zoom.summary.md"), "beside it")
+  debug_assert(output_place("/data/recordings", wr(true, "recording/2026-10-09/Zoom.m4a")) == Some("/data/recordings/recording/2026-10-09/Zoom.summary.md"), "apart")
+  debug_assert(output_place("/data/recordings", wr(true, "../Zoom.m4a")) == None, "never outside")
+}
+
+test "MoreHost: a recording a crash left waits for the account's workspaces: into Drive once its own is known to have one, never before" {
+  for kind in ["standard", "team", "unsaid"] {
+    let t = ui::Tester::tree(fn(_r : view::View) { () }, w=64.0, h=64.0)
+    // (its journal as the crash left it)
+    let (host, _, _) = sv_core()
+    host.start()
+    dl_sign_in(host, "u_1", "lin@example.com")
+    host.cmd(comma_core::CoreCmd::Meeting(comma_core::MeetingCmd::Enter("manual:crash:1", "", 0, false)))
+    host.cmd(comma_core::CoreCmd::Meeting(comma_core::MeetingCmd::Change("manual:crash:1", "recording", SV_WAV)))
+    let journal = host.store.get(comma_protocol::MEETING_JOURNAL_KEY).unwrap_or("")
+    debug_assert(journal.contains(SV_WAV), "in the journal")
+    let (host, b, sigs) = sv_core()
+    host.store.set(comma_protocol::MEETING_JOURNAL_KEY, journal)
+    host.start()
+    // (signed in, its workspaces not answered yet)
+    host.cmd(comma_core::CoreCmd::RequestEmailCode("lin@example.com"))
+    debug_assert(host.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\",\"expires_in\":600}"), "login")
+    host.cmd(comma_core::CoreCmd::VerifyEmailCode("123456"))
+    debug_assert(host.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_1\",\"token\":\"tok_1\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}"), "verify")
+    let settle = fn() { let _ = sigs.apply(host.core); b.sync() }
+    settle()
+    let util : ui::Worker[AudioUtilCmd, AudioEv] = ui::Worker::inline(fn(cmd : AudioUtilCmd, emit : (AudioEv) -> Unit) {
+      match cmd {
+        AudioUtilCmd::RepairRecordings(_, _, notify, ep) => emit(AudioEv::Repaired(1, notify, ep))
+        AudioUtilCmd::Inspect(tag, _) => emit(AudioEv::Inspected(tag, [(SV_WAV, WavInspect::Valid(640044L, 16000, 1, 640000L))].to_imm()))
+        _ => ()
+      }
+    })
+    let worker : ui::Worker[AudioCmd, AudioEv] = ui::Worker::inline(fn(_c : AudioCmd, _e : (AudioEv) -> Unit) { () })
+    let mh = MoreHost::new(b, audio=AudioHost::new(b, worker, "/data/recordings", util_worker=util), reveal=fn(_p : String) { true })
+    let asks : Array[(MeetingSaveAsk, AtomicInt, (MeetingSaveEv) -> Unit)] = []
+    sv_wire(mh, asks, [], [], signals::ref_new(RecordingDriveAt::DriveAt("comma-drive", "/drive")), [])
+    mh.check_session_isolation()
+    frames(t)
+    mh.look_keeping(1000L)
+    frames(t)
+    debug_assert(mh.keeping.length() == 1 && asks.length() == 0, kind + ": waits, its workspace not known: \{mh.keeping.length()} \{asks.length()}")
+    if kind != "unsaid" {
+      debug_assert(host.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"Alpha\",\"kind\":\"" + kind + "\",\"status\":\"ready\"}]}"), "listed")
+      settle()
+      mh.look_keeping(2000L)
+    } else {
+      mh.look_keeping(20999L)
+      debug_assert(asks.length() == 0, "still waits")
+      mh.look_keeping(21000L)
+    }
+    frames(t)
+    debug_assert(asks.length() == 1 && asks[0].0.root == (if kind == "standard" { "/drive" } else { "/data/recordings" }), kind + ": " + (if asks.length() == 1 { asks[0].0.root } else { "not asked" }))
+    t.dispose()
+  }
+}
+
+// (a core and its bridge that answer nothing by themselves)
+fn sv_core() -> (comma_core::FakeHost, comma_bridge::Bridge, comma_core::CoreSignals) {
+  let host = comma_core::FakeHost::new(host_info(comma_protocol::CommaChannel::Staging, 7L))
+  let sigs = comma_core::CoreSignals::new(host.core)
+  let b = comma_bridge::Bridge::new(comma_bridge::BridgePorts::{
+    core: host.core,
+    signals: sigs,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      host.cmd(c)
+      let _ = sigs.apply(host.core)
+    },
+    open_url: fn(_u : String) { () },
+    platform: platform_now(),
+    traffic_lights: false,
+  })
+  (host, b, sigs)
+}

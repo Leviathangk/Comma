@@ -11,7 +11,7 @@ import "flate"
 ///|
 /// The largest archive read whole (a TAR, a gzip) and the largest ZIP central directory (archive.ts
 /// `archivePreviewMaxBytes`: 64 MB).
-pub let archive_max_bytes : Int = 67108864
+pub let archive_max_bytes : Int = comma_app_state::preview_archive_max
 
 ///|
 /// The most a .tar.gz unpacks to before it is turned away (`archiveMaxDecompressedBytes`: 64 MB).
@@ -191,7 +191,7 @@ fn eocd_at(b : Bytes) -> Int {
 }
 
 // (an entry's name: UTF-8 where its flag says so, the Unicode path where it has one, ASCII as is, UTF-8 where it is
-// well formed, else as UTF-8 with what it cannot read replaced (archive.ts falls back to GB18030 there))
+// well formed, else GB18030, as archivers on a Chinese Windows write it (archive.ts `decodeZipEntryName`))
 fn zip_name(b : Bytes, start : Int, end : Int, flags : Int, unicode : Option[String]) -> String {
   if (flags & 0x0800) != 0 {
     return bytes_text(b, start, end)
@@ -200,7 +200,8 @@ fn zip_name(b : Bytes, start : Int, end : Int, flags : Int, unicode : Option[Str
     Some(u) => return u
     None => ()
   }
-  bytes_text(b, start, end)
+  let name = b.slice(start, end)
+  unmarked_text(name, name)
 }
 
 // (the entries of a central directory `cd`, at most `entries` of them)
@@ -284,38 +285,168 @@ fn zip_directory(cd : Bytes, entries : Int64, most : Int) -> ParsedArchive {
 }
 
 ///|
+/// What reading a ZIP's directory comes to: more of the file to read (from where, how much), the directory (how many
+/// entries it says it has, its bytes), or why there is none.
+pub enum ZipStep {
+  ZipReads(Int64, Int64)
+  ZipListed(Int64, Bytes)
+  ZipRefused(ArchiveError)
+}
+
+///|
+/// A ZIP's directory found with the fewest reads (archive.ts `readZipDirectoryRanged`): the file's last 64 KB, where its
+/// end record is (a ZIP64's own record and its locator where they are not in it), then the directory itself. Nothing is
+/// taken out and none of its files is read, so a ZIP of any size lists, and a ZIP bomb lists as its directory says.
+pub struct ZipReader {
+  total : Int64
+  // What the read asked for last was of: 0 none yet, 1 the end, 2 the ZIP64 locator, 3 the ZIP64 record, 4 the directory.
+  mut stage : Int
+  mut tail : Bytes
+  mut tail_at : Int64
+  mut eocd : Int
+  mut count : Int64
+  mut cd_size : Int64
+  mut cd_at : Int64
+}
+
+///|
+pub fn ZipReader::new(total : Int64) -> ZipReader {
+  ZipReader::{ total, stage: 0, tail: Bytes::new(0), tail_at: 0L, eocd: 0, count: 0L, cd_size: 0L, cd_at: 0L }
+}
+
+///|
+/// What comes next, `got` being what was last asked for (nothing at first).
+pub fn ZipReader::next(self : ZipReader, got : Bytes) -> ZipStep {
+  let damaged = ZipStep::ZipRefused(ArchiveError::ArchiveUnread)
+  match self.stage {
+    0 => {
+      if self.total < 22L {
+        return damaged
+      }
+      let len = if self.total < zip_tail_bytes { self.total } else { zip_tail_bytes }
+      self.tail_at = self.total - len
+      self.stage = 1
+      ZipStep::ZipReads(self.tail_at, len)
+    }
+    1 => {
+      self.tail = got
+      self.eocd = eocd_at(got)
+      if self.eocd < 0 {
+        return damaged
+      }
+      self.count = le16(got, self.eocd + 10).to_int64()
+      self.cd_size = le32(got, self.eocd + 12)
+      self.cd_at = le32(got, self.eocd + 16)
+      let end = self.tail_at + self.eocd.to_int64()
+      if !(self.count == 0xFFFFL || self.cd_size == 0xFFFFFFFFL || self.cd_at == 0xFFFFFFFFL) || end < 20L {
+        return self.directory()
+      }
+      // (a ZIP64 locator just before the record: its own record holds the counts)
+      self.stage = 2
+      self.held(end - 20L, 20L)
+    }
+    2 => {
+      if got.length() == 20 && le32(got, 0) == 0x07064B50L {
+        let z = le64(got, 8)
+        // (compared without adding: a forged offset must not wrap)
+        if z >= 0L && z <= self.tail_at + self.eocd.to_int64() - 56L {
+          self.stage = 3
+          return self.held(z, 56L)
+        }
+      }
+      self.directory()
+    }
+    3 => {
+      if got.length() == 56 && le32(got, 0) == 0x06064B50L {
+        self.count = le64(got, 32)
+        self.cd_size = le64(got, 40)
+        self.cd_at = le64(got, 48)
+      }
+      self.directory()
+    }
+    _ => if got.length().to_int64() < self.cd_size { damaged } else { ZipStep::ZipListed(self.count, got) }
+  }
+}
+
+// (the directory, where the records say it is)
+fn ZipReader::directory(self : ZipReader) -> ZipStep {
+  if self.cd_at < 0L || self.cd_size < 0L || self.cd_at > self.total || self.cd_size > self.total - self.cd_at {
+    return ZipStep::ZipRefused(ArchiveError::ArchiveUnread)
+  }
+  if self.cd_size > archive_max_bytes.to_int64() {
+    return ZipStep::ZipRefused(ArchiveError::ArchiveTooLarge)
+  }
+  self.stage = 4
+  self.held(self.cd_at, self.cd_size)
+}
+
+// (`len` bytes from `at`: gone on with where the end already read holds them, else asked for)
+fn ZipReader::held(self : ZipReader, at : Int64, len : Int64) -> ZipStep {
+  let from = at - self.tail_at
+  if len == 0L {
+    self.next(Bytes::new(0))
+  } else if from >= 0L && from + len <= self.tail.length().to_int64() {
+    self.next(self.tail.slice(from.to_int(), (from + len).to_int()))
+  } else {
+    ZipStep::ZipReads(at, len)
+  }
+}
+
+// (a ZIP's end record and the longest comment after it (`zipTailWindowBytes`))
+let zip_tail_bytes : Int64 = 65557L
+
+///|
+/// Whether an archive is read as a ZIP: its name or type says so, or its first bytes do (archive.ts
+/// `readArchiveDirectory`).
+pub fn archive_is_zip(name : String, mime : String, head : Bytes) -> Bool {
+  base_lower(name).ends_with(".zip") || comma_app_state::ascii_lower(mime).starts_with("application/zip") ||
+  (head.length() >= 4 && head[0].to_int() == 0x50 && head[1].to_int() == 0x4B && (head[2].to_int() == 0x03 || head[2].to_int() == 0x05))
+}
+
+///|
+/// A ZIP of the directory `cd` alone, saying it has `count` entries: what the preview of a ZIP read by its directory is
+/// given for the file, and lists as it would the file. Its records are ZIP64's, which hold any count.
+pub fn zip_of_directory(count : Int64, cd : Bytes) -> Bytes {
+  let n = cd.length()
+  let b = Bytes::new(4 + n + 56 + 20 + 22)
+  put_le(b, 0, 0x04034B50L, 4)
+  cd.blit_to(b, 0, 4, n)
+  let z = 4 + n
+  put_le(b, z, 0x06064B50L, 4)
+  put_le(b, z + 32, count, 8)
+  put_le(b, z + 40, n.to_int64(), 8)
+  put_le(b, z + 48, 4L, 8)
+  put_le(b, z + 56, 0x07064B50L, 4)
+  put_le(b, z + 64, z.to_int64(), 8)
+  put_le(b, z + 76, 0x06054B50L, 4)
+  put_le(b, z + 86, 0xFFFFL, 2)
+  put_le(b, z + 88, 0xFFFFFFFFL, 4)
+  put_le(b, z + 92, 0xFFFFFFFFL, 4)
+  b
+}
+
+fn put_le(b : Bytes, at : Int, v : Int64, n : Int) -> Unit {
+  for i in 0..<n {
+    b[at + i] = ((v >> (8 * i)) & 0xFFL).to_int().to_byte()
+  }
+}
+
+///|
 /// A ZIP's entries from its central directory alone (archive.ts `parseZipDirectory`): nothing taken out, so a ZIP
 /// bomb lists as its directory says. Err where it has none, it is damaged, or the directory is past
 /// `archive_max_bytes`.
 pub fn zip_entries(b : Bytes, most~ : Int = archive_max_entries) -> Result[ParsedArchive, ArchiveError] {
-  if b.length() < 22 {
-    return Err(ArchiveError::ArchiveUnread)
-  }
-  let eocd = eocd_at(b)
-  if eocd < 0 {
-    return Err(ArchiveError::ArchiveUnread)
-  }
-  let mut count = le16(b, eocd + 10).to_int64()
-  let mut cd_size = le32(b, eocd + 12)
-  let mut cd_at = le32(b, eocd + 16)
-  // (a ZIP64 locator just before the record: its own record holds the counts)
-  if (count == 0xFFFFL || cd_size == 0xFFFFFFFFL || cd_at == 0xFFFFFFFFL) && eocd >= 20 && le32(b, eocd - 20) == 0x07064B50L {
-    let z = le64(b, eocd - 12)
-    // (compared without adding: a forged offset must not wrap)
-    if z >= 0L && z <= eocd.to_int64() - 56L && le32(b, z.to_int()) == 0x06064B50L {
-      count = le64(b, z.to_int() + 32)
-      cd_size = le64(b, z.to_int() + 40)
-      cd_at = le64(b, z.to_int() + 48)
+  let r = ZipReader::new(b.length().to_int64())
+  let mut got = Bytes::new(0)
+  // (the end, the locator, the ZIP64 record, the directory: at most four reads)
+  while true {
+    match r.next(got) {
+      ZipStep::ZipReads(at, len) => got = b.slice(at.to_int(), (at + len).to_int())
+      ZipStep::ZipListed(count, cd) => return Ok(zip_directory(cd, count, most))
+      ZipStep::ZipRefused(why) => return Err(why)
     }
   }
-  let blen = b.length().to_int64()
-  if cd_at < 0L || cd_size < 0L || cd_at > blen || cd_size > blen - cd_at {
-    return Err(ArchiveError::ArchiveUnread)
-  }
-  if cd_size > archive_max_bytes.to_int64() {
-    return Err(ArchiveError::ArchiveTooLarge)
-  }
-  Ok(zip_directory(b.slice(cd_at.to_int(), (cd_at + cd_size).to_int()), count, most))
+  Err(ArchiveError::ArchiveUnread)
 }
 
 // --- TAR --------------------------------------------------------------------------------------------------------
@@ -554,9 +685,8 @@ pub fn archive_read_all(b : Bytes, name : String, mime~ : String = "") -> Result
   }
   let lower = base_lower(name)
   let media = comma_app_state::ascii_lower(mime)
-  let zip_magic = b.length() >= 4 && b[0].to_int() == 0x50 && b[1].to_int() == 0x4B && (b[2].to_int() == 0x03 || b[2].to_int() == 0x05)
   let gzip_magic = b.length() >= 2 && b[0].to_int() == 0x1F && b[1].to_int() == 0x8B
-  if lower.ends_with(".zip") || media.starts_with("application/zip") || zip_magic {
+  if archive_is_zip(name, mime, b) {
     return zip_entries(b)
   }
   if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {

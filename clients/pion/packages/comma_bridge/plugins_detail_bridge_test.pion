@@ -197,7 +197,9 @@ test "plugins P1-133: Google's sources each a row; one missing a scope says so a
   debug_assert(pdt_body(r, "POST", PDT_GO + "/reauthorize").contains("\"connection_id\":\"c-gmail\""), "its connection: " + pdt_body(r, "POST", PDT_GO + "/reauthorize"))
   debug_assert(t.get(view::Role::Button, label=gmail).disabled, "waits")
   pdt_answer(r, t, "POST", PDT_GO + "/reauthorize", 200, "{\"plugin\":" + pdt_plugin("google", "Google", true) + ",\"authorization\":{\"authorizationUrl\":\"https://accounts.example/auth\",\"state\":\"ra\"}}")
-  debug_assert(r.opened == ["https://accounts.example/auth"] && t.get(view::Role::Button, label=gmail).disabled, "its page opened, still turning")
+  debug_assert(r.opened == ["https://accounts.example/auth"] && !t.get(view::Role::Button, label=gmail).disabled, "its page opened: closed there, it is asked for again at once (plugins.ts `reauthorizing` is the request and a check)")
+  pdt_click(r, t, view::Role::Button, gmail)
+  debug_assert(r.asks("POST", PDT_GO + "/reauthorize") == 2 && t.get(view::Role::Button, label=gmail).disabled, "asked again, waiting")
   t.dispose()
   let (f, ft) = pdt_open(pdt_plugin("google", "Google", true), "google")
   pdt_answer(f, ft, "GET", PDT_GO + "/personal-sources", 500, "")
@@ -374,6 +376,190 @@ test "plugins multi-account: per-account rows render email labels with Add accou
   debug_assert(r.asks("DELETE", PDT_GO + "/personal-sources/accounts/ca_personal?toolkit=gmail") == 1, "DELETE sent")
   pdt_answer(r, t, "DELETE", PDT_GO + "/personal-sources/accounts/ca_personal?toolkit=gmail", 200, "{\"removed\":true,\"toolkit\":\"gmail\",\"accountId\":\"ca_personal\",\"remoteDeleted\":true}")
   debug_assert(r.asks("GET", PDT_GO + "/personal-sources") == 3, "reloaded after remove")
+  t.dispose()
+  r.b.assert_current()
+}
+
+// Team › Plugins: the window at Settings, the catalog read, and the page of `id` opened from its row's Manage. `behind`
+// opens that plugin's own page first, with Settings over it.
+fn ptm_open(plugins : Array[String], id : String, behind~ : String = "") -> (PcbRun, ui::Tester) {
+  let r = tsw_cold_home()
+  comma_app::set_locale(comma_i18n::Locale::En)
+  comma_app::settings_clear_subpages()
+  ui::set_pointing(None)
+  let t = ui::Tester::tree(fn(root : view::View) { render_app(root, r.b) }, w=1440.0, h=1400.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  t.run_shown(300.0)
+  if behind != "" {
+    r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Plugins)))
+    pdt_frame(r, t)
+    r.answer("GET", PCB_AT, 200, "{\"data\":[" + plugins.join(",") + "]}")
+    r.b.act(comma_app_state::AppAction::OpenPlugin(Some(behind)))
+    pdt_frame(r, t)
+  }
+  r.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::TeamPlugins))
+  pdt_frame(r, t)
+  if r.h.has_request("GET", PCB_AT) {
+    pdt_answer(r, t, "GET", PCB_AT, 200, "{\"data\":[" + plugins.join(",") + "]}")
+  }
+  ptm_manage(r, t, plugins, id)
+  (r, t)
+}
+
+// (the Manage of the row of `id`, the rows being installed ones in the order given)
+fn ptm_manage(r : PcbRun, t : ui::Tester, plugins : Array[String], id : String) -> Unit {
+  let all = t.all(view::Role::Button, label=comma_app::msg("plugins_manage"))
+  let added : Array[String] = []
+  for p in plugins {
+    if p.contains("\"installed\":true") {
+      added.push(p)
+    }
+  }
+  debug_assert(all.length() == added.length(), "a Manage for each: \{all.length()}")
+  for i in 0..<added.length() {
+    if added[i].contains("\"id\":\"" + id + "\"") {
+      let b = all[i].rect
+      t.press_at(b.0 + b.2 / 2.0, b.1 + b.3 / 2.0)
+      t.release(b.0 + b.2 / 2.0, b.1 + b.3 / 2.0)
+    }
+  }
+  pdt_frame(r, t)
+}
+
+test "Team plugin page: its tool groups and sources are read and shown from Settings alone; a switch, another account and a Reconnect reach the server and end" {
+  let google = pdt_plugin("google", "Google", true, more=",\"toolGroups\":true")
+  let ready = fn(selected : String) { pdt_sources([pdt_source("composio", "gmail", "c-gmail", "ready", more=",\"selectedAccountId\":\"" + selected + "\",\"candidates\":[{\"id\":\"acc_a1\"},{\"id\":\"acc_a2\"}]")]) }
+  let (r, t) = ptm_open([google], "google")
+  debug_assert(r.asks("GET", PDT_GO + "/personal-sources") == 1 && r.asks("GET", PDT_GO + "/tool-groups") == 1, "both read, once")
+  pdt_answer(r, t, "GET", PDT_GO + "/personal-sources", 200, ready("acc_a1"))
+  pdt_answer(r, t, "GET", PDT_GO + "/tool-groups", 200, "{\"groups\":[{\"id\":\"g1\",\"name\":\"Insights\",\"category\":\"Analytics\",\"enabled\":true}]}")
+  debug_assert(pdt_shown(t, "Gmail") && pdt_shown(t, "Insights"), "shown")
+  t.run_shown(2000.0)
+  debug_assert(pdt_shown(t, "Gmail") && pdt_shown(t, "Insights"), "and kept: no page of Plugins' own is open behind it")
+  // Another account: asked, refused, asked again, confirmed.
+  let to_a2 = comma_app::msg("plugins_personal_source_switch_account", args=[("suffix", "c_a2")])
+  pdt_click(r, t, view::Role::Button, to_a2)
+  debug_assert(t.get(view::Role::Button, label=to_a2).disabled, "waits")
+  pdt_answer(r, t, "POST", PDT_GO + "/personal-sources/prepare", 500, "{\"error\":\"x\"}")
+  debug_assert(!t.get(view::Role::Button, label=to_a2).disabled, "refused: free again")
+  pdt_click(r, t, view::Role::Button, to_a2)
+  pdt_answer(r, t, "POST", PDT_GO + "/personal-sources/prepare", 200, "{\"state\":\"pc_1\",\"toolkit\":\"gmail\",\"connectionId\":\"acc_a2\",\"identity\":\"lin@example.com\"}")
+  let note = comma_app::msg("plugins_personal_source_confirmation_note", args=[("identity", "lin@example.com")])
+  debug_assert(pdt_shown(t, note), "who it is")
+  pdt_click(r, t, view::Role::Button, comma_app::msg("plugins_personal_source_confirm"))
+  pdt_answer(r, t, "POST", PDT_GO + "/personal-sources/confirm", 200, "{\"state\":\"ready\",\"toolkit\":\"gmail\",\"connectionId\":\"acc_a2\"}")
+  pdt_answer(r, t, "GET", PDT_GO + "/personal-sources", 200, ready("acc_a2"))
+  debug_assert(!pdt_shown(t, note) && t.query(view::Role::Button, label=to_a2) is None, "in use")
+  // Its sign-in again: waiting while asked, free while the browser has it.
+  let again = comma_app::msg("plugins_reauthorize_named", args=[("name", "Gmail")])
+  pdt_click(r, t, view::Role::Button, again)
+  debug_assert(t.get(view::Role::Button, label=again).disabled, "asked")
+  let at_it = fn() { r.b.model.settings_net.get().team_admin.plugin_busy("google") }
+  debug_assert(at_it() == Some(comma_app_state::TeamPluginBusy::BusyReconnecting), "its row reconnects")
+  pdt_answer(r, t, "POST", PDT_GO + "/reauthorize", 200, "{\"plugin\":" + google + ",\"authorization\":{\"authorizationUrl\":\"https://accounts.example/auth\",\"state\":\"ra\"}}")
+  debug_assert(r.opened == ["https://accounts.example/auth"] && !t.get(view::Role::Button, label=again).disabled, "its page opened, free")
+  debug_assert(at_it() == Some(comma_app_state::TeamPluginBusy::BusySigningIn), "its row waits on the sign-in")
+  t.dispose()
+  r.b.assert_current()
+}
+
+test "Team plugin page: an account asked about is let go as the page is left, by Back or by Settings closing; opened again it is read again" {
+  for by_back in [true, false] {
+    let google = pdt_plugin("google", "Google", true)
+    let (r, t) = ptm_open([google], "google")
+    pdt_answer(r, t, "GET", PDT_GO + "/personal-sources", 200, pdt_sources([pdt_source("composio", "gmail", "c-gmail", "ready", more=",\"selectedAccountId\":\"acc_a1\",\"candidates\":[{\"id\":\"acc_a1\"},{\"id\":\"acc_a2\"}]")]))
+    pdt_click(r, t, view::Role::Button, comma_app::msg("plugins_personal_source_switch_account", args=[("suffix", "c_a2")]))
+    pdt_answer(r, t, "POST", PDT_GO + "/personal-sources/prepare", 200, "{\"state\":\"pc_2\",\"toolkit\":\"gmail\",\"connectionId\":\"acc_a2\",\"identity\":\"lin@example.com\"}")
+    debug_assert(r.asks("POST", PDT_GO + "/personal-sources/cancel") == 0, "open")
+    if by_back {
+      pdt_click(r, t, view::Role::Button, comma_app::msg("plugins_back"))
+    } else {
+      r.b.act(comma_app_state::AppAction::CloseSettings)
+      pdt_frame(r, t)
+      t.run_shown(1000.0)
+      pdt_frame(r, t)
+    }
+    debug_assert(r.asks("POST", PDT_GO + "/personal-sources/cancel") == 1 && pdt_body(r, "POST", PDT_GO + "/personal-sources/cancel") == "{\"state\":\"pc_2\"}", "let go, back=\{by_back}")
+    if by_back {
+      ptm_manage(r, t, [google], "google")
+      debug_assert(r.asks("GET", PDT_GO + "/personal-sources") == 2, "read again")
+    }
+    t.dispose()
+    r.b.assert_current()
+  }
+}
+
+test "Team plugin page: over another plugin's own page it shows its own sources, and the page behind is read again as it closes" {
+  let google = pdt_plugin("google", "Google", true)
+  let linear = pdt_plugin("linear", "Linear", true, mcps="{\"id\":\"linear-mcp\",\"name\":\"Linear tools\"}")
+  let (r, t) = ptm_open([google, linear], "google", behind="linear")
+  debug_assert(r.asks("GET", PDT_LI + "/personal-sources") == 1 && r.asks("GET", PDT_GO + "/personal-sources") == 1, "each read as it opened")
+  pdt_answer(r, t, "GET", PDT_GO + "/personal-sources", 200, pdt_sources([pdt_source("composio", "gmail", "c-gmail", "needs_reauthorization")]))
+  debug_assert(pdt_shown(t, "Gmail"), "Google's, over Linear's page")
+  pdt_click(r, t, view::Role::Button, comma_app::msg("plugins_back"))
+  debug_assert(r.asks("GET", PDT_LI + "/personal-sources") == 2, "Linear's page read again")
+  r.b.act(comma_app_state::AppAction::CloseSettings)
+  pdt_frame(r, t)
+  t.run_shown(1000.0)
+  pdt_answer(r, t, "GET", PDT_LI + "/personal-sources", 200, pdt_sources([pdt_source("native_mcp_oauth", "linear", "c-lin", "ready", more=",\"mcpIds\":[\"linear-mcp\"]")]))
+  debug_assert(t.query(view::Role::Button, label=comma_app::msg("plugins_reconnect_named", args=[("name", "Linear MCP")])) is Some(_), "its grant's Reconnect")
+  t.dispose()
+  r.b.assert_current()
+}
+
+test "Team plugin page: Update key waits while it is asked, opens its form, and is free once that is closed or answered" {
+  let x = pdt_plugin("x-twitter", "X", true, more=",\"credentialSetup\":{\"key\":\"bearer_token\",\"label\":\"Bearer Token\",\"helpUrl\":\"https://developer.example/keys\"}")
+  let (r, t) = ptm_open([x], "x-twitter")
+  let update = comma_app::msg("plugins_credentials_update")
+  let titled = comma_app::msg("plugins_credentials_update_title", args=[("name", "X")])
+  pdt_click(r, t, view::Role::Button, update)
+  debug_assert(r.asks("POST", PDT_X + "/install") == 1 && t.get(view::Role::Button, label=update).disabled, "asked, waiting")
+  pdt_answer(r, t, "POST", PDT_X + "/install", 500, "{\"error\":\"x\"}")
+  debug_assert(!t.get(view::Role::Button, label=update).disabled && !pdt_shown(t, titled), "refused: free again")
+  pdt_click(r, t, view::Role::Button, update)
+  pdt_answer(r, t, "POST", PDT_X + "/install", 200, "{\"plugin\":" + x + ",\"authorization\":null,\"configuration\":{\"key\":\"bearer_token\",\"label\":\"Bearer Token\",\"helpUrl\":\"https://developer.example/keys\"}}")
+  debug_assert(pdt_shown(t, titled), "its form")
+  t.click(view::Role::Button, label=comma_app::msg("settings_profile_cancel"), within=t.get(view::Role::Dialog, label=titled))
+  pdt_frame(r, t)
+  t.run_shown(500.0)
+  debug_assert(!pdt_shown(t, titled) && !t.get(view::Role::Button, label=update).disabled, "closed: free again")
+  t.dispose()
+  r.b.assert_current()
+}
+
+test "Team plugin page: a plugin added while another's page shows over its own does not take that page's place" {
+  let google = pdt_plugin("google", "Google", true)
+  let (r, t) = ptm_open([google, pdt_plugin("linear", "Linear", false)], "google", behind="linear")
+  pdt_answer(r, t, "GET", PDT_GO + "/personal-sources", 200, pdt_sources([pdt_source("composio", "gmail", "c-gmail", "needs_reauthorization")]))
+  r.b.act(comma_app_state::AppAction::InstallPlugin("linear", "plugins", "ws_1"))
+  pdt_frame(r, t)
+  pdt_answer(r, t, "POST", PDT_LI + "/install", 200, "{\"plugin\":" + pdt_plugin("linear", "Linear", true) + ",\"authorization\":null}")
+  debug_assert(pdt_shown(t, "Gmail") && r.asks("GET", PDT_LI + "/personal-sources") == 0, "Google's still")
+  pdt_click(r, t, view::Role::Button, comma_app::msg("plugins_back"))
+  debug_assert(r.asks("GET", PDT_LI + "/personal-sources") == 1, "Linear's read as Google's goes")
+  t.dispose()
+  r.b.assert_current()
+}
+
+test "Team plugin page: another workspace closes it with what it waited on, and its plugin opened there is read there" {
+  let google = pdt_plugin("google", "Google", true)
+  let (r, t) = ptm_open([google], "google")
+  pdt_answer(r, t, "GET", PDT_GO + "/personal-sources", 200, pdt_sources([pdt_source("composio", "gmail", "c-gmail", "ready", more=",\"selectedAccountId\":\"acc_a1\",\"candidates\":[{\"id\":\"acc_a1\"},{\"id\":\"acc_a2\"}]")]))
+  let to_a2 = comma_app::msg("plugins_personal_source_switch_account", args=[("suffix", "c_a2")])
+  pdt_click(r, t, view::Role::Button, to_a2)
+  debug_assert(t.get(view::Role::Button, label=to_a2).disabled, "waits")
+  r.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::SelectWorkspace("ws_2")))
+  pdt_frame(r, t)
+  debug_assert(!pdt_shown(t, "Gmail"), "its page closed")
+  if r.b.model.settings.get() is None {
+    r.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::TeamPlugins))
+    pdt_frame(r, t)
+  }
+  let there = "/v1/comma/workspaces/ws_2/plugins"
+  pdt_answer(r, t, "GET", there, 200, "{\"data\":[" + google + "]}")
+  ptm_manage(r, t, [google], "google")
+  debug_assert(r.asks("GET", there + "/google/personal-sources") == 1, "read there")
+  pdt_answer(r, t, "GET", there + "/google/personal-sources", 200, pdt_sources([pdt_source("composio", "gmail", "c-gmail", "ready", more=",\"selectedAccountId\":\"acc_a1\",\"candidates\":[{\"id\":\"acc_a1\"},{\"id\":\"acc_a2\"}]")]))
+  debug_assert(!t.get(view::Role::Button, label=to_a2).disabled, "waiting on nothing")
   t.dispose()
   r.b.assert_current()
 }

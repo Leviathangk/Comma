@@ -1,6 +1,8 @@
 // Client sockets and full-duplex non-blocking TLS/TCP streams for Comma:
-// - `comma_sock_connect` / `comma_sock_connect_timeout`: system resolver (IPv6 + IPv4) with optional bounded connect
-//   timeout so a blackhole host cannot stall a voice call handshake past the 15 s deadline.
+// - `comma_sock_connect_timeout`: system resolver (IPv6 + IPv4) with optional bounded connect timeout so a blackhole
+//   host cannot stall a voice call handshake past the 15 s deadline.
+// - `comma_cancel_*`: ends a name lookup or a connect under way at once, from another thread. A socket not connected
+//   yet cannot be shut down (macOS and Windows refuse it), so both wait for this beside their own answer.
 // - `comma_sock_shutdown`: shuts down a descriptor from another thread to unblock any pending connect/read/write.
 // - `comma_duplex_*`: single-thread-owned non-blocking full-duplex stream with an independent thread-safe wakeup pipe
 //   (POSIX) or loopback TCP wake pair (Windows).
@@ -19,6 +21,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include "tls_abi.h"
+
+/* The most name lookups under way at once. One given up goes on till the system answers it, so a resolver that hangs
+ * would otherwise gather a thread (and a pipe or an event) for each ask; past this one, a name does not resolve. Names
+ * resolve again only as the system lets the stuck lookups go: nothing here ends one. */
+#define COMMA_GAI_MOST 64
 
 int32_t comma_cstr_len(const char *s, int32_t cap) {
     if (!s || cap <= 0) return 0;
@@ -39,6 +46,12 @@ int32_t comma_cstr_len(const char *s, int32_t cap) {
 static uint64_t comma_now_ms(void) { return (uint64_t)GetTickCount64(); }
 
 int32_t comma_sock_shutdown(int32_t fd);
+
+/* For tests: how long every name lookup takes at the least, in ms (0: as long as it does). */
+static volatile LONG comma_test_gai_ms = 0;
+void comma_test_resolver_hold(int32_t ms) { InterlockedExchange(&comma_test_gai_ms, (LONG)ms); }
+
+static volatile LONG comma_gai_live = 0; /* the lookups' threads not ended */
 
 typedef struct {
     CRITICAL_SECTION cs;
@@ -69,6 +82,8 @@ static DWORD WINAPI comma_gai_win_thread(LPVOID arg) {
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
     hints.ai_flags = req->flags;
+    LONG held = InterlockedCompareExchange(&comma_test_gai_ms, 0, 0);
+    if (held > 0) Sleep((DWORD)held);
     struct addrinfo *res = NULL;
     int rc = getaddrinfo(req->host, req->service, &hints, &res);
     EnterCriticalSection(&req->cs);
@@ -78,12 +93,47 @@ static DWORD WINAPI comma_gai_win_thread(LPVOID arg) {
     SetEvent(req->ev);
     LeaveCriticalSection(&req->cs);
     comma_gai_win_release(req);
+    InterlockedDecrement(&comma_gai_live);
     return 0;
 }
 
+/* A cancel the waits below end on: a manual-reset event, never reset, so one fired before a wait ends that wait too.
+ * 0: none could be made. The caller keeps it from being fired once it is freed (comma_tls.pion `Interrupt`). */
+int64_t comma_cancel_new(void) { return (int64_t)(intptr_t)CreateEventA(NULL, TRUE, FALSE, NULL); }
+
+void comma_cancel_fire(int64_t cancel) {
+    if (cancel) SetEvent((HANDLE)(intptr_t)cancel);
+}
+
+void comma_cancel_free(int64_t cancel) {
+    if (cancel) CloseHandle((HANDLE)(intptr_t)cancel);
+}
+
+/* Until `ev` is set (1), `cancel` is fired (-1; 0: none) or `deadline` is past (0; a `deadline` of 0 is none). */
+static int comma_wait_event(HANDLE ev, int64_t cancel, uint64_t deadline) {
+    HANDLE on[2];
+    DWORD n = 0;
+    if (cancel) on[n++] = (HANDLE)(intptr_t)cancel;
+    on[n++] = ev;
+    for (;;) {
+        DWORD ms = INFINITE;
+        if (deadline) {
+            uint64_t now = comma_now_ms();
+            if (now >= deadline) return 0;
+            ms = deadline - now > 0x7fffffff ? 0x7fffffff : (DWORD)(deadline - now);
+        }
+        DWORD got = WaitForMultipleObjects(n, on, FALSE, ms);
+        if (got == WAIT_TIMEOUT) continue;
+        if (got == WAIT_OBJECT_0 + (n - 1)) return 1;
+        return got == WAIT_OBJECT_0 ? -1 : 0;
+    }
+}
+
 /* `ai_flags`: what getaddrinfo is asked with (AI_ADDRCONFIG to dial; 0 for every address there is, both families,
- * whatever this machine's own interfaces). */
-static int comma_resolve_timeout(const char *host, const char *service, uint64_t deadline, int ai_flags, struct addrinfo **out_res) {
+ * whatever this machine's own interfaces). 0, or -1: it does not resolve, or not before `deadline` (0: none) or
+ * `cancel`. A lookup cannot be stopped, so it has a thread of its own, which ends with it and drops an answer nobody
+ * waits for any more. */
+static int comma_resolve_timeout(const char *host, const char *service, uint64_t deadline, int ai_flags, int64_t cancel, struct addrinfo **out_res) {
     *out_res = NULL;
     struct addrinfo num_hints;
     memset(&num_hints, 0, sizeof num_hints);
@@ -92,8 +142,7 @@ static int comma_resolve_timeout(const char *host, const char *service, uint64_t
     num_hints.ai_flags = AI_NUMERICHOST;
     if (getaddrinfo(host, service, &num_hints, out_res) == 0 && *out_res) return 0;
 
-    uint64_t now = comma_now_ms();
-    if (now >= deadline) return -1;
+    if (deadline && comma_now_ms() >= deadline) return -1;
     CommaGaiWin *req = (CommaGaiWin *)calloc(1, sizeof *req);
     if (!req) return -1;
     size_t hlen = strlen(host) + 1;
@@ -111,21 +160,19 @@ static int comma_resolve_timeout(const char *host, const char *service, uint64_t
     }
     req->flags = ai_flags;
     req->refs = 2;
-    HANDLE th = CreateThread(NULL, 0, comma_gai_win_thread, req, 0, NULL);
+    HANDLE th = InterlockedIncrement(&comma_gai_live) <= COMMA_GAI_MOST ? CreateThread(NULL, 0, comma_gai_win_thread, req, 0, NULL) : NULL;
     if (!th) {
+        InterlockedDecrement(&comma_gai_live);
         req->refs = 1;
         comma_gai_win_release(req);
         return -1;
     }
     CloseHandle(th);
 
-    now = comma_now_ms();
-    DWORD wait_ms = now < deadline ? (DWORD)(deadline - now) : 0;
-    WaitForSingleObject(req->ev, wait_ms);
-
+    int came = comma_wait_event(req->ev, cancel, deadline);
     int ok = -1;
     EnterCriticalSection(&req->cs);
-    if (req->done && req->rc == 0 && req->res) {
+    if (came > 0 && req->done && req->rc == 0 && req->res) {
         *out_res = req->res;
         req->res = NULL;
         ok = 0;
@@ -207,7 +254,15 @@ int32_t comma_sock_deadline_disarm(int64_t handle) {
     return did_fire;
 }
 
-int32_t comma_sock_shutdown(int32_t fd) { return shutdown((SOCKET)fd, SD_BOTH) == 0 ? 0 : -1; }
+/* A `shutdown` here refuses the reads and writes begun after it, but leaves one already blocked as it is (until the peer
+ * closes, or Windows lets the half-closed connection go, 2 minutes later): that one is cancelled by itself. In this order,
+ * so one begun in between is either refused or cancelled, never missed. */
+int32_t comma_sock_shutdown(int32_t fd) {
+    if (fd < 0) return -1;
+    int32_t rc = shutdown((SOCKET)fd, SD_BOTH) == 0 ? 0 : -1;
+    CancelIoEx((HANDLE)(SOCKET)fd, NULL);
+    return rc;
+}
 
 int32_t comma_sock_readable(int32_t fd, int32_t timeout_ms) {
     if (fd < 0) return 0;
@@ -263,86 +318,69 @@ static void comma_set_nodelay(SOCKET s) {
     setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, sizeof one);
 }
 
-int32_t comma_sock_connect_timeout(const char *host, int32_t port, int32_t timeout_ms) {
+/* A connected socket (blocking) to `host`:`port`, by the first of its addresses that takes the connection, within
+ * `timeout_ms` (<= 0: as long as the system tries), or until `cancel` is fired (0: none). -2 when the name does not
+ * resolve, or not in time, else -1. */
+int32_t comma_sock_connect_timeout(const char *host, int32_t port, int32_t timeout_ms, int64_t cancel) {
+    if (!host || !*host) return -2;
     if (!InitOnceExecuteOnce(&comma_wsa_once, comma_wsa_start, NULL, NULL)) return -1;
     char service[16];
     snprintf(service, sizeof service, "%d", (int)port);
     struct addrinfo *res = NULL;
-    uint64_t deadline = 0;
-    if (timeout_ms > 0) {
-        deadline = comma_now_ms() + (uint64_t)timeout_ms;
-        if (comma_resolve_timeout(host, service, deadline, AI_ADDRCONFIG, &res) != 0 || !res) return -2;
-    } else {
-        struct addrinfo hints;
-        memset(&hints, 0, sizeof hints);
-        hints.ai_family = AF_UNSPEC;
-        hints.ai_socktype = SOCK_STREAM;
-        hints.ai_flags = AI_ADDRCONFIG;
-        if (getaddrinfo(host, service, &hints, &res) != 0 || !res) return -2;
-    }
+    uint64_t deadline = timeout_ms > 0 ? comma_now_ms() + (uint64_t)timeout_ms : 0;
+    if (comma_resolve_timeout(host, service, deadline, AI_ADDRCONFIG, cancel, &res) != 0 || !res) return -2;
     int32_t out = -1;
+    WSAEVENT ev = WSACreateEvent();
+    if (ev == WSA_INVALID_EVENT) {
+        freeaddrinfo(res);
+        return -1;
+    }
     for (struct addrinfo *a = res; a; a = a->ai_next) {
-        if (timeout_ms > 0 && comma_now_ms() >= deadline) break;
+        if (deadline && comma_now_ms() >= deadline) break;
         SOCKET s = socket(a->ai_family, a->ai_socktype, a->ai_protocol);
         if (s == INVALID_SOCKET) continue;
-        if (timeout_ms <= 0) {
-            if (connect(s, a->ai_addr, (int)a->ai_addrlen) == 0) { out = (int32_t)s; break; }
-            closesocket(s);
-            continue;
+        /* (the event the last address left set is not this one's; asked for before the connect, whose end sets it) */
+        WSAResetEvent(ev);
+        int waited = 1;
+        int took = 0;
+        if (WSAEventSelect(s, ev, FD_CONNECT) == 0) {
+            if (connect(s, a->ai_addr, (int)a->ai_addrlen) == 0) {
+                took = 1;
+            } else if (WSAGetLastError() == WSAEWOULDBLOCK) {
+                waited = comma_wait_event(ev, cancel, deadline);
+                WSANETWORKEVENTS ended;
+                memset(&ended, 0, sizeof ended);
+                took = waited > 0 && WSAEnumNetworkEvents(s, ev, &ended) == 0 && (ended.lNetworkEvents & FD_CONNECT) != 0 &&
+                       ended.iErrorCode[FD_CONNECT_BIT] == 0;
+            }
         }
-        uint64_t now = comma_now_ms();
-        if (now >= deadline) { closesocket(s); break; }
-        int32_t rem = (int32_t)(deadline - now);
-        comma_set_nonblock(s, 1);
-        int rc = connect(s, a->ai_addr, (int)a->ai_addrlen);
-        if (rc == 0) {
+        if (took) {
+            /* (a socket tied to an event cannot be made blocking) */
+            WSAEventSelect(s, NULL, 0);
             comma_set_nonblock(s, 0);
             out = (int32_t)s;
             break;
         }
-        int err = WSAGetLastError();
-        if (err == WSAEWOULDBLOCK || err == WSAEINPROGRESS) {
-            fd_set wfds, efds;
-            FD_ZERO(&wfds);
-            FD_ZERO(&efds);
-            FD_SET(s, &wfds);
-            FD_SET(s, &efds);
-            struct timeval tv;
-            tv.tv_sec = rem / 1000;
-            tv.tv_usec = (rem % 1000) * 1000;
-            int sel = select(0, NULL, &wfds, &efds, &tv);
-            if (sel > 0 && FD_ISSET(s, &wfds) && !FD_ISSET(s, &efds)) {
-                int so_err = 0;
-                int slen = sizeof so_err;
-                if (getsockopt(s, SOL_SOCKET, SO_ERROR, (char *)&so_err, &slen) == 0 && so_err == 0) {
-                    comma_set_nonblock(s, 0);
-                    out = (int32_t)s;
-                    break;
-                }
-            }
-        }
         closesocket(s);
+        if (waited < 0) break;
     }
+    WSACloseEvent(ev);
     freeaddrinfo(res);
     return out;
 }
 
-int32_t comma_sock_connect(const char *host, int32_t port) {
-    return comma_sock_connect_timeout(host, port, 0);
-}
-
 /* Every address `host` resolves to (the system resolver, as `comma_sock_connect_timeout` asks it), within `timeout_ms`
  * (<= 0: 5 s), one per line as "4 <IPv4>" or "6 <IPv6>" into `out` (NUL-terminated), for a caller that checks them all
- * and then connects to one by its number. Returns how many; -2 when it does not resolve, or not in time (an answer
- * that comes later is dropped, never used); -3 when they do not all fit in `cap` (never a part of them); -4 for an
- * address of another family. */
-int32_t comma_sock_resolve(const char *host, int32_t timeout_ms, char *out, int32_t cap) {
+ * and then connects to one by its number. Returns how many; -2 when it does not resolve, or not in time or before
+ * `cancel` is fired (0: none) (an answer that comes later is dropped, never used); -3 when they do not all fit in `cap`
+ * (never a part of them); -4 for an address of another family. */
+int32_t comma_sock_resolve(const char *host, int32_t timeout_ms, char *out, int32_t cap, int64_t cancel) {
     if (!host || !*host || !out || cap <= 0) return -3;
     out[0] = '\0';
     if (!InitOnceExecuteOnce(&comma_wsa_once, comma_wsa_start, NULL, NULL)) return -2;
     uint64_t deadline = comma_now_ms() + (uint64_t)(timeout_ms > 0 ? timeout_ms : 5000);
     struct addrinfo *res = NULL;
-    if (comma_resolve_timeout(host, "443", deadline, 0, &res) != 0 || !res) return -2;
+    if (comma_resolve_timeout(host, "443", deadline, 0, cancel, &res) != 0 || !res) return -2;
     int32_t n = 0;
     int32_t used = 0;
     int32_t rc = 0;
@@ -1066,9 +1104,76 @@ static uint64_t comma_now_ms(void) {
 
 int32_t comma_sock_shutdown(int32_t fd);
 
+/* A pipe neither end of which blocks or goes to a child process. */
+static int comma_wake_pipe(int p[2]) {
+    if (pipe(p) != 0) return -1;
+    for (int i = 0; i < 2; i++) {
+        (void)fcntl(p[i], F_SETFD, FD_CLOEXEC);
+        int fl = fcntl(p[i], F_GETFL, 0);
+        if (fl >= 0) (void)fcntl(p[i], F_SETFL, fl | O_NONBLOCK);
+    }
+    return 0;
+}
+
+static void comma_wake_pipe_tell(int w) {
+    ssize_t n;
+    do { n = write(w, "x", 1); } while (n < 0 && errno == EINTR);
+}
+
+/* A cancel the waits below end on: a pipe written once and never read, so one fired before a wait ends that wait too.
+ * The handle is both its ends (the read end + 1 above, the write end below); 0: none could be made. The caller keeps it
+ * from being fired once it is freed (comma_tls.pion `Interrupt`). */
+int64_t comma_cancel_new(void) {
+    int p[2];
+    if (comma_wake_pipe(p) != 0) return 0;
+    return ((int64_t)(p[0] + 1) << 32) | (int64_t)(uint32_t)p[1];
+}
+
+static int comma_cancel_fd(int64_t cancel) { return (int)(cancel >> 32) - 1; }
+
+void comma_cancel_fire(int64_t cancel) {
+    if (cancel) comma_wake_pipe_tell((int)(cancel & 0xffffffff));
+}
+
+void comma_cancel_free(int64_t cancel) {
+    if (!cancel) return;
+    close(comma_cancel_fd(cancel));
+    close((int)(cancel & 0xffffffff));
+}
+
+/* Until `fd` is ready for `events` or failed (1), `cancel` is fired (-1; 0: none) or `deadline` is past (0; a
+ * `deadline` of 0 is none). */
+static int comma_wait_fd(int fd, short events, int64_t cancel, uint64_t deadline) {
+    for (;;) {
+        int ms = -1;
+        if (deadline) {
+            uint64_t now = comma_now_ms();
+            if (now >= deadline) return 0;
+            ms = deadline - now > 0x7fffffff ? 0x7fffffff : (int)(deadline - now);
+        }
+        struct pollfd on[2];
+        on[0].fd = fd;
+        on[0].events = events;
+        on[0].revents = 0;
+        on[1].fd = comma_cancel_fd(cancel); /* (-1 for none: poll passes it over) */
+        on[1].events = POLLIN;
+        on[1].revents = 0;
+        int n = poll(on, 2, ms);
+        if (n < 0 && errno != EINTR) return 0;
+        if (n <= 0) continue;
+        return on[1].revents ? -1 : 1;
+    }
+}
+
+/* For tests: how long every name lookup takes at the least, in ms (0: as long as it does). */
+static int32_t comma_test_gai_ms = 0;
+void comma_test_resolver_hold(int32_t ms) { __atomic_store_n(&comma_test_gai_ms, ms, __ATOMIC_RELEASE); }
+
+static int comma_gai_live = 0; /* the lookups' threads not ended */
+
 typedef struct {
     pthread_mutex_t mu;
-    pthread_cond_t cv;
+    int answered[2]; /* a pipe: written once the answer is there */
     char *host;
     char service[16];
     struct addrinfo *res;
@@ -1082,7 +1187,8 @@ static void comma_gai_posix_release(CommaGaiPosix *req) {
     if (__atomic_sub_fetch(&req->refs, 1, __ATOMIC_ACQ_REL) == 0) {
         if (req->res) freeaddrinfo(req->res);
         free(req->host);
-        pthread_cond_destroy(&req->cv);
+        close(req->answered[0]);
+        close(req->answered[1]);
         pthread_mutex_destroy(&req->mu);
         free(req);
     }
@@ -1095,21 +1201,26 @@ static void *comma_gai_posix_thread(void *arg) {
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
     hints.ai_flags = req->flags;
+    int32_t held = __atomic_load_n(&comma_test_gai_ms, __ATOMIC_ACQUIRE);
+    if (held > 0) (void)poll(NULL, 0, held);
     struct addrinfo *res = NULL;
     int rc = getaddrinfo(req->host, req->service, &hints, &res);
     pthread_mutex_lock(&req->mu);
     req->res = res;
     req->rc = rc;
     req->done = 1;
-    pthread_cond_signal(&req->cv);
     pthread_mutex_unlock(&req->mu);
+    comma_wake_pipe_tell(req->answered[1]);
     comma_gai_posix_release(req);
+    __atomic_sub_fetch(&comma_gai_live, 1, __ATOMIC_ACQ_REL);
     return NULL;
 }
 
 /* `ai_flags`: what getaddrinfo is asked with (AI_ADDRCONFIG to dial; 0 for every address there is, both families,
- * whatever this machine's own interfaces). */
-static int comma_resolve_timeout(const char *host, const char *service, uint64_t deadline, int ai_flags, struct addrinfo **out_res) {
+ * whatever this machine's own interfaces). 0, or -1: it does not resolve, or not before `deadline` (0: none) or
+ * `cancel`. A lookup cannot be stopped, so it has a thread of its own, which ends with it and drops an answer nobody
+ * waits for any more. */
+static int comma_resolve_timeout(const char *host, const char *service, uint64_t deadline, int ai_flags, int64_t cancel, struct addrinfo **out_res) {
     *out_res = NULL;
     struct addrinfo num_hints;
     memset(&num_hints, 0, sizeof num_hints);
@@ -1118,8 +1229,7 @@ static int comma_resolve_timeout(const char *host, const char *service, uint64_t
     num_hints.ai_flags = AI_NUMERICHOST;
     if (getaddrinfo(host, service, &num_hints, out_res) == 0 && *out_res) return 0;
 
-    uint64_t now = comma_now_ms();
-    if (now >= deadline) return -1;
+    if (deadline && comma_now_ms() >= deadline) return -1;
     CommaGaiPosix *req = (CommaGaiPosix *)calloc(1, sizeof *req);
     if (!req) return -1;
     size_t hlen = strlen(host) + 1;
@@ -1132,7 +1242,7 @@ static int comma_resolve_timeout(const char *host, const char *service, uint64_t
         free(req);
         return -1;
     }
-    if (pthread_cond_init(&req->cv, NULL) != 0) {
+    if (comma_wake_pipe(req->answered) != 0) {
         pthread_mutex_destroy(&req->mu);
         free(req->host);
         free(req);
@@ -1141,31 +1251,18 @@ static int comma_resolve_timeout(const char *host, const char *service, uint64_t
     req->flags = ai_flags;
     req->refs = 2;
     pthread_t th;
-    if (pthread_create(&th, NULL, comma_gai_posix_thread, req) != 0) {
+    if (__atomic_add_fetch(&comma_gai_live, 1, __ATOMIC_ACQ_REL) > COMMA_GAI_MOST || pthread_create(&th, NULL, comma_gai_posix_thread, req) != 0) {
+        __atomic_sub_fetch(&comma_gai_live, 1, __ATOMIC_ACQ_REL);
         req->refs = 1;
         comma_gai_posix_release(req);
         return -1;
     }
     pthread_detach(th);
 
+    int came = comma_wait_fd(req->answered[0], POLLIN, cancel, deadline);
     int ok = -1;
     pthread_mutex_lock(&req->mu);
-    while (!req->done) {
-        now = comma_now_ms();
-        if (now >= deadline) break;
-        uint64_t rem = deadline - now;
-        uint64_t step = rem > 50 ? 50 : rem;
-        struct timespec ts;
-        clock_gettime(CLOCK_REALTIME, &ts);
-        ts.tv_sec += (time_t)(step / 1000);
-        ts.tv_nsec += (long)((step % 1000) * 1000000ULL);
-        if (ts.tv_nsec >= 1000000000L) {
-            ts.tv_sec += 1;
-            ts.tv_nsec -= 1000000000L;
-        }
-        pthread_cond_timedwait(&req->cv, &req->mu, &ts);
-    }
-    if (req->done && req->rc == 0 && req->res) {
+    if (came > 0 && req->done && req->rc == 0 && req->res) {
         *out_res = req->res;
         req->res = NULL;
         ok = 0;
@@ -1326,86 +1423,58 @@ static void comma_set_timeouts_fd(int fd, int32_t timeout_ms) {
     (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
 }
 
-int32_t comma_sock_connect_timeout(const char *host, int32_t port, int32_t timeout_ms) {
+/* A connected socket (blocking) to `host`:`port`, by the first of its addresses that takes the connection, within
+ * `timeout_ms` (<= 0: as long as the system tries), or until `cancel` is fired (0: none). -2 when the name does not
+ * resolve, or not in time, else -1. */
+int32_t comma_sock_connect_timeout(const char *host, int32_t port, int32_t timeout_ms, int64_t cancel) {
+    if (!host || !*host) return -2;
     char service[16];
     snprintf(service, sizeof service, "%d", (int)port);
     struct addrinfo *res = NULL;
-    uint64_t deadline = 0;
-    if (timeout_ms > 0) {
-        deadline = comma_now_ms() + (uint64_t)timeout_ms;
-        if (comma_resolve_timeout(host, service, deadline, AI_ADDRCONFIG, &res) != 0 || !res) return -2;
-    } else {
-        struct addrinfo hints;
-        memset(&hints, 0, sizeof hints);
-        hints.ai_family = AF_UNSPEC;
-        hints.ai_socktype = SOCK_STREAM;
-        hints.ai_flags = AI_ADDRCONFIG;
-        if (getaddrinfo(host, service, &hints, &res) != 0 || !res) return -2;
-    }
+    uint64_t deadline = timeout_ms > 0 ? comma_now_ms() + (uint64_t)timeout_ms : 0;
+    if (comma_resolve_timeout(host, service, deadline, AI_ADDRCONFIG, cancel, &res) != 0 || !res) return -2;
     int32_t out = -1;
     for (struct addrinfo *a = res; a; a = a->ai_next) {
-        if (timeout_ms > 0 && comma_now_ms() >= deadline) break;
+        if (deadline && comma_now_ms() >= deadline) break;
         int fd = socket(a->ai_family, a->ai_socktype, a->ai_protocol);
         if (fd < 0) continue;
 #ifdef SO_NOSIGPIPE
         int one = 1;
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
 #endif
-        if (timeout_ms <= 0) {
-            int rc;
-            do { rc = connect(fd, a->ai_addr, a->ai_addrlen); } while (rc < 0 && errno == EINTR);
-            if (rc == 0) { out = fd; break; }
-            close(fd);
-            continue;
-        }
-        uint64_t now = comma_now_ms();
-        if (now >= deadline) { close(fd); break; }
-        int32_t rem = (int32_t)(deadline - now);
         comma_set_nonblock_fd(fd, 1);
-        int rc = connect(fd, a->ai_addr, a->ai_addrlen);
-        if (rc == 0) {
+        int waited = 1;
+        int took = connect(fd, a->ai_addr, a->ai_addrlen) == 0;
+        /* (interrupted by a signal, it goes on by itself as one in progress does) */
+        if (!took && (errno == EINPROGRESS || errno == EINTR)) {
+            waited = comma_wait_fd(fd, POLLOUT, cancel, deadline);
+            int so_err = 0;
+            socklen_t slen = sizeof so_err;
+            took = waited > 0 && getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &slen) == 0 && so_err == 0;
+        }
+        if (took) {
             comma_set_nonblock_fd(fd, 0);
             out = fd;
             break;
         }
-        if (errno == EINPROGRESS) {
-            struct pollfd pfd;
-            pfd.fd = fd;
-            pfd.events = POLLOUT;
-            pfd.revents = 0;
-            int pr;
-            do { pr = poll(&pfd, 1, rem); } while (pr < 0 && errno == EINTR);
-            if (pr > 0) {
-                int so_err = 0;
-                socklen_t slen = sizeof so_err;
-                if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &slen) == 0 && so_err == 0) {
-                    comma_set_nonblock_fd(fd, 0);
-                    out = fd;
-                    break;
-                }
-            }
-        }
         close(fd);
+        if (waited < 0) break;
     }
     freeaddrinfo(res);
     return out;
 }
 
-int32_t comma_sock_connect(const char *host, int32_t port) {
-    return comma_sock_connect_timeout(host, port, 0);
-}
-
 /* Every address `host` resolves to (the system resolver, as `comma_sock_connect_timeout` asks it), within `timeout_ms`
  * (<= 0: 5 s), one per line as "4 <IPv4>" or "6 <IPv6>" into `out` (NUL-terminated), for a caller that checks them all
- * and then connects to one by its number. Returns how many; -2 when it does not resolve, or not in time (an answer
- * that comes later is dropped, never used); -3 when they do not all fit in `cap` (never a part of them); -4 for an
- * address of another family. */
-int32_t comma_sock_resolve(const char *host, int32_t timeout_ms, char *out, int32_t cap) {
+ * and then connects to one by its number. Returns how many; -2 when it does not resolve, or not in time or before
+ * `cancel` is fired (0: none) (an answer that comes later is dropped, never used); -3 when they do not all fit in `cap`
+ * (never a part of them); -4 for an address of another family. */
+int32_t comma_sock_resolve(const char *host, int32_t timeout_ms, char *out, int32_t cap, int64_t cancel) {
     if (!host || !*host || !out || cap <= 0) return -3;
     out[0] = '\0';
     uint64_t deadline = comma_now_ms() + (uint64_t)(timeout_ms > 0 ? timeout_ms : 5000);
     struct addrinfo *res = NULL;
-    if (comma_resolve_timeout(host, "443", deadline, 0, &res) != 0 || !res) return -2;
+    if (comma_resolve_timeout(host, "443", deadline, 0, cancel, &res) != 0 || !res) return -2;
     int32_t n = 0;
     int32_t used = 0;
     int32_t rc = 0;
@@ -1976,6 +2045,52 @@ fail:
     return -1;
 }
 
+/* For tests: a port on 127.0.0.1 whose connects do not end soon, its sockets put into `out` (`cap` of them; -1 past the
+ * last) for comma_test_sock_stall_close; the port, or -1. Elsewhere its listener's queue is full, so a connect waits as
+ * for a host that drops what it is sent; Windows refuses then, so there nothing listens, which it takes about 2 s to
+ * say. */
+int32_t comma_test_sock_stall_open(int32_t *out, int32_t cap) {
+    for (int32_t i = 0; i < cap; i++) out[i] = -1;
+    if (cap < 1) return -1;
+#ifdef _WIN32
+    if (!InitOnceExecuteOnce(&comma_wsa_once, comma_wsa_start, NULL, NULL)) return -1;
+#endif
+    struct sockaddr_in la;
+    memset(&la, 0, sizeof la);
+    la.sin_family = AF_INET;
+    la.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    comma_lp_len n = sizeof la;
+    comma_lp_sock l = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (l == COMMA_LP_BAD) return -1;
+    if (bind(l, (struct sockaddr *)&la, sizeof la) != 0 || getsockname(l, (struct sockaddr *)&la, &n) != 0) {
+        comma_lp_close(l);
+        return -1;
+    }
+    out[0] = (int32_t)l;
+#ifndef _WIN32
+    if (listen(l, 1) != 0) return -1;
+    for (int32_t i = 1; i < cap; i++) {
+        int c = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (c < 0) return -1;
+        out[i] = c;
+        comma_set_nonblock_fd(c, 1);
+        if (connect(c, (struct sockaddr *)&la, sizeof la) == 0) continue;
+        if (errno != EINPROGRESS) return -1;
+        if (comma_wait_fd(c, POLLOUT, 0, comma_now_ms() + 300) == 0) return (int32_t)ntohs(la.sin_port);
+    }
+    return -1;
+#else
+    return (int32_t)ntohs(la.sin_port);
+#endif
+}
+
+void comma_test_sock_stall_close(int32_t *socks, int32_t cap) {
+    for (int32_t i = 0; i < cap; i++) {
+        if (socks[i] >= 0) comma_lp_close((comma_lp_sock)socks[i]);
+        socks[i] = -1;
+    }
+}
+
 #ifdef _WIN32
 static int comma_lp_blocked(void) { return WSAGetLastError() == WSAEWOULDBLOCK; }
 static void comma_lp_nonblock(int32_t fd) { comma_set_nonblock((SOCKET)fd, 1); }
@@ -1998,19 +2113,138 @@ static void comma_lp_wait(int32_t fd, int32_t ms, int eof) {
 }
 #endif
 
+#ifdef __APPLE__
+/* What the TLS connection `c` gives, read ahead on a thread of its own. Over a socket std/tls has one thread carry
+ * both ways between it and Network.framework, and that thread waits until what came in is taken: with nobody reading
+ * `c` while its peer sends much, what is written to `c` stops too, until the write's timeout. So `c` is always read
+ * while a pump runs, up to COMMA_AHEAD_MAX held (past it, as without this). Not needed once the pinned Pion has
+ * 3c90845b, "keep a wrapped macOS socket moving both ways". */
+#define COMMA_AHEAD_MAX (16 * 1024 * 1024)
+typedef struct {
+    void *c;
+    pthread_t th;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    uint8_t *buf;
+    size_t off, len, cap;
+    int32_t end; /* (the read that ended it: 0 or less; 1 while it goes on) */
+    int stop;
+} comma_ahead_t;
+
+/* (room for `n` more after what is held; called with `mu`) */
+static int comma_ahead_room(comma_ahead_t *a, size_t n) {
+    if (a->cap - a->len >= n) return 1;
+    size_t held = a->len - a->off;
+    if (a->off >= held && a->cap - held >= n) {
+        memcpy(a->buf, a->buf + a->off, held);
+    } else {
+        size_t cap = a->cap ? a->cap * 2 : 65536;
+        while (cap - held < n) cap *= 2;
+        uint8_t *b = (uint8_t *)malloc(cap);
+        if (!b) return 0;
+        if (held) memcpy(b, a->buf + a->off, held);
+        free(a->buf);
+        a->buf = b;
+        a->cap = cap;
+    }
+    a->off = 0;
+    a->len = held;
+    return 1;
+}
+
+static void *comma_ahead_main(void *arg) {
+    comma_ahead_t *a = (comma_ahead_t *)arg;
+    uint8_t got[16384];
+    char err[128];
+    pthread_mutex_lock(&a->mu);
+    while (!a->stop && a->end > 0) {
+        if (a->len - a->off >= COMMA_AHEAD_MAX) {
+            pthread_cond_wait(&a->cv, &a->mu);
+            continue;
+        }
+        pthread_mutex_unlock(&a->mu);
+        int32_t n = pion_tls_read_ex(a->c, got, (int32_t)sizeof got, -1, err, (int32_t)sizeof err);
+        pthread_mutex_lock(&a->mu);
+        if (n > 0 && comma_ahead_room(a, (size_t)n)) {
+            memcpy(a->buf + a->len, got, (size_t)n);
+            a->len += (size_t)n;
+        } else if (n != -3) {
+            a->end = n > 0 ? -1 : n;
+        }
+        pthread_cond_broadcast(&a->cv);
+    }
+    pthread_mutex_unlock(&a->mu);
+    return NULL;
+}
+
+static comma_ahead_t *comma_ahead_open(void *c) {
+    comma_ahead_t *a = (comma_ahead_t *)calloc(1, sizeof *a);
+    if (!a) return NULL;
+    a->c = c;
+    a->end = 1;
+    pthread_mutex_init(&a->mu, NULL);
+    pthread_cond_init(&a->cv, NULL);
+    if (pthread_create(&a->th, NULL, comma_ahead_main, a) == 0) return a;
+    pthread_cond_destroy(&a->cv);
+    pthread_mutex_destroy(&a->mu);
+    free(a);
+    return NULL;
+}
+
+/* (as `pion_tls_read_ex`: its end only after all that was held) */
+static int32_t comma_ahead_take(comma_ahead_t *a, uint8_t *buf, int32_t cap, int32_t ms) {
+    struct timespec ts = {ms / 1000, (long)(ms % 1000) * 1000000L};
+    pthread_mutex_lock(&a->mu);
+    if (a->off == a->len && a->end > 0) (void)pthread_cond_timedwait_relative_np(&a->cv, &a->mu, &ts);
+    size_t n = a->len - a->off;
+    int32_t r = a->end > 0 ? -2 : a->end;
+    if (n > 0) {
+        if (n > (size_t)cap) n = (size_t)cap;
+        memcpy(buf, a->buf + a->off, n);
+        a->off += n;
+        r = (int32_t)n;
+        pthread_cond_broadcast(&a->cv);
+    }
+    pthread_mutex_unlock(&a->mu);
+    return r;
+}
+
+static void comma_ahead_close(comma_ahead_t *a) {
+    pthread_mutex_lock(&a->mu);
+    a->stop = 1;
+    int going = a->end > 0;
+    pthread_cond_broadcast(&a->cv);
+    pthread_mutex_unlock(&a->mu);
+    if (going) (void)pion_tls_wake(a->c);
+    pthread_join(a->th, NULL);
+    pthread_cond_destroy(&a->cv);
+    pthread_mutex_destroy(&a->mu);
+    free(a->buf);
+    free(a);
+}
+#endif
+
 /* Carries bytes both ways, on the calling thread, between the TLS connection `h` (std/tls's) and the socket `fd`
  * (made non-blocking), until either ends or fails; then shuts `fd` down, so its peer reads the end. `fd` never holds
- * it up: what `h` gave waits in `to_far` (and `h` is not read meanwhile) while `fd`'s bytes keep going to `h`, so
- * both ways move whatever one side's reader does. A write to `fd` with no progress for 10 s, or to `h` (timed out
- * by std/tls, or cut by the caller's interrupt shutting `h`'s socket down), ends it. Both stay the caller's to close. */
+ * it up: what `h` gave waits in `to_far` (and `h` is not read meanwhile, but on Apple's: `comma_ahead_t`) while
+ * `fd`'s bytes keep going to `h`, so both ways move whatever one side's reader does. A write to `fd` with no progress
+ * for 10 s, or to `h` (timed out by std/tls, or cut by the caller's interrupt shutting `h`'s socket down), ends it.
+ * Both stay the caller's to close. */
 int32_t comma_tls_pump(int32_t h, int32_t fd) {
     void *c = comma_tls_conn_get(h);
     uint8_t to_far[16384], buf[16384];
     char err[128];
     int32_t off = 0, len = 0, eof = 0;
     uint64_t due = 0;
+#ifdef __APPLE__
+    comma_ahead_t *ahead = NULL;
+#endif
     if (!c) goto done;
     comma_lp_nonblock(fd);
+#ifdef __APPLE__
+    ahead = comma_ahead_open(c);
+    if (!ahead) goto done;
+#endif
     for (;;) {
         int moved = 0;
         if (off < len) {
@@ -2035,7 +2269,11 @@ int32_t comma_tls_pump(int32_t h, int32_t fd) {
         if (off >= len) {
             if (eof) goto done;
             /* (a 10 ms deadline, so std/tls's buffered records come first and the near end is not kept waiting) */
+#ifdef __APPLE__
+            int32_t n = comma_ahead_take(ahead, to_far, (int32_t)sizeof to_far, 10);
+#else
             int32_t n = pion_tls_read_ex(c, to_far, (int32_t)sizeof to_far, 10, err, (int32_t)sizeof err);
+#endif
             if (n > 0) {
                 off = 0;
                 len = n;
@@ -2048,6 +2286,9 @@ int32_t comma_tls_pump(int32_t h, int32_t fd) {
         }
     }
 done:
+#ifdef __APPLE__
+    if (ahead) comma_ahead_close(ahead);
+#endif
     comma_sock_shutdown(fd);
     return 0;
 }
@@ -2276,13 +2517,14 @@ int32_t comma_local_ipc_listen(const char *addr) {
     return lh;
 }
 
-int32_t comma_local_ipc_accept(int32_t lh, int32_t timeout_ms) {
-    if (lh <= 0 || lh > COMMA_LOCAL_IPC_MAX) return -1;
+/* The listener's next pipe, there to be connected to from now on; INVALID_HANDLE_VALUE where it cannot be made. */
+static HANDLE comma_local_ipc_pipe_new(int32_t lh) {
+    if (lh <= 0 || lh > COMMA_LOCAL_IPC_MAX) return INVALID_HANDLE_VALUE;
     comma_tls_slot_lock();
     comma_local_ipc_listener_t *l = comma_local_ipc_listeners[lh];
     wchar_t *waddr = (l && l->waddr) ? _wcsdup(l->waddr) : NULL;
     comma_tls_slot_unlock();
-    if (!waddr) return -1;
+    if (!waddr) return INVALID_HANDLE_VALUE;
     HANDLE pipe = CreateNamedPipeW(
         waddr,
         PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
@@ -2293,6 +2535,11 @@ int32_t comma_local_ipc_accept(int32_t lh, int32_t timeout_ms) {
         0,
         NULL);
     free(waddr);
+    return pipe;
+}
+
+/* The connection to `pipe` (its own from here on, closed where none comes): as comma_local_ipc_accept. */
+static int32_t comma_local_ipc_pipe_accept(HANDLE pipe, int32_t timeout_ms) {
     if (pipe == INVALID_HANDLE_VALUE) return -1;
     HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
     if (!ev) {
@@ -2336,6 +2583,10 @@ int32_t comma_local_ipc_accept(int32_t lh, int32_t timeout_ms) {
         return -1;
     }
     return h;
+}
+
+int32_t comma_local_ipc_accept(int32_t lh, int32_t timeout_ms) {
+    return comma_local_ipc_pipe_accept(comma_local_ipc_pipe_new(lh), timeout_ms);
 }
 
 void comma_local_ipc_listener_close(int32_t lh) {
@@ -2672,7 +2923,11 @@ int32_t comma_test_local_ipc_finish_write(int32_t h) {
 
 /* Cross-platform background one-shot loopback server helper for unit/E2E tests. */
 typedef struct {
+#ifdef _WIN32
+    HANDLE pipe; /* made before its thread starts, so a caller that connects at once finds it */
+#else
     int32_t lh;
+#endif
     char *resp;
     int32_t resp_len;
     int32_t delay_ms;
@@ -2682,7 +2937,11 @@ typedef struct {
 } comma_ipc_serve_arg_t;
 
 static void comma_ipc_serve_run(comma_ipc_serve_arg_t *arg) {
+#ifdef _WIN32
+    int32_t ch = comma_local_ipc_pipe_accept(arg->pipe, 3000);
+#else
     int32_t ch = comma_local_ipc_accept(arg->lh, 3000);
+#endif
     if (ch > 0) {
         int32_t total = 0;
         if (arg->out_req && arg->out_cap > 0) {
@@ -2744,7 +3003,9 @@ int32_t comma_local_ipc_serve_once_async(
     if (lh <= 0) return -1;
     comma_ipc_serve_arg_t *arg = (comma_ipc_serve_arg_t *)calloc(1, sizeof(comma_ipc_serve_arg_t));
     if (!arg) return -1;
+#ifndef _WIN32
     arg->lh = lh;
+#endif
     arg->delay_ms = delay_ms;
     arg->out_req = out_req;
     arg->out_cap = out_cap;
@@ -2759,8 +3020,10 @@ int32_t comma_local_ipc_serve_once_async(
         arg->resp_len = resp_len;
     }
 #ifdef _WIN32
-    HANDLE th = CreateThread(NULL, 0, comma_ipc_serve_win_thread, arg, 0, NULL);
+    arg->pipe = comma_local_ipc_pipe_new(lh);
+    HANDLE th = arg->pipe == INVALID_HANDLE_VALUE ? NULL : CreateThread(NULL, 0, comma_ipc_serve_win_thread, arg, 0, NULL);
     if (!th) {
+        if (arg->pipe != INVALID_HANDLE_VALUE) CloseHandle(arg->pipe);
         free(arg->resp);
         free(arg);
         return -1;

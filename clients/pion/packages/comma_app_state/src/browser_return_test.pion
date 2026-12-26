@@ -1,0 +1,152 @@
+// A web page the person took from an Agent, handed back (ChatSidebar.tsx `onAgentControlReturned`,
+// `agentControlReturnConversation`, `sanitizeAgentControlReturnUrl`): who is told, once, and what its address keeps.
+
+import "signals"
+
+fn brt_page(m : AppModel, url : String) -> Int {
+  let _ = m.dispatch(AppAction::SetSidebarTab(SidebarTab::Browser))
+  let _ = m.dispatch(AppAction::Surface(SurfaceAct::OpenBrowserTab(url)))
+  m.ui.browser_at.untracked()
+}
+
+fn brt_to(m : AppModel, id : String) -> Unit {
+  let _ = m.dispatch(AppAction::Navigate(Route::Tasks(TasksView::Board, None, Some(id))))
+}
+
+fn brt_taken(m : AppModel, id : Int) -> Unit {
+  let _ = m.dispatch(AppAction::Sidebar(SidebarAct::PageControl(id, Some(BrowserControl::ByAgent))))
+  let _ = m.dispatch(AppAction::Sidebar(SidebarAct::TakeControl(id)))
+}
+
+// (each conversation told and what, as `to|words`, joined)
+fn brt_told(fx : Array[Effect]) -> String {
+  let out : Array[String] = []
+  for e in fx {
+    if e is Effect::SendDirect(to, words, key, replaces) {
+      debug_assert(key.starts_with(browser_return_key) && replaces == "", "under its own key: " + key)
+      out.push(to + "|" + words)
+    }
+  }
+  out.join(",")
+}
+
+fn brt_back(m : AppModel, id : Int) -> String {
+  brt_told(m.dispatch(AppAction::Sidebar(SidebarAct::ReturnControl(id, "yours"))))
+}
+
+fn brt_said(m : AppModel) -> String {
+  let out : Array[String] = []
+  for n in m.ui.notice_queue.untracked() { out.push(n.said) }
+  m.ui.notice_queue.set([])
+  out.join(",")
+}
+
+test "browser P-592: the Agent is told once, as the person hands the page back; not when it is taken, pressed again, or let go of by the Agent" {
+  let m = AppModel::new(tasks=[])
+  brt_to(m, "t-main")
+  let a = brt_page(m, "https://example.com/")
+  let act = fn(s : SidebarAct) -> String { brt_told(m.dispatch(AppAction::Sidebar(s))) }
+  debug_assert(brt_back(m, a) == "", "no Agent in it")
+  debug_assert(act(SidebarAct::PageControl(a, Some(BrowserControl::ByAgent))) == "" && brt_back(m, a) == "", "the Agent's: nothing to hand back")
+  debug_assert(act(SidebarAct::TakeControl(a)) == "", "taken: nobody told")
+  debug_assert(brt_back(m, a) == "t-main|yours" && m.browser_control(a) == Some(BrowserControl::ByAgent), "handed back: told")
+  debug_assert(brt_back(m, a) == "", "pressed again: not told twice")
+  debug_assert(act(SidebarAct::PageControl(a, None)) == "" && brt_back(m, a) == "", "the Agent's time in it up: nobody told")
+  brt_taken(m, a)
+  brt_to(m, "t-other")
+  brt_to(m, "t-main")
+  debug_assert(m.browser_control(a) == Some(BrowserControl::ByHuman), "left and come back to: still the person's")
+  debug_assert(brt_back(m, a) == "t-main|yours", "taken again, handed back again: told again")
+  debug_assert(brt_said(m) == "", "each was told: nothing said to the person")
+}
+
+test "browser P-592: the Task shown last beside the page is told, else the first, else the conversation it stands beside" {
+  let m = AppModel::new(tasks=[])
+  let back = fn(id : Int) -> String { brt_taken(m, id); brt_back(m, id) }
+  brt_to(m, "t-main")
+  for t in ["t-a", "t-b", "t-c"] { let _ = m.dispatch(AppAction::Sidebar(SidebarAct::OpenTask(t))) }
+  let _ = m.dispatch(AppAction::Sidebar(SidebarAct::SelectTab("task:t-b")))
+  let a = brt_page(m, "https://example.com/")
+  debug_assert(back(a) == "t-b|yours", "the Task shown last")
+  // (handed back as another conversation shows: its own is told, never the one shown)
+  brt_taken(m, a)
+  brt_to(m, "t-other")
+  let b = brt_page(m, "https://example.org/")
+  debug_assert(brt_back(m, a) == "t-b|yours" && back(b) == "t-other|yours", "each page its own")
+  brt_to(m, "t-main")
+  let _ = m.dispatch(AppAction::Sidebar(SidebarAct::CloseTab("task:t-b")))
+  debug_assert(back(a) == "t-c|yours", "closed: the one after it")
+  for t in ["task:t-c", "task:t-a"] { let _ = m.dispatch(AppAction::Sidebar(SidebarAct::CloseTab(t))) }
+  debug_assert(back(a) == "t-main|yours", "none left: the conversation")
+  debug_assert(brt_said(m) == "", "nothing said to the person")
+}
+
+test "browser P-592: two pages handed back one after the other are two messages, each ending on its own" {
+  let m = AppModel::new(tasks=[])
+  brt_to(m, "t-main")
+  let keys : Array[String] = []
+  for url in ["https://example.com/", "https://example.org/"] {
+    let id = brt_page(m, url)
+    brt_taken(m, id)
+    for e in m.dispatch(AppAction::Sidebar(SidebarAct::ReturnControl(id, "yours"))) {
+      if e is Effect::SendDirect(_, _, key, _) { keys.push(key) }
+    }
+  }
+  debug_assert(keys.length() == 2, "a message each: \{keys.length()}")
+  let _ = m.dispatch(AppAction::DirectSendSaid(keys[1], 1, ""))
+  let stands = fn(i : Int) -> Option[(Int, String)] { signals::untracked(fn() { m.direct_send_state(keys[i]) }) }
+  debug_assert(stands(0) == Some((0, "")) && stands(1) == Some((1, "")), "the second taken, the first still going")
+}
+
+test "browser P-592: with no conversation to tell, an archived Task's, or a message that could not go, the person is told instead" {
+  let m = AppModel::new(tasks=[], route=Route::Tasks(TasksView::Board, None, None))
+  let a = brt_page(m, "https://example.com/")
+  let _ = brt_said(m)
+  brt_taken(m, a)
+  debug_assert(brt_back(m, a) == "" && m.browser_control(a) == Some(BrowserControl::ByAgent), "handed back, nobody told")
+  debug_assert(brt_said(m) == "chat_browser_control_released", "said here")
+  // (a Task open beside the page is a conversation)
+  let _ = m.dispatch(AppAction::Sidebar(SidebarAct::OpenTask("t-a")))
+  brt_taken(m, a)
+  debug_assert(brt_back(m, a) == "t-a|yours" && brt_said(m) == "", "the Task beside a page")
+  ats_say(m, true)
+  brt_to(m, "t-q4")
+  let q = brt_page(m, "https://example.com/")
+  brt_taken(m, q)
+  debug_assert(brt_back(m, q) == "" && brt_said(m) == "chat_browser_control_released", "an archived Task takes no message")
+  let _ = m.dispatch(AppAction::Sidebar(SidebarAct::ReturnScreen("t-q4", "yours")))
+  debug_assert(brt_said(m) == "remote_screen_control_released", "a screen's the same, in its own words")
+  let _ = m.dispatch(AppAction::DirectSendSaid(browser_return_key + "1", 1, ""))
+  let _ = m.dispatch(AppAction::DirectSendSaid("quick-ask-1", 2, "refused"))
+  debug_assert(brt_said(m) == "", "taken, or another's: nothing")
+  let _ = m.dispatch(AppAction::DirectSendSaid(browser_return_key + "2", 2, "refused"))
+  debug_assert(brt_said(m) == "chat_browser_control_released", "it could not go")
+}
+
+test "browser P-592: the address told keeps its origin and path alone, as `new URL` writes them; none that is not http(s)" {
+  // (each beside what `sanitizeAgentControlReturnUrl` answers it in Node)
+  for c in [
+    ("https://auth.example.com/cb?code=abc&token=s3cret#id_token=xyz", "https://auth.example.com/cb"),
+    ("https://user:pass@example.com/a/b", "https://example.com/a/b"),
+    ("https://user@example.com:8443/a", "https://example.com:8443/a"),
+    ("http://127.0.0.1:3000", "http://127.0.0.1:3000/"),
+    ("https://example.com:443/x", "https://example.com/x"),
+    ("http://example.com:80/#access_token=1", "http://example.com/"),
+    ("HTTPS://EXAMPLE.com/A?B", "https://example.com/A"),
+    ("https://example.com/a b/{tab}?q", "https://example.com/a%20b/%7Btab%7D"),
+    ("https:\\\\example.com\\a?token=1", "https://example.com/a"),
+    ("http://[::1]:8080/x?y", "http://[::1]:8080/x"),
+    ("https://example.com/%3Ftoken", "https://example.com/%3Ftoken"),
+    ("", ""),
+    ("about:blank", ""),
+    ("not an address?token=1", ""),
+    ("https://", ""),
+    ("file:///home/lin/secret.txt", ""),
+    ("data:text/html,secret", ""),
+    ("javascript:alert(1)", ""),
+    ("ftp://example.com/a", ""),
+    ("blob:https://example.com/1234", ""),
+  ] {
+    debug_assert(browser_return_url(c.0) == c.1, c.0 + " -> " + browser_return_url(c.0))
+  }
+}

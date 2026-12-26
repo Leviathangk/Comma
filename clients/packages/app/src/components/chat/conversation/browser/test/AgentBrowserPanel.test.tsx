@@ -436,6 +436,57 @@ it("goes to a typed address only while the reader controls the tab, and moves be
   expect(places).toEqual(["docked", "closed"]);
 });
 
+it("clears uncommitted invalid address draft and alert when control returns to the agent", async () => {
+  const binding = {
+    agent_id: "agent",
+    session_id: "session",
+    status: "ready",
+    control: "human" as const,
+    busy: false,
+    updated_at: "2026-09-28T00:00:00.000000Z",
+  };
+  let view: Record<string, unknown> = {
+    tabs: [{ tab_id: "tab", title: "Example", url: "https://example.com/path" }],
+    tab: "tab",
+    status: "human",
+    controlling: true,
+    error: null,
+    pending: false,
+    frame: frame(1),
+  };
+  const core = createScriptedCore({
+    values: (topic) => (topic.topic === "browserView" ? view : undefined),
+    calls: () => null,
+  });
+  render(
+    core.wrap(
+      <AgentBrowserPanel
+        workspaceId="workspace"
+        id="browser-panel"
+        binding={binding}
+        onRefresh={() => {}}
+      />
+    )
+  );
+
+  const address = await screen.findByRole("textbox", { name: "Address" });
+  expect(address).toHaveValue("https://example.com/path");
+  fireEvent.change(address, { target: { value: "javascript:alert(1)" } });
+  fireEvent.submit(address.closest("form")!);
+  await screen.findByText("Enter an http or https address.");
+
+  act(() => {
+    view = { ...view, controlling: false, status: "agent" };
+    core.changed("browserView");
+  });
+
+  await waitFor(() =>
+    expect(screen.queryByText("Enter an http or https address.")).toBeNull()
+  );
+  expect(address).toHaveAttribute("readonly");
+  expect(address).toHaveValue("example.com/path");
+});
+
 it("sizes the floating window to its content: as wide as asked, narrower where the chat is too short", () => {
   const area = { width: 1400, height: 900, top: 44 };
   const shape = { chrome: 100, ratio: 16 / 9 };

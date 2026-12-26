@@ -1,5 +1,5 @@
 /**
- * Global rendered stroke width for Central interface icons.
+ * Global rendered stroke width for interface icons.
  *
  * Individual icon instances do not accept a stroke-width override. The CSS
  * generator publishes this value to every UI surface. Central's smaller

@@ -36,6 +36,9 @@ defmodule CommaWeb.PersonalIMSendEndpointsTest do
           match?({:ok, _}, Jason.decode(raw)) ->
             Jason.decode!(raw)
 
+          String.starts_with?(raw, "--") ->
+            raw
+
           true ->
             URI.decode_query(raw)
         end
@@ -295,6 +298,72 @@ defmodule CommaWeb.PersonalIMSendEndpointsTest do
       assert api_req.path == "/open-apis/im/v1/messages"
       assert api_req.authorization == "Bearer u-token-#{provider}"
       assert Jason.decode!(api_req.body["content"])["text"] == long_text
+    end
+
+    test "#{provider}: sends a workspace image as the owner" do
+      provider = unquote(provider)
+      env = setup_owner_workspace!(provider)
+
+      {:ok, _} =
+        SalixIM.Ports.AgentWorkspace.write(env.ctx.agent_id, "/chart.png", "png-bytes")
+
+      FakeOpenApi.route("POST", "/open-apis/im/v1/images", %{
+        "code" => 0,
+        "data" => %{"image_key" => "img_1"}
+      })
+
+      args = %{
+        "provider" => provider,
+        "target_type" => "chat_id",
+        "target_id" => "oc_e2e_1",
+        "image_path" => "/chart.png"
+      }
+
+      assert %{"status" => "sent", "message_id" => "om_e2e_1"} =
+               args |> PersonalIMSend.send_message(env.ctx) |> Jason.decode!()
+
+      assert [upload, sent] = Enum.filter(FakeOpenApi.requests(), &(&1.method == "POST"))
+      assert upload.path == "/open-apis/im/v1/images"
+      assert upload.body =~ "png-bytes"
+      assert upload.authorization == "Bearer u-token-#{provider}"
+      assert sent.authorization == "Bearer u-token-#{provider}"
+      assert Jason.decode!(sent.body["content"]) == %{"image_key" => "img_1"}
+
+      FakeOpenApi.reset()
+
+      assert {:tool_failure, _, "invalid_image", "user_reportable", _, []} =
+               PersonalIMSend.send_message(%{args | "image_path" => "/missing.png"}, env.ctx)
+
+      refute Enum.any?(FakeOpenApi.requests(), &(&1.method == "POST"))
+    end
+
+    test "#{provider}: joins a public group as the owner, unless the organization disables im_speak" do
+      provider = unquote(provider)
+      org_id = unique("org")
+      env = setup_owner_workspace!(provider, org_id: org_id)
+      args = %{"provider" => provider, "chat_id" => "oc_public"}
+
+      assert %{"status" => "joined", "chat_id" => "oc_public"} =
+               args |> PersonalIMSend.join_chat(env.ctx) |> Jason.decode!()
+
+      assert [joined] = Enum.filter(FakeOpenApi.requests(), &(&1.method == "PATCH"))
+      assert joined.path == "/open-apis/im/v1/chats/oc_public/members/me_join"
+      assert joined.authorization == "Bearer u-token-#{provider}"
+
+      FakeOpenApi.reset()
+
+      :persistent_term.put({FakeCftBridge, :policies}, %{
+        org_id => %{
+          require_directory_email_match: false,
+          personal_im_attribution_suffix: false,
+          disabled_personal_im_capabilities: ["im_speak"]
+        }
+      })
+
+      assert {:tool_failure, _, "capability_disabled_by_org_policy", "user_reportable", _, []} =
+               PersonalIMSend.join_chat(args, env.ctx)
+
+      refute Enum.any?(FakeOpenApi.requests(), &(&1.method == "PATCH"))
     end
 
     test "#{provider}: reply_to_message_id rejects non-chat_id targets" do

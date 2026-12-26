@@ -1,0 +1,93 @@
+// Settings' Try on desktop: where its sample card goes, what the card host is told, the sample screenshot's picture.
+
+import "base64"
+import "comma_app_state"
+import "comma_bridge"
+import "comma_protocol"
+import "json"
+import "png"
+import "ui"
+import "view"
+
+fn ps_rect(x : Double, y : Double, width : Double, height : Double) -> SensorRect {
+  SensorRect::{ x, y, width, height }
+}
+
+test "try on desktop: M-39 the card goes over the message box, wherever its window is and however it is zoomed" {
+  let window = Some((ps_rect(100.0, 50.0, 1200.0, 828.0), ps_rect(100.0, 78.0, 1200.0, 800.0)))
+  debug_assert(proactivity_try_anchor((300.4, 200.0, 420.0, 44.0), 1.0, (1200.0, 800.0), window) == Some(ps_rect(400.0, 278.0, 420.0, 44.0)), "under the title bar, in whole points")
+  // (zoomed to 125 %: its content is laid out in 960 × 640)
+  debug_assert(proactivity_try_anchor((240.0, 160.0, 336.0, 44.0), 0.8, (960.0, 640.0), window) == Some(ps_rect(400.0, 278.0, 420.0, 55.0)), "zoomed")
+}
+
+test "try on desktop: M-39 no box, or another window's place: the foot of the window, in its middle; no window: none" {
+  let window = Some((ps_rect(-1000.0, 50.0, 1200.0, 828.0), ps_rect(-1000.0, 78.0, 1200.0, 800.0)))
+  let foot = Some(ps_rect(-640.0, 758.0, 480.0, 36.0))
+  debug_assert(proactivity_try_anchor((0.0, 0.0, 0.0, 0.0), 1.0, (1200.0, 800.0), window) == foot, "no box")
+  debug_assert(proactivity_try_anchor((300.0, 200.0, 420.0, 44.0), 1.0, (900.0, 800.0), window) == foot, "not the window the box is in")
+  debug_assert(proactivity_try_anchor((300.0, 200.0, 420.0, 44.0), 1.0, (1200.0, 700.0), window) == foot, "nor by its height")
+  let sized = fn(w : Double) { proactivity_try_anchor((0.0, 0.0, 0.0, 0.0), 1.0, (w, 800.0), Some((ps_rect(0.0, 0.0, w, 800.0), ps_rect(0.0, 0.0, w, 800.0)))) }
+  debug_assert(sized(500.0) == Some(ps_rect(48.0, 680.0, 404.0, 36.0)), "48 clear at either side")
+  debug_assert(sized(300.0) == Some(ps_rect(30.0, 680.0, 240.0, 36.0)), "never under 240")
+  debug_assert(proactivity_try_anchor((300.0, 200.0, 420.0, 44.0), 1.0, (1200.0, 800.0), None) is None, "no window known")
+}
+
+test "try on desktop: M-39 the sample screenshot's picture is the Electron app's, pixel for pixel" {
+  let bytes = match base64::decode(proactivity_sample_thumbnail().unwrap_or("")) {
+    Ok(b) => b
+    Err(_) => panic("base64")
+  }
+  let p = match png::decode(bytes) {
+    Ok(p) => p
+    Err(_) => panic("a PNG")
+  }
+  debug_assert(p.width == 144 && p.height == 144, "144 × 144")
+  let at = fn(x : Int, y : Int) { let k = (y * 144 + x) * 4; (p.rgba[k].to_int(), p.rgba[k + 1].to_int(), p.rgba[k + 2].to_int(), p.rgba[k + 3].to_int()) }
+  debug_assert(at(0, 0) == (90, 150, 200, 255) && at(143, 0) == (90, 150, 255, 255) && at(0, 143) == (90, 210, 200, 255), "sky to sea")
+  debug_assert(at(20, 40) == (90, 167, 208, 255) && at(20, 41) == (210, 207, 208, 255) && at(72, 48) == (210, 210, 228, 255), "the pale band")
+  // (every pixel, summed as node sums `proactivitySampleThumbnail`'s: proactivity/index.ts)
+  let mut sum = 0L
+  for i in 0..<144 * 144 {
+    sum = (sum * 31L + (p.rgba[i * 4].to_int() * 65536 + p.rgba[i * 4 + 1].to_int() * 256 + p.rgba[i * 4 + 2].to_int()).to_int64()) % 1000003L
+  }
+  debug_assert(sum == 109881L, "all of it: \{sum}")
+}
+
+// (the card the host is told to show)
+fn ps_shown(link : ProactivityChildLink) -> json::Json {
+  let mut out = json::Json::null()
+  for line in link.take() {
+    match json::parse(line) {
+      Ok(v) if v.get_str("type") == Some("show") => out = v
+      _ => ()
+    }
+  }
+  out
+}
+
+test "try on desktop: M-39 what the page asks reaches the card host: its place, and a picture for the screenshot alone" {
+  let t = ui::Tester::tree(fn(_r : view::View) { () }, w=1200.0, h=800.0)
+  t.frame()
+  let app = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 7L), comma_bridge::apply_settings)
+  let b = comma_bridge::Bridge::new(app.ports(fn(_u : String) { () }, comma_app_state::Platform::MacOS, true))
+  let (w, ctx) : (ui::Worker[FileCardWorkerCmd, FileCardWorkerEv], ui::WorkerCtx[FileCardWorkerCmd, FileCardWorkerEv]) = ui::Worker::pair()
+  let h = ProactivityHost::new(Some(w), None, supported=true, now_ms=fn() { 10_000L })
+  h.set_helper_paths("/App/ProactiveFileCardHost", "/App/CommaComputerUseHelper.app")
+  let window = fn() { Some((ps_rect(100.0, 50.0, 1200.0, 828.0), ps_rect(100.0, 78.0, 1200.0, 800.0))) }
+  h.settings_cmd(comma_app_state::ProactivityCmd::TryOnDesktop("image", (300.0, 200.0, 420.0, 44.0)), b, None, window~)
+  let link = match ctx.recv() {
+    Some(FileCardWorkerCmd::Run(_, _, l)) => l
+    _ => panic("the card host started")
+  }
+  ctx.emit(FileCardWorkerEv::Line(1, "{\"type\":\"ready\"}"))
+  h.drain()
+  let first = ps_shown(link)
+  let words = json::stringify(first).unwrap_or("")
+  debug_assert(words.contains("\"x\":400") && words.contains("\"y\":278") && words.contains("\"width\":420"), "over the box: " + words.slice(0, 200))
+  debug_assert(words.contains(proactivity_sample_thumbnail().unwrap_or("none")), "its picture")
+  h.settings_cmd(comma_app_state::ProactivityCmd::TryOnDesktop("file", (300.0, 200.0, 420.0, 44.0)), b, None, window=fn() { None })
+  let second = json::stringify(ps_shown(link)).unwrap_or("")
+  debug_assert(second.contains("\"x\":480") && second.contains("\"y\":360"), "no window known: the set spot")
+  debug_assert(!second.contains(proactivity_sample_thumbnail().unwrap_or("none")), "a document has none")
+  t.dispose()
+}

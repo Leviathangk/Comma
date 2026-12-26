@@ -228,20 +228,59 @@ fn dtt_cell(t : ui::Tester, row : Int, column : Int) -> (Double, Double, Double,
   t.get(view::Role::Group, label=msg("file_preview_document_table_row") + " \{row} · " + msg("file_preview_document_table_column") + " \{column}").rect
 }
 
-test "P-636 document table: columns that say as much share the page, none under 7rem; more than the page has room for go sideways, the page does not" {
-  for c in [(3, 200.0), (4, 150.0), (8, 112.0)] {
-    let (e, t) = de_tree("tb-wide", dtt_wide(c.0))
+// (Electron's own editor drawn at these widths: 193.5 for each of two columns in 388, 144 for each of five in it, the table
+// 721 wide)
+test "P-636 document table: an edited table's columns are alike whatever they say, none under 9rem; more than the page has room for go sideways, the page does not" {
+  for c in [(2, 388.0, 193.5), (3, 388.0, 144.0), (5, 388.0, 144.0), (3, 600.0, 599.0 / 3.0), (4, 600.0, 149.75), (5, 600.0, 144.0), (8, 600.0, 144.0)] {
+    let (cols, room, wide) = c
+    // (the first column says one letter, the last a sentence)
+    let line = fn(cell : (Int) -> String) -> String { let out : Array[String] = []; for i in 0..<cols { out.push(cell(i)) }; "| " + out.join(" | ") + " |\n" }
+    let (_, t) = de_tree("tb-wide", "Over\n\n" + line(fn(i) { "H\{i}" }) + line(fn(_i) { "---" }) + line(fn(i) { if i == cols - 1 { "all that is still to be done before the week ends" } else { "c" } }) + "\nUnder\n", wide=room + 40.0)
     let page = t.get(view::Role::Table, label=msg("file_preview_document_block_table")).rect
+    debug_assert(page.2 == room, "the page has \{page.2}")
+    for i in 0..<cols {
+      let w = dtt_cell(t, 1, i + 1).2
+      debug_assert((w - wide).abs() < 0.3, "column \{i + 1} of \{cols} in \{room}: \{w}, not \{wide}")
+    }
     let first = dtt_cell(t, 1, 1)
-    debug_assert((first.2 - c.1).abs() < 1.0, "\{c.0} columns: \{first.2} of \{page.2}")
-    t.wheel_with(first.0 + 20.0, first.1 + 10.0, 120.0, 0.0, 0)
+    t.wheel_with(first.0 + 20.0, first.1 + 10.0, 3000.0, 0.0, 0)
     t.run_for(600.0)
     let moved = first.0 - dtt_cell(t, 1, 1).0
-    debug_assert(if c.0 == 8 { moved > 100.0 } else { moved == 0.0 }, "\{c.0} columns moved by \{moved}")
+    let over = wide * cols.to_double() + 1.0 - room
+    debug_assert((moved - (if over > 1.0 { over } else { 0.0 })).abs() < 0.6, "\{cols} columns in \{room} moved by \{moved}, not \{over}")
     debug_assert(t.get(view::Role::Table, label=msg("file_preview_document_block_table")).rect.0 == page.0, "the page stays")
     t.dispose()
     doc_editing_close("tb-wide")
   }
+}
+
+test "P-636 document table: a wheel turned down over a table moved sideways moves the page under it, and the table no further" {
+  let mut md = dtt_wide(8)
+  for i in 0..<40 { md = md + "\nWords \{i} under it.\n" }
+  let e = doc_editing_open("tb-down", md, "v1")
+  ui::set_pointing(None)
+  let t = ui::Tester::tree(fn(r : view::View) {
+    let layer = comma_ui::Layer::new()
+    comma_ui::layer_node(r, layer)
+    let _ = r.box(fn(p : view::View) -> Unit {
+      let _ = p.width(view::Live::Is(Some(420.0))).height(view::Live::Is(Some(500.0))).scrolls(view::Scroll::new(), fn(held : view::View) -> Unit {
+        document_writer_node(held, layer, "Plan.md", md, e, open_link=fn(_h : String) { () })
+      })
+    })
+  }, w=900.0, h=800.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(300.0)
+  let was = dtt_cell(t, 2, 2)
+  debug_assert(was.2 == 144.0, "in a sidebar: \{was.2}")
+  t.wheel_with(was.0 + 20.0, was.1 + 10.0, 60.0, 0.0, 0)
+  t.run_for(600.0)
+  let aside = dtt_cell(t, 2, 2)
+  debug_assert(aside.0 < was.0 - 30.0 && aside.1 == was.1, "sideways alone: \{aside.0} \{aside.1} from \{was.0} \{was.1}")
+  t.wheel_with(aside.0 + 20.0, aside.1 + 10.0, 0.0, 90.0, 0)
+  t.run_for(600.0)
+  let down = dtt_cell(t, 2, 2)
+  debug_assert(down.0 == aside.0 && down.1 < aside.1 - 50.0, "down alone: \{down.0} \{down.1} from \{aside.0} \{aside.1}")
+  t.dispose()
+  doc_editing_close("tb-down")
 }
 
 test "P-636 table: a column at its least has its longest word whole, whatever part of a point it ends in" {
@@ -250,12 +289,28 @@ test "P-636 table: a column at its least has its longest word whole, whatever pa
   debug_assert(widths == [82.0, 112.0] && all == 194.0, "\{widths[0]} and \{widths[1]}, \{all} in all")
 }
 
-test "P-636 document table: a column is as wide as what it says takes, so its longest word stays whole beside short ones" {
-  let (e, t) = de_tree("tb-word", "Over\n\n| A | B | C | D | E |\n| --- | --- | --- | --- | --- |\n| a | b | c | d | Internationalization |\n| a | b | c | d | e |\n\nUnder\n", wide=300.0)
+// (`md` read on its page, `wide` across)
+fn dtt_read(md : String, wide : Double) -> ui::Tester {
+  let t = ui::Tester::tree(fn(r : view::View) {
+    let _ = r.box(fn(p : view::View) -> Unit {
+      let _ = p.width(view::Live::Is(Some(wide)))
+      let _ = document_reader_node(p, "Plan.md", md, open_link=fn(_h : String) { () })
+    })
+  }, w=900.0, h=800.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(300.0)
+  t
+}
+
+test "P-636 document table: read, a column is as wide as what it says takes; edited, as wide as the others, a long word going on under itself in it" {
+  let md = "Over\n\n| A | B | C | D | E |\n| --- | --- | --- | --- | --- |\n| a | b | c | d | Internationalization |\n| a | b | c | d | e |\n\nUnder\n"
+  let r = dtt_read(md, 420.0)
+  let (long, short) = (dtt_cell(r, 2, 5), dtt_cell(r, 3, 5))
+  debug_assert(long.3 == short.3 && long.2 > 2.0 * dtt_cell(r, 2, 1).2, "read, on one line: \{long.3} tall, not \{short.3}, \{long.2} wide")
+  r.dispose()
+  let (e, t) = de_tree("tb-word", md, wide=428.0)
   let (long, short) = (dtt_cell(t, 2, 5), dtt_cell(t, 3, 5))
-  debug_assert(long.3 == short.3, "on one line: \{long.3} tall, not \{short.3}, \{long.2} wide")
-  // (the handle stands on the column as it is laid out)
-  // (line 6 is the first "a")
+  debug_assert(long.2 == dtt_cell(t, 2, 1).2 && long.3 == short.3 + comma_tokens::type_small.line, "edited: \{long.2} wide, \{long.3} tall beside \{short.3}")
+  // (line 6 is the first "a": the handle stands on the column as it is laid out)
   de_tap(e, t, 6, 0)
   let cell = dtt_cell(t, 2, 1)
   let (x, _) = dtt_middle(dtt_button(t, "column"))
@@ -323,6 +378,31 @@ test "P-636 document table: a column dragged goes to the edge under the pointer 
   doc_editing_close("tb-wide4")
 }
 
+test "P-636 document table: a column lifted by its handle in a table moved sideways stands over that column" {
+  let (e, t) = de_tree("tb-wide6", dtt_wide(8))
+  let page = t.get(view::Role::Table, label=msg("file_preview_document_block_table")).rect
+  t.wheel_with(page.0 + 200.0, page.1 + 20.0, 2000.0, 0.0, 0)
+  t.run_for(600.0)
+  de_tap(e, t, 15, 0)
+  let (x, y) = dtt_middle(dtt_button(t, "column"))
+  t.press_at(x, y)
+  t.move_to(x + 30.0, y)
+  t.run_for(300.0)
+  let cell = dtt_cell(t, 1, 7)
+  let ground = comma_ui::alpha(comma_ui::colors().fg_brand_primary, 0.1)
+  let mut seen = false
+  for d in t.drawn() {
+    if d.ground == ground {
+      seen = true
+      debug_assert((d.x - cell.0).abs() < 1.0 && (d.w - cell.2).abs() < 1.0, "over it: \{d.x} \{d.w} of \{cell.0} \{cell.2}")
+    }
+  }
+  debug_assert(seen, "lifted")
+  t.release(x + 30.0, y)
+  t.dispose()
+  doc_editing_close("tb-wide6")
+}
+
 test "P-636 document table: a drag past its window's edge selects no cell the window does not show" {
   let (e, t) = de_tree("tb-wide5", dtt_wide(8))
   let page = t.get(view::Role::Table, label=msg("file_preview_document_block_table")).rect
@@ -339,16 +419,15 @@ test "P-636 document table: a drag past its window's edge selects no cell the wi
   doc_editing_close("tb-wide5")
 }
 
-test "P-673 document table: its columns share it by their words, a moment after they are written too; the menu ticks how a column stands" {
+test "P-673 document table: its columns stay as they are whatever is written in them; the menu ticks how a column stands" {
   let (e, t) = de_tree("tb-share", "| A | B |\n| --- | --- |\n| a | what the second column says is longer |\n| | |\n")
   let wide = fn(c : Int) -> Double { t.get(view::Role::Group, label=msg("file_preview_document_table_row") + " 1 · " + msg("file_preview_document_table_column") + " \{c}").rect.2 }
   let (a, b) = (wide(1), wide(2))
-  debug_assert(b > 2.0 * a, "by its words: \{a} \{b}")
+  debug_assert(a == b, "alike: \{a} \{b}")
   de_tap(e, t, 2, 1)
   t.type_text("nd now the first column says as much or more than it")
-  debug_assert((wide(1) - a).abs() < 0.5, "still as it is typed: \{wide(1)}")
   t.run_for(600.0)
-  debug_assert(wide(1) > wide(2) && (wide(1) + wide(2) - a - b).abs() < 1.0, "shared again: \{wide(1)} \{wide(2)}")
+  debug_assert(wide(1) == a && wide(2) == b, "still once it is written: \{wide(1)} \{wide(2)}")
   dtt_menu(t, "column", "align_center")
   let (x, y) = dtt_middle(dtt_button(t, "column"))
   t.run_for(600.0)
@@ -371,7 +450,10 @@ test "P-636 document table: a column set to the middle or the end has its words 
       let at = cell.0 + comma_tokens::space_xl + (if side == 0.0 { 0.0 } else { (room - words.2) * side })
       debug_assert((words.0 - at).abs() < 1.0 && (side == 0.0 || words.2 < room - 10.0), "\{de_words(e, i + 1)} at \{c.1}: \{words.0} \{words.2} in \{cell.0} \{cell.2}")
     }
-    // (what an input method composes there is on its line too)
+    // (what an input method composes there is on its line too, the last column brought into sight)
+    let at = dtt_cell(t, 1, 1)
+    t.wheel_with(at.0 + 20.0, at.1 + 10.0, 300.0, 0.0, 0)
+    t.run_for(600.0)
     de_tap(e, t, 6, 6)
     let was = de_rect(e, 6)
     t.compose("ni hao")
@@ -381,4 +463,134 @@ test "P-636 document table: a column set to the middle or the end has its words 
     t.dispose()
     doc_editing_close(id)
   }
+}
+
+// (a table of `rows` by `cols`, each cell saying its place)
+fn dtt_big(rows : Int, cols : Int) -> String {
+  let sb = StringBuilder::new()
+  for r in 0..<rows {
+    for c in 0..<cols { sb.write_string("| \{r}.\{c} ") }
+    sb.write_string("|\n")
+    if r == 0 {
+      for _ in 0..<cols { sb.write_string("| --- ") }
+      sb.write_string("|\n")
+    }
+  }
+  sb.to_string()
+}
+
+// (the page's own guard stops it where one change is told to 64 at once)
+test "D-22 document table: in one of 1,800 cells a caret, cells selected, a word written, tell no more than what changes" {
+  for shape in [(30, 60), (60, 30), (3, 80)] {
+    let (rows, cols) = shape
+    let id = "tb-big-\{rows}"
+    let (e, t) = de_tree(id, dtt_big(rows, cols))
+    de_tap(e, t, cols + 1, 1)
+    de_tap(e, t, cols + 2, 1)
+    debug_assert(dtt_tints(t) == 0, "a caret alone")
+    // (from the header's second cell to the second row's third: two rows of two)
+    let from = de_rect(e, 1)
+    let to = de_rect(e, cols + 2)
+    t.run_for(600.0)
+    t.press_at(from.0 + 2.0, from.1 + 8.0)
+    t.move_to(to.0 + 2.0, to.1 + 8.0)
+    t.run_for(50.0)
+    t.move_to(to.0 + 3.0, to.1 + 8.0)
+    t.run_for(50.0)
+    t.release(to.0 + 3.0, to.1 + 8.0)
+    t.run_for(300.0)
+    debug_assert(dtt_tints(t) == 4, "four cells: \{dtt_tints(t)}")
+    de_tap(e, t, cols + 1, 1)
+    debug_assert(dtt_tints(t) == 0, "a caret again: \{dtt_tints(t)}")
+    // (a long word leaves its column as it is, every cell of it)
+    let was = de_rect(e, 2).0 - de_rect(e, 1).0
+    de_say(e, cols + 1, "Extraordinarily-long")
+    t.run_for(1000.0)
+    let now = de_rect(e, 2).0 - de_rect(e, 1).0
+    debug_assert(now == was, "as wide: \{was} \{now}")
+    for r in 0..<rows {
+      debug_assert((de_rect(e, r * cols + 2).0 - de_rect(e, r * cols + 1).0 - now).abs() < 0.1, "row \{r} as the header")
+    }
+    t.click(view::Role::Button, label=msg("file_preview_document_table_select"))
+    t.run_for(300.0)
+    debug_assert(dtt_tints(t) > 4, "every cell in sight: \{dtt_tints(t)}")
+    t.dispose()
+    doc_editing_close(id)
+  }
+}
+
+test "P-636 document table: a page made narrower narrows a table of 900 cells with it, down to its columns' least" {
+  let e = doc_editing_open("tb-room", dtt_big(300, 3), "v1")
+  ui::set_pointing(None)
+  let wide = signals::signal(700.0)
+  let t = ui::Tester::tree(fn(r : view::View) {
+    let layer = comma_ui::Layer::new()
+    comma_ui::layer_node(r, layer)
+    let _ = r.box(fn(p : view::View) -> Unit {
+      let _ = p.width(view::Live::By(fn() { Some(wide.get()) }))
+      document_editor_node(p, layer, e)
+    })
+  }, w=900.0, h=800.0, theme=comma_ui::ui_theme, platform=0)
+  for w in [(700.0, 233.0), (550.0, 183.0), (388.0, 144.0)] {
+    wide.set(w.0)
+    t.run_for(300.0)
+    for row in [1, 2, 300] {
+      for c in 1..<4 { debug_assert((dtt_cell(t, row, c).2 - w.1).abs() < 0.3, "row \{row}, column \{c} in \{w.0}: \{dtt_cell(t, row, c).2}") }
+    }
+  }
+  t.dispose()
+  doc_editing_close("tb-room")
+}
+
+test "P-636 document table: read on a page made narrower, the column that goes on under itself gives up the room, those of a word or two keep theirs" {
+  let md = "| A | B | C |\n| --- | --- | --- |\n| a | what the second column says is longer than the others | some words |\n"
+  let at = fn(t : ui::Tester) -> Array[Double] { [dtt_cell(t, 2, 1).2, dtt_cell(t, 2, 2).2, dtt_cell(t, 2, 3).2] }
+  let wide = signals::signal(800.0)
+  let t = ui::Tester::tree(fn(r : view::View) {
+    let _ = r.box(fn(p : view::View) -> Unit {
+      let _ = p.width(view::Live::By(fn() { Some(wide.get()) }))
+      let _ = document_reader_node(p, "Plan.md", md, open_link=fn(_h : String) { () })
+    })
+  }, w=900.0, h=800.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(300.0)
+  wide.set(420.0)
+  t.run_for(300.0)
+  let was = at(t)
+  wide.set(340.0)
+  t.run_for(300.0)
+  let now = at(t)
+  debug_assert((was[0] - now[0]).abs() < 0.3 && (was[2] - now[2]).abs() < 0.3, "the short ones: \{was[0]} \{was[2]}, then \{now[0]} \{now[2]}")
+  debug_assert((was[1] - now[1] - 80.0).abs() < 0.3, "the long one: \{was[1]}, then \{now[1]}")
+  t.dispose()
+}
+
+test "D-22 document table: cells selected into the header leave its other cells their ground; drawn anew, the page shows them selected still" {
+  let (e, t) = de_tree("tb-head", dtt_md)
+  let ground = comma_ui::colors().markdown_bg_table
+  let whole = dct_on(t, ground)
+  debug_assert(whole.length() == 1, "one ground for the header: \{whole.length()}")
+  // (from "A" to "b")
+  let from = de_rect(e, 1)
+  let to = de_rect(e, 5)
+  t.run_for(600.0)
+  t.press_at(from.0 + 2.0, from.1 + 8.0)
+  t.move_to(to.0 + 2.0, to.1 + 8.0)
+  t.run_for(50.0)
+  t.move_to(to.0 + 3.0, to.1 + 8.0)
+  t.run_for(50.0)
+  t.release(to.0 + 3.0, to.1 + 8.0)
+  t.run_for(300.0)
+  debug_assert(dtt_tints(t) == 4, "four cells: \{dtt_tints(t)}")
+  let left = dct_on(t, ground)
+  debug_assert(left.length() == 1 && left[0].w < whole[0].w / 2.0 && left[0].x > de_rect(e, 2).0, "C's alone: \{left.length()}")
+  de_tap(e, t, 4, 1)
+  let back = dct_on(t, ground)
+  debug_assert(dtt_tints(t) == 0 && back.length() == 1 && back[0].w == whole[0].w, "a caret: the header's one ground again: \{back.length()}")
+  t.click(view::Role::Button, label=msg("file_preview_document_table_select"))
+  t.run_for(300.0)
+  t.dispose()
+  let again = de_tree_open(e)
+  debug_assert(dtt_tints(again) == 9 && dct_on(again, ground).length() == 0, "drawn anew: \{dtt_tints(again)}")
+  again.dispose()
+  doc_editing_close("tb-head")
 }

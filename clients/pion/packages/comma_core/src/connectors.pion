@@ -11,7 +11,8 @@
 // Bounds: one read in flight per channel; one change at a time per channel, a read it overtook never applied; one poll
 // timer per channel, only while its page is shown (`Open` until `Close`) and at most `CHANNEL_MAX_CHECKS` times
 // (`TAILNET_MAX_CHECKS`) without the person acting, then said as a failure Refresh answers. A QR address and a
-// connection code are kept in memory only. All of it belongs to the signed-in account and the current workspace: another account or workspace
+// connection code are kept in memory only; Tailscale's status and devices, without its login link, on the device too
+// (`tailnet:<workspace>`, the account's: gone with its sign-out). All of it belongs to the signed-in account and the current workspace: another account or workspace
 // starts from nothing (`forget_connectors`), a closed lease drops what was under way (`close_connectors`).
 
 import "comma_protocol"
@@ -462,9 +463,51 @@ fn channel_path(ws : String, ch : String) -> String {
 
 // What a page of `ch` shows, read unless a change is under way (it reads it itself): Signal's number too.
 fn Core::conn_read(self : Core, ch : String) -> Unit {
+  if ch == "tailnet" {
+    self.restore_tailnet()
+  }
   self.conn_get(ch)
   if ch == "signal" {
     self.conn_get("signal_number")
+  }
+}
+
+// Tailscale's status and devices as last read on this device (`tailnet.ts`), shown until the server answers.
+fn Core::restore_tailnet(self : Core) -> Unit {
+  let ws = match self.conn_ws() {
+    Some(ws) => ws
+    None => return
+  }
+  let s = self.conn
+  if s.tailnet.is_some() {
+    return
+  }
+  match self.kept_json("tailnet:" + ws) {
+    Some(v) =>
+      match comma_protocol::decode_tailnet_doc(v, ws) {
+        Some((status, peers)) => {
+          s.tailnet = Some(status)
+          s.peers = peers
+          self.bump_conn()
+        }
+        None => ()
+      }
+    None => ()
+  }
+}
+
+fn Core::keep_tailnet(self : Core) -> Unit {
+  let s = self.conn
+  match s.tailnet {
+    Some(t) if s.workspace != "" => {
+      let what = "tailnet:" + s.workspace
+      let doc = comma_protocol::tailnet_doc(s.workspace, t, s.peers)
+      // (read every 3 s while the node waits: only a change is written)
+      if self.kept.get(self.acct_key(what)) != Some(comma_protocol::encode(doc)) {
+        self.put_kept(what, doc)
+      }
+    }
+    _ => ()
   }
 }
 
@@ -954,6 +997,7 @@ fn Core::conn_apply(self : Core, ch : String, v : json::Json) -> Bool {
           let _ = self.conn_request("GET", comma_protocol::integration_path(s.workspace, "tailnet") + "/peers", None, ConnReq::Peers(s.epoch))
         } else {
           s.peers = None
+          self.keep_tailnet()
         }
         true
       }
@@ -1058,7 +1102,11 @@ fn Core::on_conn_answer(self : Core, req : ConnReq, r : Result[json::Json, Strin
     }
     ConnReq::Peers(_) =>
       match decoded(r, comma_protocol::decode_tailnet_peers) {
-        Ok(p) => s.peers = Some(p)
+        // (kept once both are read: a running node with the devices of its own read)
+        Ok(p) => {
+          s.peers = Some(p)
+          self.keep_tailnet()
+        }
         Err(_) => ()
       }
     ConnReq::Keys(_, seq) => {

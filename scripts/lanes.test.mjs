@@ -170,6 +170,7 @@ test("Workflow Checks runs each assigned script suite once", async (t) => {
     ".github/scripts/test_prune_actions_caches.py",
     ".github/scripts/test_write_gke_kubeconfig.py",
     ".github/scripts/test_pion_git_members.py",
+    ".github/scripts/test_pion_test_report.py",
     ".github/scripts/test_queue_changes.py",
     ".github/scripts/test_queue_ci_reuse.py",
     ".github/scripts/test_github_changed_files.py",

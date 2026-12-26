@@ -179,6 +179,7 @@ defmodule CommaWeb.PluginInstallTools do
       "id" => plugin["id"],
       "name" => plugin["name"],
       "summary" => first_sentence(plugin["description"]),
+      "install_when" => plugin["install_when"],
       "device_local" => plugin["device_local"] == true,
       "mcp_ids" => plugin["mcp_ids"] || []
     }

@@ -212,6 +212,12 @@ fn Core::feed_follow(self : Core) -> Unit {
   let ws = self.current_workspace.unwrap_or("")
   if self.feed.account != self.account_key || self.feed.workspace != ws {
     self.feed_cancel_retry()
+    // (what failed while no page showed the feed was told to no one yet)
+    if self.feed.account == self.account_key && !self.feed.shown && self.feed.group != "" {
+      for x in self.feed_replies_failed() {
+        self.live.feed_failed_replies.push((self.feed.group, x.0, x.1))
+      }
+    }
     let shown = self.feed.shown
     let attention = self.feed.attention
     let reads = self.feed.reads + 1
@@ -230,26 +236,76 @@ fn Core::feed_follow(self : Core) -> Unit {
     self.feed.more_seq = more_seq
     self.feed.retry_epoch = retry_epoch
     self.feed.ver = ver + 1
-    if self.feed.group != "" {
-      for item in self.live.feed_held_replies {
-        if item.0 == self.feed.group {
-          self.feed.replies.set(item.1, "sending")
-        }
-      }
-      for id in self.pending.keys() {
-        match self.pending.get(id) {
-          Some(Pending::Feed(_, FeedReq::Reply(g, c, _, acc))) if acc == self.account_open && g == self.feed.group =>
-            self.feed.replies.set(c, "sending")
-          _ => ()
-        }
-      }
+    self.feed_take_replies()
+  }
+}
+
+// The replies of the followed workspace as they stand: those that failed while it was not followed, then those still
+// under way.
+fn Core::feed_take_replies(self : Core) -> Unit {
+  let group = self.feed.group
+  if group == "" {
+    return
+  }
+  let rest : Array[(String, String, String)] = []
+  for item in self.live.feed_failed_replies {
+    if item.0 == group { self.feed.replies.set(item.1, item.2) } else { rest.push(item) }
+  }
+  self.live.feed_failed_replies = rest
+  for item in self.live.feed_held_replies {
+    if item.0 == group {
+      self.feed.replies.set(item.1, "sending")
     }
   }
+  for item in self.live.feed_open_replies {
+    if item.0 == group {
+      self.feed.replies.set(item.1.conv, "sending")
+    }
+  }
+  for id in self.pending.keys() {
+    match self.pending.get(id) {
+      Some(Pending::Feed(_, FeedReq::Reply(g, c, _, acc))) if acc == self.account_open && g == group =>
+        self.feed.replies.set(c, "sending")
+      _ => ()
+    }
+  }
+}
+
+// A reply into `conv` failed, for `why`: said by its workspace's feed, now or once that is followed again.
+fn Core::feed_reply_failed(self : Core, group : String, conv : String, why : String) -> Unit {
+  if self.feed.group == group {
+    self.feed.replies.set(conv, why)
+    self.bump_feed()
+    return
+  }
+  let next : Array[(String, String, String)] = []
+  for item in self.live.feed_failed_replies {
+    if item.0 != group || item.1 != conv { next.push(item) }
+  }
+  next.push((group, conv, why))
+  self.live.feed_failed_replies = next
+}
+
+// (the replies that failed: each its conversation and why)
+fn Core::feed_replies_failed(self : Core) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  for conv in self.feed.replies.keys() {
+    match self.feed.replies.get(conv) {
+      Some(s) if s != "sending" && s != "sent" => out.push((conv, s))
+      _ => ()
+    }
+  }
+  out
 }
 
 fn Core::has_active_feed_reply(self : Core, group : String, conv : String) -> Bool {
   for item in self.live.feed_held_replies {
     if item.0 == group && item.1 == conv {
+      return true
+    }
+  }
+  for item in self.live.feed_open_replies {
+    if item.0 == group && item.1.conv == conv {
       return true
     }
   }
@@ -332,6 +388,59 @@ pub fn Core::task_feed(self : Core) -> TaskFeedView {
     last_seen_ms: if f.workspace == "" { 0L } else { self.feed_seen(f.workspace) },
     accepts: pairs(f.accepts),
     replies: pairs(f.replies),
+  }
+}
+
+// The conversation a feed's reply goes into as a message of its own (`sendDetached`, SendIntents.ts:107): the one held
+// here, open in a view or closed less than 30 s ago. A Task its station hosts is not one: it is never the
+// coordinator's (its chat is its station's), so its reply goes as a request alone, as one into a conversation not held.
+fn Core::feed_reply_chat(self : Core, group : String, conv : String) -> Option[ChatState] {
+  if comma_protocol::is_station_hosted_task_id(conv) {
+    return None
+  }
+  match self.chats.get(conv) {
+    Some(c) if chat_held(c) && c.group_id == group => Some(c)
+    _ => None
+  }
+}
+
+// (whether send `crid` is a feed's reply gone into a held conversation and not ended yet)
+fn Core::is_open_feed_reply(self : Core, crid : String) -> Bool {
+  for item in self.live.feed_open_replies {
+    if item.1.crid == crid {
+      return true
+    }
+  }
+  false
+}
+
+// The feed's replies that went as messages of held conversations, each told once it ended: taken ("sent", the feed
+// read again) or failed, with why. How one stands is read from its message after every step, whatever moved it (its
+// answer, the session or the workspace gone, its row let go), so none stays "sending" once its message no longer is;
+// a message sent again from the conversation is the conversation's alone.
+fn Core::settle_open_feed_replies(self : Core) -> Unit {
+  if self.live.feed_open_replies.length() == 0 {
+    return
+  }
+  let going : Array[(String, DirectSend)] = []
+  let mut taken = false
+  for item in self.live.feed_open_replies {
+    let (state, why) = self.direct_state(item.1)
+    if state == 0 {
+      going.push(item)
+      continue
+    }
+    if state != 1 {
+      self.feed_reply_failed(item.0, item.1.conv, if why == "" { "unknown" } else { why })
+    } else if self.feed.group == item.0 {
+      self.feed.replies.set(item.1.conv, "sent")
+      self.bump_feed()
+      taken = true
+    }
+  }
+  self.live.feed_open_replies = going
+  if taken {
+    self.feed_read(false)
   }
 }
 
@@ -521,6 +630,12 @@ fn Core::feed_read(self : Core, streamed : Bool) -> Unit {
 }
 
 fn Core::on_task_feed_cmd(self : Core, cmd : TaskFeedCmd) -> Unit {
+  if cmd is TaskFeedCmd::Hide {
+    // (what failed was told by the page that goes now: not again by the next one)
+    for x in self.feed_replies_failed() {
+      let _ = self.feed.replies.remove(x.0)
+    }
+  }
   self.feed_follow()
   match cmd {
     TaskFeedCmd::Show(attention) => {
@@ -633,6 +748,19 @@ fn Core::on_task_feed_cmd(self : Core, cmd : TaskFeedCmd) -> Unit {
             }
             None => ()
           }
+        None => ()
+      }
+      match self.feed_reply_chat(group, conv) {
+        Some(c) => {
+          // (its draft, reply target and staged files stay as they are: `consumeDraft: false`)
+          let crid = self.send_text(c, conv, words, false)
+          self.live.feed_open_replies.push((group, DirectSend::{ key: "", conv, text: words, crid, ended: "" }))
+          self.feed.replies.set(conv, "sending")
+          self.bump_feed()
+          // (queued behind a message only the person can repair, it goes past it: `has_earlier_pending_send`)
+          self.release_held()
+          return
+        }
         None => ()
       }
       let crid = self.send_id()
@@ -819,10 +947,7 @@ fn Core::on_feed_http(self : Core, gen : Int, req : FeedReq, r : HttpResult, tim
           }
         },
         fn(e : comma_protocol::ApiError) {
-          if self.feed.group == group {
-            self.feed.replies.set(conv, if e.code == "" { "unknown" } else { e.code })
-            self.bump_feed()
-          }
+          self.feed_reply_failed(group, conv, if e.code == "" { "unknown" } else { e.code })
         },
       )
     }
@@ -839,8 +964,10 @@ fn Core::feed_flush_held_replies(self : Core) -> Unit {
   for item in items {
     let (group, conv, words, crid) = item
     let sent = self.feed_reply_request(group, conv, words, crid)
-    if self.feed.group == group {
-      self.feed.replies.set(conv, if sent { "sending" } else { "signed_out" })
+    if !sent {
+      self.feed_reply_failed(group, conv, "signed_out")
+    } else if self.feed.group == group {
+      self.feed.replies.set(conv, "sending")
       changed = true
     }
   }
@@ -879,6 +1006,7 @@ fn Core::observe_task_feed(self : Core) -> Unit {
   if !self.feed.loaded && self.feed.reading == 0 && self.feed.error == "" && self.lease() is Some(_) {
     if self.feed.group == "" {
       self.feed.group = match self.current_ws() { Some(w) => w.group_id; None => "" }
+      self.feed_take_replies()
     }
     if self.feed.group != "" {
       self.feed_read(false)

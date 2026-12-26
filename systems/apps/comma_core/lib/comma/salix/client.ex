@@ -397,6 +397,18 @@ defmodule Comma.Salix.Client do
   @optional_callbacks read_agent_skill_file: 4
   @callback write_agent_file(workspace :: map(), path :: String.t(), body :: binary()) ::
               {:ok, map()} | {:error, term()}
+  @doc """
+  Writes one Router VFS file atomically with an `If-Match` precondition
+  (`if_match: "none"` create-only, `if_match: "<64-hex>"` CAS via
+  `SalixAgent.Workspace.replace_if_hash/5`, or `if_match: "*"` unconditional).
+  Returns `{:error, :conflict}` on precondition failure.
+  """
+  @callback write_agent_file_conditional(
+              workspace :: map(),
+              path :: String.t(),
+              body :: binary(),
+              opts :: keyword()
+            ) :: {:ok, map()} | {:error, term()}
   @callback read_agent_file(
               workspace :: map(),
               path :: String.t(),
@@ -550,6 +562,7 @@ defmodule Comma.Salix.Client do
                       agent_file_ref: 2,
                       read_agent_file_as: 4,
                       write_agent_file_as: 4,
+                      write_agent_file_conditional: 4,
                       write_agent_file_stream: 3,
                       begin_agent_file_upload: 2,
                       put_agent_file_upload_part: 4,
@@ -763,6 +776,9 @@ defmodule Comma.Salix.Client do
 
   def write_agent_file_as(workspace, path, body, opts),
     do: call_optional(:write_agent_file_as, [workspace, path, body, opts])
+
+  def write_agent_file_conditional(workspace, path, body, opts \\ []),
+    do: call_optional(:write_agent_file_conditional, [workspace, path, body, opts])
 
   def write_agent_file_stream(workspace, path, stream),
     do: call_optional(:write_agent_file_stream, [workspace, path, stream])

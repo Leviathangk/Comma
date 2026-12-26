@@ -11,7 +11,11 @@ import { menuItemGutterClasses, menuItemRowChromeClasses } from "../menu/styles"
 import { ScrollArea } from "../scroll-area";
 import { cx } from "../utils";
 import { spacing } from "../../tokens";
-import { selectRowHeightClassName } from "./select-primitives";
+import {
+  selectRowHeightClassName,
+  selectTriggerHeightClassName,
+  selectTriggerRadiusClassName,
+} from "./select-primitives";
 
 export interface SearchSelectItem {
   id: string;
@@ -89,8 +93,9 @@ export function SearchSelect({
           isDisabled={disabled}
           className={({ isFocusVisible, isDisabled }) =>
             cx(
-              "flex w-full min-w-0 items-center gap-md rounded-md border border-primary bg-primary px-[calc(var(--spacing-lg)+var(--spacing-xxs))] text-left text-sm shadow-xs outline-none transition-[border-color,background-color,box-shadow] duration-[var(--motion-duration-state-change)] ease-[var(--motion-easing-smooth-out)]",
-              selectRowHeightClassName.sm,
+              "flex w-full min-w-0 items-center gap-md border border-primary bg-primary px-[calc(var(--spacing-lg)+var(--spacing-xxs))] text-left text-sm shadow-xs outline-none transition-[border-color,background-color,box-shadow] duration-[var(--motion-duration-state-change)] ease-[var(--motion-easing-smooth-out)]",
+              selectTriggerRadiusClassName.sm,
+              selectTriggerHeightClassName.sm,
               isFocusVisible && "shadow-focus-brand-shadow-xs",
               isDisabled && "cursor-not-allowed bg-disabled text-disabled"
             )
@@ -120,7 +125,7 @@ export function SearchSelect({
               <input
                 aria-label={searchPlaceholder}
                 autoComplete="off"
-                className="w-full rounded-md bg-primary px-md py-xs text-sm text-primary ring-1 ring-primary ring-inset outline-none placeholder:text-placeholder focus:ring-2"
+                className="w-full rounded-sm bg-primary px-md py-xs text-sm text-primary ring-1 ring-primary ring-inset outline-none placeholder:text-placeholder focus:ring-2"
                 onChange={(event) => setQuery(event.target.value)}
                 placeholder={searchPlaceholder}
                 ref={focusSearch}

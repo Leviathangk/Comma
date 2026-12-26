@@ -1083,7 +1083,7 @@ defmodule SalixAgent.ToolDisclosure do
   defp default_visibility(%{"name" => "plugin.request_install"}), do: @summary
   defp default_visibility(%{"name" => "task.request_create"}), do: @summary
 
-  defp default_visibility(%{"name" => "personal_im.send_message"}), do: @manual
+  defp default_visibility(%{"name" => "personal_im." <> _operation}), do: @manual
 
   defp default_visibility(%{"name" => "knowledge." <> _operation}), do: @manual
 

@@ -31,6 +31,9 @@ defmodule SalixAgent.LoopsTest do
     @impl true
     def loop_wake(loop, payload, source) do
       cond do
+        String.ends_with?(source, ":skip") ->
+          {:ok, :skipped}
+
         String.ends_with?(source, ":duplicate") ->
           {:ok, :duplicate}
 
@@ -455,6 +458,11 @@ defmodule SalixAgent.LoopsTest do
     bound = create!(task, sha)
     id = bound["loop_id"]
     {:ok, %{"incarnation" => incarnation}} = Loops.begin_incarnation(id, "node@a", "s1")
+
+    assert {:ok, %{"status" => "skipped"}} = notify(bound, "skip")
+    assert {:ok, %{"status" => "active"} = skipped} = Store.get(id)
+    assert (skipped["run_count"] || 0) == 0
+    refute_received {:loop_woke, _, _}
 
     assert {:ok, %{"status" => "queued"}} = notify(bound, "comment-1")
     assert_received({:loop_woke, loop, %{"source_id" => source}})

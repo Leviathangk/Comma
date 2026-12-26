@@ -1,0 +1,105 @@
+// `--native-probe` (src/native_probe.pion): its command line, what it reads of a file, and requests given up here too.
+
+test "native probe: it takes a folder, and nothing else of the command line changes" {
+  debug_assert(parse_opts(["--native-probe", "work/fixtures"]).mode == Mode::NativeProbe("work/fixtures"), "its folder")
+  debug_assert(parse_opts(["--native-probe"]).mode == Mode::Bad("--native-probe needs a directory"), "none given")
+}
+
+fn np_bytes(xs : Array[Int]) -> Bytes {
+  let sb = StringBuilder::new()
+  for x in xs { sb.write_byte(x.to_byte()) }
+  sb.to_bytes()
+}
+
+test "native probe: a Chinese Windows' files are told as their preview reads them, each by its kind" {
+  let csv = np_bytes([0xB5, 0xD8, 0xC7, 0xF8, 0x2C, 0xBD, 0xF0, 0xB6, 0xEE, 0x0A, 0xBB, 0xAA, 0xB6, 0xAB, 0x2C, 0x31, 0x32, 0x30, 0x30, 0x0A])
+  let json = np_bytes([0x7B, 0x22, 0xC3, 0xFB, 0xB3, 0xC6, 0x22, 0x3A, 0x22, 0xBC, 0xBE, 0xB6, 0xC8, 0x22, 0x7D, 0x0A])
+  debug_assert(native_file_words("报表.CSV", csv) == Some(["地区", "金额", "华东", "1200"]), "a table")
+  debug_assert(native_file_words("a.json", json) == Some(["{\"名称\":\"季度\"}\n"]), "a document")
+  debug_assert(native_file_words("a.jsonl", json) == Some(["名称", "季度"]), "records")
+  debug_assert(native_file_words("a.zip", csv) == Some([]), "no archive: no names, never made up")
+  debug_assert(native_file_words("a.txt", csv) == None, "no kind asked about")
+}
+
+fn np_dir(w : World, files : Array[(String, Bytes)]) -> String {
+  let dir = match create_exclusive_temp_dir(comma_store::temp_dir(), prefix="np-") { Some(d) => d; None => abort("test directory") }
+  for f in files { debug_assert(fs_write_bytes(w, dir + "/" + f.0, f.1).is_ok(), "written") }
+  dir
+}
+
+test "native probe: a folder is read where it holds files and every one is of a kind asked about" (w : World) {
+  let csv = np_bytes([0x61, 0x2C, 0x62, 0x0A])
+  let empty = np_dir(w, [])
+  debug_assert(native_files(w, empty) == ("[]", false), "none there: nothing was read")
+  let one = np_dir(w, [("a.csv", csv)])
+  debug_assert(native_files(w, one) == ("[{\"name\":\"a.csv\",\"read\":true,\"words\":[\"a\",\"b\"]}]", true), native_files(w, one).0)
+  let two = np_dir(w, [("a.csv", csv), ("b.txt", csv)])
+  debug_assert(!native_files(w, two).1, "one that was not")
+  debug_assert(native_probe(w, empty, rounds=3) == 1, "and it ends with 1")
+  debug_assert(native_probe(w, one, rounds=3) == 0, "with 0 where all went well")
+  let failed : Array[String] = []
+  for d in [empty, one, two] { let _ = remove_tree(w, d, failed) }
+}
+
+test "native probe: requests given up all end as given up, and leave no descriptor open" (w : World) {
+  let c = native_cancels(w, native_probe_rounds)
+  debug_assert(c.tries == native_probe_rounds && c.other.length() == 0, "each cancelled: " + native_list(c.other))
+  debug_assert(c.heard > 0, "some while their reply was waited for")
+  debug_assert(c.before > 0 && c.after > 0 && c.after <= c.before + native_probe_handles_slack, "\{c.before} before, \{c.after} after")
+}
+
+test "native probe: a request that did not end as given up is told, by its step, and the whole is not well" (w : World) {
+  let c = native_cancels(w, 3, after=-1, each_ms=300)
+  debug_assert(c.tries == 3 && c.other.length() == 3, "each: " + native_list(c.other))
+  for i, step in ["connect: ", "lookup: ", "reply: "] { debug_assert(c.other[i].starts_with(step), c.other[i]) }
+  debug_assert(!native_said("[]", true, c).1, "not well")
+}
+
+test "native probe: a request counts as given up only where it ended after that, and soon" {
+  let cut = "connection closed"
+  debug_assert(native_ended_as(cut, Some(1000L), 1000L, 300) == "cancelled", "at once")
+  debug_assert(native_ended_as(cut, Some(1000L), 150_999L, 300) == "cancelled", "soon after")
+  debug_assert(native_ended_as(cut, Some(1000L), 151_000L, 300) == cut, "its own time may have been over")
+  debug_assert(native_ended_as(cut, Some(1000L), 999L, 300) == cut, "failed before it was given up")
+  debug_assert(native_ended_as(cut, None, 1000L, 300) == cut, "never given up")
+  debug_assert(native_ended_as("answered", Some(1000L), 1000L, 300) == "answered", "an answer")
+}
+
+test "native probe: a request that fails before it is given up, or is never given up, is not told as given up" (w : World) {
+  for after in [1500, -1] {
+    let lfd = tcp_listen(w, "127.0.0.1", 0)
+    let port = tcp_local_port(w, lfd)
+    let mut said = ""
+    scope(w, fn(s : Scope) -> Unit {
+      // (hung up on at once)
+      spawn(s, fn() -> Unit {
+        let c = tcp_accept(w, lfd)
+        if c >= 0 { tcp_close(w, c) }
+      })
+      said = native_given_up(w, "127.0.0.1", port, after, 5000).0
+    })
+    tcp_close(w, lfd)
+    debug_assert(said != "" && said != "cancelled" && said != "answered", said)
+  }
+}
+
+test "native probe: out of its time it ends, and says how far it came" (w : World) {
+  let c = native_cancels(w, 200, limit_ms=300)
+  debug_assert(c.tries < 200 && c.other.length() == 1 && c.other[0].starts_with("out of time"), native_list(c.other))
+}
+
+test "native probe: names are looked up as before once it ends" (w : World) {
+  let c = native_cancels(w, 1, hold_ms=60000)
+  debug_assert(c.other.length() == 0, native_list(c.other))
+  debug_assert(comma_tls::resolve_all(w, "localhost", 20000, comma_tls::Interrupt::new()).is_ok(), "at once")
+}
+
+test "native probe: well only where the files were read, requests were made and the handles were counted" {
+  let c = NativeCancels::{ tries: 3, slowest_ms: 5L, slowest_at: "reply", other: [], heard: 2, before: 9, after: 9 }
+  let (line, ok) = native_said("[]", true, c)
+  debug_assert(ok && line == "{\"ok\":true,\"files\":[],\"cancel\":{\"tries\":3,\"slowest_ms\":5,\"slowest_at\":\"reply\",\"not_cancelled\":[],\"heard\":2,\"handles_before\":9,\"handles_after\":9}}", line)
+  debug_assert(!native_said("[]", false, c).1, "files")
+  debug_assert(!native_said("[]", true, NativeCancels::{ ..c, tries: 0 }).1, "requests")
+  debug_assert(!native_said("[]", true, NativeCancels::{ ..c, before: -1 }).1, "handles")
+  debug_assert(!native_said("[]", true, NativeCancels::{ ..c, other: ["reply: answered"] }).1, "one not given up")
+}

@@ -1,0 +1,260 @@
+// An Agent at work on a screen (remote-screen/ScreenAgentPresence.tsx, styles/remote-screen.css
+// `.comma-remote-screen-agent*`): a glowing edge round a device's picture, outside it, for as long as the Agent's lease
+// lasts, and over any screen's picture the Agent's cursor, which glides to where it presses, dips while its finger is
+// down and goes once it has not moved for 3 s. Neither takes a press nor says anything to a screen reader: the panel
+// says in words that an Agent uses the screen. What shows them makes them as the lease starts and lets them go as it
+// ends: their timer, their ways and the edge's turning go with their nodes.
+//
+// The edge is one fragment shader (Invar's `GpuPass` / `GpuCanvas`): a fine line, a short glow and a wide bloom, each
+// a rounded box larger than the picture by its reach, coloured by a wheel of the brand blue's steps that turns once in
+// 12 s, the bloom's the other way in 19 s, 60 steps a second; still with motion reduced. Where the host draws no
+// shader it is three still shadows in the brand blue. Deviations: the wheel's steps are blended in sRGB, not OKLCH (one
+// hue, its neighbouring steps close); a glow blurs its box's edge, not the slow change of its colour along it.
+
+import "comma_tokens"
+import "comma_ui"
+import "hostapi"
+import "paint"
+import "signals"
+import "ui"
+import "ui_svg"
+import "view"
+
+// (each layer's reach past the picture, and its blur's deviation: `spacing-xxs`; `spacing-sm`, `blur-sm`; `spacing-lg`,
+// `blur-lg`; the bloom at 0.55)
+let edge_line : Double = comma_tokens::space_xxs
+let edge_rim : (Double, Double) = (comma_tokens::space_sm, comma_tokens::backdrop_blur_sm)
+let edge_bloom : (Double, Double) = (comma_tokens::space_lg, comma_tokens::backdrop_blur_lg)
+let edge_bloom_alpha : Double = 0.55
+// (how far past the picture the edge is drawn: past it the bloom is under a hundredth)
+let edge_room : Double = comma_tokens::space_lg + 2.5 * comma_tokens::backdrop_blur_lg
+
+// (a turn's length: `12s steps(720)`, the bloom's `19s steps(1140)` the other way)
+let edge_turn_ms : Double = 12000.0
+let edge_bloom_turn_ms : Double = 19000.0
+
+// (`conic-gradient` stops as a GLSL function of the turn, 0 to 1, premultiplied)
+fn edge_wheel(name : String, stops : Array[(Double, Int64, Double)]) -> String {
+  let ink = fn(s : (Double, Int64, Double)) { "edge_ink(" + glc(s.1, s.2) + ")" }
+  let mut out = "vec4 " + name + "(float t) {\n  vec4 c = " + ink(stops[0]) + ";\n"
+  for i in 1..<stops.length() {
+    out = out + "  c = mix(c, " + ink(stops[i]) + ", clamp((t - " + glf(stops[i - 1].0) + ") / " + glf(stops[i].0 - stops[i - 1].0) + ", 0.0, 1.0));\n"
+  }
+  out + "  return c;\n}\n"
+}
+
+///|
+/// The edge's fragment shader (portable GLSL ES 3.00 body). Uniforms: u0 (the canvas's width and height, the room round
+/// the picture, points a pixel), u1 (the wheel's turn, the bloom's, 0 to 1).
+pub fn screen_agent_edge_shader() -> String {
+  let (b50, b100, b200, b300, b400, b500, b600) = (comma_tokens::palette_brand_50, comma_tokens::palette_brand_100, comma_tokens::palette_brand_200, comma_tokens::palette_brand_300, comma_tokens::palette_brand_400, comma_tokens::palette_brand_500, comma_tokens::palette_brand_600)
+  "vec4 edge_ink(vec4 c) { return vec4(c.rgb * c.a, c.a); }\n" +
+  edge_wheel("edge_wheel", [
+    (0.0, b600, 1.0), (0.06, b500, 1.0), (0.12, b400, 1.0), (0.18, b300, 1.0), (0.23, b200, 1.0), (0.27, b100, 1.0), (0.3, b50, 1.0),
+    (0.34, b100, 1.0), (0.39, b200, 1.0), (0.45, b300, 1.0), (0.5, b400, 1.0), (0.56, b500, 1.0), (0.62, b400, 1.0), (0.67, b300, 1.0),
+    (0.72, b200, 1.0), (0.78, b300, 1.0), (0.85, b400, 1.0), (0.93, b500, 1.0), (1.0, b600, 1.0),
+  ]) +
+  edge_wheel("edge_lobes", [
+    (0.0, b200, 0.0), (0.1, b200, 1.0), (0.22, b100, 1.0), (0.34, b100, 0.0), (0.5, b400, 0.0), (0.6, b400, 1.0), (0.7, b300, 1.0), (0.8, b300, 0.0), (1.0, b200, 0.0),
+  ]) +
+  "float edge_erf(float x) {\n" +
+  "  float a = abs(x);\n" +
+  "  float d = 1.0 + (0.278393 + (0.230389 + 0.078108 * a * a) * a) * a;\n" +
+  "  d = d * d;\n" +
+  "  return sign(x) * (1.0 - 1.0 / (d * d));\n" +
+  "}\n" +
+  // (a rounded box, `h` half its size, blurred by a Gaussian: whole across, eight slices down)
+  "float edge_blurred(vec2 p, vec2 h, float r, float s) {\n" +
+  "  float low = clamp(-3.0 * s, p.y - h.y, p.y + h.y);\n" +
+  "  float high = clamp(3.0 * s, p.y - h.y, p.y + h.y);\n" +
+  "  float n = (high - low) / 8.0;\n" +
+  "  float k = 0.70710678 / s;\n" +
+  "  float sum = 0.0;\n" +
+  "  for (int i = 0; i < 8; i++) {\n" +
+  "    float v = low + (float(i) + 0.5) * n;\n" +
+  "    float d = min(h.y - r - abs(p.y - v), 0.0);\n" +
+  "    float w = h.x - r + sqrt(max(0.0, r * r - d * d));\n" +
+  "    float across = 0.5 * (edge_erf((p.x + w) * k) - edge_erf((p.x - w) * k));\n" +
+  "    sum += across * exp(-0.5 * v * v / (s * s)) * 0.39894228 / s * n;\n" +
+  "  }\n" +
+  "  return clamp(sum, 0.0, 1.0);\n" +
+  "}\n" +
+  "vec4 edge_over(vec4 under, vec4 c) { return under * (1.0 - c.a) + c; }\n" +
+  "vec4 invar_frag(vec2 uv) {\n" +
+  "  vec4 u0 = invar_u(0);\n" +
+  "  vec4 u1 = invar_u(1);\n" +
+  "  vec2 p = (uv - vec2(0.5)) * u0.xy;\n" +
+  "  vec2 box = 0.5 * u0.xy - vec2(u0.z);\n" +
+  "  vec2 past = abs(p) - box;\n" +
+  // (behind the picture nothing shows)
+  "  float seen = clamp(max(past.x, past.y) / u0.w + 0.5, 0.0, 1.0);\n" +
+  "  if (seen <= 0.0) { return vec4(0.0); }\n" +
+  "  float turn = atan(p.x, -p.y) / 6.28318531;\n" +
+  "  vec4 ink = edge_wheel(fract(turn - u1.x + 1.0));\n" +
+  "  vec4 lobes = edge_lobes(fract(turn + u1.y + 1.0));\n" +
+  "  vec4 c = lobes * edge_blurred(p, box + vec2(" + glf(edge_bloom.0) + "), " + glf(comma_tokens::radius_md + edge_bloom.0) + ", " + glf(edge_bloom.1) + ") * " + glf(edge_bloom_alpha) + ";\n" +
+  "  c = edge_over(c, ink * edge_blurred(p, box + vec2(" + glf(edge_rim.0) + "), " + glf(comma_tokens::radius_md + edge_rim.0) + ", " + glf(edge_rim.1) + "));\n" +
+  "  float r = " + glf(comma_tokens::radius_md + edge_line) + ";\n" +
+  "  vec2 q = past - vec2(" + glf(edge_line) + ") + vec2(r);\n" +
+  "  float out_by = length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - r;\n" +
+  "  c = edge_over(c, ink * clamp(0.5 - out_by / u0.w, 0.0, 1.0));\n" +
+  "  return c * seen;\n" +
+  "}\n"
+}
+
+///|
+/// The glowing edge (`ScreenAgentEdge`) round the picture at `place` (left, top, width, height in `p`; None: no picture
+/// yet), under it: made before it in `p`. It fades in as it comes, over state-change.
+pub fn screen_agent_edge_node(p : view::View, place : () -> Option[(Double, Double, Double, Double)]) -> Unit {
+  let _ = p.box(fn(field : view::View) -> Unit {
+    let at = fn() { place().unwrap_or((0.0, 0.0, 0.0, 0.0)) }
+    let come = comma_ui::Eased::new(0.0)
+    signals::untracked(fn() { come.go(field, 1.0, comma_tokens::ms_state_change, comma_tokens::ease_surface_smooth_out) })
+    let _ = field.over(view::Live::Is(true)).over_at(view::Live::By(fn() { let (x, y, _, _) = at(); (Some(x - edge_room), Some(y - edge_room), None, None) }))
+    .width(view::Live::By(fn() { Some(at().2 + 2.0 * edge_room) })).height(view::Live::By(fn() { Some(at().3 + 2.0 * edge_room) }))
+    .points(view::Live::Is(false)).hides(view::Live::Is(true))
+    .alpha(view::Live::By(fn() { if place() is None { 0.0 } else { come.shown(field) } }))
+    let pass = ui::GpuPass::portable(screen_agent_edge_shader())
+    let canvas = ui::GpuCanvas::new(field, cap=2.0)
+    let drawn = signals::signal(false)
+    let _ = field.box(fn(img : view::View) -> Unit { let _ = canvas.show_in(img.over(view::Live::Is(true)).points(view::Live::Is(false))) })
+    let wheel = field.cycle_step(edge_turn_ms)
+    let bloom = field.cycle_step(edge_bloom_turn_ms)
+    field.reacts(fn() {
+      let turns = drawn.get() && !ui::reduced_motion() && place() is Some(_)
+      let (_, _, w, h) = at()
+      let scale = field.pixel_scale()
+      let px = if scale > 2.0 { 0.5 } else if scale > 1.0 { 1.0 / scale } else { 1.0 }
+      [w, h, px, if turns { wheel.phase() } else { 0.0 }, if turns { bloom.phase() } else { 0.0 }]
+    }, fn(u : Array[Double]) {
+      if u[0] < 1.0 || u[1] < 1.0 { return }
+      let (w, h) = (u[0] + 2.0 * edge_room, u[1] + 2.0 * edge_room)
+      drawn.set(hostapi::layer_supported() && canvas.draw(pass, w, h, uniforms=[w, h, edge_room, u[2], u[3], u[4], 0.0, 0.0]))
+    })
+    // (no shader here: each layer a still shadow of the same reach and blur, the picture's place over their middle)
+    field.show(fn() { !drawn.get() }, fn(flat : view::View) -> Unit {
+      let _ = flat.over(view::Live::Is(true)).over_at(view::Live::Is((Some(edge_room), Some(edge_room), Some(edge_room), Some(edge_room)))).points(view::Live::Is(false)).radius(view::Live::Is(comma_tokens::radius_md))
+      .ground(view::Live::By(fn() { comma_ui::colors().main_panel_bg }))
+      .shadows(view::Live::Is([
+        paint::drop_shadow(color=comma_ui::alpha(comma_tokens::palette_brand_300, edge_bloom_alpha), blur=2.0 * edge_bloom.1, spread=edge_bloom.0),
+        paint::drop_shadow(color=comma_tokens::palette_brand_300, blur=2.0 * edge_rim.1, spread=edge_rim.0),
+        paint::drop_shadow(color=comma_tokens::palette_brand_300, spread=edge_line),
+      ]))
+    })
+  })
+}
+
+// (ScreenAgentPresence.tsx `SIZE`, and the tip at (17, 13) of the outline's 101-unit canvas)
+let agent_cursor_size : Double = 22.0
+let agent_cursor_tip : (Double, Double) = (17.0 / 101.0, 13.0 / 101.0)
+// (`PRESS_SCALE`, about `transform-origin: 17% 13%`)
+let agent_press_scale : Double = 0.82
+let agent_press_about : view::Pivot = view::Pivot::At(0.17, 0.13)
+// (`IDLE_MS`)
+let agent_idle_ms : Double = 3000.0
+
+// (`CURSOR_PATH`, its rim 9 units past the outline in `CURSOR_RIM`, its blue 4 in `CURSOR_BLUE`, whatever the theme;
+// `shade`: its shape alone, what its drop shadow is a blur of)
+fn agent_cursor_svg(shade : Bool) -> String {
+  let path = fn(ink : String, width : String) { "<path d=\"M23.5 17.4L77.5 37.5L50.5 44.5L43.5 71.5Z\" fill=\"" + ink + "\" stroke=\"" + ink + "\" stroke-linejoin=\"round\" stroke-width=\"" + width + "\"/>" }
+  "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 101 101\">" + (if shade { path("#000000", "18") } else { path("#FFFFFF", "18") + path("#1040F2", "8") }) + "</svg>"
+}
+
+///|
+/// How long the cursor glides over `distance` points (`glideMs`).
+pub fn screen_agent_glide_ms(distance : Double) -> Double {
+  let ms = distance * 0.6
+  (if ms < 120.0 { 120.0 } else if ms > 380.0 { 380.0 } else { ms }).round()
+}
+
+///|
+/// The Agent's cursor on one screen (`ScreenAgentPresence`): told where its finger is (`point`) and shown in the node
+/// made while the lease lasts.
+pub struct ScreenAgentCursor {
+  // The node it shows in and the picture's place there, while the lease lasts.
+  mut shows : Option[(view::View, () -> Option[(Double, Double, Double, Double)])]
+  mut last : Option[(Double, Double, Bool)]
+  mut x : comma_ui::Eased
+  mut y : comma_ui::Eased
+  mut seen : comma_ui::Eased
+  mut size : comma_ui::Eased
+  mut idle : () -> Unit
+}
+
+///|
+/// Shown nowhere yet.
+pub fn ScreenAgentCursor::new() -> ScreenAgentCursor {
+  ScreenAgentCursor::{ shows: None, last: None, x: comma_ui::Eased::new(0.0), y: comma_ui::Eased::new(0.0), seen: comma_ui::Eased::new(0.0), size: comma_ui::Eased::new(1.0), idle: fn() { () } }
+}
+
+///|
+/// The Agent's finger pressed, moved or lifted at `x`, `y` (0..1 of the picture). A finger that stays down drags: the
+/// cursor is where it is; else it glides there, but for its first place and with motion reduced. Nothing while the lease
+/// does not last or no picture shows.
+pub fn ScreenAgentCursor::point(self : ScreenAgentCursor, x : Double, y : Double, down : Bool) -> Unit {
+  let (n, place) = match self.shows { Some(s) => s; None => return }
+  let (_, _, w, h) = match signals::untracked(place) { Some(r) => r; None => return }
+  let still = signals::untracked(ui::reduced_motion)
+  match self.last {
+    Some((wx, wy, was_down)) if !(was_down && down) => {
+      let (dx, dy) = ((x - wx) * w, (y - wy) * h)
+      let ms = screen_agent_glide_ms((dx * dx + dy * dy).sqrt())
+      self.x.go(n, x, ms, comma_tokens::ease_spatial_move)
+      self.y.go(n, y, ms, comma_tokens::ease_spatial_move)
+    }
+    _ => {
+      self.x.put(x)
+      self.y.put(y)
+    }
+  }
+  self.last = Some((x, y, down))
+  self.seen.go(n, 1.0, comma_tokens::ms_state_change, comma_tokens::ease_surface_smooth_out)
+  self.size.go(n, if down && !still { agent_press_scale } else { 1.0 }, if down { comma_tokens::ms_press_travel } else { comma_tokens::ms_press_recoil }, comma_tokens::ease_surface_smooth_out)
+  (self.idle)()
+  self.idle = ui::after(n, agent_idle_ms, fn() { self.seen.go(n, 0.0, comma_tokens::ms_state_change, comma_tokens::ease_surface_smooth_out) })
+}
+
+///|
+/// The cursor in `p`, over the picture at `place` there, from now until its node goes: the next lease's starts where it
+/// first presses.
+pub fn ScreenAgentCursor::node(self : ScreenAgentCursor, p : view::View, place : () -> Option[(Double, Double, Double, Double)]) -> Unit {
+  let _ = p.box(fn(c : view::View) -> Unit {
+    (self.idle)()
+    self.idle = fn() { () }
+    self.last = None
+    let (x, y, seen, size) = (comma_ui::Eased::new(0.0), comma_ui::Eased::new(0.0), comma_ui::Eased::new(0.0), comma_ui::Eased::new(1.0))
+    self.x = x
+    self.y = y
+    self.seen = seen
+    self.size = size
+    self.shows = Some((c, place))
+    let _ = c.owns(fn() {
+      match self.shows {
+        Some((n, _)) if physical_equal(n, c) => {
+          (self.idle)()
+          self.idle = fn() { () }
+          self.shows = None
+          self.last = None
+        }
+        _ => ()
+      }
+    })
+    let _ = c.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None)).width(view::Live::Is(Some(agent_cursor_size))).height(view::Live::Is(Some(agent_cursor_size)))
+    .points(view::Live::Is(false)).hides(view::Live::Is(true))
+    .alpha(view::Live::By(fn() { if place() is None { 0.0 } else { seen.shown(c) } }))
+    .offset(view::Live::By(fn() {
+      let (l, t, w, h) = place().unwrap_or((0.0, 0.0, 0.0, 0.0))
+      (l + x.shown(c) * w - agent_cursor_tip.0 * agent_cursor_size, t + y.shown(c) * h - agent_cursor_tip.1 * agent_cursor_size)
+    }))
+    .scale(view::Live::By(fn() { size.shown(c) }), about=agent_press_about)
+    // (`drop-shadow(0 calc(spacing-xxs / 2) spacing-xxs alpha-black-40)`)
+    let _ = c.box(fn(d : view::View) -> Unit {
+      let _ = d.over(view::Live::Is(true)).points(view::Live::Is(false)).offset(view::Live::Is((0.0, comma_tokens::space_xxs / 2.0))).blur(view::Live::Is(comma_tokens::space_xxs)).alpha(view::Live::Is(0.4))
+      let _ = ui_svg::svg_node(d, view::Live::Is(agent_cursor_svg(true)), width=agent_cursor_size, height=agent_cursor_size)
+    })
+    let _ = c.box(fn(a : view::View) -> Unit {
+      let _ = a.over(view::Live::Is(true)).points(view::Live::Is(false))
+      let _ = ui_svg::svg_node(a, view::Live::Is(agent_cursor_svg(false)), width=agent_cursor_size, height=agent_cursor_size)
+    })
+  })
+}

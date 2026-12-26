@@ -48,7 +48,7 @@ fn mv_profile(id : String, source : String, models : Array[String]) -> ModelProf
     Ok(p) => p
     Err(e) => {
       debug_assert(false, e.to_string())
-      ModelProfile::{ id, name: id, source, key_hint: None, models, model_info: [], disabled: true, subscription: false, status: "", version: "", disabled_models: [], protocol: "", plan: "", observed_at: "", windows: [], use_credits: false, endpoint: "", credits: None, resets: [], reset_credits: None, reset_attempt: None }
+      ModelProfile::{ id, name: id, email: "", source, key_hint: None, models, model_info: [], disabled: true, subscription: false, status: "", version: "", disabled_models: [], protocol: "", plan: "", observed_at: "", windows: [], use_credits: false, endpoint: "", credits: None, resets: [], reset_credits: None, reset_attempt: None }
     }
   }
 }
@@ -96,15 +96,17 @@ test "model view: subscription discoveries keep their vendor and serve cloud tas
   let custom = ModelProfile::{ ..mv_profile("key", "custom", [id]), protocol: "openai_completions" }
   let other = mv_profile("other", "codex", [])
   let disabled = ModelProfile::{ ..plan, id: "disabled", disabled_models: [id], model_info: [(id, "Disabled listing", ["low"], true)] }
-  let profiles = [custom, other, disabled, plan]
+  // (it lists the model only by a dated spelling: that is a discovery of its own, never a way to serve this id)
+  let alias_only = mv_profile("alias-only", "codex", [id + "-20261201"])
+  let profiles = [custom, other, disabled, plan, alias_only]
   let models = choosable(c, profiles)
-  debug_assert(models.length() == 3, "one new model, with the subscription metadata")
+  debug_assert(models.length() == 4 && models[3].id == id + "-20261201", "the new model once, and the dated spelling: \{models.length()}")
   let m = models[2]
   debug_assert(m.id == id && m.name == "GPT-7 Preview" && m.vendor == "openai" && m.efforts == ["high"], "actual model metadata")
-  debug_assert(servable(m, plan, c) && servable(m, custom, c) && !servable(m, other, c), "only Profiles that list it")
+  debug_assert(servable(m, plan, c) && servable(m, custom, c) && !servable(m, other, c) && !servable(m, alias_only, c), "only Profiles that list it")
 
   let mut cloud_found = false
-  for choice in cloud_task_models(c, profiles, TaskAgents::{ selection: ModelChoice::Builtin, platform_ids: None }) {
+  for choice in cloud_task_models(c, profiles, TaskAgents::{ selection: ModelChoice::Builtin, platform_ids: None, cloud_vm_station: "", cloud_vm_retired: false }) {
     if choice.id == id {
       cloud_found = choice.name == m.name && choice.vendor == m.vendor && choice.efforts == m.efforts
     }
@@ -141,7 +143,8 @@ test "model view: old Claude discoveries stay hidden and active listings fill mi
   debug_assert(models.length() == 3 && models[1].id == old && !models[1].listed, "omit the alias and hide the old model")
   let m = models[2]
   debug_assert(m.id == id && m.listed && m.name == "Claude Next" && m.efforts == ["medium"], "later active metadata")
-  let cloud = cloud_task_models(c, profiles, TaskAgents::{ selection: ModelChoice::Builtin, platform_ids: None })
+  debug_assert(servable(m, first, c) && servable(m, second, c), "both subscriptions that list it serve it")
+  let cloud = cloud_task_models(c, profiles, TaskAgents::{ selection: ModelChoice::Builtin, platform_ids: None, cloud_vm_station: "", cloud_vm_retired: false })
   debug_assert(cloud.length() == 2 && cloud[1].id == id, "cloud task keeps the recent discovery")
   for run in sandbox_task_runs(Some(c), profiles, Some(["claude"])) {
     debug_assert(run.model != old, "the sandbox hides the old discovery")
@@ -187,4 +190,43 @@ test "model view: a final sigma and the ends' white space are read as JavaScript
   debug_assert(model_key("\u{AA}\u{3A3}") == "\u{AA}\u{3C2}", "a cased letter with no capital")
   debug_assert(model_key("\u{345}\u{3A3}") == "\u{345}\u{3C3}", "cased and case-ignorable is skipped")
   debug_assert(model_key("\u{A0}TEST\u{3000}") == "test", "no-break and ideographic spaces")
+}
+
+test "model view: a sandbox run's account is its name, else its email, else its runtime" {
+  let plan = mv_profile("plan", "claude", ["claude-opus-4.1"])
+  let named = fn(name : String, email : String) -> String {
+    sandbox_task_runs(None, [ModelProfile::{ ..plan, subscription: true, disabled: false, name, email }], None)[1].account_name
+  }
+  debug_assert(named("Studio", "lin@example.com") == "Studio", named("Studio", "lin@example.com"))
+  debug_assert(named(" ", "lin@example.com") == "lin@example.com", named(" ", "lin@example.com"))
+  debug_assert(named("", "") == "claude", named("", ""))
+}
+
+test "model view: the plans that sign in with a device code are said so on their tiles, and begin that way" {
+  let plans = [("codex", true), ("grok", true), ("kimi-code", true), ("github-copilot", true), ("opencode-go", true), ("claude", false), ("another-plan", false)]
+  let sources : Array[String] = []
+  for p in plans {
+    sources.push("\"" + p.0 + "\":{\"name\":\"" + p.0 + "\",\"kind\":\"subscription\"}")
+  }
+  let c = match decode_model_catalog(mv_json("{\"sources\":{" + sources.join(",") + "},\"models\":[]}"), "$") {
+    Ok(c) => c
+    Err(e) => {
+      debug_assert(false, e.to_string())
+      mv_catalog()
+    }
+  }
+  let presets = catalog_presets(c)
+  for p in plans {
+    let mut said : Array[Bool] = []
+    for e in presets {
+      if e.subscription_source == p.0 {
+        said.push(e.device_sign_in)
+      }
+    }
+    debug_assert(said == [p.1], p.0 + "'s one tile")
+    debug_assert((subscription_sign_in_begin_body(p.0, "", "", "").get_str("mode") == Some("device")) == p.1, p.0 + "'s begin")
+  }
+  for e in presets {
+    debug_assert(e.subscription_source != "" || !e.device_sign_in, e.id + " has no plan to sign in to")
+  }
 }

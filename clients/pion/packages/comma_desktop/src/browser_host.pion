@@ -9,10 +9,12 @@
 // - Voice: this build takes no microphone (Invar's host has no audio capture), said at once in a notice.
 // - The Chat Sidebar's browser (comma_app's `BrowserPort`): each tab a web view of the open web
 //   (`ui::NativeView::browser`: the system's own web view at the top level, nothing of the app's in its page but the
-//   element picker (browser_inspect.pion), the WebAuthn guard and, on macOS, its way to the passkey dialog
+//   element picker (browser_inspect.pion), whether a Google Meet page is in a call (browser_meeting.pion), the WebAuthn
+//   guard and, on macOS, its way to the passkey dialog
 //   (passkey_host.pion), so a site that refuses to be
 //   framed shows as in any browser). A tab keeps its view for as long as it is open in any
-//   conversation's sidebar: shown again where it was left (its form, scroll and history), closed once its tab is.
+//   conversation's sidebar: shown again where it was left (its form, scroll and history), closed once its tab is, or the main window
+//   (`browsers_close_with_window`).
 //   Back, forward, reload and stop are the view's own; where it is and its title are the host's word
 //   (`NativeView::page_at`). Only an http or https address is opened (comma_host's `browser_url`: no `javascript:`,
 //   `file:`, `data:`, nor a user name or password in the address). Its cookies and storage are kept on the device in
@@ -185,6 +187,9 @@ struct BrowserView {
   partition : String
   mut title_before : Option[String]
   mut load_seen : Bool
+  // (the address the app itself loaded last, and whether its document has started: "" once the page then left it)
+  mut sent_to : String
+  mut sent_there : Bool
 }
 
 // The web views open, the tab shown last (0 none), the site permissions the desk keeps, and what is read again as a
@@ -357,6 +362,7 @@ fn browser_close(v : BrowserView) -> Unit {
   media_closed(v.tab)
   browser_inspect_forget(v.tab)
   browser_agent_forget(v.tab)
+  browser_meeting_forget(v.tab)
 }
 
 ///|
@@ -397,7 +403,7 @@ fn browser_view_at(bridge : comma_bridge::Bridge, tab : Int, url : String, files
   // guard's only where the web view says which frame and origin said them: passkey_host.pion, browser_inspect.pion)
   let platform = hostapi::platform()
   let said = fn(words : String, origin : String, main_frame : Bool) {
-    if browser_agent_heard(tab, words, main_frame) {
+    if browser_agent_heard(tab, words, main_frame) || browser_meeting_heard(tab, words, main_frame) || browser_app_link_heard(bridge, tab, words, main_frame) {
       ()
     } else if words.starts_with(browser_inspector_word) {
       browser_inspect_heard(tab, words, main_frame)
@@ -428,7 +434,7 @@ fn browser_view_at(bridge : comma_bridge::Bridge, tab : Int, url : String, files
         None => ()
       }
     },
-    media_ask=fn(ask : Int, origin : String, main_frame : Option[Bool], kinds : Array[String]) { media_asked(tab, ask, origin, main_frame, kinds) }, media_gone=fn(ask : Int) { media_gone(tab, ask) }, background=signals::untracked(fn() { browser_background() }), user_agent_app=browser_user_agent_app(platform), preload=browser_page_preload(platform, agent=browser_agent_nonce(tab)), said~, dialog_ask?=dialog_ask, dialog_gone?=dialog_gone,
+    media_ask=fn(ask : Int, origin : String, main_frame : Option[Bool], kinds : Array[String]) { media_asked(tab, ask, origin, main_frame, kinds) }, media_gone=fn(ask : Int) { media_gone(tab, ask) }, background=signals::untracked(fn() { browser_background() }), user_agent_app=browser_user_agent_app(platform), preload=browser_page_preload(platform, agent=browser_agent_nonce(tab), meeting=browser_meeting_preload(tab)), said~, dialog_ask?=dialog_ask, dialog_gone?=dialog_gone,
     // (another tab or panel shown over it, its sound goes on, as Electron's hidden view's does (browser-sidebar-view.ts
     // `setVisible`); on Linux the web view cannot, and stops)
     background_playback=true, muted=signals::untracked(fn() { ui::window_put_away_of(0) }))
@@ -456,17 +462,14 @@ fn browser_view_at(bridge : comma_bridge::Bridge, tab : Int, url : String, files
       None => ()
     }
   }
-  let made = BrowserView::{ tab, view, downloads: Map::new(), partition, title_before: None, load_seen: false }
+  let made = BrowserView::{ tab, view, downloads: Map::new(), partition, title_before: None, load_seen: false, sent_to: url, sent_there: false }
   browser_views.push(made)
   browser_views_changed()
   Some(made)
 }
 
-// (the web views whose tab is open in no conversation's sidebar closed; the Team partitions of workspaces the account
-// no longer has let go of, once it has said which it has)
-fn browser_tidy(bridge : comma_bridge::Bridge) -> Unit {
-  browser_import_tidy()
-  let m = bridge.model
+// (the web views whose tab is open in no conversation's sidebar closed)
+fn browser_let_go(m : comma_app_state::AppModel) -> Unit {
   if browser_views.length() > 0 {
     let open = signals::untracked(fn() { m.browser_pages_all() })
     let keep : Array[BrowserView] = []
@@ -488,6 +491,14 @@ fn browser_tidy(bridge : comma_bridge::Bridge) -> Unit {
       browser_views_changed()
     }
   }
+}
+
+// (as `browser_let_go`; and the Team partitions of workspaces the account no longer has let go of, once it has said
+// which it has)
+fn browser_tidy(bridge : comma_bridge::Bridge) -> Unit {
+  browser_import_tidy()
+  let m = bridge.model
+  browser_let_go(m)
   // Reconcile the current signed-in account's confirmed live Team workspace ids against its own persisted history
   // (1:1 with Electron `TeamBrowserPartitionStore.reconcile`): only Team workspaces this account previously held and
   // has now lost are purged, so another account's confirmed empty list or legacy unattributed partitions are never
@@ -546,15 +557,32 @@ fn browser_tidy(bridge : comma_bridge::Bridge) -> Unit {
 }
 
 ///|
-/// Every tab's page, the one shown and those behind it, silent while the main window is closed with the app going on
-/// (in the tray, the menu bar), and heard again as it is back (`comma_host::silent_once_closed`, for pages that play on
-/// without a slot). `root`: that window's.
-pub fn browsers_silent_once_closed(root : view::View) -> Unit {
+/// The main window closed with the app going on (in the tray, the menu bar): every tab's page gone with it, the one
+/// shown and those behind it, their tabs too, as Electron's go with the window that has them (browser-sidebar
+/// `disposeOwner`; the sidebar's tabs are that window's page's): what a page had of the microphone, the camera, the
+/// screen or the sound is let go of then. Minimized, hidden or covered it is still there, and they go on. `root`: that
+/// window's. Old behavior: only silenced, a page's microphone stayed on.
+pub fn browsers_close_with_window(root : view::View, bridge : comma_bridge::Bridge) -> Unit {
+  // (told at the moment the window goes, no frame needed: none may be drawn once it is away)
   root.reacts(fn() { ui::window_put_away_of(0) }, fn(away : Bool) {
-    for v in browser_views {
-      v.view.set_muted(away)
+    if away {
+      browser_agent_window_closed()
+      bridge.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::ClosePages))
+      browser_let_go(bridge.model)
+      // (what else goes by the tabs open, a passkey asked for by one, looks before a frame)
+      ui::wake_now()
+    } else {
+      // (one opened while it was away, silent till now)
+      for v in browser_views {
+        v.view.set_muted(false)
+      }
     }
   })
+}
+
+// (macOS's privacy pane of what a site may use)
+fn browser_system_pane(kind : String) -> String {
+  "x-apple.systempreferences:com.apple.preference.security?" + (if kind == "camera" { "Privacy_Camera" } else { "Privacy_Microphone" })
 }
 
 ///|
@@ -565,6 +593,7 @@ pub fn install_browser(bridge : comma_bridge::Bridge,
   exists~ : (String) -> Bool = download_slot_taken,
   saved~ : (String, String) -> Unit = fn(_, _) { () },
   downloads? : ui::Worker[BrowserDownloadCmd, BrowserDownloadEv],
+  open_system~ : (String) -> Bool = fn(u) { hostapi::open_url(u) },
 ) -> Unit {
   for v in browser_views {
     browser_close(v)
@@ -578,7 +607,10 @@ pub fn install_browser(bridge : comma_bridge::Bridge,
     ui::remove_before_frame(hook)
   }
   browser_tidy_hook.clear()
-  browser_tidy_hook.push(ui::on_before_frame(fn() { browser_tidy(bridge) }))
+  browser_tidy_hook.push(ui::on_before_frame(fn() {
+    browser_tidy(bridge)
+    browser_app_links_left()
+  }))
   // (after the tidy: a frame closes the views of closed tabs before it takes the download worker's answers)
   let files = BrowserDownloads::new(bridge, download_dir, exists, saved, downloads)
   browser_agent_files.clear()
@@ -678,7 +710,8 @@ pub fn install_browser(bridge : comma_bridge::Bridge,
         _ => ()
       }
     },
-    site_enforced: true,
+    // (site-permission-menu-window.ts `systemSettings: process.platform === "darwin"`, `case "system-settings"`)
+    system_settings: if bridge.model.platform == comma_app_state::Platform::MacOS { Some(fn(kind : String) -> Bool { open_system(browser_system_pane(kind)) }) } else { None },
     clear_logins: fn() -> Bool { clear_browser_logins(bridge) },
     clear_workspace_logins: fn(ws : String, team : Bool) { clear_workspace_logins(bridge, ws, team) },
     imports: true,
@@ -694,43 +727,13 @@ fn browser_go_to(v : BrowserView, url : String) -> Unit {
   }
   v.title_before = Some(title)
   v.load_seen = false
-  v.view.load(url)
+  v.sends(url)
 }
 
-///|
-/// Snapshot of all live open Chat Sidebar browser tabs (both foreground and background tabs, bounded to 32 tabs
-/// matching Electron's registry cap) for `BrowserMeetingProbe` Google Meet presence detection.
-pub fn browser_meeting_pages() -> Array[BrowserMeetingPage] {
-  let out : Array[BrowserMeetingPage] = []
-  let front = browser_front[0]
-  for v in browser_views {
-    if out.length() >= BROWSER_MEETING_TABS_MAX {
-      break
-    }
-    if !v.view.here() {
-      continue
-    }
-    let (url, _, _, loading, title) = signals::untracked(fn() { v.view.page_at() })
-    let origin = comma_host::https_origin(url).unwrap_or("")
-    let mut granted = origin != "" && browser_tab_media_granted(v.tab, origin)
-    if !granted && origin != "" && browser_sites.length() > 0 {
-      let c = browser_sites[0].choices_for(origin)
-      if c.microphone == comma_host::SiteChoice::Allow || c.camera == comma_host::SiteChoice::Allow {
-        granted = true
-      }
-    }
-    out.push(BrowserMeetingPage::{
-      id: "tab:" + v.tab.to_string(),
-      tab_id: v.tab,
-      visible: v.tab == front,
-      url,
-      title,
-      loading,
-      media_granted: granted,
-      joined: None,
-    })
-  }
-  out
+fn BrowserView::sends(self : BrowserView, url : String) -> Unit {
+  self.sent_to = url
+  self.sent_there = false
+  self.view.load(url)
 }
 
 ///|

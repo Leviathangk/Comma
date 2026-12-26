@@ -3,6 +3,7 @@
 // ended. What an install or uninstall ended with, as it is told. Answers that come out of order.
 
 import "comma_protocol"
+import "signals"
 
 let PS_INSTALL : String = "/v1/comma/workspaces/ws_1/plugins/github/install"
 
@@ -174,9 +175,11 @@ test "plugins sign-in: the next account's page follows with its own time; a reco
   g.cmd(CoreCmd::ReauthorizePlugin(PluginAsk::{ ..plugin_ask("ws_1", "linear"), connection: "conn_1" }))
   debug_assert(g.respond("POST", at + "/reauthorize", 200, "{\"plugin\":" + lv_plugin("linear", true) + ",\"authorization\":{\"authorizationUrl\":\"https://linear.example/auth\",\"state\":\"ra_1\"}}"), "its page")
   debug_assert(g.core.plugins().plugins[1].activity == "idle" && g.core.plugins().authorization == Some(("linear", "https://linear.example/auth")), "an installed plugin, its page opened")
+  debug_assert(g.core.plugin_detail("linear").sources_busy is None, "waiting on the browser, it may be asked for again")
   g.advance(2000L)
   let body = lv_body(g, "POST", at + "/reauthorize")
   debug_assert(body == "{\"connection_id\":\"conn_1\",\"authorization_state\":\"ra_1\",\"verify_only\":true}", body)
+  debug_assert(g.core.plugin_detail("linear").sources_busy == Some("conn_1"), "held while it is checked")
   let reads = lv_count(g, "GET", at + "/personal-sources")
   debug_assert(g.respond("POST", at + "/reauthorize", 200, "{\"plugin\":" + lv_plugin("linear", true) + ",\"authorization\":null}"), "done")
   debug_assert(g.core.plugins().authorization.is_none() && lv_count(g, "GET", at + "/personal-sources") == reads + 1, "its connections read again")
@@ -253,4 +256,105 @@ test "plugins sign-in: a forbidden check ends the attempt immediately" {
   debug_assert(h.respond("POST", PS_INSTALL, 403, "{\"error\":\"forbidden\"}"), "rejected")
   h.advance(20000L)
   debug_assert(ps_activity(h) == "idle" && ps_asks(h) == 2 && ps_kinds(h) == "install_failed:github:forbidden", "stopped once")
+}
+
+test "plugins: the session changed under a source's account or a typed key ends their waiting; the page shown is read again" {
+  let at = "/v1/comma/workspaces/ws_1/plugins/github"
+  let h = lv_host()
+  h.cmd(CoreCmd::OpenPlugins)
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/plugins", 200, ps_catalog(true)), "the catalog")
+  h.cmd(CoreCmd::LoadPluginDetail("github"))
+  let rows = "{\"pluginId\":\"github\",\"sources\":[{\"connectionId\":\"c-1\",\"toolkit\":\"gmail\",\"kind\":\"composio\",\"state\":\"ready\",\"candidates\":[{\"id\":\"a1\"},{\"id\":\"a2\"}]}]}"
+  debug_assert(h.respond("GET", at + "/personal-sources", 200, rows), "its sources")
+  h.cmd(CoreCmd::PreparePluginSource("ws_1", "github", "gmail", "a2"))
+  h.cmd(CoreCmd::InstallPlugin(plugin_ask("ws_1", "github")))
+  let setup = "{\"plugin\":" + lv_plugin("github", true) + ",\"authorization\":null,\"configuration\":{\"key\":\"K\",\"label\":\"API key\",\"helpUrl\":\"https://developer.example/keys\"}}"
+  debug_assert(h.respond("POST", PS_INSTALL, 200, setup), "asks for its key")
+  h.cmd(CoreCmd::SubmitPluginCredentials("ws_1", "github", pi_view(h).request, "abc"))
+  debug_assert(pi_view(h).pending && h.core.plugin_detail("github").sources_pending == Some(("prepare", "a2")), "both waited on")
+  let reads = lv_count(h, "GET", at + "/personal-sources")
+  c409_change(h, "u_1", "s_2")
+  let v = pi_view(h)
+  debug_assert(v.kind == "credentials" && !v.pending && v.refused == "generic", "the form takes its key again, and says it did not go through: \{v.refused}")
+  debug_assert(h.core.plugin_detail("github").sources_pending is None, "another account may be asked for")
+  debug_assert(lv_count(h, "GET", at + "/personal-sources") == reads + 1, "read again in the new session")
+  h.cmd(CoreCmd::PreparePluginSource("ws_1", "github", "gmail", "a2"))
+  debug_assert(h.core.plugin_detail("github").sources_pending == Some(("prepare", "a2")), "and is")
+  // (signed out: nothing of it is left)
+  h.cmd(CoreCmd::SignOut)
+  debug_assert(h.core.plugin_install() is None && h.core.plugin_detail("github").sources_pending is None, "gone")
+}
+
+// (what a page last read, and whether it was told since: `version_plugins`)
+fn ps_told(h : FakeHost, seen : signals::Ref[Int]) -> Bool {
+  let now = h.core.version_plugins()
+  let told = now != seen.v
+  seen.v = now
+  told
+}
+
+test "P-578 plugins sign-in: a check says so as it is asked and as it ends, however it ends" {
+  let seen = signals::ref_new(0)
+  let checking = fn(wait : Int64) -> FakeHost {
+    let h = ps_waiting()
+    let _ = ps_told(h, seen)
+    h.advance(wait)
+    debug_assert(ps_told(h, seen) && ps_activity(h) == "verifying", "the check's own: " + ps_activity(h))
+    h
+  }
+  let ends = fn(h : FakeHost, how : String, at : String) {
+    debug_assert(ps_told(h, seen) && ps_activity(h) == at, how + ": " + ps_activity(h))
+  }
+  let h = checking(2000L)
+  debug_assert(ps_pending(h), "answered")
+  ends(h, "still waited on", "authorizing")
+  h.advance(3000L)
+  debug_assert(ps_told(h, seen) && ps_activity(h) == "verifying", "each check")
+  debug_assert(h.fail("POST", PS_INSTALL, "offline"), "lost")
+  ends(h, "lost", "authorizing")
+  h.advance(5000L)
+  debug_assert(ps_told(h, seen) && h.respond("POST", PS_INSTALL, 503, "{}"), "refused for now")
+  ends(h, "refused for now", "authorizing")
+  h.advance(8000L)
+  debug_assert(ps_told(h, seen) && ps_activity(h) == "verifying", "asked")
+  h.advance(comma_protocol::PLUGIN_REQUEST_TIMEOUT_MS)
+  ends(h, "no answer in time", "authorizing")
+  let h = checking(2000L)
+  debug_assert(h.respond("POST", PS_INSTALL, 200, ps_answer(true, "null")), "done")
+  ends(h, "done", "idle")
+  let h = checking(2000L)
+  debug_assert(h.respond("POST", PS_INSTALL, 403, "{\"error\":\"forbidden\"}"), "refused")
+  ends(h, "refused", "idle")
+  let h = checking(2000L)
+  h.cmd(CoreCmd::CancelPluginInstall("ws_1", "github", None))
+  ends(h, "cancelled", "idle")
+  // (its end reached with a check in flight)
+  let h = ps_waiting()
+  let mut at = 0L
+  while at < 119000L && (at < 100000L || ps_activity(h) != "verifying") {
+    h.advance(1000L)
+    at += 1000L
+    if at < 100000L {
+      let _ = ps_pending(h)
+    }
+  }
+  debug_assert(ps_activity(h) == "verifying", "a last check in flight")
+  let _ = ps_told(h, seen)
+  h.advance(120000L - at)
+  ends(h, "given up at its end", "idle")
+  // (the window brought to the front checks at once)
+  let h = ps_waiting()
+  let _ = ps_told(h, seen)
+  h.cmd(CoreCmd::CheckPluginAuthorization)
+  debug_assert(ps_told(h, seen) && ps_activity(h) == "verifying", "checked by hand")
+  // (the session changed under it: never answered, asked again in the next)
+  let h = lv_host()
+  h.cmd(CoreCmd::OpenPlugins)
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/plugins", 200, ps_catalog(false)), "the catalog")
+  h.cmd(CoreCmd::InstallPlugin(plugin_ask("ws_1", "github")))
+  debug_assert(h.respond("POST", PS_INSTALL, 200, ps_answer(false, "{\"authorizationUrl\":\"https://github.example/auth\",\"state\":\"st_1\"}")), "waited on")
+  h.advance(2000L)
+  let _ = ps_told(h, seen)
+  c409_change(h, "u_1", "s_2")
+  ends(h, "its session changed", "authorizing")
 }

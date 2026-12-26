@@ -162,6 +162,18 @@ fn Core::start_session(self : Core) -> Unit {
     )
     return
   }
+  if self.issued_unresolved.length() > 0 {
+    // (`#retryUnresolved`: what no one may use is settled first, then the store is read)
+    self.settle_epoch = epoch
+    for ref_ in self.issued_unresolved.copy() {
+      self.settle_issued(ref_)
+    }
+    return
+  }
+  self.read_session(epoch)
+}
+
+fn Core::read_session(self : Core, epoch : Int) -> Unit {
   let id = self.fresh_id()
   self.vault_pending.set(id, VaultPending::Startup(epoch))
   self.emit(Effect::ReadVault(id))
@@ -248,7 +260,7 @@ fn Core::reconcile_with(self : Core, epoch : Int, v : BearerVault) -> Unit {
         Some(a) => {
           // The host kept this session after a sign-in: shown signed in now, then confirmed by the server.
           self.publish_cleanup(pending.length())
-          if self.phase_is("initializing") {
+          if self.phase_is("initializing") && self.restore_at_start {
             self.active_ref = Some(a.ref_)
             self.publish_signed_in(comma_protocol::SessionProjection::{
               expires_at: a.expires_at,
@@ -286,6 +298,9 @@ fn Core::on_probe(self : Core, epoch : Int, ref_ : String, r : HttpResult) -> Un
   if self.is_web_cookie() {
     self.web_cookie_reconcile_in_flight = false
   }
+  // (a peer probe goes on till the store has taken its answer)
+  let peer = self.peer_probe
+  self.peer_probe = -1
   match auth_answer(r) {
     Ok(v) =>
     match comma_protocol::decode_session_projection(v, "$") {
@@ -305,6 +320,7 @@ fn Core::on_probe(self : Core, epoch : Int, ref_ : String, r : HttpResult) -> Un
           }
           self.resume_held_after_probe()
         } else {
+          self.peer_probe = peer
           self.vault_change(
             VaultChange::Adopt(ref_, p.session_id, p.user_id, p.email, p.expires_at),
             VaultPending::Adopt(epoch, p),
@@ -330,6 +346,7 @@ fn Core::on_probe(self : Core, epoch : Int, ref_ : String, r : HttpResult) -> Un
         self.publish_signed_out(reason)
         self.check_guest_availability()
       } else {
+        self.peer_probe = peer
         self.vault_change(VaultChange::Invalidate(ref_), VaultPending::Invalidate(epoch, comma_protocol::SignedOutReason::Unauthorized))
       }
     } else {
@@ -371,6 +388,7 @@ fn Core::on_reprobe(self : Core, epoch : Int, idx : Int) -> Unit {
   }
   match self.active_ref {
     Some(ref_) => {
+      self.peer_probe = epoch
       // The next re-probe is scheduled only if this one also finds no server (`on_probe`).
       let _ = self.auth_request("GET", comma_protocol::AUTH_SESSION_PATH, None, Some(ref_), Pending::Probe(epoch, ref_))
     }
@@ -437,6 +455,7 @@ fn Core::retry_session(self : Core) -> Unit {
     return
   }
   if self.phase_is("indeterminate") {
+    self.restore_at_start = false
     self.snapshot = comma_protocol::SessionSnapshot::{
       ..self.snapshot,
       phase: comma_protocol::SessionPhase::Transient(comma_protocol::TransientPhase::Initializing),
@@ -506,12 +525,19 @@ fn Core::on_web_reconcile(self : Core, epoch : Int, r : HttpResult) -> Unit {
 
 // --- Signing in ----------------------------------------------------------------------------------------------------
 
+// How long the desktop's Google sign-in waits for its browser (google-desktop-auth.ts `defaultTimeoutMs`).
+let GOOGLE_WAIT_MS : Int64 = 300000L
+
 fn Core::retire_attempt(self : Core) -> Unit {
   match self.attempt {
-    Some(a) =>
-    match a.google_window {
-      Some(w) => self.emit(Effect::CancelGoogle(w))
-      None => ()
+    Some(a) => {
+      self.google_waited(a)
+      match a.google_window {
+        Some(w) => self.emit(Effect::CancelGoogle(w))
+        None => ()
+      }
+      // (its browser came back and waits for the answer: told now, not once an answer no one takes comes)
+      self.google_window_done(a.epoch, false)
     }
     None => ()
   }
@@ -536,7 +562,12 @@ fn Core::start_attempt(self : Core, kind : AttemptKind) -> Option[Attempt] {
     challenge_id: None,
     in_flight: false,
     google_window: None,
+    google_timer: -1,
     google: None,
+    expires_at: None,
+    resend_at: 0L,
+    checking: "",
+    refused: [],
   }
   self.attempt = Some(a)
   self.last_auth_error = None
@@ -554,42 +585,61 @@ fn Core::current_attempt(self : Core, epoch : Int) -> Option[Attempt] {
 // A sign-in error told to the page (the same code again is another refusal: `auth_error_rev` moves).
 fn Core::told_auth_error(self : Core, code : String) -> Unit {
   self.last_auth_error = Some(code)
+  self.auth_error_same_code = false
   self.auth_error_rev = self.auth_error_rev + 1
   self.ver_session = self.ver_session + 1
 }
 
-// `requestEmailLogin`: an address whose code is under way goes back to that code (lifecycle.ts `resumable`), unless
-// another is asked for (`resend`); an address the server said to wait on is refused here until then (`#emailWait`).
-fn Core::request_email_code(self : Core, email : String, resend : Bool) -> Unit {
-  let normalized = comma_protocol::ascii_lower(email.trim())
-  let live = match self.attempt {
+// The emailed code under way for `email`, if any (it may no longer work).
+fn Core::email_attempt(self : Core, email : String) -> Option[Attempt] {
+  match self.attempt {
+    Some(a) if a.kind is AttemptKind::Email && a.email == email && a.challenge_id.is_some() => Some(a)
+    _ => None
+  }
+}
+
+// `#resumableEmail`: a code under way for `email` that still works.
+fn Core::resumable_email(self : Core, email : String) -> Bool {
+  match self.email_attempt(email) {
     Some(a) =>
-    match a.kind {
-      AttemptKind::Email => a.email == normalized && a.challenge_id.is_some()
-      _ => false
+    match a.expires_at {
+      Some(at) => at > self.now
+      None => true
     }
     None => false
   }
-  if live && !resend {
+}
+
+// `#emailWait`: until when `email` waits for another code: the later of its code's own delay and the server's
+// `retry-after` for the address.
+fn Core::email_wait_until(self : Core, email : String) -> Int64 {
+  let own = match self.email_attempt(email) {
+    Some(a) => a.resend_at
+    None => 0L
+  }
+  match self.email_cooldown {
+    Some((e, until)) if e == email && until > own => until
+    _ => own
+  }
+}
+
+// `requestEmailLogin`: an address whose code still works goes back to that code (`resumed`), unless another is asked
+// for (`resend`); an address that is to wait is refused here until then, with no request.
+fn Core::request_email_code(self : Core, email : String, resend : Bool) -> Unit {
+  let normalized = comma_protocol::ascii_lower(email.trim())
+  if !resend && self.resumable_email(normalized) {
     self.last_auth_error = None
     self.challenge_rev = self.challenge_rev + 1
     self.ver_session = self.ver_session + 1
     return
   }
-  match self.email_cooldown {
-    Some((e, until)) =>
-    if e == normalized && until > self.now {
-      self.told_auth_error("rate_limited")
-      return
-    }
-    None => ()
+  if self.email_wait_until(normalized) > self.now {
+    self.told_auth_error("rate_limited")
+    return
   }
-  let a = if live {
-    match self.attempt {
-      Some(a) => if a.in_flight { return } else { a }
-      None => return
-    }
-  } else {
+  let a = match self.email_attempt(normalized) {
+    Some(a) => if a.in_flight { return } else { a }
+    None =>
     match self.start_attempt(AttemptKind::Email) {
       Some(a) => a
       None => {
@@ -619,7 +669,18 @@ fn Core::on_email_login(self : Core, epoch : Int, answer : Result[json::Json, co
     Ok(v) =>
     match comma_protocol::decode_email_challenge(v, "$") {
       Ok(c) => {
+        if a.challenge_id != Some(c.challenge_id) {
+          a.refused = []
+        }
         a.challenge_id = Some(c.challenge_id)
+        a.expires_at = match c.expires_in {
+          Some(s) => Some(self.now + s * 1000L)
+          None => None
+        }
+        a.resend_at = self.now + (match c.resend_after {
+          Some(s) => s * 1000L
+          None => EMAIL_RESEND_DELAY_MS
+        })
         self.challenge_rev = self.challenge_rev + 1
         self.email_cooldown = None
         self.ver_session = self.ver_session + 1
@@ -666,7 +727,13 @@ fn Core::verify_code(self : Core, code : String, link : Bool) -> Unit {
   if !kind_ok || a.in_flight || a.epoch != self.epoch {
     return
   }
+  if a.refused.contains(code) {
+    // (`verifyCode`: the server's answer to it again, with no request)
+    self.told_auth_error(comma_protocol::OpError::InvalidChallenge.code())
+    return
+  }
   a.in_flight = true
+  a.checking = code
   // (a code sent again after a refusal clears it while it is asked, as LoginScreen.tsx's `setError("")`: a second
   // refusal is a change the host sees)
   if self.last_auth_error.is_some() {
@@ -755,7 +822,13 @@ fn Core::on_verify(self : Core, epoch : Int, r : HttpResult, _link : Bool) -> Un
             self.settle_auth_error(a, comma_protocol::remote_of(comma_protocol::OpError::ProtocolMismatchErr), false)
           }
         }
-        Err(e) => self.settle_auth_error(a, e, true)
+        Err(e) => {
+          if e.error == comma_protocol::OpError::InvalidChallenge {
+            a.refused.push(a.checking)
+          }
+          self.settle_auth_error(a, e, true)
+          self.auth_error_same_code = self.attempt.is_some() && (e.error == comma_protocol::OpError::NetworkUnavailable || e.error == comma_protocol::OpError::ProviderUnavailable)
+        }
       }
     }
   }
@@ -767,7 +840,7 @@ fn Core::quarantine_issued(self : Core, answer : Result[json::Json, comma_protoc
     match v.get_str("credential") {
       Some(ref_) => {
         self.issued_unresolved.push(ref_)
-        self.vault_change(VaultChange::Quarantine(ref_), VaultPending::Quarantine(ref_))
+        self.settle_issued(ref_)
       }
       None => ()
     }
@@ -833,6 +906,10 @@ fn Core::on_google_attempt(self : Core, epoch : Int, r : HttpResult) -> Unit {
         let w = self.fresh_id()
         a.google_window = Some(w)
         self.emit(Effect::GoogleSignIn(w, g.client_id, g.nonce, self.page_locale))
+        // (Main's window alone gives up by itself: a web page's Google button is Google's to end)
+        if !self.is_web_cookie() {
+          a.google_timer = self.set_timer(Timer::GoogleWait(w), GOOGLE_WAIT_MS)
+        }
       }
       Err(_) => {
         a.in_flight = false
@@ -846,16 +923,43 @@ fn Core::on_google_attempt(self : Core, epoch : Int, r : HttpResult) -> Unit {
   }
 }
 
+// The attempt whose Google window this is.
+fn Core::google_attempt_of(self : Core, window : Int) -> Option[Attempt] {
+  match self.attempt {
+    Some(a) if a.google_window == Some(window) => Some(a)
+    _ => None
+  }
+}
+
+fn Core::google_waited(self : Core, a : Attempt) -> Unit {
+  if a.google_timer >= 0 {
+    self.cancel_timer(a.google_timer)
+    a.google_timer = -1
+  }
+}
+
+// The browser did not come back in time: the sign-in fails as any other of Google's does, its listener closed.
+fn Core::on_google_wait(self : Core, window : Int) -> Unit {
+  if self.google_attempt_of(window) is Some(a) {
+    a.google_timer = -1
+    a.in_flight = false
+    self.settle_auth_error(a, comma_protocol::remote_of(comma_protocol::OpError::UnknownErr), false)
+  }
+}
+
 fn Core::on_google(self : Core, window : Int, r : Result[comma_protocol::GoogleGrant, String]) -> Unit {
-  let a = match self.attempt {
-    Some(a) =>
-    match a.google_window {
-      Some(w) => if w == window { a } else { return }
-      None => return
+  let a = match self.google_attempt_of(window) {
+    Some(a) => a
+    None => {
+      // (the browser came back as its sign-in was let go: its page is told, its listener closed)
+      if r is Ok(grant) {
+        self.emit(Effect::GoogleDone(grant.grant, false))
+      }
+      return
     }
-    None => return
   }
   a.google_window = None
+  self.google_waited(a)
   match (r, a.google) {
     (Ok(grant), Some(g)) => {
       self.google_grant.set(a.epoch, grant.grant)
@@ -1173,9 +1277,14 @@ fn Core::product_session_changed(self : Core) -> Unit {
     self.start_web_cookie_reconcile(comma_protocol::ProblemCode::ProtocolMismatch, comma_protocol::ProblemOperation::Reconcile)
     return
   }
+  // (every refused request says so: one probe answers them all, each new one would put the answer off again)
+  if self.peer_probe == self.epoch {
+    return
+  }
   match self.active_ref {
     Some(r) => {
       let epoch = self.next_epoch()
+      self.peer_probe = epoch
       let _ = self.auth_request("GET", comma_protocol::AUTH_SESSION_PATH, None, Some(r), Pending::Probe(epoch, r))
     }
     None => ()
@@ -1204,6 +1313,7 @@ fn Core::on_vault_changed(self : Core, id : Int, a : VaultAnswer) -> Unit {
       if epoch != self.epoch {
         return
       }
+      self.peer_probe = -1
       match a {
         VaultAnswer::Vault(v) => {
           self.took(v)
@@ -1223,6 +1333,7 @@ fn Core::on_vault_changed(self : Core, id : Int, a : VaultAnswer) -> Unit {
       if epoch != self.epoch {
         return
       }
+      self.peer_probe = -1
       match a {
         VaultAnswer::Vault(v) => {
           self.took(v)
@@ -1246,10 +1357,10 @@ fn Core::on_vault_changed(self : Core, id : Int, a : VaultAnswer) -> Unit {
           self.start_drain()
         } else {
           // Signed in under a retired attempt: what it committed is queued again for revocation.
-          self.vault_change(VaultChange::Quarantine(ref_), VaultPending::Quarantine(ref_))
+          self.settle_issued(ref_)
         }
         _ => {
-          self.vault_change(VaultChange::Quarantine(ref_), VaultPending::Quarantine(ref_))
+          self.settle_issued(ref_)
           if current {
             self.retire_attempt()
             self.publish_problem(comma_protocol::ProblemCode::CredentialMutationUncertain, comma_protocol::ProblemOperation::Authenticate)
@@ -1262,8 +1373,12 @@ fn Core::on_vault_changed(self : Core, id : Int, a : VaultAnswer) -> Unit {
       VaultAnswer::Queued(true) => {
         self.resolve_issued(ref_)
         self.start_drain()
+        self.issued_settled(ref_)
       }
-      _ => ()
+      // (`needsRemoteCleanup`: the store cannot queue it, so the server is asked to end it now)
+      _ => {
+        let _ = self.auth_request("POST", comma_protocol::AUTH_LOGOUT_PATH, Some(comma_protocol::jobj([])), Some(ref_), Pending::RevokeIssued(ref_))
+      }
     }
     VaultPending::SignOutChange(epoch) => {
       if epoch != self.epoch {
@@ -1346,14 +1461,59 @@ fn Core::on_vault_changed(self : Core, id : Int, a : VaultAnswer) -> Unit {
   }
 }
 
-fn Core::resolve_issued(self : Core, ref_ : String) -> Unit {
+fn without_ref(refs : Array[String], ref_ : String) -> Array[String] {
   let keep : Array[String] = []
-  for r in self.issued_unresolved {
+  for r in refs {
     if r != ref_ {
       keep.push(r)
     }
   }
-  self.issued_unresolved = keep
+  keep
+}
+
+fn Core::resolve_issued(self : Core, ref_ : String) -> Unit {
+  self.issued_unresolved = without_ref(self.issued_unresolved, ref_)
+}
+
+// An issued credential no session uses is ended: queued in the store for revocation, or, where the store fails, signed
+// out at the server at once and let go by the store. One try of each; what neither could do stays unresolved until the
+// session is found out again (`start_session`).
+fn Core::settle_issued(self : Core, ref_ : String) -> Unit {
+  if self.settling.contains(ref_) {
+    return
+  }
+  self.settling.push(ref_)
+  self.vault_change(VaultChange::Quarantine(ref_), VaultPending::Quarantine(ref_))
+}
+
+fn Core::on_revoke_issued(self : Core, ref_ : String, r : HttpResult) -> Unit {
+  if revoked(r) {
+    self.resolve_issued(ref_)
+    // (let go wherever the store holds it: a queue it could not write is still its own)
+    self.vault_change(VaultChange::Revoked(ref_), VaultPending::Revoked)
+  }
+  self.issued_settled(ref_)
+}
+
+// A try to settle `ref_` ended: the start that waited on the last one goes on, or the session stays in doubt.
+fn Core::issued_settled(self : Core, ref_ : String) -> Unit {
+  self.settling = without_ref(self.settling, ref_)
+  if self.settle_epoch == self.epoch {
+    if self.settling.length() > 0 {
+      return
+    }
+    self.settle_epoch = -1
+    if self.issued_unresolved.length() == 0 {
+      self.read_session(self.epoch)
+    } else {
+      self.publish_problem(comma_protocol::ProblemCode::CredentialMutationUncertain, comma_protocol::ProblemOperation::Reconcile)
+    }
+    return
+  }
+  // (a sign-in given up whose credential could not be ended is not a clean sign-out: `#retryUnsettled`)
+  if self.issued_unresolved.contains(ref_) && self.phase_is("signed_out") {
+    self.publish_problem(comma_protocol::ProblemCode::CredentialMutationUncertain, comma_protocol::ProblemOperation::Authenticate)
+  }
 }
 
 fn Core::took(self : Core, v : BearerVault) -> Unit {
@@ -1432,13 +1592,16 @@ fn Core::next_revocation(self : Core) -> Unit {
   let _ = self.auth_request("POST", comma_protocol::AUTH_LOGOUT_PATH, Some(comma_protocol::jobj([])), Some(ref_), Pending::Revoke(ref_))
 }
 
-// `#revokeRemotely`: done once the server no longer knows it (it answered, or 401).
-fn Core::on_revoke(self : Core, ref_ : String, r : HttpResult) -> Unit {
-  let gone = match auth_answer(r) {
+// `#revokeRemotely`: whether the server no longer knows the credential (it answered, or 401).
+fn revoked(r : HttpResult) -> Bool {
+  match auth_answer(r) {
     Ok(v) => comma_protocol::decode_signed_out(v, "$").is_ok()
     Err(e) => e.unauthorized
   }
-  if gone {
+}
+
+fn Core::on_revoke(self : Core, ref_ : String, r : HttpResult) -> Unit {
+  if revoked(r) {
     self.vault_change(VaultChange::Revoked(ref_), VaultPending::Revoked)
   }
   self.next_revocation()

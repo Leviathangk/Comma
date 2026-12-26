@@ -33,6 +33,107 @@ test "sidebar tabs: closing the one shown shows the next of its kind, then anoth
   debug_assert(m.sidebar_view().panel == SidebarPanel::PanelEmpty && !m.right_sidebar_open.get(), "none left: closed")
 }
 
+test "sidebar tabs: their window closed, every conversation's web pages go, shown or kept; its other tabs stay, one left with none is closed" {
+  let m = AppModel::new(tasks=[])
+  let act = fn(a : SidebarAct) { let _ = m.dispatch(AppAction::Sidebar(a)) }
+  // (a page alone, an Agent in it; a page shown over a file; a file over a page; a page over a Task; a Task over both; the one shown now)
+  side_to(m, "t-page")
+  side_page(m, "example.com/1")
+  act(SidebarAct::PageControl(m.ui.browser_at.get(), Some(BrowserControl::ByAgent)))
+  side_to(m, "t-both")
+  side_file(m, "a")
+  side_page(m, "example.com/2")
+  act(SidebarAct::PinTab(m.sidebar_view().active(), true))
+  act(SidebarAct::PinTab("file:a", true))
+  side_to(m, "t-file")
+  side_page(m, "example.com/3")
+  side_file(m, "b")
+  side_to(m, "t-task")
+  act(SidebarAct::OpenTask("t-x"))
+  act(SidebarAct::OpenTask("t-y"))
+  act(SidebarAct::SelectTab("task:t-x"))
+  side_page(m, "example.com/4")
+  side_to(m, "t-over")
+  side_file(m, "e")
+  side_page(m, "example.com/7")
+  act(SidebarAct::OpenTask("t-z"))
+  side_to(m, "t-files")
+  side_file(m, "c")
+  let untouched = m.sidebar_view()
+  side_to(m, "t-now")
+  side_file(m, "d")
+  side_page(m, "example.com/5")
+  side_page(m, "example.com/6")
+  let at = m.ui.browser_at.get()
+  act(SidebarAct::PageControl(at, Some(BrowserControl::ByAgent)))
+  debug_assert(m.browser_pages_all().length() == 7, "seven pages")
+  act(SidebarAct::ClosePages)
+  debug_assert(m.browser_pages_all().length() == 0 && m.browser_control(at) == None && m.sidebar.control.get().length() == 0, "none left, none an Agent's")
+  debug_assert(m.sidebar_view().active() == "file:d" && m.sidebar_view().items.length() == 1 && m.right_sidebar_open.get(), "the file beside them")
+  side_to(m, "t-page")
+  debug_assert(!m.right_sidebar_open.get() && m.sidebar_view().items.length() == 0, "a page alone: closed")
+  side_to(m, "t-both")
+  debug_assert(m.right_sidebar_open.get() && m.sidebar_view().active() == "file:a" && m.sidebar_view().pinned == ["file:a"], "the file under it: " + m.sidebar_view().active())
+  side_to(m, "t-file")
+  debug_assert(m.right_sidebar_open.get() && m.sidebar_view().active() == "file:b" && m.sidebar_view().items.length() == 1, "the file shown still")
+  side_to(m, "t-task")
+  debug_assert(m.sidebar_view().active() == "task:t-x" && m.sidebar_view().items.length() == 2, "the Task shown last: " + m.sidebar_view().active())
+  side_to(m, "t-over")
+  debug_assert(m.sidebar_view().active() == "task:t-z" && m.sidebar_view().items.length() == 2, "the Task shown still, over the file: " + m.sidebar_view().active())
+  side_to(m, "t-files")
+  debug_assert(m.sidebar_view() == untouched, "one with no page as it was")
+  // (nothing to close: nothing changes)
+  act(SidebarAct::ClosePages)
+  debug_assert(m.sidebar_view() == untouched, "none open")
+}
+
+test "sidebar tabs: their window closed, a kept conversation showing a web page shows its history (while shown here), else its file, else the Task shown last, else the tab opened first" {
+  let m = AppModel::new(tasks=[])
+  let act = fn(a : SidebarAct) { let _ = m.dispatch(AppAction::Sidebar(a)) }
+  let histories = fn(on : String) { let _ = m.dispatch(AppAction::Settings(SettingsAction::Do(SettingsCmd::SetPref("sessionHistoryEnabled", on)))) }
+  let mixed = fn(conv : String) {
+    side_to(m, conv)
+    act(SidebarAct::OpenTask("t-w"))
+    side_file(m, "a")
+    act(SidebarAct::OpenHistory(HistoryTab::{ conversation: conv, participant: "p-1", name: "Lead" }))
+    side_page(m, "example.com/" + conv)
+  }
+  histories("true")
+  mixed("t-history")
+  // (the tab over the page closed: the page is shown, no other tab is the one shown last)
+  side_to(m, "t-task")
+  act(SidebarAct::OpenTask("t-x"))
+  act(SidebarAct::OpenTask("t-y"))
+  side_page(m, "example.com/1")
+  act(SidebarAct::OpenBoard("b-1", "Plan"))
+  act(SidebarAct::CloseTab("board:b-1"))
+  debug_assert(m.sidebar_view().active() == "page:\{m.ui.browser_at.get()}" && m.sidebar.tab_at.get() == "" && m.sidebar.chat_at.get() == "task:t-y", "the page over two Tasks")
+  // (the strip has the screen first, whichever was opened first)
+  side_to(m, "t-changes")
+  act(SidebarAct::OpenChanges("t-c", "a.md"))
+  act(SidebarAct::OpenScreen("dev_1", "display"))
+  side_page(m, "example.com/2")
+  act(SidebarAct::OpenBoard("b-1", "Plan"))
+  act(SidebarAct::CloseTab("board:b-1"))
+  debug_assert(m.sidebar_view().active() == "page:\{m.ui.browser_at.get()}" && m.sidebar.tab_at.get() == "" && m.sidebar.chat_at.get() == "", "the page over tabs that are no Task")
+  side_to(m, "t-now")
+  act(SidebarAct::ClosePages)
+  debug_assert(m.browser_pages_all().length() == 0, "no page left")
+  side_to(m, "t-history")
+  debug_assert(m.right_sidebar_open.get() && m.sidebar_view().active() == "history:t-history:p-1" && m.sidebar_view().items.length() == 3, "the history before the file: " + m.sidebar_view().active())
+  side_to(m, "t-task")
+  debug_assert(m.right_sidebar_open.get() && m.sidebar_view().active() == "task:t-y" && m.sidebar_view().items.length() == 2, "the Task shown last: " + m.sidebar_view().active())
+  side_to(m, "t-changes")
+  debug_assert(m.right_sidebar_open.get() && m.sidebar_view().active() == "changes:t-c" && m.sidebar_view().items.length() == 2 && m.sidebar_view().items[0].id() == "screen:dev_1", "the tab opened first: " + m.sidebar_view().active())
+  // (histories not shown on this device: the file)
+  mixed("t-off")
+  side_to(m, "t-now")
+  histories("false")
+  act(SidebarAct::ClosePages)
+  side_to(m, "t-off")
+  debug_assert(m.right_sidebar_open.get() && m.sidebar_view().active() == "file:a", "histories off, the file: " + m.sidebar_view().active())
+}
+
 test "sidebar tabs: at most 32 conversations keep theirs and 32 pages in all, the oldest going first; none after sign-out" {
   let m = AppModel::new()
   for i in 0..<40 {
@@ -155,4 +256,76 @@ test "a Task's file opens the sidebar on its tab alone, the next beside it; a se
     match e { Effect::More(MoreCmd::LoadSessionHistory(_, _, _)) => read = true; _ => () }
   }
   debug_assert(!read && !m.more.history_stream_active.get() && m.sidebar_view().active() == "file:att:m-1:0", "the history's stream stopped, not read again")
+}
+
+fn side_direct(fx : Array[Effect]) -> String {
+  for e in fx {
+    if e is Effect::SendDirect(to, words, key, _) {
+      debug_assert(key.starts_with(screen_return_key), "under its own key")
+      return to + "|" + words
+    }
+  }
+  ""
+}
+
+test "screen handed back: the Task shown last beside its host is told, else the first, else the host's own conversation; a page's none" {
+  let m = AppModel::new(tasks=[])
+  let back = fn(host : String) { side_direct(m.dispatch(AppAction::Sidebar(SidebarAct::ReturnScreen(host, "yours")))) }
+  side_to(m, "t-main")
+  let _ = m.dispatch(AppAction::Sidebar(SidebarAct::OpenScreen("dev_1", "display")))
+  debug_assert(m.sidebar.tabs.untracked().length() == 1 && (match m.sidebar.tabs.untracked()[0] { SideTab::Screen(s) => s.host == "t-main"; _ => false }), "its tab says whose it is")
+  debug_assert(back("t-main") == "t-main|yours" && back("") == "t-main|yours", "the conversation it stands beside")
+  let _ = m.dispatch(AppAction::Sidebar(SidebarAct::OpenTask("t-a")))
+  let _ = m.dispatch(AppAction::Sidebar(SidebarAct::OpenTask("t-b")))
+  let _ = m.dispatch(AppAction::Sidebar(SidebarAct::OpenTask("t-c")))
+  let _ = m.dispatch(AppAction::Sidebar(SidebarAct::SelectTab("task:t-b")))
+  let _ = m.dispatch(AppAction::Sidebar(SidebarAct::SelectTab("screen:dev_1")))
+  debug_assert(back("t-main") == "t-b|yours", "the Task shown last, the screen shown now")
+  // (from its own window, another conversation shown meanwhile)
+  side_to(m, "t-other")
+  debug_assert(back("t-main") == "t-b|yours" && back("") == "t-other|yours", "its own host's, wherever the app is")
+  let _ = m.dispatch(AppAction::Sidebar(SidebarAct::OpenTask("t-x")))
+  debug_assert(back("t-main") == "t-b|yours" && back("") == "t-x|yours", "each host's own Task")
+  side_to(m, "t-main")
+  debug_assert(back("t-main") == "t-b|yours", "shown again: the Task it showed last, not the other host's")
+  let _ = m.dispatch(AppAction::Sidebar(SidebarAct::CloseTab("task:t-b")))
+  debug_assert(back("t-main") == "t-c|yours", "closed: the one after it")
+  let _ = m.dispatch(AppAction::Sidebar(SidebarAct::CloseTab("task:t-c")))
+  let _ = m.dispatch(AppAction::Sidebar(SidebarAct::CloseTab("task:t-a")))
+  debug_assert(back("t-main") == "t-main|yours", "none left: the host")
+  // (Home's is a conversation, a page's is none)
+  debug_assert(back("home") == "home|yours", "Home's chat")
+  m.ui.notice_queue.set([])
+  debug_assert(back("place:tasks") == "" && m.ui.notice_queue.untracked().length() == 1 && m.ui.notice_queue.untracked()[0].said == "remote_screen_control_released", "a page: nobody told, said to the person")
+}
+
+test "screen handed back: its tab closed, the sidebar shows the Task that is told" {
+  let m = AppModel::new(tasks=[])
+  side_to(m, "t-main")
+  let _ = m.dispatch(AppAction::Sidebar(SidebarAct::OpenTask("t-a")))
+  let _ = m.dispatch(AppAction::Sidebar(SidebarAct::OpenTask("t-b")))
+  let _ = m.dispatch(AppAction::Sidebar(SidebarAct::OpenScreen("dev_1", "display")))
+  let _ = m.dispatch(AppAction::Sidebar(SidebarAct::CloseTab("screen:dev_1")))
+  let shown = m.sidebar_view().active()
+  let told = side_direct(m.dispatch(AppAction::Sidebar(SidebarAct::ReturnScreen("t-main", "yours"))))
+  debug_assert(shown == "task:t-b" && told == "t-b|yours", "one and the same: \{shown}, \{told}")
+}
+
+test "screen handed back: an app's screen says whose it is too" {
+  let m = AppModel::new(tasks=[])
+  side_to(m, "t-main")
+  let _ = m.dispatch(AppAction::Sidebar(SidebarAct::OpenScreenApps("dev_1", ["Notes"])))
+  let tabs = m.sidebar.tabs.untracked()
+  debug_assert(tabs.length() == 1 && (match tabs[0] { SideTab::Screen(s) => s.host == "t-main" && s.apps == ["Notes"]; _ => false }), "the conversation it was opened beside")
+}
+
+test "screen handed back: a message that could not go is said to the person; one taken, or another send failed, is not" {
+  let m = AppModel::new(tasks=[])
+  m.ui.notice_queue.set([])
+  let _ = m.dispatch(AppAction::DirectSendSaid(screen_return_key + "1", 1, ""))
+  let _ = m.dispatch(AppAction::DirectSendSaid("quick-ask-1", 2, "refused"))
+  debug_assert(m.ui.notice_queue.untracked().length() == 0, "nothing said")
+  let _ = m.dispatch(AppAction::DirectSendSaid(screen_return_key + "2", 2, "refused"))
+  let q = m.ui.notice_queue.untracked()
+  debug_assert(q.length() == 1 && q[0].said == "remote_screen_control_released", "said")
 }

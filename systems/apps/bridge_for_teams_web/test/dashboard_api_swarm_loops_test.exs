@@ -113,6 +113,32 @@ defmodule BridgeForTeamsWeb.DashboardAPISwarmLoopsTest do
     assert task_href == "/orgs/#{org.slug}/projects/#{project.id}/tasks/cnv1_loop_task"
   end
 
+  test "an active system preset is an enterprise Task and an admin can pause, resume and end it",
+       %{conn: conn, org: org, project: project, ids: ids} do
+    id = ids.task
+
+    {:ok, _} =
+      SalixStore.Loops.update(id, fn row ->
+        {:ok,
+         Map.merge(row, %{
+           "status" => "active",
+           "trigger" => %{"every_minutes" => 120},
+           "ifc" => %{"creator" => "system", "read_only" => true},
+           "config" => %{"preset" => true, "cadence" => "2h"}
+         })}
+      end)
+
+    current = fn -> conn |> seen(org, project) |> Enum.find(&(&1["id"] == id)) end
+
+    assert %{"status" => "active", "kind" => "enterprise", "actions" => ["pause", "end"]} =
+             current.()
+
+    for {action, status} <- [{"pause", "paused"}, {"resume", "active"}, {"end", "ended"}] do
+      conn |> post(swarm_path(org, project, "/loops/#{id}/#{action}")) |> json_response(200)
+      assert {:ok, %{"status" => ^status}} = SalixStore.Loops.get(id)
+    end
+  end
+
   test "a swarm admin pauses and ends a Loop, audited; another swarm's Loop is not found", %{
     conn: conn,
     org: org,

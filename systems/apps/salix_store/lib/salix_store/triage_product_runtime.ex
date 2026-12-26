@@ -269,13 +269,26 @@ defmodule SalixStore.TriageProductRuntime do
     knowledge_scopes = Keyword.get(opts, :knowledge_scopes)
     channel = Keyword.get(opts, :channel)
     due_before = Keyword.get(opts, :due_before)
+    due_after = Keyword.get(opts, :due_after)
 
     if Keyword.keys(opts) --
-         [:limit, :query, :entry_ids, :kinds, :knowledge_scopes, :channel, :due_before] == [] and
+         [
+           :limit,
+           :query,
+           :entry_ids,
+           :kinds,
+           :knowledge_scopes,
+           :channel,
+           :due_before,
+           :due_after
+         ] == [] and
          nonempty?(project_id) and
          valid_channel_opt?(channel) and
          (is_nil(due_before) or
             (match?(%DateTime{}, due_before) and is_nil(channel) and entry_ids == [])) and
+         (is_nil(due_after) or
+            (match?(%DateTime{}, due_after) and match?(%DateTime{}, due_before) and
+               is_nil(channel) and entry_ids == [] and is_nil(query))) and
          is_list(entry_ids) and length(entry_ids) <= 20 and
          Enum.all?(entry_ids, &(nonempty?(&1) and byte_size(&1) <= 256)) and
          valid_context_filter?(kinds, ~w(project_fact decision follow_up)) and
@@ -311,7 +324,8 @@ defmodule SalixStore.TriageProductRuntime do
                    kinds,
                    knowledge_scopes,
                    nil,
-                   due_before
+                   due_before,
+                   due_after
                  ) do
             {:ok, (pinned ++ relevant) |> Enum.uniq_by(& &1.entry_id) |> Enum.take(limit)}
           end
@@ -452,7 +466,9 @@ defmodule SalixStore.TriageProductRuntime do
   @doc false
   defdelegate pinned_context_query(pid, ids, k, s, ch), to: TriageContextQuery
   @doc false
-  defdelegate active_context_query(pid, lim, k, s, ch, due_before \\ nil), to: TriageContextQuery
+  defdelegate active_context_query(pid, lim, k, s, ch, due_before \\ nil, due_after \\ nil),
+    to: TriageContextQuery
+
   @doc false
   defdelegate combined_active_context_query(pid, lim, ids, k, s, ch), to: TriageContextQuery
   @doc false
@@ -486,10 +502,22 @@ defmodule SalixStore.TriageProductRuntime do
   defp read_pinned_context(project_id, entry_ids, kinds, scopes, channel),
     do: run_ctx_query(pinned_context_query(project_id, entry_ids, kinds, scopes, channel))
 
-  defp read_active_context(project_id, limit, nil, kinds, scopes, channel, due_before),
-    do: run_ctx_query(active_context_query(project_id, limit, kinds, scopes, channel, due_before))
+  defp read_active_context(
+         project_id,
+         limit,
+         nil,
+         kinds,
+         scopes,
+         channel,
+         due_before,
+         due_after
+       ),
+       do:
+         run_ctx_query(
+           active_context_query(project_id, limit, kinds, scopes, channel, due_before, due_after)
+         )
 
-  defp read_active_context(project_id, limit, query, kinds, scopes, channel, due_before) do
+  defp read_active_context(project_id, limit, query, kinds, scopes, channel, due_before, nil) do
     with {:ok, terms} <- TriageContextQuery.query_terms(query) do
       if terms == [],
         do: {:ok, []},

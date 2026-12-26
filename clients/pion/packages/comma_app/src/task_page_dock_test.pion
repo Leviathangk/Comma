@@ -1,0 +1,790 @@
+// The dock over a Task's composer (ChatTaskDock.tsx on ConversationView's `route`): the Tasks its Worker made and the
+// cards it waits on the person for, each answered in its message's reply thread, one after another.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn tpd_said(id : String, from : String, at : Int, parts : Array[comma_app_state::Part]) -> comma_app_state::Message {
+  comma_app_state::Message::{ id, from, at_ms: comma_app_state::fixture_now_ms + at.to_int64() * 1000L, parts }
+}
+
+fn tpd_ask(id : String, prompt : String) -> comma_app_state::Part {
+  comma_app_state::Part::Card(comma_app_state::Card::Question(id, prompt, [
+    comma_app_state::Choice::{ id: "yes", label: "Yes " + id, detail: "", recommended: true },
+    comma_app_state::Choice::{ id: "no", label: "No " + id, detail: "", recommended: false },
+  ], comma_app_state::QuestionMeta::{ multi: false, allow_other: false, dismiss: true }))
+}
+
+let tpd_first : String = "Which region first?"
+
+let tpd_second : String = "Roll back on failure?"
+
+// (two turns, each asked by the person and answered with a question; the newest one leads the dock)
+fn tpd_chat() -> Array[comma_app_state::Message] {
+  [
+    tpd_said("m1", "", 0, [comma_app_state::Part::Said("Alpha plans the rollout")]),
+    tpd_said("m2", "Worker", 1, [tpd_ask("q1", tpd_first)]),
+    tpd_said("m3", "", 2, [comma_app_state::Part::Said("Bravo asks about failures")]),
+    tpd_said("m4", "Worker", 3, [tpd_ask("q2", tpd_second)]),
+  ]
+}
+
+fn tpd_links() -> Array[comma_app_state::ReplyLink] {
+  [
+    comma_app_state::ReplyLink::{ message: "m2", reply_to: "m1", thread_root: "m1" },
+    comma_app_state::ReplyLink::{ message: "m4", reply_to: "m3", thread_root: "m3" },
+  ]
+}
+
+fn tpd_task(id : String, title : String, state : comma_app_state::TaskState) -> comma_app_state::TaskItem {
+  comma_app_state::TaskItem::{ id, title, state, assignee: "", priority: 0, updated_ms: 10L, report: "" }
+}
+
+fn tpd_model(chat : Array[comma_app_state::Message], tasks~ : Array[comma_app_state::TaskItem] = [], route~ : comma_app_state::Route = comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-smoke"))) -> comma_app_state::AppModel {
+  let all = [tpd_task("t-smoke", "Ship it", comma_app_state::TaskState::InProgress)]
+  for x in tasks {
+    all.push(x)
+  }
+  let m = comma_app_state::AppModel::new(tasks=all, route~, threads=[("t-smoke", chat)])
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatReplies(tpd_links()))))
+  m
+}
+
+fn tpd_page(m : comma_app_state::AppModel, reduced~ : Bool = false) -> ui::Tester {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  ui::set_pointing(None)
+  ui::set_reduced_motion(Some(reduced))
+  // (one thread slides out as the next slides in, their words over each other as they fade: ReplyThreadOverlay's
+  // `advance`; one closed flies back to its rows over those between)
+  ui::words_over_known([("", 8)])
+  let t = ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
+  t.set_reduce_motion(reduced)
+  t.run_for(800.0)
+  t
+}
+
+fn tpd_done(t : ui::Tester) -> Unit {
+  ui::set_reduced_motion(None)
+  t.dispose()
+}
+
+fn tpd_root(m : comma_app_state::AppModel, thread~ : String = "t-smoke") -> String {
+  signals::untracked(fn() { m.reply_thread_root(thread) }).unwrap_or("-")
+}
+
+fn tpd_revealed(m : comma_app_state::AppModel) -> String {
+  let r = signals::untracked(fn() { m.more.step_reveal.get() })
+  r.0 + "/" + r.1
+}
+
+fn tpd_answered(m : comma_app_state::AppModel, id : String) -> Unit {
+  m.act(comma_app_state::AppAction::CardsLoaded([comma_app_state::CardMark::{ id, state: comma_app_state::CardState::{ ..comma_app_state::card_state_blank(), answer: comma_app_state::CardAnswer::Picked("yes") } }]))
+}
+
+fn tpd_answer(t : ui::Tester) -> Unit {
+  t.click(view::Role::Button, label=msg("chat_dock_action_answer"))
+}
+
+fn tpd_count(index : Int, total : Int) -> String {
+  msg("chat_reply_thread_progress", args=[("index", "\{index}"), ("total", "\{total}")])
+}
+
+fn tpd_counts(t : ui::Tester, index : Int, total : Int) -> Bool {
+  t.query(view::Role::Status, label=tpd_count(index, total)) is Some(_)
+}
+
+// (each place `words` is drawn: (x, y, alpha), those seen at all)
+fn tpd_drawn(t : ui::Tester, words : String) -> Array[(Double, Double, Double)] {
+  let out : Array[(Double, Double, Double)] = []
+  for d in t.drawn() {
+    if d.words == words && d.alpha > 0.01 {
+      out.push((d.x, d.y, d.alpha))
+    }
+  }
+  out
+}
+
+// (a press in the thread's layer that neither answers nor closes: on the message at its head)
+fn tpd_touch(t : ui::Tester, words : String) -> Unit {
+  let ds = tpd_drawn(t, words)
+  debug_assert(ds.length() > 0, "drawn: " + words)
+  if ds.length() > 0 {
+    let d = ds[ds.length() - 1]
+    t.tap(d.0 + 4.0, d.1 + 4.0)
+  }
+}
+
+test "P-593 Task page: the Tasks its Worker made are docked over its composer; the workspace's reviews are not" {
+  let tasks = [
+    tpd_task("t-run", "Build the image", comma_app_state::TaskState::InProgress),
+    tpd_task("t-rev", "Review the notes", comma_app_state::TaskState::NeedsReview),
+    tpd_task("t-else", "Somebody else's", comma_app_state::TaskState::NeedsReview),
+  ]
+  let chat = [
+    tpd_said("m1", "", 0, [comma_app_state::Part::Said("Alpha plans the rollout")]),
+    tpd_said("m2", "Worker", 1, [comma_app_state::Part::TaskCard("t-run"), comma_app_state::Part::TaskCard("t-rev")]),
+  ]
+  for route in [comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-smoke")), comma_app_state::Route::InboxOpen("t-smoke")] {
+    let m = tpd_model(chat, tasks~, route~)
+    let t = tpd_page(m)
+    let dock = t.query(view::Role::Group, label=msg("chat_task_panel_label"))
+    debug_assert(dock is Some(_), "docked")
+    debug_assert(t.query(view::Role::Button, label="1 in progress") is Some(_), "the one running in the pill")
+    match (dock, t.query(view::Role::Group, label=msg("chat_task_panel_label"))) {
+      (Some(d), _) => {
+        let (x, y, w, h) = d.rect
+        let mut own = false
+        for q in tpd_drawn(t, "Review the notes") {
+          if q.0 >= x && q.0 < x + w && q.1 >= y && q.1 < y + h { own = true }
+        }
+        debug_assert(own, "the one to review leads the bar")
+        for q in tpd_drawn(t, "Somebody else's") {
+          debug_assert(!(q.0 >= x && q.0 < x + w && q.1 >= y && q.1 < y + h), "another's review is Home's alone")
+        }
+      }
+      _ => ()
+    }
+    debug_assert(t.query(view::Role::Button, label=msg("chat_dock_attention_more_aria", args=[("formattedCount", "2")])) is None, "one alone to review")
+    // (shown where the Worker announced it: in this Task's thread; its actions are there under the pointer)
+    let bar = t.get(view::Role::Button, label=msg("tasks_open", args=[("title", "Review the notes")])).rect
+    t.move_to(bar.0 + bar.2 / 4.0, bar.1 + bar.3 / 2.0)
+    t.run_for(300.0)
+    t.click(view::Role::Button, label=msg("chat_task_reveal_aria", args=[("title", "Review the notes")]))
+    debug_assert(tpd_revealed(m) == "t-smoke/m2", "its message in this Task: " + tpd_revealed(m))
+    tpd_done(t)
+  }
+}
+
+test "P-593 Task page: a card opens its reply thread, counted; answered there, the next takes its place, and the last one closes it" {
+  let m = tpd_model(tpd_chat())
+  let t = tpd_page(m)
+  tpd_answer(t)
+  t.run_for(600.0)
+  debug_assert(tpd_root(m) == "m3", "the newest question's thread: " + tpd_root(m))
+  debug_assert(tpd_counts(t, 1, 2), "1 of 2")
+  debug_assert(m.peek_reply_to("t-smoke") == Some("m4"), "a send answers the question's message")
+  // (`.comma-chat-reply-thread-progress`: `md` and the column's `2xl` over the first message)
+  let (_, _, _, ch) = t.get(view::Role::Status, label=tpd_count(1, 2)).rect
+  debug_assert((ch - comma_tokens::type_mini.line - comma_tokens::space_md - comma_tokens::space_2xl).abs() < 0.51, "the count's room: \{ch}")
+  debug_assert(t.focus_said().contains("Yes q2"), "its card takes the keyboard from the empty composer: " + t.focus_said())
+  tpd_touch(t, "Bravo asks about failures")
+  t.run_for(100.0)
+  debug_assert(tpd_root(m) == "m3", "a press in the thread keeps it")
+  tpd_answered(m, "q2")
+  t.run_for(600.0)
+  debug_assert(tpd_root(m) == "m3" && tpd_counts(t, 1, 2), "the answered card stays up a moment")
+  t.run_for(200.0)
+  debug_assert(tpd_root(m) == "m1", "the next one's thread: " + tpd_root(m))
+  debug_assert(tpd_counts(t, 2, 2) && !tpd_counts(t, 1, 2), "2 of 2 alone")
+  t.run_for(600.0)
+  debug_assert(t.all(view::Role::Group, label=msg("chat_reply_thread")).length() == 1, "one thread up once the other is gone")
+  tpd_touch(t, "Alpha plans the rollout")
+  tpd_answered(m, "q1")
+  t.run_for(800.0)
+  debug_assert(tpd_root(m) == "-", "none left: closed")
+  t.run_for(800.0)
+  debug_assert(t.query(view::Role::Group, label=msg("chat_reply_thread")) is None && t.query(view::Role::Group, label=msg("chat_task_panel_label")) is None, "nothing left over the composer")
+  for w in ["Alpha plans the rollout", "Bravo asks about failures"] {
+    let ds = tpd_drawn(t, w)
+    debug_assert(ds.length() == 1 && ds[0].2 > 0.99, "\"\{w}\" back in its row: \{ds.length()}")
+  }
+  t.assert_idle()
+  tpd_done(t)
+}
+
+test "P-593 Task page: handed over, the threads slide past each other under the same backdrop, no message drawn twice" {
+  let m = tpd_model(tpd_chat())
+  let t = tpd_page(m)
+  tpd_answer(t)
+  t.run_for(600.0)
+  let old = "Bravo asks about failures"
+  let new = "Alpha plans the rollout"
+  tpd_touch(t, old)
+  let rest_old = tpd_drawn(t, old)[0].0
+  tpd_answered(m, "q2")
+  let mut waited = 0
+  while tpd_root(m) == "m3" && waited < 80 {
+    t.frame(ms=16.0)
+    waited += 1
+  }
+  debug_assert(tpd_root(m) == "m1", "handed over")
+  let mut out_by = 0.0
+  let mut in_from = 0.0
+  let mut both = 0
+  let mut last_in = 2000.0
+  // (where the old one's row is drawn once its copy is gone)
+  let back : Array[(Double, Double)] = []
+  for f in 0..<40 {
+    let o = tpd_drawn(t, old)
+    let n = tpd_drawn(t, new)
+    debug_assert(o.length() <= 1 && n.length() <= 1, "frame \{f}: \{o.length()} and \{n.length()}")
+    if both > 0 && t.all(view::Role::Group, label=msg("chat_reply_thread")).length() == 1 && o.length() == 1 {
+      back.push((o[0].0, o[0].1))
+    }
+    if t.all(view::Role::Group, label=msg("chat_reply_thread")).length() == 2 && o.length() == 1 && n.length() == 1 {
+      both += 1
+      if rest_old - o[0].0 > out_by { out_by = rest_old - o[0].0 }
+      if f > 0 { debug_assert(n[0].0 <= last_in + 0.51, "the new one only comes in: \{n[0].0} after \{last_in}") }
+      last_in = n[0].0
+      if n[0].0 > in_from { in_from = n[0].0 }
+    }
+    t.frame(ms=16.0)
+  }
+  t.run_for(400.0)
+  let rest_new = tpd_drawn(t, new)
+  debug_assert(rest_new.length() == 1 && rest_new[0].2 > 0.99, "the new one whole")
+  debug_assert(both >= 4, "both seen for a while: \{both}")
+  // (its row is back behind the thread, where it stands: nothing flies there)
+  let row = tpd_drawn(t, old)
+  debug_assert(row.length() == 1, "the old one's row back: \{row.length()}")
+  debug_assert(back.length() > 0, "its row seen as its copy goes")
+  for b in back {
+    debug_assert((b.0 - row[0].0).abs() < 0.51 && (b.1 - row[0].1).abs() < 0.51, "in its place at once: \{b.0}, \{b.1} of \{row[0].0}, \{row[0].1}")
+  }
+  debug_assert(out_by > 8.0, "the old one goes to the left: \{out_by}")
+  debug_assert(in_from - rest_new[0].0 > 8.0, "the new one comes from the right: \{in_from} to \{rest_new[0].0}")
+  // (closed, it goes back to its row)
+  m.act(comma_app_state::AppAction::ClearReplyTarget)
+  for f in 0..<30 {
+    t.frame(ms=16.0)
+    let n = tpd_drawn(t, new)
+    debug_assert(n.length() == 1 && n[0].2 > 0.99, "closing, frame \{f}: one, whole: \{n.length()}")
+  }
+  tpd_done(t)
+}
+
+test "P-593 Task page: with motion reduced the next thread fades in where it stands" {
+  let m = tpd_model(tpd_chat())
+  let t = tpd_page(m, reduced=true)
+  tpd_answer(t)
+  t.run_for(600.0)
+  let old = "Bravo asks about failures"
+  tpd_touch(t, old)
+  let x = tpd_drawn(t, old)[0].0
+  tpd_answered(m, "q2")
+  let mut seen = 0
+  for _f in 0..<70 {
+    t.frame(ms=16.0)
+    for d in tpd_drawn(t, old) {
+      if tpd_root(m) == "m1" && d.2 < 0.95 {
+        seen += 1
+        debug_assert((d.0 - x).abs() <= 0.51, "it only fades: \{d.0} from \{x}")
+      }
+    }
+  }
+  debug_assert(tpd_root(m) == "m1" && seen > 0, "faded out: \{seen}")
+  tpd_done(t)
+}
+
+test "P-593 Task page: a card answered elsewhere ends the run and leaves its thread open" {
+  let m = tpd_model(tpd_chat())
+  let t = tpd_page(m)
+  tpd_answer(t)
+  t.run_for(600.0)
+  tpd_answered(m, "q2")
+  t.run_for(1500.0)
+  debug_assert(tpd_root(m) == "m3", "the thread stays: " + tpd_root(m))
+  // (what is pressed there after moves nothing on)
+  tpd_touch(t, "Bravo asks about failures")
+  t.run_for(1500.0)
+  debug_assert(tpd_root(m) == "m3", "the run is over: " + tpd_root(m))
+  tpd_done(t)
+}
+
+test "P-593 Task page: a thread left on the way to the next card is not opened again" {
+  let m = tpd_model(tpd_chat())
+  let t = tpd_page(m)
+  tpd_answer(t)
+  t.run_for(600.0)
+  tpd_touch(t, "Bravo asks about failures")
+  tpd_answered(m, "q2")
+  t.run_for(300.0)
+  m.act(comma_app_state::AppAction::Key(comma_app_state::key("Escape"), 0.0, true))
+  t.run_for(1500.0)
+  debug_assert(tpd_root(m) == "-", "left: " + tpd_root(m))
+  tpd_done(t)
+}
+
+test "P-593 Task page: with motion reduced too, the rows of a thread handed over are back behind the next one" {
+  let m = tpd_model(tpd_chat())
+  let t = tpd_page(m, reduced=true)
+  tpd_answer(t)
+  t.run_for(600.0)
+  tpd_touch(t, "Bravo asks about failures")
+  tpd_answered(m, "q2")
+  t.run_for(1500.0)
+  debug_assert(tpd_root(m) == "m1", "handed over: " + tpd_root(m))
+  let old = tpd_drawn(t, "Bravo asks about failures").length()
+  let new = tpd_drawn(t, "Alpha plans the rollout").length()
+  debug_assert(old == 1 && new == 1, "its row back, the next one's message once: \{old} and \{new}")
+  tpd_done(t)
+}
+
+test "P-593 Task page: a thread left ends the run: opened again by hand and answered there, it stays" {
+  let m = tpd_model(tpd_chat())
+  let t = tpd_page(m)
+  tpd_answer(t)
+  t.run_for(600.0)
+  m.act(comma_app_state::AppAction::Key(comma_app_state::key("Escape"), 0.0, true))
+  t.run_for(600.0)
+  debug_assert(tpd_root(m) == "-", "left: " + tpd_root(m))
+  m.act(comma_app_state::AppAction::SetReplyTarget(comma_app_state::ReplyTarget::{ thread: "t-smoke", message_id: "m4", from: "", excerpt: "x" }))
+  t.run_for(600.0)
+  debug_assert(tpd_root(m) == "m3" && !tpd_counts(t, 1, 2), "the same thread, no run's: " + tpd_root(m))
+  m.act(comma_app_state::AppAction::ReplyThreadTouched("t-smoke"))
+  tpd_answered(m, "q2")
+  t.run_for(1500.0)
+  debug_assert(tpd_root(m) == "m3", "no next card in its place: " + tpd_root(m))
+  tpd_done(t)
+}
+
+test "P-593 Task page: a card that comes back open while the next is due keeps its thread" {
+  let m = tpd_model(tpd_chat())
+  let t = tpd_page(m)
+  tpd_answer(t)
+  t.run_for(600.0)
+  tpd_touch(t, "Bravo asks about failures")
+  tpd_answered(m, "q2")
+  t.run_for(300.0)
+  m.act(comma_app_state::AppAction::CardsLoaded([comma_app_state::CardMark::{ id: "q2", state: comma_app_state::CardState::{ ..comma_app_state::card_state_blank(), failed: true } }]))
+  t.run_for(1500.0)
+  debug_assert(tpd_root(m) == "m3" && tpd_counts(t, 1, 2), "its answer refused: still this one: " + tpd_root(m))
+  tpd_done(t)
+}
+
+test "P-593 Task page: a letter typed in the composer or a send counts as acting in the thread" {
+  for way in ["key", "draft", "send"] {
+    let m = tpd_model(tpd_chat())
+    let t = tpd_page(m)
+    if way == "draft" {
+      // (words in the composer: the keyboard stays there, not in the thread's card)
+      t.click(view::Role::TextField)
+      t.type_text("One moment")
+      t.run_for(100.0)
+    }
+    tpd_answer(t)
+    t.run_for(600.0)
+    debug_assert(match signals::untracked(fn() { m.reply_thread_said("t-smoke") }) { Some(r) => !r.touched; None => false }, "not yet")
+    if way == "draft" {
+      debug_assert(match t.focused() { Some(f) => f.role == view::Role::TextField; None => false }, "the composer keeps the keyboard: " + t.focus_said())
+    }
+    if way != "send" {
+      m.key_went_down()
+    } else {
+      debug_assert(m.take_reply_to("t-smoke") == Some("m4"), "the send answers the question's message")
+    }
+    tpd_answered(m, "q2")
+    t.run_for(900.0)
+    debug_assert(tpd_root(m) == "m1", way + ": on to the next: " + tpd_root(m))
+    tpd_done(t)
+  }
+}
+
+test "P-593 Task page: one card alone is not counted, and its thread stays once it is answered" {
+  let chat = [tpd_chat()[0], tpd_chat()[1]]
+  let m = tpd_model(chat)
+  let t = tpd_page(m)
+  tpd_answer(t)
+  t.run_for(600.0)
+  debug_assert(tpd_root(m) == "m1" && !tpd_counts(t, 1, 1), "open, no count")
+  tpd_touch(t, "Alpha plans the rollout")
+  tpd_answered(m, "q1")
+  t.run_for(1200.0)
+  debug_assert(tpd_root(m) == "m1", "stays: " + tpd_root(m))
+  tpd_done(t)
+}
+
+fn tpd_request(id : String, kind : comma_app_state::AskKind, title : String, expires_at : Option[Int64]) -> comma_app_state::Part {
+  comma_app_state::Part::Card(comma_app_state::Card::Agent(comma_app_state::AgentAsk::{ ..comma_app_state::agent_ask(id, kind, title), status: "pending", expires_at }))
+}
+
+test "P-593 Task page: a request with no reply yet is shown where it is" {
+  let chat = [
+    tpd_said("m1", "", 0, [comma_app_state::Part::Said("Alpha plans the rollout")]),
+    tpd_said(comma_app_state::requests_tail, "Comma", 1, [tpd_request("r1", comma_app_state::AskKind::AskLocation, "Where are you?", None)]),
+  ]
+  let m = tpd_model(chat)
+  let t = tpd_page(m)
+  let label = msg("chat_dock_card_location") + " · " + attention_action_label("location")
+  debug_assert(t.query(view::Role::Button, label~) is Some(_), "docked")
+  t.click(view::Role::Button, label~)
+  t.run_for(400.0)
+  debug_assert(tpd_root(m) == "-", "no thread to answer in")
+  debug_assert(tpd_revealed(m) == "t-smoke/" + comma_app_state::requests_tail, "shown where it is")
+  m.act(comma_app_state::AppAction::SetReplyTarget(comma_app_state::ReplyTarget::{ thread: "t-smoke", message_id: comma_app_state::requests_tail, from: "", excerpt: "x" }))
+  debug_assert(tpd_root(m) == "-", "no message of the server's to reply to")
+  tpd_done(t)
+}
+
+test "P-593 Task page: a request whose time is up leaves the dock with nothing told, and its run ends" {
+  let now = comma_app_state::fixture_now_ms
+  let chat = tpd_chat()
+  chat[3] = tpd_said("m4", "Worker", 3, [tpd_request("r1", comma_app_state::AskKind::AskLocation, "Where are you?", Some(now + 3000L))])
+  let m = tpd_model(chat)
+  m.act(comma_app_state::AppAction::Ask(comma_app_state::AskAct::AskClock(now)))
+  let t = tpd_page(m)
+  let label = msg("chat_dock_card_location") + " · " + attention_action_label("location")
+  t.click(view::Role::Button, label~)
+  t.run_for(600.0)
+  debug_assert(tpd_root(m) == "m3" && tpd_counts(t, 1, 2), "its thread: " + tpd_root(m))
+  tpd_touch(t, "Bravo asks about failures")
+  t.run_for(3000.0)
+  debug_assert(t.query(view::Role::Button, label~) is None, "gone from the dock")
+  debug_assert(tpd_root(m) == "m3", "expired, not answered: its thread stays: " + tpd_root(m))
+  tpd_done(t)
+}
+
+test "P-593 Task page: two requests each leave the dock as their own time is up, the clock told once" {
+  let now = comma_app_state::fixture_now_ms
+  let chat = tpd_chat()
+  chat[1] = tpd_said("m2", "Worker", 1, [tpd_request("r1", comma_app_state::AskKind::AskLocation, "Where are you?", Some(now + 3000L))])
+  chat[3] = tpd_said("m4", "Worker", 3, [tpd_request("r2", comma_app_state::AskKind::AskLocation, "And where next?", Some(now + 5000L))])
+  let m = tpd_model(chat)
+  m.act(comma_app_state::AppAction::Ask(comma_app_state::AskAct::AskClock(now)))
+  let t = tpd_page(m)
+  let label = msg("chat_dock_card_location") + " · " + attention_action_label("location")
+  t.run_for(3000.0)
+  debug_assert(t.query(view::Role::Button, label~) is Some(_), "the later one waits still")
+  t.run_for(1700.0)
+  debug_assert(t.query(view::Role::Button, label~) is None, "gone at its own time")
+  tpd_done(t)
+}
+
+test "P-593 Task page: an archived Task's card is shown where it is, no thread opened" {
+  let m = tpd_model(tpd_chat())
+  tfd_fed(m, comma_app_state::TaskDetail::{ ..tfd_detail("t-smoke"), archived: true })
+  debug_assert(signals::untracked(fn() { m.task_archived("t-smoke") }), "archived")
+  let t = tpd_page(m)
+  tpd_answer(t)
+  t.run_for(400.0)
+  debug_assert(tpd_root(m) == "-" && tpd_revealed(m) == "t-smoke/m4", "only read: " + tpd_root(m) + " " + tpd_revealed(m))
+  tpd_done(t)
+}
+
+test "P-593 Task page: a question is dismissed in the dock, no thread opened" {
+  let m = tpd_model(tpd_chat())
+  let t = tpd_page(m)
+  t.click(view::Role::Button, label=msg("chat_question_dismiss_aria", args=[("title", tpd_second)]))
+  t.run_for(300.0)
+  let answer = fn(at : Int) { match tpd_chat()[at].parts[0] { comma_app_state::Part::Card(c) => signals::untracked(fn() { m.card_state(c) }).answer; _ => abort("a card") } }
+  debug_assert(answer(3) == comma_app_state::CardAnswer::Skipped && answer(1) == comma_app_state::CardAnswer::Open, "that one alone")
+  debug_assert(tpd_root(m) == "-", "no thread")
+  debug_assert(t.query(view::Role::Button, label=msg("chat_question_dismiss_aria", args=[("title", tpd_first)])) is Some(_), "the next one leads")
+  tpd_done(t)
+}
+
+test "P-593 reply thread: its messages stand 2xl apart, whoever sent them" {
+  let list = [tpd_said("a", "", 0, []), tpd_said("b", "", 1, []), tpd_said("c", "Worker", 2, []), tpd_said("d", "Worker", 3, []), tpd_said("e", "", 4, [])]
+  let rows = gathered_rows(list, Map::new(), true, fn(x) { x.id }, fn(_x, _first, _last, _who) { RowIdent::{ label: "", guest: false, avatar: 0, vendor: "", person: "", avatar_key: "", other: false } })
+  for i, r in rows {
+    debug_assert(r.room == (if i == 0 { 0.0 } else { comma_tokens::space_2xl }), "\{i}: \{r.room}")
+  }
+}
+
+test "P-593 Home without Router threads: a card opens its reply thread as a Task's does" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, chat=tpd_chat())
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatReplies(tpd_links()))))
+  let t = tpd_page(m)
+  debug_assert(!signals::untracked(fn() { m.rt_enabled() }), "no Router threads")
+  tpd_answer(t)
+  t.run_for(600.0)
+  debug_assert(tpd_root(m, thread="home") == "m3" && tpd_counts(t, 1, 2), "over the chat: " + tpd_root(m, thread="home"))
+  tpd_done(t)
+}
+
+// (three cards, newest first in the dock: q1b in the first thread, q2 in the second, q1 in the first)
+fn tpd_three() -> (Array[comma_app_state::Message], Array[comma_app_state::ReplyLink]) {
+  let chat = tpd_chat()
+  chat.push(tpd_said("m5", "Worker", 4, [tpd_ask("q1b", "And which zone?")]))
+  let links = tpd_links()
+  links.push(comma_app_state::ReplyLink::{ message: "m5", reply_to: "m2", thread_root: "m1" })
+  (chat, links)
+}
+
+fn tpd_linked(chat : Array[comma_app_state::Message], links : Array[comma_app_state::ReplyLink]) -> comma_app_state::AppModel {
+  let m = tpd_model(chat)
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatReplies(links))))
+  m
+}
+
+// (the newest of the three answered in its thread, the list of the others opened meanwhile, `at` ms gone since)
+fn tpd_answered_listed(at : Double, reduced~ : Bool = false) -> (comma_app_state::AppModel, ui::Tester) {
+  let (chat, links) = tpd_three()
+  let m = tpd_linked(chat, links)
+  let t = tpd_page(m, reduced~)
+  tpd_answer(t)
+  t.run_for(600.0)
+  debug_assert(tpd_root(m) == "m1" && tpd_counts(t, 1, 3), "the newest question's thread: " + tpd_root(m))
+  tpd_touch(t, "Alpha plans the rollout")
+  t.run_for(100.0)
+  tpd_answered(m, "q1b")
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=msg("chat_dock_attention_more_aria", args=[("formattedCount", "2")]))
+  t.run_for(at - 300.0)
+  (m, t)
+}
+
+// (the person's own message `words`, at the column's right; not the line quoting it over a reply)
+fn tpd_bubbles(t : ui::Tester, words : String) -> Array[(Double, Double, Double)] {
+  let out : Array[(Double, Double, Double)] = []
+  for d in tpd_drawn(t, words) {
+    if d.0 > 720.0 {
+      out.push(d)
+    }
+  }
+  out
+}
+
+fn tpd_threads_up(t : ui::Tester) -> Int {
+  t.all(view::Role::Group, label=msg("chat_reply_thread")).length()
+}
+
+test "P-593 Task page: a thread chosen again at any moment of its hand-over is up once, each message drawn once" {
+  let alpha = "Alpha plans the rollout"
+  let bravo = "Bravo asks about failures"
+  for reduced in [false, true] {
+    // (before the hand-over (700 ms), as it begins, on its way, as it ends, after it)
+    for at in [500.0, 700.0, 716.0, 780.0, 860.0, 904.0, 919.0, 920.0, 921.0, 936.0, 1100.0] {
+      let said = "\{at} ms" + (if reduced { ", reduced" } else { "" })
+      let (m, t) = tpd_answered_listed(at, reduced~)
+      debug_assert(tpd_root(m) == (if at < 700.0 { "m1" } else { "m3" }), said + ": " + tpd_root(m))
+      t.click(view::Role::Button, label=tpd_first)
+      for f in 0..<50 {
+        t.frame(ms=16.0)
+        let a = tpd_drawn(t, alpha)
+        let b = tpd_drawn(t, bravo)
+        // (with motion reduced a copy fades over its row, as it does whenever a thread closes)
+        if !reduced {
+          debug_assert(a.length() <= 1 && b.length() <= 1, said + ", frame \{f}: \{a.length()} and \{b.length()}")
+        }
+      }
+      t.run_for(400.0)
+      debug_assert(tpd_root(m) == "m1" && tpd_threads_up(t) == 1, said + ": its thread alone: " + tpd_root(m) + " \{tpd_threads_up(t)}")
+      for w in [alpha, bravo] {
+        let ds = tpd_drawn(t, w)
+        debug_assert(ds.length() == 1 && ds[0].2 > 0.99, said + ": \"" + w + "\" once, whole: \{ds.length()}")
+      }
+      // (closed, it settles where it stands, its row out of sight: it hands over to nothing, so never sideways)
+      let stood = tpd_bubbles(t, alpha)[0].0
+      m.act(comma_app_state::AppAction::ClearReplyTarget)
+      for f in 0..<8 {
+        t.frame(ms=16.0)
+        for d in tpd_bubbles(t, alpha) {
+          debug_assert(stood - d.0 < 12.0, said + ", closing, frame \{f}: \{d.0} from \{stood}")
+        }
+      }
+      t.run_for(800.0)
+      debug_assert(tpd_threads_up(t) == 0 && tpd_drawn(t, alpha).length() == 1 && tpd_drawn(t, bravo).length() == 1, said + ": closed, every row back")
+      t.assert_idle()
+      tpd_done(t)
+    }
+  }
+}
+
+test "P-593 Task page: a thread chosen again as it slides out comes back from where it is, and is as open as any" {
+  let alpha = "Alpha plans the rollout"
+  for reduced in [false, true] {
+    let (m, t) = tpd_answered_listed(700.0, reduced~)
+    let rest = tpd_drawn(t, alpha)[0].0
+    t.run_for(80.0)
+    let before = tpd_drawn(t, alpha)[0]
+    debug_assert(before.2 < 0.95 && (reduced || before.0 < rest - 1.0), "on its way out: \{before.0} of \{rest}, \{before.2}")
+    t.click(view::Role::Button, label=tpd_first)
+    let mut x = before.0
+    let mut seen = before.2
+    for f in 0..<30 {
+      let ds = tpd_drawn(t, alpha)
+      debug_assert(ds.length() == 1, "frame \{f}: \{ds.length()}")
+      let (nx, _, na) = ds[0]
+      debug_assert(nx >= x - 0.51 && nx <= rest + 0.51 && na >= seen - 0.01, "frame \{f}: back only: \{nx} after \{x}, \{na} after \{seen}")
+      debug_assert(nx - x < (rest - before.0) * 0.6 + 0.51 && na - seen < (1.0 - before.2) * 0.6 + 0.01, "frame \{f}: no jump: \{nx} after \{x}, \{na} after \{seen}")
+      x = nx
+      seen = na
+      t.frame(ms=16.0)
+    }
+    debug_assert((x - rest).abs() < 0.51 && seen > 0.99, "where it stood: \{x} of \{rest}, \{seen}")
+    debug_assert(tpd_counts(t, 1, 2), "counted as chosen anew: 1 of 2")
+    // (a message come now is in it)
+    let (chat, links) = tpd_three()
+    chat.push(tpd_said("m6", "Worker", 5, [comma_app_state::Part::Said("Charlie adds a note")]))
+    links.push(comma_app_state::ReplyLink::{ message: "m6", reply_to: "m2", thread_root: "m1" })
+    m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatReplies(links))))
+    m.act(comma_app_state::AppAction::ChatLoaded("t-smoke", chat))
+    t.run_for(600.0)
+    let y = tpd_drawn(t, "Charlie adds a note")
+    debug_assert(y.length() == 1 && y[0].1 > tpd_drawn(t, alpha)[0].1, "the new reply under the rest, once: \{y.length()}")
+    tpd_touch(t, "Charlie adds a note")
+    t.run_for(100.0)
+    debug_assert(tpd_root(m) == "m1", "in the thread, not under it: a press on it keeps the thread")
+    // (and one that grows takes the room it needs: words come over its card, the message under it stays clear of it)
+    let gap = fn() -> Double {
+      let mut card = 2000.0
+      for d in tpd_drawn(t, tpd_first) {
+        if d.1 < card { card = d.1 }
+      }
+      tpd_drawn(t, "Charlie adds a note")[0].1 - card
+    }
+    let was = gap()
+    let grown = chat.copy()
+    grown[1] = tpd_said("m2", "Worker", 1, [comma_app_state::Part::Said("Delta says why"), tpd_ask("q1", tpd_first)])
+    m.act(comma_app_state::AppAction::ChatLoaded("t-smoke", grown))
+    t.run_for(600.0)
+    debug_assert(tpd_drawn(t, "Delta says why").length() == 1, "its new words, once")
+    debug_assert((gap() - was).abs() < 0.51, "as far under the card as before: \{gap()} after \{was}")
+    // (and it hands over again as its card is answered)
+    tpd_touch(t, "Charlie adds a note")
+    tpd_answered(m, "q1")
+    t.run_for(1500.0)
+    debug_assert(tpd_root(m) == "m3" && tpd_threads_up(t) == 1 && tpd_counts(t, 2, 2), "on to the next: " + tpd_root(m))
+    tpd_done(t)
+  }
+}
+
+test "P-593 Task page: a message come as its thread slides out is in it once it is back" {
+  let (m, t) = tpd_answered_listed(780.0)
+  let (chat, links) = tpd_three()
+  chat.push(tpd_said("m6", "Worker", 5, [comma_app_state::Part::Said("Charlie adds a note")]))
+  links.push(comma_app_state::ReplyLink::{ message: "m6", reply_to: "m2", thread_root: "m1" })
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatReplies(links))))
+  m.act(comma_app_state::AppAction::ChatLoaded("t-smoke", chat))
+  t.run_for(32.0)
+  t.click(view::Role::Button, label=tpd_first)
+  t.run_for(1000.0)
+  debug_assert(tpd_drawn(t, "Charlie adds a note").length() == 1, "once")
+  tpd_touch(t, "Charlie adds a note")
+  t.run_for(100.0)
+  debug_assert(tpd_root(m) == "m1" && tpd_threads_up(t) == 1, "in the thread, not under it: a press on it keeps the thread")
+  t.assert_idle()
+  tpd_done(t)
+}
+
+test "P-593 Task page: a thread that came back and is left before it is there closes as any does, and opens again" {
+  for wait in [16.0, 64.0, 140.0, 300.0] {
+    let (m, t) = tpd_answered_listed(780.0)
+    t.click(view::Role::Button, label=tpd_first)
+    t.run_for(wait)
+    m.act(comma_app_state::AppAction::ClearReplyTarget)
+    for f in 0..<30 {
+      t.frame(ms=16.0)
+      debug_assert(tpd_bubbles(t, "Alpha plans the rollout").length() <= 1, "\{wait} ms, frame \{f}: once")
+    }
+    t.run_for(400.0)
+    debug_assert(tpd_root(m) == "-" && tpd_threads_up(t) == 0, "\{wait} ms: closed")
+    // (chosen once more it opens as any does)
+    m.act(comma_app_state::AppAction::SetReplyTarget(comma_app_state::ReplyTarget::{ thread: "t-smoke", message_id: "m2", from: "", excerpt: "x" }))
+    t.run_for(600.0)
+    debug_assert(tpd_root(m) == "m1" && tpd_threads_up(t) == 1, "\{wait} ms: open again: \{tpd_threads_up(t)}")
+    t.assert_idle()
+    tpd_done(t)
+  }
+}
+
+test "P-593 Task page: a thread whose rows are out of sight, left as it comes back, goes on from where it is" {
+  let (chat, links) = tpd_three()
+  for i in 0..<40 {
+    chat.push(tpd_said("n\{i}", "Worker", 10 + i, [comma_app_state::Part::Said("Note \{i}")]))
+  }
+  let m = tpd_linked(chat, links)
+  let t = tpd_page(m)
+  let alpha = "Alpha plans the rollout"
+  tpd_answer(t)
+  t.run_for(600.0)
+  debug_assert(tpd_root(m) == "m1", "open: " + tpd_root(m))
+  tpd_touch(t, alpha)
+  tpd_answered(m, "q1b")
+  let mut waited = 0
+  while tpd_root(m) == "m1" && waited < 80 {
+    t.frame(ms=16.0)
+    waited += 1
+  }
+  t.run_for(80.0)
+  m.act(comma_app_state::AppAction::SetReplyTarget(comma_app_state::ReplyTarget::{ thread: "t-smoke", message_id: "m2", from: "", excerpt: "x" }))
+  t.run_for(32.0)
+  let here = tpd_bubbles(t, alpha)
+  debug_assert(here.length() == 1 && here[0].2 < 0.99, "on its way back: \{here.length()}")
+  m.act(comma_app_state::AppAction::ClearReplyTarget)
+  let mut was = here[0]
+  for f in 0..<20 {
+    let ds = tpd_bubbles(t, alpha)
+    if ds.length() == 0 {
+      break
+    }
+    debug_assert(ds.length() == 1 && (ds[0].0 - was.0).abs() < 7.0 && (ds[0].1 - was.1).abs() < 4.0, "frame \{f}: no jump: \{ds[0].0}, \{ds[0].1} after \{was.0}, \{was.1}")
+    was = ds[0]
+    t.frame(ms=16.0)
+  }
+  t.run_for(400.0)
+  debug_assert(tpd_threads_up(t) == 0, "gone")
+  tpd_done(t)
+}
+
+test "P-593 Task page: the request for this browser is shown where it is, never answered in a thread" {
+  let chat = tpd_chat()
+  chat[3] = tpd_said("m4", "Worker", 3, [tpd_request("r1", comma_app_state::AskKind::AskBrowserControl("a1", "s1", "https://example.com"), "Open the console", None)])
+  let m = tpd_model(chat)
+  let t = tpd_page(m)
+  let label = attention_kind_label("browser") + " · " + attention_action_label("browser")
+  t.click(view::Role::Button, label~)
+  t.run_for(400.0)
+  debug_assert(tpd_root(m) == "-" && tpd_revealed(m) == "t-smoke/m4", "where it is: " + tpd_root(m) + " " + tpd_revealed(m))
+  tpd_done(t)
+}
+
+test "P-593 Task page: the count's total is of the cards still waiting as the next one comes" {
+  let (chat, links) = tpd_three()
+  let m = tpd_linked(chat, links)
+  let t = tpd_page(m)
+  tpd_answer(t)
+  t.run_for(600.0)
+  debug_assert(tpd_counts(t, 1, 3), "1 of 3")
+  // (one of the others answered on another device)
+  tpd_answered(m, "q2")
+  tpd_touch(t, "Alpha plans the rollout")
+  tpd_answered(m, "q1b")
+  t.run_for(1500.0)
+  debug_assert(tpd_root(m) == "m1" && tpd_counts(t, 2, 2) && !tpd_counts(t, 2, 3), "2 of 2")
+  tpd_done(t)
+}
+
+test "P-593 Task page: a card chosen in the dock ends the run before it, though it opens no thread" {
+  let (chat, links) = tpd_three()
+  chat[3] = tpd_said("m4", "Worker", 3, [tpd_request("r1", comma_app_state::AskKind::AskBrowserControl("a1", "s1", "https://example.com"), "Open the console", None)])
+  let m = tpd_linked(chat, links)
+  let t = tpd_page(m)
+  // (the request leads the dock; the newest question is chosen in its list)
+  t.click(view::Role::Button, label=msg("chat_dock_attention_more_aria", args=[("formattedCount", "3")]))
+  t.run_for(300.0)
+  t.click(view::Role::Button, label="And which zone?")
+  t.run_for(600.0)
+  debug_assert(tpd_root(m) == "m1" && tpd_counts(t, 1, 2), "1 of 2: " + tpd_root(m))
+  tpd_touch(t, "Alpha plans the rollout")
+  tpd_answered(m, "q1b")
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=attention_kind_label("browser") + " · " + attention_action_label("browser"))
+  t.run_for(1500.0)
+  debug_assert(tpd_revealed(m) == "t-smoke/m4", "shown where it is: " + tpd_revealed(m))
+  debug_assert(!tpd_counts(t, 2, 2), "no next card after it")
+  tpd_done(t)
+}
+
+test "P-593 Task page: keys typed in a thread already acted in are not told again" {
+  let m = tpd_model(tpd_chat())
+  let t = tpd_page(m)
+  tpd_answer(t)
+  t.run_for(600.0)
+  let rev = fn() -> Int { signals::untracked(fn() { m.rev.get() }) }
+  let fresh = rev()
+  m.key_went_down()
+  let told = rev()
+  debug_assert(told > fresh, "the first key is")
+  m.key_went_down()
+  m.key_went_down()
+  debug_assert(rev() == told, "the next are not: \{rev() - told}")
+  tpd_done(t)
+}

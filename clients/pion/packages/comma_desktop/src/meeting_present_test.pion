@@ -1,0 +1,291 @@
+// The detected meetings told to the lane (recorder.ts `#settleTasks`), and the question of an earlier one: shown with its
+// window out, answered, and what was recorded meanwhile kept in the Task the answer gives it.
+
+import "comma_app_state"
+import "comma_bridge"
+import "comma_core"
+import "comma_protocol"
+import "signals"
+import "ui"
+import "view"
+
+let MPD_WAV : String = "/data/recordings/recording-9.wav"
+
+struct AskRig {
+  app : comma_bridge::DemoApp
+  b : comma_bridge::Bridge
+  audio : AudioHost
+  mh : MoreHost
+  t : ui::Tester
+  // (how often the window was brought out)
+  out : Array[Int]
+  // The Zoom meeting entered before the restart, never recorded.
+  old : String
+}
+
+fn mpd_zoom() -> Array[ActiveAudioProcess] {
+  [ActiveAudioProcess::{ pid: 7201, identifier: "us.zoom.xos", name: "Zoom", mic_active: true }]
+}
+
+// The app started again, signed in, after it had offered to record a Zoom meeting nobody recorded.
+fn ask_rig(mode : String) -> AskRig {
+  let (app, b, _, _, _, t) = lane_rig(Map::new(), [])
+  (b.ports.dispatch)(comma_core::CoreCmd::Meeting(comma_core::MeetingCmd::Enter("us.zoom.xos:1", "Zoom", 0, false)))
+  let old = b.ports.core.meeting_occurrence("us.zoom.xos:1")
+  debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks", 200, lane_receipt(old, "awaiting_recording", 0)), "entered")
+  let journal = app.host.store.get(comma_protocol::MEETING_JOURNAL_KEY).unwrap_or("")
+  t.dispose()
+  ask_app(mode, journal, old)
+}
+
+// The app started on what `journal` holds, signed in.
+fn ask_app(mode : String, journal : String, old : String) -> AskRig {
+  let t2 = ui::Tester::tree(fn(_r : view::View) { () }, w=64.0, h=64.0)
+  let app2 = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 7L), comma_bridge::apply_settings)
+  app2.host.store.set(comma_protocol::MEETING_JOURNAL_KEY, journal)
+  app2.host.files.set(MPD_WAV, 1000044L)
+  let b2 = comma_bridge::Bridge::new(app2.ports(fn(_u : String) { () }, comma_app_state::Platform::MacOS, true))
+  app2.on_step(fn() { b2.sync() })
+  app2.start()
+  let util : ui::Worker[AudioUtilCmd, AudioEv] = ui::Worker::inline(fn(cmd : AudioUtilCmd, emit : (AudioEv) -> Unit) {
+    match cmd {
+      AudioUtilCmd::RepairRecordings(_, _, notify, ep) => emit(AudioEv::Repaired(0, notify, ep))
+      AudioUtilCmd::Inspect(tag, paths) => {
+        let out : Array[(String, WavInspect)] = []
+        for p in paths.to_array() {
+          out.push((p, WavInspect::Valid(1000044L, 16000, 1, 1000000L)))
+        }
+        emit(AudioEv::Inspected(tag, out.to_imm()))
+      }
+      _ => ()
+    }
+  })
+  let worker : ui::Worker[AudioCmd, AudioEv] = ui::Worker::inline(fn(_c : AudioCmd, _e : (AudioEv) -> Unit) { () })
+  let audio = AudioHost::new(b2, worker, "/data/recordings", util_worker=util)
+  let out : Array[Int] = []
+  let mh = MoreHost::new(b2, audio~, reveal=fn(_p : String) { true }, to_front=fn() { out.push(1) })
+  b2.on_shell(fn(e : comma_app_state::Effect) {
+    match e {
+      comma_app_state::Effect::More(c) => mh.effect(c)
+      _ => ()
+    }
+  })
+  b2.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b2.act(comma_app_state::AppAction::SubmitEmail)
+  b2.act(comma_app_state::AppAction::TypeCode("424242"))
+  b2.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["meeting", comma_app_state::app_menu]))))
+  mh.check_session_isolation()
+  let _ = app2.host.respond("GET", "/v1/comma/groups/g_demo/personal-meetings/settings", 200, "{\"prefer_local_when_desktop_active\":true}")
+  let _ = app2.host.respond("GET", "/v1/comma/groups/g_demo/personal-meetings?limit=20", 200, "{\"meetings\":[]}")
+  mh.sync_lane()
+  frames(t2)
+  mo_mode(b2, mode)
+  b2.act(comma_app_state::AppAction::Clock(80000L))
+  AskRig::{ app: app2, b: b2, audio, mh, t: t2, out, old }
+}
+
+fn AskRig::see(self : AskRig, at : Int64, ps : Array[ActiveAudioProcess], partial~ : Bool = false) -> Unit {
+  self.b.act(comma_app_state::AppAction::Clock(at))
+  self.mh.observe_processes(at, ps, partial_failure=partial)
+  self.mh.sync_lane()
+  frames(self.t)
+}
+
+fn AskRig::asked(self : AskRig) -> Option[(Int, String)] {
+  signals::untracked(fn() { self.b.model.more.meeting_resume_ask.get() })
+}
+
+fn AskRig::answer(self : AskRig, same : Bool) -> Unit {
+  match self.asked() {
+    Some((id, _)) => self.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::AnswerMeetingResume(id, same))))
+    None => debug_assert(false, "asked: " + lane_debug(self.app, self.b, self.mh))
+  }
+  self.mh.sync_lane()
+  frames(self.t)
+}
+
+fn AskRig::said(self : AskRig, occ : String) -> String {
+  let mut out = ""
+  for r in self.app.host.sent {
+    if r.req.method == "POST" && r.req.path == "/v1/comma/groups/g_demo/meeting-tasks/" + occ {
+      for a in ["dismiss", "recording", "finalize", "discard"] {
+        if r.req.body.unwrap_or("").contains("\"action\":\"" + a + "\"") {
+          out = out + a + " "
+        }
+      }
+    }
+  }
+  out
+}
+
+test "MoreHost: a meeting offered before a restart and over since is closed once the detector has looked, not while it could not see all" {
+  let r = ask_rig("ask")
+  debug_assert(mo_entry(r.b, r.old).action == "", "not before it has looked")
+  r.see(80000L, [], partial=true)
+  debug_assert(mo_entry(r.b, r.old).action == "" && r.said(r.old) == "", "not on part of the picture")
+  r.see(82000L, [])
+  debug_assert(mo_entry(r.b, r.old).action == "dismiss" && r.said(r.old) == "dismiss ", "closed: " + lane_debug(r.app, r.b, r.mh))
+  debug_assert(r.asked() is None && r.out.length() == 0, "nothing asked")
+  r.t.dispose()
+}
+
+test "MoreHost: a meeting there again after a restart asks, its window brought out once; resumed, it is offered and recorded in the earlier one's Task" {
+  let r = ask_rig("ask")
+  r.see(80000L, mpd_zoom())
+  debug_assert(r.asked() is Some((_, "Zoom")) && r.out.length() == 1, "asked: " + lane_debug(r.app, r.b, r.mh))
+  debug_assert(recorder(r.b) == comma_app_state::MeetingRecorder::Detected("Zoom") && mo_entry(r.b, r.old).action == "", "offered beside it")
+  r.see(82000L, mpd_zoom())
+  debug_assert(r.out.length() == 1 && r.b.ports.core.meeting_entries().length() == 1, "once")
+  r.answer(true)
+  debug_assert(r.asked() is None && r.b.ports.core.meeting_occurrence("us.zoom.xos:80000") == r.old, "answered: " + lane_debug(r.app, r.b, r.mh))
+  r.see(84000L, mpd_zoom())
+  mo_do(r.b, comma_app_state::MeetingEvent::Record(84000L))
+  r.audio.heard(AudioEv::Started(16000, 1))
+  r.mh.sync_lane()
+  debug_assert(r.mh.meeting && r.said(r.old) == "recording " && lane_count(r.app, "POST", "/v1/comma/groups/g_demo/meeting-tasks") == 1, "recorded in its Task alone: " + lane_debug(r.app, r.b, r.mh))
+  r.t.dispose()
+}
+
+test "MoreHost: a meeting recorded by itself and over before the answer is kept, in the Task the answer gives it" {
+  for same in [true, false] {
+    let r = ask_rig("auto")
+    r.see(80000L, mpd_zoom())
+    debug_assert(r.asked() is Some(_) && r.mh.meeting && r.mh.meeting_key == "us.zoom.xos:80000", "recorded at once, and asked: " + lane_debug(r.app, r.b, r.mh))
+    r.audio.heard(AudioEv::Started(16000, 1))
+    mo_do(r.b, comma_app_state::MeetingEvent::StopRecording(90000L))
+    mo_saved(r.audio, r.mh, r.t, MPD_WAV)
+    r.mh.sync_lane()
+    debug_assert(lane_count(r.app, "POST", "/v1/comma/groups/g_demo/meeting-tasks") == 0 && lane_count(r.app, "POST", "/v1/comma/groups/g_demo/uploads") == 0 && r.b.ports.core.meeting_entries().length() == 1, "waits for the answer: " + lane_debug(r.app, r.b, r.mh))
+    r.answer(same)
+    let occ = r.b.ports.core.meeting_occurrence("us.zoom.xos:80000")
+    debug_assert((occ == r.old) == same && occ != "", "its Task, same=\{same}")
+    if !same {
+      debug_assert(mo_entry(r.b, r.old).action == "dismiss" && r.app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks/" + r.old, 200, lane_receipt(r.old, "dismissed", 1)), "the earlier one closed")
+      debug_assert(r.app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks", 200, lane_receipt(occ, "awaiting_recording", 0)), "its own made: " + lane_debug(r.app, r.b, r.mh))
+    }
+    // (the earlier one's Task is told of the recording at once; a new one's is over by the time it is made)
+    debug_assert(r.app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks/" + occ, 200, lane_receipt(occ, "recording", 1)) == same, "told: " + lane_debug(r.app, r.b, r.mh))
+    r.mh.sync_lane()
+    match mo_entry(r.b, occ).final_ {
+      Some(f) => debug_assert(f.source_path == MPD_WAV, "its recording")
+      None => debug_assert(false, "its recording kept, same=\{same}: " + lane_debug(r.app, r.b, r.mh))
+    }
+    mo_sent(r.app, r.b, r.mh, occ, "up_9", "t_nine")
+    debug_assert(mo_opens(r.b, "us.zoom.xos:80000"), "said saved, same=\{same}")
+    r.t.dispose()
+  }
+}
+
+test "MoreHost: an offered meeting that ends before the answer is closed once it is given" {
+  let r = ask_rig("ask")
+  r.see(80000L, mpd_zoom())
+  debug_assert(r.asked() is Some(_), "asked")
+  for i in 1..=20 {
+    r.see(80000L + i.to_int64() * 2000L, [])
+  }
+  debug_assert(recorder(r.b) == comma_app_state::MeetingRecorder::NotRecording && r.asked() is Some(_), "its offer gone, still asked: " + lane_debug(r.app, r.b, r.mh))
+  r.answer(true)
+  debug_assert(mo_entry(r.b, r.old).action == "dismiss" && r.said(r.old) == "dismiss ", "closed: " + lane_debug(r.app, r.b, r.mh))
+  r.t.dispose()
+}
+
+test "MoreHost: the window is brought out once for a question, whatever else the lane says while it stands" {
+  let r = ask_rig("ask")
+  let teams = "com.microsoft.teams2:9"
+  (r.b.ports.dispatch)(comma_core::CoreCmd::Meeting(comma_core::MeetingCmd::Enter(teams, "Teams", 0, false)))
+  let occ = r.b.ports.core.meeting_occurrence(teams)
+  r.see(80000L, mpd_zoom())
+  debug_assert(r.asked() is Some(_) && r.out.length() == 1, "asked")
+  debug_assert(r.app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks", 200, lane_receipt(occ, "awaiting_recording", 0)), "another's Task made: " + lane_debug(r.app, r.b, r.mh))
+  r.mh.sync_lane()
+  debug_assert(r.asked() is Some(_) && r.out.length() == 1, "not again: \{r.out.length()}")
+  r.t.dispose()
+}
+
+test "MoreHost: a recording begun by hand while the question stands leaves the offered meeting's Task closed, not waiting" {
+  let r = ask_rig("ask")
+  r.see(80000L, mpd_zoom())
+  debug_assert(r.asked() is Some(_), "asked")
+  mo_do(r.b, comma_app_state::MeetingEvent::StartManual(82000L))
+  debug_assert(r.mh.meeting && r.mh.meeting_key != "us.zoom.xos:80000", "one of its own: " + lane_debug(r.app, r.b, r.mh))
+  r.answer(true)
+  // (one is told at a time: the recording's own Task, made while the question stood, is first)
+  let own = r.b.ports.core.meeting_occurrence(r.mh.meeting_key)
+  debug_assert(own != r.old && r.app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks", 200, lane_receipt(own, "awaiting_recording", 0)), "its own Task made: " + lane_debug(r.app, r.b, r.mh))
+  debug_assert(r.app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks/" + own, 200, lane_receipt(own, "recording", 1)), "and told: " + lane_debug(r.app, r.b, r.mh))
+  debug_assert(mo_entry(r.b, r.old).action == "dismiss" && r.said(r.old) == "dismiss ", "closed: " + lane_debug(r.app, r.b, r.mh))
+  r.t.dispose()
+}
+
+test "MoreHost: recorded, or put off, before the answer: the earlier one's Task is recorded in, or closed, and no other is made" {
+  for record in [true, false] {
+    let r = ask_rig("ask")
+    r.see(80000L, mpd_zoom())
+    debug_assert(r.asked() is Some(_), "asked")
+    mo_do(r.b, if record { comma_app_state::MeetingEvent::Record(82000L) } else { comma_app_state::MeetingEvent::DismissDetected })
+    if record { r.audio.heard(AudioEv::Started(16000, 1)) }
+    r.see(82000L, mpd_zoom())
+    r.answer(true)
+    r.see(84000L, mpd_zoom())
+    debug_assert(r.said(r.old) == (if record { "recording " } else { "dismiss " }), "record=\{record}: " + r.said(r.old) + lane_debug(r.app, r.b, r.mh))
+    debug_assert(r.b.ports.core.meeting_entries().length() == 1 && lane_count(r.app, "POST", "/v1/comma/groups/g_demo/meeting-tasks") == 1, "no other made: " + lane_debug(r.app, r.b, r.mh))
+    r.t.dispose()
+  }
+}
+
+// (`seen`: the host looked while nobody was signed in)
+fn AskRig::sign_in_again(self : AskRig, seen~ : Bool = true) -> Unit {
+  self.b.act(comma_app_state::AppAction::SignOut)
+  if seen {
+    self.mh.check_session_isolation()
+  }
+  self.b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  self.b.act(comma_app_state::AppAction::SubmitEmail)
+  self.b.act(comma_app_state::AppAction::TypeCode("424242"))
+  self.mh.check_session_isolation()
+  self.mh.sync_lane()
+  frames(self.t)
+}
+
+test "MoreHost: who is present is told in the next session too" {
+  let r = ask_rig("ask")
+  r.see(80000L, [], partial=true)
+  r.see(82000L, [])
+  debug_assert(mo_entry(r.b, r.old).action == "dismiss", "told")
+  (r.b.ports.dispatch)(comma_core::CoreCmd::Meeting(comma_core::MeetingCmd::Enter("us.zoom.xos:9", "Zoom", 0, false)))
+  let next = r.b.ports.core.meeting_occurrence("us.zoom.xos:9")
+  debug_assert(next != "" && next != r.old, "another entered")
+  r.sign_in_again()
+  r.see(84000L, [])
+  debug_assert(mo_entry(r.b, next).action == "dismiss", "told again: " + lane_debug(r.app, r.b, r.mh))
+  r.t.dispose()
+}
+
+test "MoreHost: a recording over before the answer is kept in the earlier one's Task when its session, or the app, ends first" {
+  for ends in ["app", "session", "session unseen"] {
+    let r0 = ask_rig("auto")
+    r0.see(80000L, mpd_zoom())
+    r0.audio.heard(AudioEv::Started(16000, 1))
+    mo_do(r0.b, comma_app_state::MeetingEvent::StopRecording(90000L))
+    mo_saved(r0.audio, r0.mh, r0.t, MPD_WAV)
+    r0.mh.sync_lane()
+    let wav = mo_entry(r0.b, r0.old).capture_path
+    debug_assert(r0.mh.unasked.length() == 1 && r0.asked() is Some(_) && wav != "", "waiting: " + lane_debug(r0.app, r0.b, r0.mh))
+    let r = if ends == "app" {
+      let journal = r0.app.host.store.get(comma_protocol::MEETING_JOURNAL_KEY).unwrap_or("")
+      r0.t.dispose()
+      ask_app("auto", journal, r0.old)
+    } else {
+      r0.sign_in_again(seen=ends == "session")
+      r0
+    }
+    r.mh.sync_lane()
+    debug_assert(r.asked() is None && r.mh.unasked.length() == 0 && r.b.ports.core.meeting_entries().length() == 1, "not asked, no other made, " + ends + ": " + lane_debug(r.app, r.b, r.mh))
+    match mo_entry(r.b, r.old).final_ {
+      Some(f) => debug_assert(f.source_path == wav, "its recording")
+      None => debug_assert(false, "recovered, " + ends + ": " + lane_debug(r.app, r.b, r.mh))
+    }
+    debug_assert(r.b.ports.core.meeting_state("us.zoom.xos:80000") is None, "nothing told of the unanswered one, " + ends)
+    r.t.dispose()
+  }
+}

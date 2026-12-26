@@ -54,8 +54,8 @@ export const hierarchyClasses: Record<ButtonHierarchy, string> = {
 };
 
 export const sizeClasses: Record<ButtonSize, string> = {
-  small: "h-6 px-2 text-xs rounded-md",
-  medium: "h-7 px-2.5 text-xs rounded-md",
+  small: "h-6 px-2 text-xs rounded-sm",
+  medium: "h-7 px-2.5 text-xs rounded-sm",
   normal: "h-8 px-3 text-sm rounded-md",
   large: "h-9 px-3.5 text-sm rounded-md",
 };

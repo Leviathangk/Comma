@@ -25,6 +25,9 @@ pub enum SynchCmd {
   AdoptionDone(Int)
   UploadBytes(String, ImmArray[String], ImmArray[(Int, String, String)]) // (space, folder, [(tid, name, base64)])
   ImportPaths(String, ImmArray[String], ImmArray[String]) // (space, folder, source_paths)
+  // A file the app itself put in a space's folder (a meeting's recording or one of its outputs): read in, listed and
+  // sent on (its space, its path there, its name, its bytes).
+  Took(String, String, String, Int64)
   // Files deleted by the node, in order: the bridge's request id, their ids.
   Delete(Int, ImmArray[String])
   KeepOffline(ImmArray[String], Bool)
@@ -50,7 +53,8 @@ pub enum SynchCmd {
   Seen(Bool)
   // Drive read again (`drive.refresh`).
   Front
-  // Read one local node file for composer `@` mention attachment: (req_id, file_id, expected_origin, expected_root).
+  // Read one of the node's files for composer `@` mention attachment, this device's version from its folder, another
+  // device's through the node: (req_id, file_id, expected_origin, expected_root).
   ReadFileForAttach(Int, String, String, String)
   // The app closes: what runs given up, the daemon this instance started stopped.
   Close
@@ -100,7 +104,7 @@ fn SynchWorkerState::plan_adoption(
   let plans : Array[(String, Option[ImmArray[SynchListEntry]])] = []
   let enabled : Map[String, Bool] = Map::new()
   for sp in self.spaces {
-    if sp.2 != "" && sp.3 {
+    if sp.2 != "" && sp.3 && !self.unset_adopt.contains(sp.0) {
       if newest {
         enabled.set(sp.0, true)
       } else {
@@ -312,7 +316,15 @@ pub struct SynchWorkerState {
   mut history_seq : Int
   mut next_space_seq : Int
   mut write_seq : Int
-  spaces : Array[(String, String, String, Bool)] // (id, label, path, synced)
+  // (how long one control command may take: a test's is short)
+  mut run_timeout_ms : Int64
+  // (id, label, path, synced): the spaces Drive lists, those only another device publishes too (path "")
+  spaces : Array[(String, String, String, Bool)]
+  // (the node's own account of them as last read; what the settings say of spaces not listed, kept for when they are;
+  // the folders published here that the settings say nothing of: shown synced, taking nothing in by themselves)
+  mut node_spaces : Array[SynchSpace]
+  mut unlisted_settings : Array[SpaceLocalSetting]
+  mut unset_adopt : Array[String]
   listed_files : Array[(String, Array[comma_app_state::DriveFile])]
   // (of each listed file, its origin and content root by its id: replaced with `listed_files`, never apart from it)
   mut listed_said : Map[String, (String, String)]
@@ -328,6 +340,9 @@ pub struct SynchWorkerState {
   mut adopt_cancel : AtomicInt
   mut pending_adoption : Option[SynchAdoption]
   mut adopting : Bool
+  // (attachments of another device's version, to be read through the node: each started on a thread of its own once the
+  // command that asked is done)
+  mut pending_reads : Array[SynchAttachRead]
 }
 
 pub fn SynchWorkerState::new(abort~ : AtomicInt = AtomicInt::new(0)) -> SynchWorkerState {
@@ -349,7 +364,11 @@ pub fn SynchWorkerState::new(abort~ : AtomicInt = AtomicInt::new(0)) -> SynchWor
     history_seq: 0,
     next_space_seq: 1,
     write_seq: 0,
+    run_timeout_ms: SYNCH_RUN_TIMEOUT_MS,
     spaces: [],
+    node_spaces: [],
+    unlisted_settings: [],
+    unset_adopt: [],
     listed_files: [],
     listed_said: Map::new(),
     devices: [],
@@ -363,7 +382,17 @@ pub fn SynchWorkerState::new(abort~ : AtomicInt = AtomicInt::new(0)) -> SynchWor
     adopt_cancel: AtomicInt::new(0),
     pending_adoption: None,
     adopting: false,
+    pending_reads: [],
   }
+}
+
+// (its switch turned here: from now on the settings say whether it takes other devices' files in)
+fn SynchWorkerState::set_adopt(self : SynchWorkerState, id : String) -> Unit {
+  let left : Array[String] = []
+  for x in self.unset_adopt {
+    if x != id { left.push(x) }
+  }
+  self.unset_adopt = left
 }
 
 fn SynchWorkerState::space_root(self : SynchWorkerState, space_id : String) -> Option[String] {
@@ -417,6 +446,21 @@ fn SynchWorkerState::set_file_versions(self : SynchWorkerState, file_id : String
   }
   self.file_versions.clear()
   for pair in next {
+    self.file_versions.push(pair)
+  }
+}
+
+// (the versions read of a file go with the contents they were read for (drive/index.ts `#value`, `#readVersions`): once
+// it is listed with other contents, they are read again)
+fn SynchWorkerState::forget_versions_of_changed(self : SynchWorkerState, next_said : Map[String, (String, String)]) -> Unit {
+  let kept : Array[(String, Array[comma_app_state::DriveFileVersion])] = []
+  for pair in self.file_versions {
+    if self.listed_said.get(pair.0).unwrap_or(("", "")).1 == next_said.get(pair.0).unwrap_or(("", "")).1 {
+      kept.push(pair)
+    }
+  }
+  self.file_versions.clear()
+  for pair in kept {
     self.file_versions.push(pair)
   }
 }
@@ -479,16 +523,34 @@ fn SynchWorkerState::record_history(
 }
 
 ///|
+/// One control command's deadline (control-client.ts `DEFAULT_STREAM_TIMEOUT_MS`): one that never answers fails.
+pub let SYNCH_RUN_TIMEOUT_MS : Int64 = 900000L
+
+///|
+/// A command's words with a name after them (a space, or a path in one): another device may have named it, so one that
+/// begins with a dash is never read as an option.
+pub fn synch_words(words : Array[String], name : String) -> Array[String] {
+  let out = words.copy()
+  if name.starts_with("-") {
+    out.push("--")
+  }
+  out.push(name)
+  out
+}
+
+///|
 /// Runs one authenticated control-plane command through the `synch` CLI boundary.
 /// Strictly fail-closed: verifies 32-byte `control.token` + local control endpoint and fails if
 /// `synch` is missing or the daemon returns a non-zero exit code.
-/// Given up when the app closes (`abort`), so a close never waits on it, and past `timeout_ms` where one is given.
+/// Given up when the app closes (`abort`), so a close never waits on it, and past `timeout_ms`
+/// (0: `run_timeout_ms`).
 fn SynchWorkerState::control_run(self : SynchWorkerState, w : World, cli_args : Array[String], timeout_ms~ : Int64 = 0L) -> Result[String, String] {
   match verify_synch_control_transport(w, self.data_dir, desktop_os()) {
     Err(e) => return Err(e)
     Ok(_) => ()
   }
-  let r = synch_cli_bounded(w, self.synch_bin, self.data_dir, cli_args, timeout_ms, Some(self.abort))
+  let within = if timeout_ms > 0L { timeout_ms } else { self.run_timeout_ms }
+  let r = synch_cli_bounded(w, self.synch_bin, self.data_dir, cli_args, within, Some(self.abort))
   if r.code == 0 && !r.aborted {
     Ok(r.out)
   } else if r.aborted {
@@ -581,7 +643,152 @@ fn SynchWorkerState::persist_settings(self : SynchWorkerState, w : World) -> Uni
   if self.data_dir == "" {
     return
   }
-  let _ = save_drive_settings_data(w, self.data_dir, spaces_settings(self.spaces, self.next_space_seq))
+  let _ = save_drive_settings_data(w, self.data_dir, self.settings())
+}
+
+// (what is saved: of a space published here its label, its switch and its folder; of one another device publishes only a
+// label given here; and what was saved of spaces not listed now, as Electron's settings keep them)
+fn SynchWorkerState::settings(self : SynchWorkerState) -> DriveSettingsData {
+  let own : Array[(String, String, String, Bool)] = []
+  let out : Array[SpaceLocalSetting] = []
+  for s in self.spaces {
+    if s.2 != "" || s.0 == SYNCH_DEFAULT_SPACE {
+      own.push(s)
+    }
+  }
+  for x in spaces_settings(own, self.next_space_seq).spaces {
+    out.push(if self.unset_adopt.contains(x.space_id) { SpaceLocalSetting::{ ..x, auto_adopt: None } } else { x })
+  }
+  for s in self.spaces {
+    if s.2 == "" && s.0 != SYNCH_DEFAULT_SPACE && s.1 != "" {
+      out.push(SpaceLocalSetting::{ space_id: s.0, auto_adopt: None, label: Some(s.1), root_path: None })
+    }
+  }
+  for x in self.unlisted_settings {
+    out.push(x)
+  }
+  DriveSettingsData::{ next_space_seq: self.next_space_seq, spaces: out }
+}
+
+///|
+/// What Drive lists of a ready node, and what is remembered beside it.
+pub struct SynchShown {
+  pub spaces : Array[(String, String, String, Bool)]
+  pub unlisted : Array[SpaceLocalSetting]
+  pub unset_adopt : Array[String]
+}
+
+///|
+/// The spaces a ready node lists (node-files.ts `listedSpaces`, `spaceToDrive`), in the node's order, the default one
+/// first where it has published nothing yet: each with the label given here; one published from a folder here with that
+/// folder and its switch (on where nothing was saved of it); any other with no folder, synced where a copy of it is
+/// checked out here. `had` is what was listed before, `saved` the settings of the spaces that were not.
+pub fn listed_spaces(node : Array[SynchSpace], had : Array[(String, String, String, Bool)], saved : Array[SpaceLocalSetting], unset : Array[String]) -> SynchShown {
+  let rows = node.copy()
+  let mut has_default = false
+  for r in rows {
+    if r.id == SYNCH_DEFAULT_SPACE { has_default = true }
+  }
+  if !has_default {
+    rows.insert(0, SynchSpace::{ id: SYNCH_DEFAULT_SPACE, source_path: "", api: false, replica: false, checkout: "" })
+  }
+  let before : Map[String, (String, String, String, Bool)] = Map::new()
+  for s in had { before.set(s.0, s) }
+  let kept : Map[String, SpaceLocalSetting] = Map::new()
+  for x in saved { kept.set(x.space_id, x) }
+  let spaces : Array[(String, String, String, Bool)] = []
+  let unset_adopt : Array[String] = []
+  let now : Map[String, Bool] = Map::new()
+  for r in rows {
+    now.set(r.id, true)
+    let was = before.get(r.id)
+    let label = match (was, kept.get(r.id)) {
+      (Some(s), _) => s.1
+      (None, Some(x)) => if r.id == SYNCH_DEFAULT_SPACE { default_space_label(x.label) } else { x.label.unwrap_or("") }
+      _ => ""
+    }
+    if r.id == SYNCH_DEFAULT_SPACE {
+      // (its folder is the one `ensure_default_source` published)
+      let (path, on) = match was { Some(s) => (s.2, s.3); None => (r.source_path, true) }
+      spaces.push((r.id, label, path, on))
+      continue
+    }
+    if r.source_path == "" {
+      spaces.push((r.id, label, "", r.replica && r.checkout != ""))
+      continue
+    }
+    let set : Option[Bool] = match was {
+      Some(s) if s.2 != "" => if unset.contains(r.id) { None } else { Some(s.3) }
+      _ => match kept.get(r.id) { Some(x) => x.auto_adopt; None => None }
+    }
+    if set is None { unset_adopt.push(r.id) }
+    spaces.push((r.id, label, r.source_path, set.unwrap_or(true)))
+  }
+  let unlisted : Array[SpaceLocalSetting] = []
+  for x in saved {
+    if now.get(x.space_id) is None { unlisted.push(x) }
+  }
+  for s in had {
+    if now.get(s.0) is None {
+      let auto_adopt = if s.2 != "" && !unset.contains(s.0) { Some(s.3) } else { None }
+      let label = if s.1 != "" { Some(s.1) } else { None }
+      if auto_adopt is Some(_) || label is Some(_) {
+        unlisted.push(SpaceLocalSetting::{ space_id: s.0, auto_adopt, label, root_path: None })
+      }
+    }
+  }
+  SynchShown::{ spaces, unlisted, unset_adopt }
+}
+
+// (a space's row as the node last said it; of one it has not said, what is known here)
+fn SynchWorkerState::node_space(self : SynchWorkerState, id : String) -> SynchSpace {
+  for r in self.node_spaces {
+    if r.id == id { return r }
+  }
+  SynchSpace::{ id, source_path: self.space_root(id).unwrap_or(""), api: false, replica: false, checkout: "" }
+}
+
+///|
+/// Where a space another device publishes is checked out here, `<Comma Spaces>/<id>`; None for an id that is no one
+/// folder's name (that device chose it: `..` or one with a separator would lead out of there) or with no Drive folder.
+pub fn space_checkout(local_root : String, id : String) -> Option[String] {
+  // (dots and spaces alone name a folder above, or none: Windows drops them at a name's end)
+  if local_root == "" || id.trim(". ").to_string() == "" || id.contains("/") || id.contains("\\") || id.contains(":") || id.contains("\u{0}") {
+    return None
+  }
+  Some(drive_spaces_root(local_root) + "/" + id)
+}
+
+// (a local copy of a space this device does not publish, kept current in its checkout, or let go, what it wrote left
+// where it is (synchronicity/index.ts `replicaSet`))
+fn SynchWorkerState::set_replica(self : SynchWorkerState, w : World, id : String, on : Bool) -> Result[Unit, String] {
+  let done = if on {
+    let at = match space_checkout(self.local_root, id) {
+      Some(p) => p
+      None => return Err("\"" + id + "\" cannot be a folder on this device")
+    }
+    let known = match synch_mcp_spaces(w, self.synch_bin, self.data_dir, SYNCH_MCP_CALL_TIMEOUT_MS, self.abort) {
+      Ok(rows) => rows
+      Err(e) => return Err(e)
+    }
+    let mut kept = false
+    for r in known {
+      if r.id == id {
+        kept = r.replica
+      } else if r.checkout != "" && download_key(r.checkout.replace("\\", "/"), desktop_os()) == download_key(at.replace("\\", "/"), desktop_os()) {
+        // (two ids told apart by case alone are one folder on macOS and Windows, where Electron lets both write)
+        return Err("\"" + id + "\" would share a folder on this device with \"" + r.id + "\"")
+      }
+    }
+    let _ = fs_mkdir_p(w, at)
+    self.control_run(w, synch_words(if kept { ["replica", "set", "--checkout", at] } else { ["replica", "add", "--retention", "current", "--checkout", at] }, id))
+  } else {
+    self.control_run(w, synch_words(["replica", "rm"], id))
+  }
+  match done {
+    Ok(_) => Ok(())
+    Err(e) => Err(e)
+  }
 }
 
 ///|
@@ -784,36 +991,11 @@ fn SynchWorkerState::refresh_from_daemon(self : SynchWorkerState, w : World, ens
     }
   }
   // Query trusted peer origins (`synch peer ls`) to populate real multi-device list
-  self.devices.clear()
-  if self.own_origin != "" {
-    self.devices.push(comma_app_state::DriveDevice::{
-      id: self.own_origin,
-      label: self.own_origin,
-      current: true,
-    })
+  let peers : Array[String] = match self.control_run(w, ["peer", "ls"]) {
+    Ok(out) => parse_synch_peer_origins(out)
+    Err(_) => []
   }
-  match self.control_run(w, ["peer", "ls"]) {
-    Ok(out) => {
-      for peer in parse_synch_peer_origins(out) {
-        if peer != "" && peer != self.own_origin {
-          let mut seen = false
-          for d in self.devices {
-            if d.id == peer {
-              seen = true
-            }
-          }
-          if !seen {
-            self.devices.push(comma_app_state::DriveDevice::{
-              id: peer,
-              label: peer,
-              current: false,
-            })
-          }
-        }
-      }
-    }
-    Err(_) => ()
-  }
+  self.know_devices(peers)
   // Query operator pins (`synch pin ls`)
   match self.control_run(w, ["pin", "ls"]) {
     Ok(out) => {
@@ -840,11 +1022,16 @@ fn SynchWorkerState::refresh_from_daemon(self : SynchWorkerState, w : World, ens
   let is_origin_view = self.origin != "" && self.origin != self.own_origin
   let policy = if is_origin_view { "origin=" + self.origin } else { "newest" }
   let strict_view = self.policy == "strict" && !is_origin_view
-  let ids : Array[String] = []
-  for s in self.spaces {
-    ids.push(s.0)
+  // (every space the node knows of, those only other devices publish too)
+  let shown = fn(rows : Array[SynchSpace]) { listed_spaces(rows, self.spaces, self.unlisted_settings, self.unset_adopt) }
+  let ids_of = fn(rows : Array[SynchSpace]) {
+    let ids : Array[String] = []
+    for s in shown(rows).spaces {
+      ids.push(s.0)
+    }
+    ids
   }
-  let listed = match synch_mcp_list(w, self.synch_bin, self.data_dir, ids, policy, strict_view, SYNCH_MCP_CALL_TIMEOUT_MS, self.abort) {
+  let (node_spaces, listed) = match synch_mcp_read(w, self.synch_bin, self.data_dir, ids_of, policy, strict_view, SYNCH_MCP_CALL_TIMEOUT_MS, self.abort) {
     Ok(l) => l
     Err(e) => {
       hostapi::log("synchronicity listing failed: " + e)
@@ -852,6 +1039,14 @@ fn SynchWorkerState::refresh_from_daemon(self : SynchWorkerState, w : World, ens
       self.node_reason = e
       return Err(e)
     }
+  }
+  let now = shown(node_spaces)
+  self.node_spaces = node_spaces
+  self.unlisted_settings = now.unlisted
+  self.unset_adopt = now.unset_adopt
+  self.spaces.clear()
+  for s in now.spaces {
+    self.spaces.push(s)
   }
   let next_listed : Array[(String, Array[comma_app_state::DriveFile])] = []
   let next_said : Map[String, (String, String)] = Map::new()
@@ -867,13 +1062,54 @@ fn SynchWorkerState::refresh_from_daemon(self : SynchWorkerState, w : World, ens
   for pair in next_listed {
     self.listed_files.push(pair)
   }
+  self.forget_versions_of_changed(next_said)
   self.listed_said = next_said
+  self.know_devices(peers)
   if auto_adopt && (!self.adopting || self.adopt_cancel.load() != 0) {
     self.plan_adoption(listed, policy == "newest" && !strict_view)
   }
   self.node_status = "ready"
   self.node_reason = ""
   Ok(())
+}
+
+// (the devices Drive names (node-files.ts `devicesOf`): this one, the peers trusted, then any other a listed file is from)
+fn SynchWorkerState::know_devices(self : SynchWorkerState, peers : Array[String]) -> Unit {
+  let origins : Array[String] = [self.own_origin]
+  for p in peers {
+    origins.push(p)
+  }
+  for pair in self.listed_files {
+    for f in pair.1 {
+      match self.listed_said.get(f.id) {
+        Some((origin, _)) => if origin != origins[origins.length() - 1] { origins.push(origin) }
+        None => ()
+      }
+    }
+  }
+  self.devices.clear()
+  let seen : Map[String, Bool] = Map::new()
+  for o in origins {
+    if o != "" && !seen.contains(o) {
+      seen.set(o, true)
+      let current = o == self.own_origin
+      self.devices.push(comma_app_state::DriveDevice::{ id: o, label: comma_app_state::drive_device_label(o, current, self.device_name), current })
+    }
+  }
+}
+
+// (the whole origin of the device a version's attestor names by a prefix (node-files.ts `versionsToDrive`); one of no
+// known device as it is)
+fn SynchWorkerState::attested_origin(self : SynchWorkerState, attestor : String) -> String {
+  if attestor == "" {
+    return ""
+  }
+  for d in self.devices {
+    if d.id.starts_with(attestor) {
+      return d.id
+    }
+  }
+  attestor
 }
 
 ///|
@@ -1050,16 +1286,16 @@ fn local_device_name(w : World, os : DesktopOs) -> String {
 extern "C" fn comma_pick_folder_win(out_len : Ptr) -> Ptr
 
 fn pick_native_folder_win() -> Option[String] {
-  let lb = ptr_alloc(8L)
-  ptr_write_i64(lb, 0L, 0L)
-  let p = comma_pick_folder_win(lb)
-  let n = ptr_read_i64(lb, 0L)
-  ptr_free(lb)
+  let lb = unsafe { ptr_alloc(8L) }
+  unsafe { ptr_write_i64(lb, 0L, 0L) }
+  let p = unsafe { comma_pick_folder_win(lb) }
+  let n = unsafe { ptr_read_i64(lb, 0L) }
+  unsafe { ptr_free(lb) }
   if ptr_is_null(p) {
     return None
   }
-  let s = if n > 0L { bytes_from_ptr(p, n.to_int()).to_string() } else { "" }
-  comma_open_with_free(p)
+  let s = if n > 0L { unsafe { bytes_from_ptr(p, n.to_int()) }.to_string() } else { "" }
+  unsafe { comma_open_with_free(p) }
   let trimmed = s.trim(" \t\r\n").to_string()
   if trimmed == "" { None } else { Some(trimmed) }
 }
@@ -1119,7 +1355,7 @@ fn synch_held_step(st : SynchWorkerState, w : World, cmd : SynchCmd, emit : (Syn
     SynchCmd::RemoveSpace(_) | SynchCmd::Restart | SynchCmd::EnsureStarted => emit(SynchEv::Notice(false, st.held))
     // (said again below; nothing else to do: no settings read, no view kept, no daemon to start or stop)
     SynchCmd::Configure(_, _, _) | SynchCmd::Refresh | SynchCmd::LoadFileVersions(_) | SynchCmd::SetView(_, _) |
-    SynchCmd::SetDomain(_) | SynchCmd::Start | SynchCmd::Seen(_) | SynchCmd::Front | SynchCmd::Close => ()
+    SynchCmd::SetDomain(_) | SynchCmd::Took(_, _, _, _) | SynchCmd::Start | SynchCmd::Seen(_) | SynchCmd::Front | SynchCmd::Close => ()
   }
   st.synch_bin = ""
   st.node_status = "unavailable"
@@ -1128,11 +1364,49 @@ fn synch_held_step(st : SynchWorkerState, w : World, cmd : SynchCmd, emit : (Syn
 }
 
 ///|
+/// The version of a file an attachment takes, where it is not this device's own: `Some(origin)` when what was picked,
+/// what is listed now or the device Drive is filtered to names another one (or this device's own origin is not known).
+/// The origin read is the picked one (drive/index.ts `#read`, `file.deviceId`), else the filter's, else the listed one.
+/// Only a file all of them leave to this device is read from its folder.
+fn SynchWorkerState::remote_origin(self : SynchWorkerState, file_id : String, expected_origin : String) -> Option[String] {
+  let (listed_origin, _) = self.listed_said.get(file_id).unwrap_or(("", ""))
+  let mut first = ""
+  let mut other = false
+  for o in [expected_origin, self.origin, listed_origin] {
+    if o != "" {
+      if first == "" {
+        first = o
+      }
+      if o != self.own_origin {
+        other = true
+      }
+    }
+  }
+  if other { Some(first) } else { None }
+}
+
+///|
+/// An attachment of another device's version `origin`, as its thread reads it.
+fn SynchWorkerState::attach_read(self : SynchWorkerState, req_id : Int, file_id : String, origin : String) -> Result[SynchAttachRead, String] {
+  let (space, path) = match SynchWorkerState::parse_file_id(file_id) {
+    Some(p) => p
+    None => return Err("invalid_path")
+  }
+  let mut listed = 0L
+  for f in self.listed_files_for(space).unwrap_or([]) {
+    if f.id == file_id && !f.folder {
+      listed = f.size
+    }
+  }
+  Ok(SynchAttachRead::{ req_id, bin: self.synch_bin, dir: self.data_dir, space, path, origin, listed })
+}
+
+///|
 /// Reads one local node `synch:<space>:<path>` file for composer attachment after verifying that the selected version
-/// belongs to this device (refusing remote origins, peer-filtered views, and changed content roots before touching
-/// local disk), using root containment, anti-symlink checks, and `fs_read_range_nofollow` reads bounded by `max_bytes`
-/// (default `DRIVE_HOSTED_READ_MAX`, 50 MB). Re-checks path containment, file kind, and byte length after reading
-/// (not atomic against same-length overwrites).
+/// belongs to this device (refusing remote origins and peer-filtered views, which `SynchAttachRead` reads through the
+/// node, and changed content roots before touching local disk), using root containment, anti-symlink checks, and
+/// `fs_read_range_nofollow` reads bounded by `max_bytes` (default `DRIVE_HOSTED_READ_MAX`, 50 MB). Re-checks path
+/// containment, file kind, and byte length after reading (not atomic against same-length overwrites).
 pub fn read_local_synch_file_for_attach(
   w : World,
   st : SynchWorkerState,
@@ -1268,9 +1542,9 @@ fn SynchWorkerState::add_space(self : SynchWorkerState, w : World, dir : String,
     taken.push(s.0)
   }
   match synch_mcp_spaces(w, self.synch_bin, self.data_dir, SYNCH_MCP_CALL_TIMEOUT_MS, self.abort) {
-    Ok(ids) => {
-      for id in ids {
-        taken.push(id)
+    Ok(rows) => {
+      for r in rows {
+        taken.push(r.id)
       }
     }
     Err(why) => {
@@ -1361,8 +1635,21 @@ pub fn synch_worker_step(w : World, st : SynchWorkerState, cmd : SynchCmd, emit 
       }
       st.next_space_seq = max_seq
       st.spaces.clear()
+      let restored : Array[String] = []
       for sp in spaces {
         st.spaces.push(sp)
+        restored.push(sp.0)
+      }
+      st.node_spaces = []
+      st.unset_adopt = []
+      st.unlisted_settings = []
+      for x in saved_data.spaces {
+        if !restored.contains(x.space_id) {
+          st.unlisted_settings.push(x)
+        } else if x.space_id != SYNCH_DEFAULT_SPACE && x.auto_adopt is None {
+          // (its switch never turned here: still so in this launch)
+          st.unset_adopt.push(x.space_id)
+        }
       }
       // (the node is brought up by `Start`, from the instance that owns the window: until then it is starting, as the
       // core's Drive says of a node it has not read yet)
@@ -1374,7 +1661,14 @@ pub fn synch_worker_step(w : World, st : SynchWorkerState, cmd : SynchCmd, emit 
     SynchCmd::Seen(on) => st.life.seen(st.ports(w, emit), on)
     SynchCmd::Front => st.life.front(st.ports(w, emit))
     SynchCmd::ReadFileForAttach(req_id, file_id, expected_origin, expected_root) =>
-      emit(SynchEv::FileReadForAttach(req_id, read_local_synch_file_for_attach(w, st, file_id, os, expected_origin~, expected_root~)))
+      match st.remote_origin(file_id, expected_origin) {
+        Some(origin) =>
+          match st.attach_read(req_id, file_id, origin) {
+            Ok(job) => st.pending_reads.push(job)
+            Err(why) => emit(SynchEv::FileReadForAttach(req_id, Err(why)))
+          }
+        None => emit(SynchEv::FileReadForAttach(req_id, read_local_synch_file_for_attach(w, st, file_id, os, expected_origin~, expected_root~)))
+      }
     SynchCmd::Close => st.life.close(st.ports(w, emit))
     SynchCmd::Refresh => {
       match st.control_run(w, ["source", "scan"]) {
@@ -1559,6 +1853,18 @@ pub fn synch_worker_step(w : World, st : SynchWorkerState, cmd : SynchCmd, emit 
       }
       emit(SynchEv::Snapshot(st.encode_snapshot(w)))
     }
+    // (the file is there whatever the node says: one it could not read now is in the history to be tried again)
+    SynchCmd::Took(space, rel, name, size) => {
+      let ref_id = "synch:" + space + ":" + rel
+      match st.control_run(w, ["source", "scan", space]) {
+        Ok(_) => {
+          st.record_history(w, name, false, true, true, "added", Some(size), ref_id)
+          let _ = st.refresh_from_daemon(w)
+        }
+        Err(_) => st.record_history(w, name, false, false, true, "added", Some(size), ref_id, fail_stage="scan_failed")
+      }
+      emit(SynchEv::Snapshot(st.encode_snapshot(w)))
+    }
     // (told as the node answers; the list read again after)
     SynchCmd::Delete(req, file_ids) => {
       emit(SynchEv::Deleted(req, st.delete_files(w, file_ids.to_array())))
@@ -1572,7 +1878,7 @@ pub fn synch_worker_step(w : World, st : SynchWorkerState, cmd : SynchCmd, emit 
         match SynchWorkerState::parse_file_id(fid) {
           Some((space, rel)) => {
             let target = space + "/" + rel
-            let cli = if keep { ["pin", "add", target] } else { ["pin", "rm", target] }
+            let cli = synch_words(["pin", if keep { "add" } else { "rm" }], target)
             match st.control_run(w, cli) {
               Ok(_) => {
                 if keep {
@@ -1600,10 +1906,32 @@ pub fn synch_worker_step(w : World, st : SynchWorkerState, cmd : SynchCmd, emit 
     }
     SynchCmd::SetSpacesSynced(changes, named, picked) => {
       let mut any_changed = false
+      let mut any_copied = false
       // (the first refusal: said once, whatever else went through)
       let mut refused : Option[String] = None
       for ch in changes.to_array() {
         let (sid, on) = ch
+        // (a space another device publishes: a copy of it here, in its checkout, or none (`#setSpaceSynced`'s
+        // `replicaSet`))
+        if sid != SYNCH_DEFAULT_SPACE && st.space_root(sid) is None {
+          let mut at = -1
+          for i in 0..<st.spaces.length() {
+            if st.spaces[i].0 == sid { at = i }
+          }
+          let done = if at < 0 { Err("No such space.") } else { st.set_replica(w, sid, on) }
+          match done {
+            Ok(_) => {
+              let cur = st.spaces[at]
+              st.spaces[at] = (cur.0, cur.1, "", on)
+              any_copied = true
+              let name = local_space_name(cur.0, cur.1)
+              st.record_history(w, name, true, true, false, if on { "added" } else { "removed" }, None, "")
+              if named { emit(SynchEv::SpaceSynced(sid, name, on, "", 0)) }
+            }
+            Err(e) => if refused is None { refused = Some(e) }
+          }
+          continue
+        }
         let cli = ["source", if on { "resume" } else { "pause" }, sid]
         match st.control_run(w, cli) {
           Ok(_) => {
@@ -1611,6 +1939,7 @@ pub fn synch_worker_step(w : World, st : SynchWorkerState, cmd : SynchCmd, emit 
               if st.spaces[i].0 == sid {
                 let cur = st.spaces[i]
                 st.spaces[i] = (cur.0, cur.1, cur.2, on)
+                st.set_adopt(sid)
                 any_changed = true
                 // (a space this device publishes, turned on, takes in what only the cluster has, path by path
                 // (DriveRoute.tsx `drive.setSpaceSynced`'s `counts.adopt`))
@@ -1634,6 +1963,10 @@ pub fn synch_worker_step(w : World, st : SynchWorkerState, cmd : SynchCmd, emit 
                   Ok(0)
                 }
                 match adopted {
+                  Ok(_) => st.record_history(w, local_space_name(cur.0, cur.1), true, true, false, if on { "added" } else { "removed" }, None, "")
+                  Err(_) => ()
+                }
+                match adopted {
                   Ok(n) => if named { emit(SynchEv::SpaceSynced(cur.0, local_space_name(cur.0, cur.1), on, cur.2, n)) }
                   Err(e) => if refused is None { refused = Some(e) }
                 }
@@ -1649,6 +1982,10 @@ pub fn synch_worker_step(w : World, st : SynchWorkerState, cmd : SynchCmd, emit 
       }
       if any_changed {
         st.persist_settings(w)
+      }
+      if any_copied {
+        // (what the node now says of its copies)
+        let _ = st.refresh_from_daemon(w)
       }
       emit(SynchEv::Snapshot(st.encode_snapshot(w)))
       match (refused, picked) {
@@ -1674,7 +2011,7 @@ pub fn synch_worker_step(w : World, st : SynchWorkerState, cmd : SynchCmd, emit 
         Some((space, rel)) => {
           let ref_str = space + "/" + rel
           // Real `synch v0.1.20` syntax: `synch adopt path [OPTIONS] <REFERENCE>`
-          match st.control_run(w, ["adopt", "path", "--select", "origin=" + version_id, ref_str]) {
+          match st.control_run(w, synch_words(["adopt", "path", "--select", "origin=" + version_id], ref_str)) {
             Ok(_) => {
               emit(SynchEv::KeptVersion(file_id, version_id, path_basename(rel), ""))
               st.set_file_versions(file_id, [])
@@ -1694,12 +2031,12 @@ pub fn synch_worker_step(w : World, st : SynchWorkerState, cmd : SynchCmd, emit 
     SynchCmd::LoadFileVersions(file_id) => {
       match SynchWorkerState::parse_file_id(file_id) {
         Some((space, rel)) => {
-          match st.control_run(w, ["status", space + "/" + rel]) {
+          match st.control_run(w, synch_words(["status"], space + "/" + rel)) {
             Ok(out) => {
-              let parsed = parse_synch_versions(out)
+              let parsed = versions_as_shown(parse_synch_versions(out), st.listed_said.get(file_id).unwrap_or(("", "")).0)
               let vers : Array[comma_app_state::DriveFileVersion] = []
               for pv in parsed {
-                let dev_id = if pv.attestors.length() > 0 { pv.attestors[0] } else { pv.root }
+                let dev_id = if pv.attestors.length() > 0 { st.attested_origin(pv.attestors[0]) } else { pv.root }
                 vers.push(comma_app_state::DriveFileVersion::{
                   id: dev_id,
                   device_id: dev_id,
@@ -1742,7 +2079,7 @@ pub fn synch_worker_step(w : World, st : SynchWorkerState, cmd : SynchCmd, emit 
                   emit(SynchEv::Notice(false, "Cannot retry " + e.name + ": original version selection is missing; pick a version again"))
                   continue
                 }
-                ["adopt", "path", "--select", adopt_sel, ref_str]
+                synch_words(["adopt", "path", "--select", adopt_sel], ref_str)
               }
               match st.control_run(w, cli) {
                 Ok(_) => {
@@ -1786,11 +2123,31 @@ pub fn synch_worker_step(w : World, st : SynchWorkerState, cmd : SynchCmd, emit 
       if space_id == SYNCH_DEFAULT_SPACE {
         return
       }
-      match st.control_run(w, ["source", "rm", space_id]) {
+      // (`drive.removeSpace`: the copy kept here let go, then what is published from here; neither for a space only
+      // another device publishes, which stays listed while it does)
+      let row = st.node_space(space_id)
+      let mut gone : Result[String, String] = Ok("")
+      if row.replica {
+        gone = st.control_run(w, synch_words(["replica", "rm"], space_id))
+      }
+      if gone is Ok(_) && (row.source_path != "" || row.api) {
+        gone = st.control_run(w, synch_words(["source", "rm"], space_id))
+      }
+      match gone {
         Ok(_) => {
           let keep : Array[(String, String, String, Bool)] = []
           for s in st.spaces {
-            if s.0 != space_id { keep.push(s) } else { emit(SynchEv::SpaceRemoved(local_space_name(s.0, s.1))) }
+            if s.0 != space_id {
+              keep.push(s)
+            } else {
+              emit(SynchEv::SpaceRemoved(local_space_name(s.0, s.1)))
+              // (listed still while another device publishes it: by its label, with no copy here)
+              if row.source_path == "" && !row.api {
+                keep.push((s.0, s.1, "", false))
+              } else if s.1 != "" {
+                st.unlisted_settings.push(SpaceLocalSetting::{ space_id: s.0, auto_adopt: None, label: Some(s.1), root_path: None })
+              }
+            }
           }
           st.spaces.clear()
           for s in keep { st.spaces.push(s) }
@@ -1823,11 +2180,13 @@ pub struct SynchLink {
   cmds : Channel[SynchCmd]
   events : ui::EventQueue[SynchEv]
   picking_space : AtomicInt
+  // (attachment reads through the node up to this request id are given up: `SynchLink::drop_reads`)
+  reads_dropped : AtomicInt
 }
 
 ///|
 pub fn SynchLink::new() -> SynchLink {
-  SynchLink::{ cmds: Channel::new(0), events: ui::EventQueue::new(), picking_space: AtomicInt::new(0) }
+  SynchLink::{ cmds: Channel::new(0), events: ui::EventQueue::new(), picking_space: AtomicInt::new(0), reads_dropped: AtomicInt::new(0) }
 }
 
 ///|
@@ -1836,11 +2195,22 @@ pub fn SynchLink::send(self : SynchLink, cmd : SynchCmd) -> Unit {
 }
 
 ///|
+/// The attachment reads through the node up to request `req_id` given up (any thread): those running stop at once, those
+/// not begun never start. The bridge's request ids only rise, so one asked after is not touched.
+pub fn SynchLink::drop_reads(self : SynchLink, req_id : Int) -> Unit {
+  self.reads_dropped.store(req_id)
+}
+
+// (past every request id)
+let SYNCH_ALL_READS : Int = 2147483647
+
+///|
 /// The app closes (on the render thread, after the window): `abort` set first, so whatever the worker runs is given up
 /// and nothing queued before the close runs; then the close, which stops the daemon only if this instance started it;
 /// then the channel closed, so the worker ends once the close is done (`SYNCH_STOP_TIMEOUT_MS` at most).
 pub fn SynchLink::close(self : SynchLink, abort : AtomicInt) -> Unit {
   abort.store(1)
+  self.drop_reads(SYNCH_ALL_READS)
   self.send(SynchCmd::Close)
   self.cmds.close()
 }
@@ -1863,13 +2233,13 @@ fn synch_commands(w : World, st : SynchWorkerState, link : SynchLink, emit : (Sy
         }
       }
     })
-    synch_dispatch(w, st, link, emit, jobs)
+    synch_dispatch(w, st, link, emit, jobs, sc)
     st.cancel_adoption()
     jobs.close()
   })
 }
 
-fn synch_dispatch(w : World, st : SynchWorkerState, link : SynchLink, emit : (SynchEv) -> Unit, jobs : Channel[SynchAdoption]) -> Unit {
+fn synch_dispatch(w : World, st : SynchWorkerState, link : SynchLink, emit : (SynchEv) -> Unit, jobs : Channel[SynchAdoption], sc : Scope) -> Unit {
   while true {
     let due = st.life.next_due()
     let got : Result[Option[SynchCmd], Unit] = if due == 0L {
@@ -1890,6 +2260,15 @@ fn synch_dispatch(w : World, st : SynchWorkerState, link : SynchLink, emit : (Sy
       }
       Ok(None) => break
       Err(_) => if st.abort.load() == 0 && st.held == "" { st.life.tick(st.ports(w, emit)) }
+    }
+    let reads = st.pending_reads
+    st.pending_reads = []
+    // (each on its own thread, as the core reads them at once: a slow device holds up no other file and no command)
+    for job in reads {
+      spawn(sc, fn() -> Unit {
+        let got = job.run(w, fn() -> Bool { job.req_id <= link.reads_dropped.load() })
+        link.events.emit(SynchEv::FileReadForAttach(job.req_id, got))
+      })
     }
     // Every command (or timer) has already published its snapshot. An older
     // completion frees the slot but cannot refresh a newer generation.
@@ -1912,6 +2291,37 @@ pub struct SynchHost {
   bridge : comma_bridge::Bridge
   worker : SynchLink
   mut local_root : String
+  // What the node last said, whatever workspace is shown (the model's own is off in one without a local Drive): how it
+  // is ("" nothing yet), the default space's folder, and that space's files.
+  mut node : String
+  mut recordings_root : String
+  mut recordings : Array[comma_app_state::DriveFile]
+}
+
+///|
+/// The person's Drive for the meeting recorder (drive-recordings.ts `target`: the default space, once its node is ready).
+pub fn SynchHost::recording_drive(self : SynchHost) -> RecordingDrive {
+  RecordingDrive::{
+    at: fn() {
+      if self.node == "" || self.node == "starting" {
+        RecordingDriveAt::DriveStarting
+      } else if self.node == "ready" && self.recordings_root != "" {
+        RecordingDriveAt::DriveAt(SYNCH_DEFAULT_SPACE, self.recordings_root)
+      } else {
+        RecordingDriveAt::DriveAway
+      }
+    },
+    names: fn(day : String) -> Array[String] {
+      let out : Array[String] = []
+      for f in self.recordings {
+        if !f.folder && f.space == SYNCH_DEFAULT_SPACE && f.path == ["recording", day] {
+          out.push(f.name)
+        }
+      }
+      out
+    },
+    took: fn(space : String, rel : String, name : String, size : Int64) { self.worker.send(SynchCmd::Took(space, rel, name, size)) },
+  }
 }
 
 ///|
@@ -1924,7 +2334,7 @@ pub fn install_synch_host(
   synch_bin : String,
   held~ : String = "",
 ) -> SynchHost {
-  let host = SynchHost::{ bridge, worker, local_root }
+  let host = SynchHost::{ bridge, worker, local_root, node: "", recordings_root: "", recordings: [] }
   let _ = ui::on_before_frame(fn() { let _ = worker.events.drain(fn(ev : SynchEv) { host.on_event(ev) }) })
   // (Drive shown in a workspace that uses this device's node: its node kept current, restarted while it cannot start)
   bridge.on_local_drive_seen(fn(on : Bool) { worker.send(SynchCmd::Seen(on)) })
@@ -2008,6 +2418,7 @@ pub fn install_synch_host(
     worker.send(SynchCmd::ReadFileForAttach(req_id, file_id, expected_origin, expected_root))
     true
   })
+  bridge.on_local_drive_reads_dropped(fn(req_id : Int) { worker.drop_reads(req_id) })
   bridge.on_local_drive_delete(fn(req : Int, ids : Array[String]) -> Bool {
     worker.send(SynchCmd::Delete(req, ids.to_imm()))
     true
@@ -2314,6 +2725,14 @@ fn SynchHost::apply_snapshot(self : SynchHost, raw : String) -> Unit {
     _ => ()
   }
   let status_str = v.get_str("status").unwrap_or("unavailable")
+  self.node = status_str
+  self.recordings = local_files
+  self.recordings_root = ""
+  for sp in space_paths {
+    if sp.0 == SYNCH_DEFAULT_SPACE {
+      self.recordings_root = sp.1
+    }
+  }
   let reason_str = v.get_str("reason").unwrap_or("")
   let node = if status_str == "ready" {
     comma_app_state::DriveNodeStatus::NodeReady

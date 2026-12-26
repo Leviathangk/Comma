@@ -42,6 +42,9 @@ pub struct FakeHost {
   pub mut vault_reads : Int
   // The store's changes answered only once let go (`release_vault`): a sign-out held in `signing_out`.
   pub mut vault_slow : Bool
+  // The changes the store fails, by kind ("commit", "quarantine"), one each time: written nowhere, the
+  // book in memory moved all the same, as the native store (comma_net/src/vault.pion).
+  pub mut vault_fails : Array[String]
   // The store fails: a batch whose answer is wanted (`Effect::StoreKeep`) is not written and answered false.
   pub mut store_fails : Bool
   // A batch's answer held till `answer_kept` (the store slow to say it kept it): written, its answer waiting.
@@ -49,6 +52,8 @@ pub struct FakeHost {
   held_keeps : Array[Input]
   vault_held : Array[Input]
   pub google_done : Array[(String, Bool)]
+  // The Google windows closed.
+  pub google_cancels : Array[Int]
   // Every answer body the core was given (to prove no bearer ever reached it).
   pub core_saw : Array[String]
   mut effects_seen : Int
@@ -131,8 +136,10 @@ pub fn FakeHost::new(info : HostInfo, direct_media~ : Bool = false) -> FakeHost 
     vault_fault: None,
     vault_reads: 0,
     vault_slow: false,
+    vault_fails: [],
     vault_held: [],
     google_done: [],
+    google_cancels: [],
     core_saw: [],
     effects_seen: 0,
     downloads_asked: Map::new(),
@@ -309,10 +316,25 @@ fn FakeHost::run(self : FakeHost, e : Effect) -> Unit {
       self.inputs.push(Input::VaultRead(id, Ok(v)))
     }
     Effect::ChangeVault(id, change) => {
+      let kind = match change {
+        VaultChange::Commit(_) => "commit"
+        VaultChange::Quarantine(_) => "quarantine"
+        _ => ""
+      }
+      let fails = self.vault_fails.contains(kind)
+      if fails {
+        let mut dropped = false
+        let left : Array[String] = []
+        for k in self.vault_fails {
+          if k == kind && !dropped { dropped = true } else { left.push(k) }
+        }
+        self.vault_fails = left
+      }
       let answer = match self.book.change(change) {
-        BookMove::Wrote => VaultAnswer::Vault(self.book.read())
+        BookMove::Wrote => if fails { VaultAnswer::Failed("the store failed") } else { VaultAnswer::Vault(self.book.read()) }
         BookMove::Unchanged => VaultAnswer::Unchanged
-        BookMove::Queued => VaultAnswer::Queued(true)
+        BookMove::Queued => VaultAnswer::Queued(!fails)
+        BookMove::NotQueued => VaultAnswer::Queued(false)
       }
       if self.vault_slow {
         self.vault_held.push(Input::VaultChanged(id, answer))
@@ -325,7 +347,7 @@ fn FakeHost::run(self : FakeHost, e : Effect) -> Unit {
       self.google_windows.push((id, client, nonce))
       self.google_locales.push(locale)
     }
-    Effect::CancelGoogle(_) => ()
+    Effect::CancelGoogle(id) => self.google_cancels.push(id)
     Effect::GoogleDone(g, ok) => self.google_done.push((g, ok))
     Effect::StorePut(k, v) => self.store.set(k, v)
     Effect::StoreDelete(k) => self.store.remove(k)
@@ -703,7 +725,8 @@ fn FakeHost::stream_id(self : FakeHost, path_prefix : String) -> Option[Int] {
   let mut best = -1
   for id in self.streams.keys() {
     match self.streams.get(id) {
-      Some(p) => if p.starts_with(path_prefix) && id > best { best = id }
+      // (a Group's change feed only where it is asked for by name: it is under the path of the Group's other streams)
+      Some(p) => if p.starts_with(path_prefix) && id > best && (!p.contains("changes=1") || path_prefix.contains("changes=1")) { best = id }
       None => ()
     }
   }

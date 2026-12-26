@@ -1,31 +1,55 @@
 defmodule CommaWeb.Whiteboards do
   @moduledoc """
-  HTTP endpoints for Group VFS Whiteboards and per-edit independent AI Tasks:
+  HTTP endpoints for Group VFS Whiteboards, direct concurrent image ops,
+  video clip export, Apple media format normalization, and legacy per-edit AI Tasks:
 
     * `GET /v1/comma/groups/:group_id/whiteboards`
     * `GET /v1/comma/groups/:group_id/whiteboards/:board_id`
     * `PUT /v1/comma/groups/:group_id/whiteboards/:board_id`
     * `DELETE /v1/comma/groups/:group_id/whiteboards/:board_id`
+    * `POST /v1/comma/workspaces/:workspace_id/whiteboards/:board_id/image-ops`
+    * `POST /v1/comma/workspaces/:workspace_id/whiteboards/:board_id/video-export`
+    * `POST /v1/comma/workspaces/:workspace_id/whiteboards/:board_id/media-normalize`
     * `POST /v1/comma/workspaces/:workspace_id/whiteboards/:board_id/edit-tasks`
   """
 
   import Plug.Conn
   require Logger
+  require SystemsRuntime.Proc
 
   alias Comma.Whiteboards
 
   @max_prompt_bytes 8_000
   @max_title_bytes 256
+  @direct_image_op_actions ~w(remove_bg upscale)
+  @supported_video_extensions ~w(.mp4 .mov .m4v .webm)
+  @allowed_playback_rates [0.5, 1.0, 1.5, 2.0]
+  @min_trim_span_ms 200
+  @video_export_timeout_ms 60_000
+  @media_normalize_timeout_ms 30_000
+  @heif_mimes ~w(image/heic image/heif)
+  @tiff_mimes ~w(image/tiff)
+  @heif_extensions ~w(.heic .heif)
+  @tiff_extensions ~w(.tif .tiff)
 
   # --- Board CRUD
 
   def list(conn, group_id) do
     with_group_access(conn, group_id, :read, fn group_scope ->
-      case Whiteboards.list(group_scope) do
-        {:ok, boards} ->
+      conn = fetch_query_params(conn)
+
+      list_opts =
+        [
+          limit: conn.query_params["limit"],
+          cursor: conn.query_params["cursor"]
+        ]
+        |> Enum.reject(fn {_k, v} -> is_nil(v) or v == "" end)
+
+      case Whiteboards.list(group_scope, list_opts) do
+        {:ok, %{"whiteboards" => boards, "next_cursor" => next_cursor}} ->
           conn
           |> put_resp_header("cache-control", "no-store")
-          |> json(200, %{"whiteboards" => boards})
+          |> json(200, %{"whiteboards" => boards, "next_cursor" => next_cursor})
 
         {:error, reason} ->
           board_error(conn, reason)
@@ -50,10 +74,15 @@ defmodule CommaWeb.Whiteboards do
 
   def put(conn, group_id, board_id) do
     with_group_access(conn, group_id, :write, fn group_scope ->
+      user = conn.assigns[:comma_user]
       body = conn.body_params || %{}
       if_match = conn |> get_req_header("if-match") |> List.first()
 
-      case Whiteboards.put(group_scope, board_id, body["board"], if_match: if_match) do
+      case Whiteboards.put(group_scope, board_id, body["board"],
+             if_match: if_match,
+             actor_id: user["id"],
+             conn_id: extract_conn_id(conn, body)
+           ) do
         {:ok, %{"board" => saved, "revision" => revision}} ->
           conn
           |> put_resp_header("cache-control", "no-store")
@@ -74,6 +103,381 @@ defmodule CommaWeb.Whiteboards do
 
         {:error, reason} ->
           board_error(conn, reason)
+      end
+    end)
+  end
+
+  def realtime_ticket(conn, group_id, board_id) do
+    with_group_access_with_role(conn, group_id, fn group_scope, user, role_info ->
+      with :ok <- validate_board_id(board_id) do
+        revision = current_board_revision(group_scope, board_id)
+
+        actor = %{
+          "user_id" => user["id"],
+          "display_name" => user_display_name(user),
+          "avatar_url" => user_avatar_url(group_id, board_id, user),
+          "color_index" =>
+            CommaWeb.WhiteboardRealtimeSocket.assign_color_index(group_id, board_id, user["id"]),
+          "role" => role_info.role,
+          "is_guest" => false,
+          "can_write" => role_info.can_write
+        }
+
+        mint_realtime_ticket_response(conn, %{
+          group_id: group_id,
+          board_id: board_id,
+          auth_kind: "group_member",
+          workspace_id: group_scope["id"],
+          tenant_id: group_scope["salix_tenant_id"],
+          revision: revision,
+          actor: actor
+        })
+      else
+        {:error, reason} -> board_error(conn, reason)
+      end
+    end)
+  end
+
+  # --- Collaborator Task Whiteboard Endpoints (strictly pinned to board_id == task_id)
+
+  def collab_show(conn, group_id, task_id) do
+    with_collaborator_access(conn, group_id, task_id, [], fn group_scope, _user ->
+      case Whiteboards.get(group_scope, task_id) do
+        {:ok, %{"board" => board, "revision" => revision}} ->
+          conn
+          |> put_resp_header("cache-control", "no-store")
+          |> put_resp_header("etag", format_etag(revision))
+          |> json(200, %{"board" => board, "revision" => revision})
+
+        {:error, reason} ->
+          board_error(conn, reason)
+      end
+    end)
+  end
+
+  def collab_put(conn, group_id, task_id) do
+    with_collaborator_access(conn, group_id, task_id, [], fn group_scope, user ->
+      body = conn.body_params || %{}
+      if_match = conn |> get_req_header("if-match") |> List.first()
+
+      case Whiteboards.put(group_scope, task_id, body["board"],
+             if_match: if_match,
+             actor_id: user["id"],
+             conn_id: extract_conn_id(conn, body)
+           ) do
+        {:ok, %{"board" => saved, "revision" => revision}} ->
+          conn
+          |> put_resp_header("cache-control", "no-store")
+          |> put_resp_header("etag", format_etag(revision))
+          |> json(200, %{"board" => saved, "revision" => revision})
+
+        {:error, reason} ->
+          board_error(conn, reason)
+      end
+    end)
+  end
+
+  def collab_realtime_ticket(conn, group_id, task_id) do
+    with_collaborator_access(conn, group_id, task_id, [], fn group_scope, user ->
+      revision = current_board_revision(group_scope, task_id)
+
+      actor = %{
+        "user_id" => user["id"],
+        "display_name" => user_display_name(user),
+        "avatar_url" => user_avatar_url(group_id, task_id, user),
+        "color_index" =>
+          CommaWeb.WhiteboardRealtimeSocket.assign_color_index(group_id, task_id, user["id"]),
+        "role" => "collaborator",
+        "is_guest" => false,
+        "can_write" => true
+      }
+
+      mint_realtime_ticket_response(conn, %{
+        group_id: group_id,
+        board_id: task_id,
+        auth_kind: "collaborator",
+        workspace_id: group_scope["id"],
+        tenant_id: group_scope["salix_tenant_id"],
+        revision: revision,
+        actor: actor
+      })
+    end)
+  end
+
+  def collab_image_op(conn, group_id, task_id) do
+    started = SystemsClock.monotonic_time(:millisecond)
+
+    with_collaborator_access(conn, group_id, task_id, [closed_status: :forbidden], fn group_scope,
+                                                                                      user ->
+      body = conn.body_params || %{}
+
+      if is_binary(body["task_conversation_id"]) and body["task_conversation_id"] != "" and
+           body["task_conversation_id"] != task_id do
+        image_op_error(conn, {:error, :not_found})
+      else
+        workspace = collab_workspace_context(group_scope, group_id)
+
+        with :ok <- validate_board_id(task_id),
+             {:ok, request_id} <- validate_request_id(body["client_request_id"]),
+             {:ok, action} <- validate_image_op_action(body["action"]),
+             {:ok, source_node_id} <- validate_source_node_id(body["source_node_id"]),
+             {:ok, source_file_path} <- validate_source_file_path(body["source_file_path"]),
+             {:ok, source_title} <- validate_source_title(body["source_title"]),
+             :ok <- ensure_board_references_upload(group_scope, task_id, source_file_path),
+             {:ok, source_mime, source_bytes} <-
+               read_source_image(group_scope, source_file_path),
+             {:ok, router_agent_id} <- resolve_image_op_router(workspace, group_scope),
+             {:ok, image_config} <- resolve_hosted_image_config(router_agent_id),
+             {:ok, output_bytes, output_mime} <-
+               execute_image_op(
+                 action,
+                 image_config,
+                 workspace,
+                 router_agent_id,
+                 user,
+                 request_id,
+                 source_file_path,
+                 source_mime,
+                 source_bytes
+               ),
+             output_filename =
+               build_image_op_filename(source_title, source_file_path, action, output_mime),
+             {:ok, stored} <- Comma.GroupFiles.store(group_scope, output_filename, output_bytes) do
+          Logger.info(
+            "whiteboard collab image op completed group=#{group_id} action=#{action} ms=#{SystemsClock.monotonic_time(:millisecond) - started}"
+          )
+
+          json(conn, 200, %{
+            "file_path" => stored["path"],
+            "mime_type" => output_mime,
+            "name" => stored["name"],
+            "size" => stored["size"],
+            "action" => action,
+            "source_node_id" => source_node_id,
+            "task_conversation_id" => task_id
+          })
+        else
+          error -> image_op_error(conn, error)
+        end
+      end
+    end)
+  end
+
+  def collab_video_export(conn, group_id, task_id) do
+    started = SystemsClock.monotonic_time(:millisecond)
+
+    with_collaborator_access(conn, group_id, task_id, [], fn group_scope, _user ->
+      body = conn.body_params || %{}
+      raw_source_path = Map.get(body, "source_file_path", Map.get(body, "source_path"))
+
+      if is_binary(body["task_conversation_id"]) and body["task_conversation_id"] != "" and
+           body["task_conversation_id"] != task_id do
+        media_endpoint_error(conn, {:error, :not_found})
+      else
+        with :ok <- validate_board_id(task_id),
+             {:ok, source_file_path} <- validate_source_file_path(raw_source_path),
+             {:ok, source_ext} <- validate_source_video_ext(source_file_path),
+             {:ok, trim_start_ms, trim_end_ms} <-
+               validate_trim_range(body["trim_start_ms"], body["trim_end_ms"]),
+             {:ok, muted} <- validate_muted(body["muted"]),
+             {:ok, playback_rate} <- validate_playback_rate(body["playback_rate"]),
+             {:ok, source_title} <- validate_source_title(body["source_title"]),
+             :ok <- ensure_board_references_upload(group_scope, task_id, source_file_path),
+             {:ok, ffmpeg} <- find_ffmpeg(),
+             {:ok, upload} <- open_source_video(group_scope, source_file_path),
+             {:ok, stored, output_duration_ms} <-
+               run_video_export(
+                 ffmpeg,
+                 group_scope,
+                 upload,
+                 source_ext,
+                 source_title,
+                 source_file_path,
+                 trim_start_ms,
+                 trim_end_ms,
+                 muted,
+                 playback_rate
+               ) do
+          Logger.info(
+            "whiteboard collab video export completed group=#{group_id} duration_ms=#{output_duration_ms} ms=#{SystemsClock.monotonic_time(:millisecond) - started}"
+          )
+
+          json(conn, 200, %{
+            "file_path" => stored["path"],
+            "mime_type" => "video/mp4",
+            "name" => stored["name"],
+            "size" => stored["size"],
+            "duration_ms" => output_duration_ms
+          })
+        else
+          error -> media_endpoint_error(conn, error)
+        end
+      end
+    end)
+  end
+
+  def collab_upload(conn, group_id, task_id, name) do
+    with_collaborator_access(conn, group_id, task_id, [], fn group_scope, _user ->
+      path = "/uploads/" <> to_string(name)
+
+      with :ok <- ensure_board_references_upload(group_scope, task_id, path),
+           {:ok, upload} <- Comma.GroupFiles.open_upload(group_scope, name),
+           {:ok, conn} <-
+             conn
+             |> put_resp_header("cache-control", "private, no-store")
+             |> CommaWeb.AttachmentDownload.send(upload) do
+        conn
+      else
+        {:error, reason} -> board_error(conn, reason)
+      end
+    end)
+  end
+
+  # --- Direct Concurrent Image Ops Inside a Task
+
+  def run_image_op(conn, workspace_id, board_id) do
+    started = SystemsClock.monotonic_time(:millisecond)
+
+    with_workspace_writer(conn, workspace_id, fn workspace, user ->
+      session = conn.assigns[:comma_session]
+      body = conn.body_params || %{}
+
+      with :ok <- validate_board_id(board_id),
+           {:ok, request_id} <- validate_request_id(body["client_request_id"]),
+           {:ok, task_conversation_id} <-
+             validate_task_conversation_id(body["task_conversation_id"]),
+           {:ok, action} <- validate_image_op_action(body["action"]),
+           {:ok, source_node_id} <- validate_source_node_id(body["source_node_id"]),
+           {:ok, source_file_path} <- validate_source_file_path(body["source_file_path"]),
+           {:ok, source_title} <- validate_source_title(body["source_title"]),
+           {:ok, group_scope} <-
+             authorize_task_conversation(user, session, workspace, task_conversation_id),
+           {:ok, source_mime, source_bytes} <- read_source_image(group_scope, source_file_path),
+           {:ok, router_agent_id} <- resolve_image_op_router(workspace, group_scope),
+           {:ok, image_config} <- resolve_hosted_image_config(router_agent_id),
+           {:ok, output_bytes, output_mime} <-
+             execute_image_op(
+               action,
+               image_config,
+               workspace,
+               router_agent_id,
+               user,
+               request_id,
+               source_file_path,
+               source_mime,
+               source_bytes
+             ),
+           output_filename =
+             build_image_op_filename(source_title, source_file_path, action, output_mime),
+           {:ok, stored} <- Comma.GroupFiles.store(group_scope, output_filename, output_bytes) do
+        Logger.info(
+          "whiteboard image op completed group=#{workspace.salix_group_id} action=#{action} ms=#{SystemsClock.monotonic_time(:millisecond) - started}"
+        )
+
+        json(conn, 200, %{
+          "file_path" => stored["path"],
+          "mime_type" => output_mime,
+          "name" => stored["name"],
+          "size" => stored["size"],
+          "action" => action,
+          "source_node_id" => source_node_id,
+          "task_conversation_id" => task_conversation_id
+        })
+      else
+        error -> image_op_error(conn, error)
+      end
+    end)
+  end
+
+  # --- Video Clip Export (Trim / Mute / Playback Speed)
+
+  def export_video(conn, workspace_id, board_id) do
+    started = SystemsClock.monotonic_time(:millisecond)
+
+    with_workspace_writer(conn, workspace_id, fn workspace, user ->
+      session = conn.assigns[:comma_session]
+      body = conn.body_params || %{}
+      raw_source_path = Map.get(body, "source_file_path", Map.get(body, "source_path"))
+
+      with :ok <- validate_board_id(board_id),
+           {:ok, task_conversation_id} <-
+             validate_task_conversation_id(body["task_conversation_id"]),
+           {:ok, source_file_path} <- validate_source_file_path(raw_source_path),
+           {:ok, source_ext} <- validate_source_video_ext(source_file_path),
+           {:ok, trim_start_ms, trim_end_ms} <-
+             validate_trim_range(body["trim_start_ms"], body["trim_end_ms"]),
+           {:ok, muted} <- validate_muted(body["muted"]),
+           {:ok, playback_rate} <- validate_playback_rate(body["playback_rate"]),
+           {:ok, source_title} <- validate_source_title(body["source_title"]),
+           {:ok, group_scope} <-
+             authorize_task_conversation(user, session, workspace, task_conversation_id),
+           {:ok, ffmpeg} <- find_ffmpeg(),
+           {:ok, upload} <- open_source_video(group_scope, source_file_path),
+           {:ok, stored, output_duration_ms} <-
+             run_video_export(
+               ffmpeg,
+               group_scope,
+               upload,
+               source_ext,
+               source_title,
+               source_file_path,
+               trim_start_ms,
+               trim_end_ms,
+               muted,
+               playback_rate
+             ) do
+        Logger.info(
+          "whiteboard video export completed group=#{workspace.salix_group_id} duration_ms=#{output_duration_ms} ms=#{SystemsClock.monotonic_time(:millisecond) - started}"
+        )
+
+        json(conn, 200, %{
+          "file_path" => stored["path"],
+          "mime_type" => "video/mp4",
+          "name" => stored["name"],
+          "size" => stored["size"],
+          "duration_ms" => output_duration_ms
+        })
+      else
+        error -> media_endpoint_error(conn, error)
+      end
+    end)
+  end
+
+  # --- Apple Media Format Normalize (HEIC/HEIF/TIFF -> JPEG/PNG)
+
+  def normalize_media(conn, workspace_id, board_id) do
+    started = SystemsClock.monotonic_time(:millisecond)
+
+    with_workspace_writer(conn, workspace_id, fn workspace, user ->
+      conn = fetch_query_params(conn)
+      session = conn.assigns[:comma_session]
+
+      with :ok <- validate_board_id(board_id),
+           {:ok, task_conversation_id} <-
+             validate_task_conversation_id(conn.query_params["task_conversation_id"]),
+           {:ok, format_kind, raw_name} <- detect_normalize_input(conn),
+           {:ok, group_scope} <-
+             authorize_task_conversation(user, session, workspace, task_conversation_id),
+           {:ok, body, conn} <-
+             read_raw_body_bounded(conn, Comma.GroupFiles.max_upload_bytes()),
+           {:ok, out_bytes, out_mime} <- run_media_normalize(format_kind, body),
+           {:ok, natural_w, natural_h} <- extract_image_dimensions(out_mime, out_bytes),
+           out_filename = build_normalized_filename(raw_name, out_mime),
+           {:ok, stored} <- Comma.GroupFiles.store(group_scope, out_filename, out_bytes) do
+        Logger.info(
+          "whiteboard media normalize completed group=#{workspace.salix_group_id} kind=#{format_kind} mime=#{out_mime} ms=#{SystemsClock.monotonic_time(:millisecond) - started}"
+        )
+
+        json(conn, 200, %{
+          "file_path" => stored["path"],
+          "mime_type" => out_mime,
+          "name" => stored["name"],
+          "size" => stored["size"],
+          "natural_w" => natural_w,
+          "natural_h" => natural_h
+        })
+      else
+        error -> media_endpoint_error(conn, error)
       end
     end)
   end
@@ -171,6 +575,156 @@ defmodule CommaWeb.Whiteboards do
       else
         {:ok, workspace_map}
       end
+    end
+  end
+
+  defp with_group_access_with_role(conn, group_id, fun) do
+    case conn.assigns do
+      %{comma_user: user, comma_session: session} when is_map(user) and is_map(session) ->
+        case authorize_group_access_with_role(user, session, group_id) do
+          {:ok, group_scope, role_info} -> fun.(group_scope, user, role_info)
+          {:error, reason} -> board_error(conn, reason)
+        end
+
+      _ ->
+        json(conn, 401, %{error: "unauthorized"})
+    end
+  end
+
+  defp authorize_group_access_with_role(user, session, group_id) do
+    with :ok <- session_for_access(session, :read) do
+      case Comma.Workspaces.authorize_group(user, session, group_id) do
+        {:ok, group_scope} ->
+          {:ok, group_scope, %{role: "owner", can_write: true}}
+
+        {:error, :forbidden} ->
+          {:error, :forbidden}
+
+        {:error, :not_found} ->
+          with {:ok, workspace_map} <- Comma.Workspaces.get_by_group(group_id),
+               {:ok, _workspace, role} <-
+                 Comma.Stations.member(user, session, workspace_map["id"]) do
+            {:ok, workspace_map,
+             %{
+               role: to_string(role),
+               can_write: not Comma.Stations.Members.read_only_role?(role)
+             }}
+          end
+
+        {:error, reason} ->
+          {:error, reason}
+      end
+    end
+  end
+
+  defp with_collaborator_access(conn, group_id, task_id, opts, fun) do
+    case conn.assigns do
+      %{comma_user: user, comma_session: session} when is_map(user) and is_map(session) ->
+        closed_status = Keyword.get(opts, :closed_status, :not_found)
+
+        with {:ok, group_scope} <-
+               Comma.Collaborations.authorize_member(user, session, group_id, task_id),
+             :ok <- check_collab_task_open(group_scope, task_id, closed_status) do
+          fun.(group_scope, user)
+        else
+          {:error, reason} -> board_error(conn, reason)
+        end
+
+      _ ->
+        json(conn, 401, %{error: "unauthorized"})
+    end
+  end
+
+  defp check_collab_task_open(group_scope, task_id, closed_status) do
+    case Comma.Collaborations.open_task(group_scope, task_id) do
+      :ok -> :ok
+      {:error, {:conflict, "task_closed"}} -> {:error, closed_status}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp collab_workspace_context(group_scope, group_id) do
+    %{
+      id: group_scope["id"],
+      salix_group_id: group_id,
+      salix_tenant_id: group_scope["salix_tenant_id"],
+      salix_router_agent_id: group_scope["router_agent_id"],
+      owner_user_id: group_scope["owner_user_id"]
+    }
+  end
+
+  defp mint_realtime_ticket_response(conn, params) do
+    case CommaWeb.WhiteboardRealtimeSocket.mint_ticket(conn, params) do
+      {:ok, payload} ->
+        conn
+        |> put_resp_header("cache-control", "no-store")
+        |> json(200, payload)
+
+      {:error, :rate_limited, retry_after} ->
+        conn
+        |> put_resp_header("retry-after", Integer.to_string(retry_after))
+        |> json(429, %{"error" => "rate_limited"})
+
+      {:error, _reason} ->
+        json(conn, 503, %{"error" => "realtime_unavailable"})
+    end
+  end
+
+  defp current_board_revision(group_scope, board_id) do
+    case Whiteboards.get(group_scope, board_id) do
+      {:ok, %{"revision" => revision}} -> revision
+      _ -> nil
+    end
+  end
+
+  defp extract_conn_id(conn, body) do
+    raw =
+      case body["conn_id"] do
+        v when is_binary(v) -> v
+        _ -> conn |> get_req_header("x-whiteboard-conn-id") |> List.first()
+      end
+
+    case raw do
+      v when is_binary(v) ->
+        case String.trim(v) do
+          "" -> nil
+          trimmed -> trimmed
+        end
+
+      _ ->
+        nil
+    end
+  end
+
+  defp user_display_name(user) when is_map(user) do
+    case user["name"] do
+      name when is_binary(name) ->
+        case String.trim(name) do
+          "" -> nil
+          trimmed -> trimmed
+        end
+
+      _ ->
+        nil
+    end
+  end
+
+  defp user_display_name(_), do: nil
+
+  defp user_avatar_url(group_id, board_id, %{"id" => user_id, "avatar_id" => avatar_id})
+       when is_binary(group_id) and group_id != "" and is_binary(board_id) and board_id != "" and
+              is_binary(user_id) and user_id != "" and is_binary(avatar_id) and avatar_id != "" do
+    "/v1/comma/collaborations/#{group_id}/#{board_id}/members/#{user_id}/avatar/#{avatar_id}"
+  end
+
+  defp user_avatar_url(_group_id, _board_id, _user), do: nil
+
+  defp ensure_board_references_upload(group_scope, board_id, path) do
+    with {:ok, %{"board" => board}} <- Whiteboards.get(group_scope, board_id),
+         true <- Whiteboards.board_references_upload_path?(board, path) do
+      :ok
+    else
+      _ -> {:error, :not_found}
     end
   end
 
@@ -310,13 +864,20 @@ defmodule CommaWeb.Whiteboards do
     context_tag =
       ~s(<whiteboard_edit_context board_id="#{xml_escape(board_id)}" source_node_id="#{xml_escape(source_node_id)}" action="#{xml_escape(action)}" source_title="#{xml_escape(source_title)}"/>)
 
+    tool_hint =
+      if action in ["remove_bg", "split_layers"] do
+        ~s(Use `image.generate` with `input_image_paths: ["#{source_file_path}"]` and `format: "png"` and attach the resulting output image as a file block in your reply message.)
+      else
+        ~s(Use `image.generate` with `input_image_paths: ["#{source_file_path}"]` and attach the resulting output image as a file block in your reply message.)
+      end
+
     [
       title,
       "",
       instruction,
       "",
       "Source image: (workspace file: #{source_file_path})",
-      ~s(Use `image.generate` with `input_image_paths: ["#{source_file_path}"]` and attach the resulting output image as a file block in your reply message.),
+      tool_hint,
       "",
       context_tag
     ]
@@ -357,6 +918,1151 @@ defmodule CommaWeb.Whiteboards do
     |> String.replace(">", "&gt;")
   end
 
+  # --- Direct Image Op Helpers
+
+  defp validate_task_conversation_id(id) when is_binary(id) do
+    trimmed = String.trim(id)
+
+    if trimmed != "" and byte_size(id) in 1..128 do
+      {:ok, trimmed}
+    else
+      {:error, {:bad_request, "task_conversation_id is required"}}
+    end
+  end
+
+  defp validate_task_conversation_id(_id),
+    do: {:error, {:bad_request, "task_conversation_id is required"}}
+
+  defp validate_image_op_action(action) when action in @direct_image_op_actions,
+    do: {:ok, action}
+
+  defp validate_image_op_action(action) when is_binary(action),
+    do: {:error, {:bad_request, "action must be one of remove_bg, upscale"}}
+
+  defp validate_image_op_action(_action),
+    do: {:error, {:bad_request, "action is required"}}
+
+  defp authorize_task_conversation(user, session, workspace, task_conversation_id) do
+    group_id = workspace.salix_group_id
+    user_id = user["id"]
+    owner_user_id = workspace.owner_user_id
+
+    case Comma.Conversations.authorize_conversation_read(
+           user,
+           session,
+           group_id,
+           task_conversation_id
+         ) do
+      {:ok, group_scope, %{"kind" => "agent_task"}} ->
+        {:ok, group_scope}
+
+      {:ok, _group_scope, _other} ->
+        {:error, :not_found}
+
+      {:error, :forbidden} ->
+        {:error, :forbidden}
+
+      {:error, :not_found} when user_id != owner_user_id ->
+        authorize_task_for_workspace_member(session, group_id, task_conversation_id)
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp authorize_task_for_workspace_member(session, group_id, task_conversation_id) do
+    with {:ok, group_scope} <- Comma.Workspaces.get_by_group(group_id),
+         :ok <- Comma.Workspaces.group_session_scope(session, group_id, task_conversation_id),
+         {:ok, group_scope} <- Comma.Salix.Client.impl().resolve_workspace_scope(group_scope),
+         true <- SalixStore.Ids.valid_conversation_id?(task_conversation_id),
+         {:ok, %{"kind" => "agent_task"}} <-
+           Comma.Salix.Client.impl().get_group_conversation(group_scope, task_conversation_id) do
+      {:ok, group_scope}
+    else
+      {:error, :forbidden} -> {:error, :forbidden}
+      _ -> {:error, :not_found}
+    end
+  end
+
+  defp read_source_image(group_scope, source_file_path) do
+    with {:ok, mime} <- source_image_mime(source_file_path) do
+      max_bytes = Comma.GroupFiles.max_upload_bytes()
+
+      case Comma.Salix.Client.impl().read_agent_file(group_scope, source_file_path, max_bytes) do
+        {:ok, bytes} when is_binary(bytes) and byte_size(bytes) <= max_bytes ->
+          {:ok, mime, bytes}
+
+        {:ok, _bytes} ->
+          {:error, :too_large}
+
+        {:error, :not_found} ->
+          {:error, :not_found}
+
+        {:error, :too_large} ->
+          {:error, :too_large}
+
+        {:error, reason} ->
+          {:error, {:image_op_failed, reason}}
+      end
+    end
+  end
+
+  defp source_image_mime(path) do
+    case String.downcase(Path.extname(path)) do
+      ".png" -> {:ok, "image/png"}
+      ".jpg" -> {:ok, "image/jpeg"}
+      ".jpeg" -> {:ok, "image/jpeg"}
+      ".webp" -> {:ok, "image/webp"}
+      ".gif" -> {:ok, "image/gif"}
+      _ -> {:error, {:bad_request, "source_file_path must be a supported image"}}
+    end
+  end
+
+  defp resolve_image_op_router(workspace, group_scope) do
+    cond do
+      is_binary(workspace.salix_router_agent_id) and workspace.salix_router_agent_id != "" ->
+        {:ok, workspace.salix_router_agent_id}
+
+      is_binary(group_scope["router_agent_id"]) and group_scope["router_agent_id"] != "" ->
+        {:ok, group_scope["router_agent_id"]}
+
+      true ->
+        resolve_router(workspace.salix_group_id)
+    end
+  end
+
+  defp resolve_hosted_image_config(router_agent_id) do
+    case SalixAgent.HostedModelPolicy.for_agent(router_agent_id) do
+      {:ok, policy} ->
+        if SalixAgent.HostedModelPolicy.restricted?(policy) do
+          case SalixAgent.MediaResolver.resolve(router_agent_id) do
+            {:ok, %{} = media} ->
+              cfg = media["image_config"] || %{}
+
+              if cfg["credential_scope"] == "tenant" and
+                   SalixAgent.MediaResolver.generation_configured?(cfg) do
+                {:ok, cfg}
+              else
+                {:error, :image_not_in_plan}
+              end
+
+            _ ->
+              {:error, :image_not_in_plan}
+          end
+        else
+          case SalixAgent.MediaResolver.resolve(router_agent_id) do
+            {:ok, %{} = media} ->
+              cfg = media["image_config"] || %{}
+
+              if SalixAgent.MediaResolver.generation_configured?(cfg) do
+                {:ok, cfg}
+              else
+                {:error, :image_unconfigured}
+              end
+
+            _ ->
+              {:error, :image_unconfigured}
+          end
+        end
+
+      {:error, _reason} ->
+        {:error, :image_unconfigured}
+    end
+  end
+
+  defp execute_image_op(
+         action,
+         image_config,
+         workspace,
+         router_agent_id,
+         user,
+         request_id,
+         source_file_path,
+         source_mime,
+         source_bytes
+       ) do
+    prompt = image_op_prompt(action)
+
+    input_images = [
+      %{
+        data: source_bytes,
+        mime_type: source_mime,
+        filename: Path.basename(source_file_path),
+        size: byte_size(source_bytes)
+      }
+    ]
+
+    billing_owner =
+      case SalixAgent.GroupContext.get(workspace.salix_group_id, workspace.salix_tenant_id) do
+        {:ok, %{"billing_owner" => %{} = bo}} -> bo
+        _ -> %{}
+      end
+
+    billing_context =
+      Map.merge(billing_owner, %{
+        "salix_tenant_id" => workspace.salix_tenant_id,
+        "entrypoint" => "whiteboard_image_op",
+        "owner_user_id" => user["id"],
+        "workspace_id" => workspace.id
+      })
+
+    opts = [
+      config: image_config,
+      format: "png",
+      input_images: input_images,
+      allow_api_key: true,
+      entrypoint: "whiteboard_image_op",
+      model_purpose: :image_generation,
+      settlement: "record"
+    ]
+
+    identity = [
+      agent_id: router_agent_id,
+      tenant_id: workspace.salix_tenant_id,
+      round_id: "whiteboard_image_op:" <> request_id,
+      billing_context: billing_context
+    ]
+
+    result = dispatch_image_op(prompt, opts, identity)
+
+    case result do
+      {:ok, %{b64: b64} = resp} when is_binary(b64) ->
+        decode_image_op_result(b64, resp[:mime_type] || resp["mime_type"])
+
+      {:ok, %{"b64" => b64} = resp} when is_binary(b64) ->
+        decode_image_op_result(b64, resp["mime_type"] || resp[:mime_type])
+
+      {:error, reason} ->
+        {:error, {:image_op_failed, reason}}
+
+      other ->
+        {:error, {:image_op_failed, other}}
+    end
+  end
+
+  defp dispatch_image_op(prompt, opts, identity) do
+    case SystemsRuntime.get_env(:comma_web, :whiteboard_image_op_runner) do
+      runner when is_function(runner, 3) ->
+        runner.(prompt, opts, identity)
+
+      runner when is_atom(runner) and not is_nil(runner) ->
+        runner.generate_image(prompt, opts, identity)
+
+      _ ->
+        SalixAgent.LLM.generate_image(prompt, opts, identity)
+    end
+  end
+
+  defp decode_image_op_result(b64, raw_mime) do
+    case Base.decode64(String.replace(b64, ~r/\s+/, "")) do
+      {:ok, bytes} when byte_size(bytes) > 0 ->
+        {:ok, bytes, normalize_output_mime(raw_mime)}
+
+      _ ->
+        {:error, {:image_op_failed, :invalid_base64}}
+    end
+  end
+
+  defp normalize_output_mime("image/png"), do: "image/png"
+  defp normalize_output_mime("image/webp"), do: "image/webp"
+  defp normalize_output_mime("image/jpeg"), do: "image/jpeg"
+  defp normalize_output_mime("image/jpg"), do: "image/jpeg"
+  defp normalize_output_mime(_), do: "image/png"
+
+  defp image_op_prompt("remove_bg"),
+    do:
+      "Remove the background cleanly and output a transparent PNG preserving the exact foreground subject, crisp edges, proportions, colors, and fine details without cropping or altering the subject."
+
+  defp image_op_prompt("upscale"),
+    do:
+      "Upscale this image to high resolution with crisp, faithful fine details while preserving the exact composition, colors, typography, and subject without inventing new elements."
+
+  defp build_image_op_filename(source_title, source_file_path, action, output_mime) do
+    suffix =
+      case action do
+        "remove_bg" -> "-remove-bg"
+        "upscale" -> "-upscale"
+      end
+
+    ext =
+      case output_mime do
+        "image/webp" -> ".webp"
+        "image/jpeg" -> ".jpg"
+        _ -> ".png"
+      end
+
+    raw_base =
+      if is_binary(source_title) and String.trim(source_title) != "" do
+        source_title
+      else
+        source_file_path
+        |> Path.basename()
+        |> strip_upload_token_prefix()
+        |> Path.rootname()
+      end
+
+    sanitized =
+      raw_base
+      |> String.replace(~r/[^A-Za-z0-9._-]+/, "-")
+      |> String.trim("-")
+      |> String.slice(0, 64)
+      |> case do
+        "" -> "image"
+        "." <> _ -> "image"
+        name -> name
+      end
+
+    sanitized <> suffix <> ext
+  end
+
+  defp strip_upload_token_prefix(basename) when byte_size(basename) > 23 do
+    if binary_part(basename, 22, 1) == "-" do
+      binary_part(basename, 23, byte_size(basename) - 23)
+    else
+      basename
+    end
+  end
+
+  defp strip_upload_token_prefix(basename), do: basename
+
+  defp image_op_error(conn, {:error, {:bad_request, message}}),
+    do: json(conn, 400, %{"error" => "bad_request", "message" => message})
+
+  defp image_op_error(conn, {:error, :forbidden}),
+    do: json(conn, 403, %{"error" => "forbidden"})
+
+  defp image_op_error(conn, {:error, :image_not_in_plan}) do
+    json(conn, 403, %{
+      "error" => "image_not_in_plan",
+      "message" =>
+        "image generation is not included in your plan; connect your own Codex subscription to generate images"
+    })
+  end
+
+  defp image_op_error(conn, {:error, :not_found}),
+    do: json(conn, 404, %{"error" => "not_found"})
+
+  defp image_op_error(conn, {:error, :too_large}),
+    do: json(conn, 413, %{"error" => "payload_too_large"})
+
+  defp image_op_error(conn, {:error, :file_too_large}),
+    do: json(conn, 413, %{"error" => "payload_too_large"})
+
+  defp image_op_error(conn, {:error, :image_unconfigured}) do
+    json(conn, 503, %{
+      "error" => "image_unconfigured",
+      "message" => "image generation is not configured for this workspace"
+    })
+  end
+
+  defp image_op_error(conn, {:error, {:image_op_failed, reason}}) do
+    Logger.warning("whiteboard image op failed reason=#{inspect(reason)}")
+
+    json(conn, 503, %{
+      "error" => "image_op_failed",
+      "message" => "image operation failed"
+    })
+  end
+
+  defp image_op_error(conn, {:error, reason}) do
+    Logger.warning("whiteboard image op unavailable reason=#{inspect(reason)}")
+
+    json(conn, 503, %{
+      "error" => "image_op_failed",
+      "message" => "image operation failed"
+    })
+  end
+
+  # --- Video Export & Media Normalize Helpers
+
+  defp validate_source_video_ext(path) do
+    ext = path |> Path.extname() |> String.downcase()
+
+    if ext in @supported_video_extensions do
+      {:ok, ext}
+    else
+      {:error,
+       {:bad_request, "source_file_path must be a supported video (.mp4, .mov, .m4v, .webm)"}}
+    end
+  end
+
+  defp validate_trim_range(raw_start, raw_end) do
+    start_ms = if is_nil(raw_start), do: 0, else: raw_start
+
+    cond do
+      not is_integer(start_ms) or start_ms < 0 ->
+        {:error, {:bad_request, "trim_start_ms must be a non-negative integer"}}
+
+      not is_integer(raw_end) or raw_end <= start_ms ->
+        {:error, {:bad_request, "trim_end_ms must be an integer greater than trim_start_ms"}}
+
+      raw_end - start_ms < @min_trim_span_ms ->
+        {:error,
+         {:bad_request, "trim duration must be at least #{@min_trim_span_ms} milliseconds"}}
+
+      true ->
+        {:ok, start_ms, raw_end}
+    end
+  end
+
+  defp validate_muted(nil), do: {:ok, false}
+  defp validate_muted(muted) when is_boolean(muted), do: {:ok, muted}
+  defp validate_muted(_), do: {:error, {:bad_request, "muted must be a boolean"}}
+
+  defp validate_playback_rate(nil), do: {:ok, 1.0}
+
+  defp validate_playback_rate(rate) when is_integer(rate) or is_float(rate) do
+    normalized = rate * 1.0
+
+    if normalized in @allowed_playback_rates do
+      {:ok, normalized}
+    else
+      {:error, {:bad_request, "playback_rate must be one of 0.5, 1.0, 1.5, 2.0"}}
+    end
+  end
+
+  defp validate_playback_rate(_),
+    do: {:error, {:bad_request, "playback_rate must be one of 0.5, 1.0, 1.5, 2.0"}}
+
+  defp find_ffmpeg do
+    case SystemsRuntime.get_env(:comma_web, :whiteboard_ffmpeg_path) do
+      :unavailable ->
+        {:error, :video_export_unavailable}
+
+      path when is_binary(path) and path != "" ->
+        {:ok, path}
+
+      _ ->
+        case System.find_executable("ffmpeg") do
+          nil -> {:error, :video_export_unavailable}
+          path -> {:ok, path}
+        end
+    end
+  end
+
+  defp open_source_video(group_scope, "/uploads/" <> upload_name) do
+    max_bytes = Comma.GroupFiles.max_stream_upload_bytes()
+
+    case Comma.GroupFiles.open_upload(group_scope, upload_name) do
+      {:ok, %{size: size}} when size > max_bytes ->
+        {:error, :too_large}
+
+      {:ok, %{size: 0}} ->
+        {:error, {:bad_request, "source video is empty"}}
+
+      {:ok, upload} ->
+        {:ok, upload}
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp open_source_video(_group_scope, _path),
+    do: {:error, {:bad_request, "source_file_path must match /uploads/<token>-<name>"}}
+
+  defp run_video_export(
+         ffmpeg,
+         group_scope,
+         upload,
+         source_ext,
+         source_title,
+         source_file_path,
+         trim_start_ms,
+         trim_end_ms,
+         muted,
+         playback_rate
+       ) do
+    max_bytes = Comma.GroupFiles.max_stream_upload_bytes()
+
+    with_private_tmp_dir("comma-wb-video-", fn dir ->
+      input_path = Path.join(dir, "input" <> source_ext)
+      output_path = Path.join(dir, "output.mp4")
+
+      with :ok <- write_upload_to_file(upload, input_path, max_bytes),
+           :ok <-
+             transcode_video_clip(
+               ffmpeg,
+               input_path,
+               output_path,
+               trim_start_ms,
+               trim_end_ms,
+               muted,
+               playback_rate
+             ),
+           {:ok, %File.Stat{size: out_size}} when out_size > 0 and out_size <= max_bytes <-
+             File.stat(output_path),
+           output_filename = build_video_export_filename(source_title, source_file_path),
+           {:ok, stored} <-
+             Comma.GroupFiles.store_stream(
+               group_scope,
+               output_filename,
+               out_size,
+               File.stream!(output_path, 65_536)
+             ) do
+        output_duration_ms = round((trim_end_ms - trim_start_ms) / playback_rate)
+        {:ok, stored, output_duration_ms}
+      else
+        {:ok, %File.Stat{size: out_size}} when out_size > max_bytes ->
+          {:error, :too_large}
+
+        {:ok, %File.Stat{}} ->
+          {:error, {:video_export_failed, :empty_output}}
+
+        {:error, _reason} = error ->
+          error
+      end
+    end)
+  end
+
+  defp write_upload_to_file(upload, dest_path, max_bytes) do
+    with {:ok, stream} <- Comma.ConversationAttachments.stream(upload, nil) do
+      {:ok, io} = File.open(dest_path, [:write, :binary])
+
+      try do
+        Enum.reduce_while(stream, 0, fn chunk, written ->
+          next_written = written + byte_size(chunk)
+
+          if next_written > max_bytes do
+            {:halt, {:error, :too_large}}
+          else
+            :ok = IO.binwrite(io, chunk)
+            {:cont, next_written}
+          end
+        end)
+        |> case do
+          {:error, _} = err -> err
+          0 -> {:error, {:bad_request, "source video is empty"}}
+          _written -> :ok
+        end
+      after
+        File.close(io)
+      end
+    end
+  end
+
+  defp transcode_video_clip(
+         ffmpeg,
+         input_path,
+         output_path,
+         trim_start_ms,
+         trim_end_ms,
+         muted,
+         playback_rate
+       ) do
+    start_s = format_seconds(trim_start_ms)
+    dur_s = format_seconds(trim_end_ms - trim_start_ms)
+
+    base_prefix = [
+      "-nostdin",
+      "-hide_banner",
+      "-loglevel",
+      "error",
+      "-protocol_whitelist",
+      "file"
+    ]
+
+    cond do
+      playback_rate == 1.0 and not muted ->
+        copy_args =
+          base_prefix ++
+            [
+              "-ss",
+              start_s,
+              "-i",
+              input_path,
+              "-t",
+              dur_s,
+              "-c",
+              "copy",
+              "-movflags",
+              "+faststart",
+              "-y",
+              output_path
+            ]
+
+        case run_ffmpeg_to_file(ffmpeg, copy_args, output_path, @video_export_timeout_ms) do
+          :ok ->
+            :ok
+
+          {:error, :timeout} ->
+            {:error, :video_export_timeout}
+
+          {:error, _copy_failed} ->
+            fallback_args =
+              base_prefix ++
+                [
+                  "-ss",
+                  start_s,
+                  "-i",
+                  input_path,
+                  "-t",
+                  dur_s,
+                  "-c:v",
+                  "libx264",
+                  "-preset",
+                  "veryfast",
+                  "-crf",
+                  "20",
+                  "-pix_fmt",
+                  "yuv420p",
+                  "-c:a",
+                  "aac",
+                  "-movflags",
+                  "+faststart",
+                  "-y",
+                  output_path
+                ]
+
+            wrap_video_export_result(
+              run_ffmpeg_to_file(ffmpeg, fallback_args, output_path, @video_export_timeout_ms)
+            )
+        end
+
+      muted ->
+        vf_args =
+          if playback_rate == 1.0 do
+            []
+          else
+            ["-vf", "setpts=PTS/#{format_rate(playback_rate)}"]
+          end
+
+        args =
+          base_prefix ++
+            ["-ss", start_s, "-t", dur_s, "-i", input_path] ++
+            vf_args ++
+            [
+              "-c:v",
+              "libx264",
+              "-preset",
+              "veryfast",
+              "-crf",
+              "20",
+              "-pix_fmt",
+              "yuv420p",
+              "-an",
+              "-movflags",
+              "+faststart",
+              "-y",
+              output_path
+            ]
+
+        wrap_video_export_result(
+          run_ffmpeg_to_file(ffmpeg, args, output_path, @video_export_timeout_ms)
+        )
+
+      true ->
+        rate_str = format_rate(playback_rate)
+
+        with_audio_args =
+          base_prefix ++
+            [
+              "-ss",
+              start_s,
+              "-t",
+              dur_s,
+              "-i",
+              input_path,
+              "-vf",
+              "setpts=PTS/#{rate_str}",
+              "-af",
+              "atempo=#{rate_str}",
+              "-c:v",
+              "libx264",
+              "-preset",
+              "veryfast",
+              "-crf",
+              "20",
+              "-pix_fmt",
+              "yuv420p",
+              "-c:a",
+              "aac",
+              "-movflags",
+              "+faststart",
+              "-y",
+              output_path
+            ]
+
+        case run_ffmpeg_to_file(ffmpeg, with_audio_args, output_path, @video_export_timeout_ms) do
+          :ok ->
+            :ok
+
+          {:error, :timeout} ->
+            {:error, :video_export_timeout}
+
+          {:error, _no_audio_or_filter_err} ->
+            no_audio_args =
+              base_prefix ++
+                [
+                  "-ss",
+                  start_s,
+                  "-t",
+                  dur_s,
+                  "-i",
+                  input_path,
+                  "-vf",
+                  "setpts=PTS/#{rate_str}",
+                  "-c:v",
+                  "libx264",
+                  "-preset",
+                  "veryfast",
+                  "-crf",
+                  "20",
+                  "-pix_fmt",
+                  "yuv420p",
+                  "-an",
+                  "-movflags",
+                  "+faststart",
+                  "-y",
+                  output_path
+                ]
+
+            wrap_video_export_result(
+              run_ffmpeg_to_file(ffmpeg, no_audio_args, output_path, @video_export_timeout_ms)
+            )
+        end
+    end
+  end
+
+  defp wrap_video_export_result(:ok), do: :ok
+  defp wrap_video_export_result({:error, :timeout}), do: {:error, :video_export_timeout}
+  defp wrap_video_export_result({:error, reason}), do: {:error, {:video_export_failed, reason}}
+
+  defp run_ffmpeg_to_file(executable, args, output_path, timeout_ms) do
+    _ = File.rm(output_path)
+
+    with :ok <- run_port_command(executable, args, timeout_ms),
+         {:ok, %File.Stat{size: size}} when size > 0 <- File.stat(output_path) do
+      :ok
+    else
+      {:error, :timeout} -> {:error, :timeout}
+      {:error, reason} -> {:error, reason}
+      _ -> {:error, :empty_output}
+    end
+  end
+
+  defp format_seconds(ms) when is_integer(ms) do
+    :erlang.float_to_binary(ms / 1000.0, decimals: 3)
+  end
+
+  defp format_rate(rate) when is_float(rate) do
+    :erlang.float_to_binary(rate, [:compact, decimals: 2])
+  end
+
+  defp build_video_export_filename(source_title, source_file_path) do
+    raw_base =
+      if is_binary(source_title) and String.trim(source_title) != "" do
+        source_title
+      else
+        source_file_path
+        |> Path.basename()
+        |> strip_upload_token_prefix()
+        |> Path.rootname()
+      end
+
+    sanitized =
+      raw_base
+      |> String.replace(~r/[^A-Za-z0-9._-]+/, "-")
+      |> String.trim("-")
+      |> String.slice(0, 64)
+      |> case do
+        "" -> "video"
+        "." <> _ -> "video"
+        name -> name
+      end
+
+    sanitized <> "-clip.mp4"
+  end
+
+  defp detect_normalize_input(conn) do
+    raw_name = conn.query_params["name"] || ""
+
+    if not is_binary(raw_name) or byte_size(raw_name) > 255 do
+      {:error, {:bad_request, "name query parameter is invalid"}}
+    else
+      content_type =
+        conn
+        |> get_req_header("content-type")
+        |> List.first()
+        |> normalize_content_type()
+
+      ext = raw_name |> String.trim() |> Path.extname() |> String.downcase()
+
+      cond do
+        content_type in @heif_mimes ->
+          {:ok, :heif, raw_name}
+
+        content_type in @tiff_mimes ->
+          {:ok, :tiff, raw_name}
+
+        content_type in ["", "application/octet-stream"] and ext in @heif_extensions ->
+          {:ok, :heif, raw_name}
+
+        content_type in ["", "application/octet-stream"] and ext in @tiff_extensions ->
+          {:ok, :tiff, raw_name}
+
+        true ->
+          {:error,
+           {:bad_request,
+            "unsupported media type; expected image/heic, image/heif, or image/tiff"}}
+      end
+    end
+  end
+
+  defp normalize_content_type(nil), do: ""
+
+  defp normalize_content_type(ct) when is_binary(ct) do
+    ct
+    |> String.split(";", parts: 2)
+    |> List.first()
+    |> to_string()
+    |> String.trim()
+    |> String.downcase()
+  end
+
+  defp read_raw_body_bounded(conn, max_bytes) do
+    case Plug.Conn.read_body(conn,
+           length: max_bytes + 1,
+           read_length: 1_048_576,
+           read_timeout: 60_000
+         ) do
+      {:ok, "", _conn} ->
+        {:error, {:bad_request, "request body is empty"}}
+
+      {:ok, body, _conn} when byte_size(body) > max_bytes ->
+        {:error, :too_large}
+
+      {:ok, body, conn} ->
+        {:ok, body, conn}
+
+      {:more, _partial, _conn} ->
+        {:error, :too_large}
+
+      {:error, _reason} ->
+        {:error, {:bad_request, "failed to read request body"}}
+    end
+  end
+
+  defp run_media_normalize(format_kind, body) do
+    case SystemsRuntime.get_env(:comma_web, :whiteboard_media_normalizer) do
+      runner when is_function(runner, 2) ->
+        runner.(format_kind, body)
+
+      runner when is_atom(runner) and not is_nil(runner) ->
+        runner.normalize(format_kind, body)
+
+      _ ->
+        transcode_apple_image(format_kind, body)
+    end
+  end
+
+  defp transcode_apple_image(:heif, body) do
+    with_private_tmp_dir("comma-wb-heif-", fn dir ->
+      input_path = Path.join(dir, "input.heic")
+      File.write!(input_path, body)
+
+      cond do
+        exec = System.find_executable("heif-dec") ->
+          output_path = Path.join(dir, "output.jpg")
+          args = ["-q", "90", input_path, output_path]
+
+          case run_port_command(exec, args, @media_normalize_timeout_ms) do
+            :ok ->
+              case dir |> Path.join("output*.jpg") |> Path.wildcard() |> Enum.sort() do
+                [first | _] -> read_normalized_output(first, "image/jpeg")
+                [] -> {:error, {:media_normalize_failed, :empty_output}}
+              end
+
+            {:error, :timeout} ->
+              {:error, :media_normalize_timeout}
+
+            {:error, reason} ->
+              {:error, {:media_normalize_failed, reason}}
+          end
+
+        exec = System.find_executable("sips") ->
+          output_path = Path.join(dir, "output.jpg")
+
+          args = [
+            "-s",
+            "format",
+            "jpeg",
+            "-s",
+            "formatOptions",
+            "90",
+            input_path,
+            "--out",
+            output_path
+          ]
+
+          run_normalize_command(exec, args, output_path, "image/jpeg")
+
+        exec = System.find_executable("ffmpeg") ->
+          output_path = Path.join(dir, "output.jpg")
+
+          args = [
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-protocol_whitelist",
+            "file",
+            "-i",
+            input_path,
+            "-frames:v",
+            "1",
+            "-an",
+            "-map_metadata",
+            "-1",
+            "-c:v",
+            "mjpeg",
+            "-q:v",
+            "3",
+            "-y",
+            output_path
+          ]
+
+          run_normalize_command(exec, args, output_path, "image/jpeg")
+
+        true ->
+          {:error, :media_normalize_unavailable}
+      end
+    end)
+  end
+
+  defp transcode_apple_image(:tiff, body) do
+    with_private_tmp_dir("comma-wb-tiff-", fn dir ->
+      input_path = Path.join(dir, "input.tiff")
+      File.write!(input_path, body)
+
+      cond do
+        exec = System.find_executable("ffmpeg") ->
+          output_path = Path.join(dir, "output.png")
+
+          args = [
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-protocol_whitelist",
+            "file",
+            "-f",
+            "image2pipe",
+            "-c:v",
+            "tiff",
+            "-max_pixels",
+            "40000000",
+            "-threads",
+            "1",
+            "-i",
+            input_path,
+            "-frames:v",
+            "1",
+            "-an",
+            "-map_metadata",
+            "-1",
+            "-c:v",
+            "png",
+            "-y",
+            output_path
+          ]
+
+          run_normalize_command(exec, args, output_path, "image/png")
+
+        exec = System.find_executable("sips") ->
+          output_path = Path.join(dir, "output.png")
+          args = ["-s", "format", "png", input_path, "--out", output_path]
+          run_normalize_command(exec, args, output_path, "image/png")
+
+        true ->
+          {:error, :media_normalize_unavailable}
+      end
+    end)
+  end
+
+  defp run_normalize_command(exec, args, output_path, out_mime) do
+    case run_port_command(exec, args, @media_normalize_timeout_ms) do
+      :ok -> read_normalized_output(output_path, out_mime)
+      {:error, :timeout} -> {:error, :media_normalize_timeout}
+      {:error, reason} -> {:error, {:media_normalize_failed, reason}}
+    end
+  end
+
+  defp read_normalized_output(output_path, out_mime) do
+    max_bytes = Comma.GroupFiles.max_upload_bytes()
+
+    case File.read(output_path) do
+      {:ok, bytes} when byte_size(bytes) > 0 and byte_size(bytes) <= max_bytes ->
+        {:ok, bytes, out_mime}
+
+      {:ok, bytes} when byte_size(bytes) > max_bytes ->
+        {:error, :too_large}
+
+      _ ->
+        {:error, {:media_normalize_failed, :empty_output}}
+    end
+  end
+
+  defp extract_image_dimensions(out_mime, out_bytes) do
+    with {:ok, w, h} <- Comma.GroupFiles.image_dimensions(out_mime, out_bytes),
+         true <- Comma.GroupFiles.valid_image_dimensions?(w, h) do
+      {:ok, w, h}
+    else
+      _ -> {:error, {:media_normalize_failed, :invalid_output_image}}
+    end
+  end
+
+  defp build_normalized_filename(raw_name, out_mime) do
+    ext =
+      case out_mime do
+        "image/png" -> ".png"
+        "image/webp" -> ".webp"
+        _ -> ".jpg"
+      end
+
+    base =
+      raw_name
+      |> to_string()
+      |> String.trim()
+      |> Path.basename()
+      |> Path.rootname()
+      |> String.replace(~r/[^A-Za-z0-9._-]+/, "-")
+      |> String.trim("-")
+      |> String.slice(0, 64)
+      |> case do
+        "" -> "image"
+        "." <> _ -> "image"
+        name -> name
+      end
+
+    base <> ext
+  end
+
+  defp with_private_tmp_dir(prefix, fun) do
+    dir =
+      Path.join(
+        System.tmp_dir!(),
+        prefix <> Base.url_encode64(SystemsRuntime.Proc.random_bytes(18), padding: false)
+      )
+
+    try do
+      File.mkdir!(dir)
+      File.chmod!(dir, 0o700)
+      fun.(dir)
+    after
+      File.rm_rf(dir)
+    end
+  end
+
+  defp run_port_command(executable, args, timeout_ms) do
+    port =
+      Port.open(
+        {:spawn_executable, executable},
+        [:binary, :exit_status, :stderr_to_stdout, args: args]
+      )
+
+    try do
+      await_port_exit(port, SystemsClock.monotonic_time(:millisecond) + timeout_ms, <<>>)
+    after
+      if Port.info(port), do: Port.close(port)
+    end
+  end
+
+  defp await_port_exit(port, deadline, output) do
+    remaining = max(deadline - SystemsClock.monotonic_time(:millisecond), 0)
+
+    SystemsRuntime.Proc.receive do
+      {^port, {:data, chunk}} ->
+        next_output =
+          if byte_size(output) < 8_192 do
+            binary_part(output <> chunk, 0, min(byte_size(output) + byte_size(chunk), 8_192))
+          else
+            output
+          end
+
+        await_port_exit(port, deadline, next_output)
+
+      {^port, {:exit_status, 0}} ->
+        :ok
+
+      {^port, {:exit_status, status}} ->
+        {:error, {:exit_status, status, String.trim(output)}}
+    after
+      remaining ->
+        {:error, :timeout}
+    end
+  end
+
+  defp media_endpoint_error(conn, {:error, {:bad_request, message}}),
+    do: json(conn, 400, %{"error" => "bad_request", "message" => message})
+
+  defp media_endpoint_error(conn, {:error, :forbidden}),
+    do: json(conn, 403, %{"error" => "forbidden"})
+
+  defp media_endpoint_error(conn, {:error, :not_found}),
+    do: json(conn, 404, %{"error" => "not_found"})
+
+  defp media_endpoint_error(conn, {:error, :too_large}),
+    do: json(conn, 413, %{"error" => "payload_too_large"})
+
+  defp media_endpoint_error(conn, {:error, :file_too_large}),
+    do: json(conn, 413, %{"error" => "payload_too_large"})
+
+  defp media_endpoint_error(conn, {:error, :video_export_unavailable}) do
+    json(conn, 503, %{
+      "error" => "video_export_unavailable",
+      "message" => "video export is unavailable"
+    })
+  end
+
+  defp media_endpoint_error(conn, {:error, :video_export_timeout}) do
+    json(conn, 504, %{
+      "error" => "video_export_timeout",
+      "message" => "video export timed out"
+    })
+  end
+
+  defp media_endpoint_error(conn, {:error, {:video_export_failed, reason}}) do
+    Logger.warning("whiteboard video export failed reason=#{inspect(reason)}")
+
+    json(conn, 503, %{
+      "error" => "video_export_failed",
+      "message" => "video export failed"
+    })
+  end
+
+  defp media_endpoint_error(conn, {:error, :media_normalize_unavailable}) do
+    json(conn, 503, %{
+      "error" => "media_normalize_unavailable",
+      "message" => "media normalization is unavailable"
+    })
+  end
+
+  defp media_endpoint_error(conn, {:error, :media_normalize_timeout}) do
+    json(conn, 504, %{
+      "error" => "media_normalize_timeout",
+      "message" => "media normalization timed out"
+    })
+  end
+
+  defp media_endpoint_error(conn, {:error, {:media_normalize_failed, reason}}) do
+    Logger.warning("whiteboard media normalize failed reason=#{inspect(reason)}")
+
+    json(conn, 422, %{
+      "error" => "media_normalize_failed",
+      "message" => "failed to decode image"
+    })
+  end
+
+  defp media_endpoint_error(conn, {:error, reason}) do
+    Logger.warning("whiteboard media request failed reason=#{inspect(reason)}")
+
+    json(conn, 503, %{
+      "error" => "media_unavailable",
+      "message" => "media operation failed"
+    })
+  end
+
   defp resolve_router(group_id) do
     case group_directory().get_group(group_id) do
       {:ok, %{"router_agent_id" => router}} when is_binary(router) -> {:ok, router}
@@ -372,6 +2078,13 @@ defmodule CommaWeb.Whiteboards do
     do: SystemsRuntime.get_env(:comma_web, :whiteboard_group_directory, SalixIM.GroupDirectory)
 
   # --- Error responses
+
+  defp board_error(conn, :precondition_required) do
+    json(conn, 428, %{
+      "error" => "precondition_required",
+      "message" => "If-Match header is required"
+    })
+  end
 
   defp board_error(conn, {:revision_conflict, current_revision, current_board}) do
     json(conn, 412, %{

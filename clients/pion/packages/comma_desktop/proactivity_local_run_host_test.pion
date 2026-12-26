@@ -393,6 +393,89 @@ test "local run (#7611): the panel's tool follows the tools offered, and a tool 
   h.dispose()
 }
 
+// ProactiveDraftPreview.tsx `chosen`: what the person picks is theirs until another draft, whatever the station answers.
+test "local run (P-605): Cloud sandbox picked with a tool remembered holds as the tools are read again, runs in the cloud, and goes with its draft" {
+  let cli : Array[(LocalCliCmd, (LocalCliEv) -> Unit)] = []
+  let api : Array[(ProactivityApiCmd, (ProactivityApiEv) -> Unit)] = []
+  let h = lr_host(cli, api)
+  let m = h.preview_window_model
+  let codex = comma_app::ProactiveTaskTarget::Station("codex")
+  let answer = fn(state : String) -> Unit {
+    let (id, _, _) = lr_ask(cli[cli.length() - 1].0)
+    (cli[cli.length() - 1].1)(LocalCliEv::Answered(id, Ok((200, state))))
+    h.drain()
+  }
+  let origin = match h.local_origin() { Some(o) => o; None => { debug_assert(false, "a scope"); return } }
+  answer(lr_state)
+  lr_show_preview(h, api)
+  answer(lr_state)
+  debug_assert(m.selected_target.untracked() == codex, "opens on the remembered tool")
+  m.choose_target(Some(comma_app::ProactiveTaskTarget::Sandbox))
+  for state in ["{\"state\":{\"preferences\":[],\"choice\":null,\"revision\":4}}", lr_state] {
+    h.local_run.refresh_local_run(origin)
+    answer(state)
+    debug_assert(m.selected_target.untracked() == comma_app::ProactiveTaskTarget::Sandbox, "still the cloud")
+  }
+  debug_assert(m.local_run.untracked().remembered_runtime == Some("codex") && m.picked_dir.untracked() == "/Users/lin/code", "the remembered tool and folder kept")
+  // (another draft: nothing picked for it yet)
+  lr_show_preview(h, api, draft_id="d-2", draft_rev=1, mail_key="mk-2")
+  debug_assert(m.selected_target.untracked() == codex, "the next draft opens on the remembered tool")
+  m.choose_target(Some(comma_app::ProactiveTaskTarget::Sandbox))
+  let asked = cli.length()
+  h.convert_preview_to_task(m.selected_target.untracked(), "")
+  let mut placed = "no Apply"
+  match api[api.length() - 1].0 {
+    ProactivityApiCmd::ApplyTask(_, mail_key, _, _, _, _, _, _, call) => placed = mail_key + (if call.station is None { " cloud" } else { " here" })
+    _ => ()
+  }
+  debug_assert(placed == "mk-2 cloud" && cli.length() == asked, "made in the cloud, nothing asked of this Mac: \{placed}")
+  h.dispose()
+}
+
+test "local run (P-605): the remembered tool changed elsewhere moves the target and its panel to it; a panel open on another tool is left as it is" {
+  let cli : Array[(LocalCliCmd, (LocalCliEv) -> Unit)] = []
+  let api : Array[(ProactivityApiCmd, (ProactivityApiEv) -> Unit)] = []
+  let h = lr_host(cli, api)
+  let m = h.preview_window_model
+  let origin = match h.local_origin() { Some(o) => o; None => { debug_assert(false, "a scope"); return } }
+  let state = fn(runtime : String, dir : String, rev : Int) -> Unit {
+    let (id, _, _) = lr_ask(cli[cli.length() - 1].0)
+    let at = rev.to_string()
+    (cli[cli.length() - 1].1)(LocalCliEv::Answered(id, Ok((200, "{\"state\":{\"preferences\":[{\"runtime\":\"codex\",\"enabled\":true,\"updated_at_ms\":" + at + "},{\"runtime\":\"claude\",\"enabled\":true,\"updated_at_ms\":" + at + "}],\"choice\":{\"runtime\":\"" + runtime + "\",\"target_dir\":\"" + dir + "\",\"consent_version\":1,\"updated_at_ms\":" + at + "},\"revision\":" + at + "}}"))))
+    h.drain()
+  }
+  state("codex", "/Users/lin/code", 5)
+  debug_assert(m.selected_target.untracked() == comma_app::ProactiveTaskTarget::Station("codex") && m.picked_runtime.untracked() == "codex", "the remembered tool")
+  h.local_run.refresh_local_run(origin)
+  state("claude", "/Users/lin/site", 6)
+  debug_assert(m.selected_target.untracked() == comma_app::ProactiveTaskTarget::Station("claude") && m.picked_runtime.untracked() == "claude" && m.picked_dir.untracked() == "/Users/lin/site", "the target, the panel's tool and its folder: \{m.picked_runtime.untracked()} \{m.picked_dir.untracked()}")
+  m.set_local_panel_open(true)
+  m.picked_dir.set("/Users/lin/other")
+  h.local_run.refresh_local_run(origin)
+  state("codex", "/Users/lin/code", 7)
+  debug_assert(m.local_panel_open.untracked() && m.picked_runtime.untracked() == "claude" && m.picked_dir.untracked() == "/Users/lin/other", "open: what the person is filling in stays")
+  h.dispose()
+}
+
+test "local run (P-605): a folder asked for before the tools offered changed the choice is not told to the new one" {
+  let cli : Array[(LocalCliCmd, (LocalCliEv) -> Unit)] = []
+  let api : Array[(ProactivityApiCmd, (ProactivityApiEv) -> Unit)] = []
+  let picked : Array[Option[Option[String]]] = [None]
+  let ports = PreviewWindowPorts::{ ..preview_window_ports(), pick_folder: fn() { Some(fn() { picked[0] }) } }
+  let h = lr_host(cli, api, ports~)
+  let m = h.preview_window_model
+  let _ = (h.preview_callbacks().on_pick_directory)()
+  // (the first tools offered: the choice begins again, on the remembered folder)
+  let (id, _, _) = lr_ask(cli[0].0)
+  (cli[0].1)(LocalCliEv::Answered(id, Ok((200, lr_state))))
+  h.drain()
+  m.local_panel_open.set(true)
+  picked[0] = Some(Some("/Users/lin/late"))
+  h.drain()
+  debug_assert(m.picked_dir.untracked() == "/Users/lin/code", "the remembered folder: \{m.picked_dir.untracked()}")
+  h.dispose()
+}
+
 test "apply answers (#5): the 200 and 409 shapes as applyTaskSchema and existingTaskIdSchema say" {
   let long = StringBuilder::new()
   for _ in 0..<129 { long.write_string("a") }

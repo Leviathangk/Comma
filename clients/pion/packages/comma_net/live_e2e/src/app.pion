@@ -1,0 +1,312 @@
+// What the parts that run the whole app (tasks.pion, faults.pion) share: one start of it but its window
+// (`comma_host::NetApp` and its net worker, comma_bridge and comma_app's model), driven through the actions its pages
+// dispatch, as comma_desktop's `--smoke-test` drives them against a stub; the steps it is taken through; and the server
+// asked beside it, with the app's own bearer, as another client of the account would.
+//
+// A section holds one change of the client to the real server's behaviour. A step that never came is told (`FAIL waiting
+// for <step>`), the rest of its section is left, in a later start too, and the next section goes on: so a control of
+// run.sh fails in its own section alone.
+
+import "comma_app_state"
+import "comma_bridge"
+import "comma_core"
+import "comma_host"
+import "comma_net"
+import "comma_protocol"
+import "comma_store"
+import "json"
+import "signals"
+
+// (run.sh ends a probe after ten minutes, with nothing said: the step it is at then says so itself before that)
+let RUN_MS : Int64 = 570000L
+
+struct Step {
+  section : String
+  name : String
+  ms : Int64
+  // Told whether it is its first look; true once it has come.
+  look : (Bool) -> Bool
+  // What else is known when it never came.
+  late : () -> String
+}
+
+// One probe: what it has said and what failed, over every start of the app.
+struct Run {
+  w : World
+  api : comma_net::Origin
+  mail : comma_net::Origin
+  // Where the app takes the server to be.
+  app_url : String
+  cache : String
+  started : Int64
+  mark : String
+  email : String
+  failures : Array[String]
+  // The sections left.
+  left : Array[String]
+  mut at_ms : Int64
+  // What the step waited for last saw.
+  mut why : String
+  // The app's vault between its starts; its bearer and the workspace it signed in to.
+  mut vault : String
+  mut bearer : String
+  mut ws : String
+  mut group : String
+}
+
+fn new_run(w : World, part : String, app_url : String, api : comma_net::Origin, mail : comma_net::Origin, cache : String) -> Run {
+  let started = clock_now_ms(w)
+  let mark = started.to_string()
+  Run::{
+    w,
+    api,
+    mail,
+    app_url,
+    cache,
+    started,
+    mark,
+    email: "lin-" + part + "-" + mark + "-" + (comma_net::os_random_i64() & 0xFFFFFFL).to_string() + "@example.com",
+    failures: [],
+    left: [],
+    at_ms: started,
+    why: "",
+    vault: "",
+    bearer: "",
+    ws: "",
+    group: "",
+  }
+}
+
+fn Run::say(self : Run, what : String) -> Unit {
+  let w = self.w
+  let now = clock_now_ms(w)
+  io_println("[" + (now - self.started).to_string() + " ms, +" + (now - self.at_ms).to_string() + "] " + what)
+}
+
+fn Run::check(self : Run, ok : Bool, what : String) -> Unit {
+  self.say((if ok { "ok   " } else { "FAIL " }) + what)
+  if !ok { self.failures.push(what) }
+}
+
+fn Run::ended(self : Run) -> Int {
+  let w = self.w
+  io_println(if self.failures.length() == 0 { "LIVE E2E PASS" } else { "LIVE E2E FAIL (" + self.failures.length().to_string() + ")" })
+  if self.failures.length() == 0 { 0 } else { 1 }
+}
+
+// --- The server, asked beside the app --------------------------------------------------------------------------------
+
+fn Run::get_json(self : Run, path : String) -> json::Json {
+  let (st, body) = ask(self.w, self.api, "GET", path, Some(self.bearer), None)
+  if st != 200 {
+    return json::Json::Null
+  }
+  json::parse(body).unwrap_or(json::Json::Null)
+}
+
+fn Run::write(self : Run, http_method : String, path : String, body : json::Json) -> (Int, String) {
+  ask(self.w, self.api, http_method, path, Some(self.bearer), Some(comma_protocol::encode(body)))
+}
+
+// The server's list of the workspace's Tasks, its rows as it wrote them.
+fn Run::server_tasks(self : Run) -> Array[json::Json] {
+  let out : Array[json::Json] = []
+  for row in self.get_json(comma_protocol::task_list_path(self.group, None)).get_array("data").unwrap_or([]) {
+    if row.get_str("kind") == Some("agent_task") {
+      out.push(row)
+    }
+  }
+  out
+}
+
+fn Run::server_task(self : Run, conv : String) -> json::Json {
+  for row in self.server_tasks() {
+    if row.get_str("id") == Some(conv) {
+      return row
+    }
+  }
+  json::Json::Null
+}
+
+// Those Tasks in one line, for a step that waited for one.
+fn Run::tasks_told(self : Run) -> String {
+  let rows = self.server_tasks()
+  let mut out = "the server has " + rows.length().to_string() + " Tasks"
+  for row in rows {
+    out = out + "; " + row.get_str("id").unwrap_or("") + " " + row.get_str("status").unwrap_or("") + " \"" + row.get_str("title").unwrap_or("") + "\""
+  }
+  out
+}
+
+// How many of the chat's messages on the server say `words`.
+fn Run::server_says(self : Run, conv : String, words : String) -> Int {
+  let (st, body) = ask(self.w, self.api, "GET", comma_protocol::conversation_detail_path(self.group, conv, None), Some(self.bearer), None)
+  if st != 200 { -1 } else { body.split(words).length() - 1 }
+}
+
+// --- One start of the app ----------------------------------------------------------------------------------------------
+
+struct Launch {
+  run : Run
+  app : comma_host::NetApp
+  b : comma_bridge::Bridge
+  core : comma_core::Core
+  m : comma_app_state::AppModel
+  calls : Channel[comma_net::NetEvent]
+  results : Channel[comma_net::NetEvent]
+  // The app's vault, told by the worker that keeps it (once signed in, and as it ends): the run's own, never the
+  // machine's.
+  vaults : Channel[String]
+  steps : Array[Step]
+  mut section : String
+}
+
+fn Run::launch(self : Run) -> Launch {
+  let info = comma_core::HostInfo::{
+    channel: comma_protocol::CommaChannel::Dev,
+    client: comma_protocol::ClientIdentity::{ kind: "electron", platform: "linux", version: Some("live-e2e") },
+    client_kind: comma_protocol::ClientKind::Electron,
+    seed: comma_net::os_random_i64(),
+    google: false,
+    timezone: Some("UTC"),
+  }
+  let calls : Channel[comma_net::NetEvent] = Channel::new(0)
+  let results : Channel[comma_net::NetEvent] = Channel::new(0)
+  let vaults : Channel[String] = Channel::new(0)
+  let app = comma_host::NetApp::new(info, calls, self.app_url, fn(_u : String) { () }, fn(_s : comma_core::Settings) { () })
+  let b = comma_bridge::Bridge::new(app.ports(fn(_u : String) { () }, comma_app_state::Platform::Linux, false))
+  app.on_step(fn() { b.sync() })
+  Launch::{ run: self, app, b, core: app.core, m: b.model, calls, results, vaults, steps: [], section: "" }
+}
+
+fn Launch::act(self : Launch, a : comma_app_state::AppAction) -> Unit {
+  let _ = self.b.act(a)
+}
+
+fn Launch::do_(self : Launch, c : comma_app_state::MoreCmd) -> Unit {
+  self.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(c)))
+}
+
+// The bearer of the sign-in just made (or kept from the start before); "" none.
+fn Launch::take_bearer(self : Launch) -> String {
+  match self.vaults.recv_timeout(1000L) {
+    Ok(Some(doc)) => bearer_in(json::parse(doc).unwrap_or(json::Json::Null)).unwrap_or("")
+    _ => ""
+  }
+}
+
+fn Launch::step(self : Launch, name : String, ms : Int64, look : (Bool) -> Bool, late~ : () -> String = fn() { "" }) -> Unit {
+  self.steps.push(Step::{ section: self.section, name, ms, look, late })
+}
+
+// Takes the app through its steps, then ends it. A section of `needed` that fails ends it at once: all the others need
+// what it makes.
+fn Launch::go(self : Launch, needed : Array[String]) -> Unit {
+  let run = self.run
+  let w = run.w
+  let (calls, results, vaults, cache, kept) = (self.calls, self.results, self.vaults, run.cache, run.vault)
+  let ticking = AtomicInt::new(1)
+  scope(w, fn(s : Scope) -> Unit {
+    // (what `comma_host::run_net` runs, over that vault and the cache on disk)
+    spawn(s, fn() -> Unit {
+      let secrets = comma_net::MemorySecretStore::new()
+      if kept != "" { let _ = secrets.set(comma_net::VAULT_KEY, kept) }
+      let held = fn() -> String { secrets.get(comma_net::VAULT_KEY).unwrap_or(None).unwrap_or("") }
+      let store = comma_store::open_cache(w, cache)
+      let mut told = false
+      comma_net::NetHost::new(calls, secrets, store).run(w, fn(ev : comma_net::NetEvent) -> Bool {
+        if !told && bearer_in(json::parse(held()).unwrap_or(json::Json::Null)) is Some(_) {
+          told = true
+          vaults.send(held())
+        }
+        results.send(ev)
+        true
+      })
+      store.close()
+      vaults.send(held())
+    })
+    // (a look at the steps four times a second at least: the core ignores a timer it never set)
+    spawn(s, fn() -> Unit {
+      while ticking.load() == 1 {
+        sleep_ms(w, 250)
+        results.send(comma_net::NetEvent::Timer(-1))
+      }
+    })
+    let mut at = 0
+    let mut fresh = true
+    while at < self.steps.length() {
+      let looks = match results.recv() {
+        None => break
+        // (the server is asked on the tick alone, not once for each event)
+        Some(ev) => {
+          self.app.receive(ev)
+          ev is comma_net::NetEvent::Timer(-1)
+        }
+      }
+      if !looks { continue }
+      let step = self.steps[at]
+      if fresh {
+        if run.left.contains(step.section) {
+          at += 1
+          continue
+        }
+        run.why = ""
+        run.at_ms = clock_now_ms(w)
+      }
+      let came = (step.look)(fresh)
+      fresh = false
+      let now = clock_now_ms(w)
+      let over = now - run.started > RUN_MS
+      if came {
+        run.say("     " + step.name)
+        at += 1
+        fresh = true
+      } else if over || now - run.at_ms > step.ms {
+        let more = (step.late)()
+        run.check(false, "waiting for " + step.name + " (last: " + run.why + (if over { "; the run has no time left" } else { "" }) + ")")
+        if more != "" { io_println("   [late] " + more) }
+        run.left.push(step.section)
+        if over || needed.contains(step.section) { break }
+        fresh = true
+      }
+    }
+    ticking.store(0)
+    self.app.quit()
+  })
+  // (the last one told is as it ended)
+  while self.vaults.recv_timeout(0L) is Ok(Some(doc)) { run.vault = doc }
+}
+
+// Signed in with the code mailed to the run's address, Home ready.
+fn Launch::sign_in_steps(self : Launch) -> Unit {
+  let run = self.run
+  self.section = "sign-in"
+  self.step("the signed-out start", STEP_MS, fn(_f : Bool) -> Bool {
+    if self.core.session().phase_name() != "signed_out" { return false }
+    self.act(comma_app_state::AppAction::TypeEmail(run.email))
+    self.act(comma_app_state::AppAction::SubmitEmail)
+    true
+  })
+  let mut code = ""
+  self.step("the mailed code", STEP_MS, fn(_f : Bool) -> Bool {
+    if signals::untracked(fn() { self.m.login.get() }) != comma_app_state::LoginStage::Code(run.email, "") { return false }
+    code = mailed_code(run.w, run.mail, run.email)
+    code != ""
+  })
+  self.step("the sign-in", WORK_MS, fn(f : Bool) -> Bool {
+    if f { self.act(comma_app_state::AppAction::TypeCode(code)) }
+    self.at_home()
+  })
+}
+
+// Whether it is signed in and Home's chat is ready; the run then knows its workspace and its bearer.
+fn Launch::at_home(self : Launch) -> Bool {
+  let run = self.run
+  if self.core.session().phase_name() != "signed_in" || self.core.home_chat().status != "ready" || self.core.home_chat().kept { return false }
+  guard self.core.home_chat().chat is Some(home) else { return false }
+  run.ws = self.core.current_workspace().unwrap_or("")
+  run.group = home.group_id
+  run.bearer = self.take_bearer()
+  run.check(run.ws != "" && run.group != "" && run.bearer != "", "signed in, and Home is ready")
+  true
+}

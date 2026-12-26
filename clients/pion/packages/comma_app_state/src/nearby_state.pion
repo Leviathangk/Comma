@@ -99,14 +99,18 @@ pub struct AirDropSnapshot {
 pub struct NearbyModel {
   pub state : signals::Signal[NearbySnapshot]
   pub airdrop : signals::Signal[AirDropSnapshot]
-  // AirDrop's accepted transfers still on their way, each with the conversation whose draft waits for them (core chat
-  // `attachmentIntakeInFlight`): that draft is not sent before they are there.
+  // AirDrop's accepted transfers still on their way, and files picked or dropped the host still looks at
+  // (`look_intake`), each with the conversation whose draft waits for them (core chat `attachmentIntakeInFlight`): that
+  // draft is not sent before they are there.
   pub intakes : signals::Signal[Array[(String, String)]]
+  // How many of each conversation's ended with a file left out (their outcome's `errorCount`): its send that waited is
+  // not sent then.
+  pub intakes_failed : Map[String, Int]
 }
 
 ///|
 pub fn NearbyModel::new() -> NearbyModel {
-  NearbyModel::{ state: signals::signal(nearby_empty()), airdrop: signals::signal(AirDropSnapshot::{ revision: 0, transfers: [] }), intakes: signals::signal([]) }
+  NearbyModel::{ state: signals::signal(nearby_empty()), airdrop: signals::signal(AirDropSnapshot::{ revision: 0, transfers: [] }), intakes: signals::signal([]), intakes_failed: Map::new() }
 }
 
 ///|
@@ -132,6 +136,8 @@ pub enum NearbyAct {
   // (an accepted transfer on its way to a conversation's draft (its request id, the conversation), and its end)
   IntakeHeld(String, String)
   IntakeEnded(String)
+  // (its end, a file of it left out)
+  IntakeFailed(String)
 }
 
 ///|
@@ -170,6 +176,12 @@ pub fn AppModel::nearby_act(self : AppModel, a : NearbyAct) -> Array[Effect] {
       now.push((id, thread))
       n.intakes.set(now)
       []
+    }
+    NearbyAct::IntakeFailed(id) => {
+      for x in signals::untracked(fn() { n.intakes.get() }) {
+        if x.0 == id { n.intakes_failed.set(x.1, self.intakes_failed(x.1) + 1) }
+      }
+      self.nearby_act(NearbyAct::IntakeEnded(id))
     }
     NearbyAct::IntakeEnded(id) => {
       let now : Array[(String, String)] = []
@@ -381,7 +393,35 @@ pub fn AppModel::nearby_chat_thread(self : AppModel) -> String {
 }
 
 ///|
-/// Whether AirDrop's files are still on their way to `thread`'s draft.
+/// The intake of the host's `n`th look at files picked or dropped (comma_host attachments.pion `look_first`).
+pub fn look_intake(n : Int) -> String {
+  "look:" + n.to_string()
+}
+
+///|
+/// How many intakes of `thread`'s draft ended with a file left out.
+pub fn AppModel::intakes_failed(self : AppModel, thread : String) -> Int {
+  self.nearby.intakes_failed.get(thread).unwrap_or(0)
+}
+
+///|
+/// Whether what `thread`'s draft waits for is files the host looks at alone, there in a moment (read where it is
+/// tracked): a send waits for them and then goes.
+pub fn AppModel::looking_at_files(self : AppModel, thread : String) -> Bool {
+  let mut looking = false
+  for x in self.nearby.intakes.get() {
+    if x.1 == thread {
+      if !x.0.starts_with("look:") {
+        return false
+      }
+      looking = true
+    }
+  }
+  looking
+}
+
+///|
+/// Whether files are still on their way to `thread`'s draft: AirDrop's, or ones the host still looks at.
 pub fn AppModel::intake_in_flight(self : AppModel, thread : String) -> Bool {
   for x in signals::untracked(fn() { self.nearby.intakes.get() }) {
     if x.1 == thread {

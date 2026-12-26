@@ -11,7 +11,9 @@
 //   packed, each said unavailable then) and on PATH, each said available or unavailable with its guide; a
 //   Synchronicity `synch`, an MCP stdio server and an mDNS browser stood in by scripts on PATH answer through the same code the real ones do
 //   (POSIX systems: Windows has no `/bin/sh`, its helpers said unavailable there); the Mac apps' switches turned on
-//   (macOS asked first) and off through a MacAppsHost stood in the same way, kept in their file.
+//   (macOS asked first) and off through a MacAppsHost stood in the same way, kept in their file;
+// - on Windows, the local network's own native code: the listener, the receiver on it, and mDNS in this process
+//   (smoke_nearby.pion).
 
 import "base64"
 import "comma_app"
@@ -438,6 +440,9 @@ pub fn smoke_host(w : World, mark : (String) -> Unit, failures : Array[String], 
   }
   smoke_meeting_inspect(w, dir, posix, mark, failures)
   smoke_http_file(w, dir, mark, failures)
+  if desktop_os() == DesktopOs::Windows {
+    smoke_nearby_native(w, mark, failures, said)
+  }
   // Real Chromium browser cookie import smoke step (runs on Windows, macOS, and Linux):
   // - Keeps a live uncheckpointed WAL SQLite writer open while SQLite Online Backup snapshots it into an exclusive
   //   private temp directory (owner-only DACL on Windows, 0700/0600 on POSIX).
@@ -489,7 +494,7 @@ pub fn smoke_host(w : World, mark : (String) -> Unit, failures : Array[String], 
             // Snapshot & decrypt while live uncheckpointed WAL handle is still OPEN!
             let prep = prepare_browser_cookie_import(win_env, [comma_app::BrowserImportProfileRef::{ source: "edge", profile_directory: "Default" }])
             browser_sqlite_close_live_wal(h_wal)
-            let iso_clean = comma_browser_rmdir(bi_iso.as_cstr()) == 0
+            let iso_clean = unsafe { comma_browser_rmdir(bi_iso.as_cstr()) } == 0
             let _ = bi_iso.length()
             if ins_ok && prep.status == "imported" && prep.cookies.length() == 1 && prep.cookies[0].cookie.value == "win-dpapi-wal-secret" && prep.cookies[0].cookie.same_site == "strict" && iso_clean {
               mark("browser_import_windows_dpapi_gcm_live_wal")
@@ -534,7 +539,7 @@ pub fn smoke_host(w : World, mark : (String) -> Unit, failures : Array[String], 
         // Snapshot & decrypt while live uncheckpointed WAL handle is still OPEN!
         let prep = prepare_browser_cookie_import(posix_env, [comma_app::BrowserImportProfileRef::{ source: "chrome", profile_directory: "Default" }])
         browser_sqlite_close_live_wal(h_wal)
-        let iso_clean = comma_browser_rmdir(bi_iso.as_cstr()) == 0
+        let iso_clean = unsafe { comma_browser_rmdir(bi_iso.as_cstr()) } == 0
         let _ = bi_iso.length()
         if ins_ok && prep.status == "imported" && prep.cookies.length() == 1 && prep.cookies[0].cookie.value == "posix-live-wal-secret" && iso_clean {
           mark("browser_import_posix_live_wal")
@@ -1489,6 +1494,10 @@ fn smoke_synchronicity_local_drive(w : World, dir : String, mark : (String) -> U
     "      ID=$(printf '%s' \"$L\" | sed -n 's/.*\"id\":\\([0-9][0-9]*\\).*/\\1/p')\n" +
     "      [ -z \"$ID\" ] && continue\n" +
     "      case \"$L\" in *'\"method\":\"initialize\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{}}}\\n' \"$ID\"; continue ;; esac\n" +
+    "      case \"$L\" in *synch_spaces*)\n" +
+    "        S=$(if [ -f \"$DATA_DIR/sources.tsv\" ]; then sed -n 's/^\\([^ ]*\\)  fs  \\(.*\\)$/{\"id\":\"\\1\",\"source_kind\":\"filesystem\",\"source_path\":\"\\2\"}/p' \"$DATA_DIR/sources.tsv\" | paste -s -d , -; fi)\n" +
+    "        printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"content\":[],\"isError\":false,\"structuredContent\":{\"spaces\":[%s]}}}\\n' \"$ID\" \"$S\"; continue ;;\n" +
+    "      esac\n" +
     "      SP=$(printf '%s' \"$L\" | sed -n 's/.*\"space\":\"\\([^\"]*\\)\".*/\\1/p')\n" +
     "      POL=$(printf '%s' \"$L\" | sed -n 's/.*\"policy\":\"\\([^\"]*\\)\".*/\\1/p')\n" +
     "      echo \"mcp-list $SP $POL\" >> \"$DATA_DIR/cli.log\"\n" +
@@ -1551,7 +1560,7 @@ fn smoke_synchronicity_local_drive(w : World, dir : String, mark : (String) -> U
   }
   let _ = m.dispatch(comma_app_state::AppAction::DriveLoaded([remote_space], [remote_file]))
   let worker = SynchLink::new()
-  let host = SynchHost::{ bridge, worker, local_root }
+  let host = SynchHost::{ bridge, worker, local_root, node: "", recordings_root: "", recordings: [] }
   let st = SynchWorkerState::new()
   let notices : Array[(Bool, String)] = []
   let emit = fn(ev : SynchEv) {
@@ -1649,6 +1658,7 @@ fn smoke_synchronicity_local_drive(w : World, dir : String, mark : (String) -> U
   // R3-3: 100-file space refresh makes O(1) `synch` calls (0 `status` calls); lazy `LoadFileVersions` makes exactly 1 `status` call!
   let bulk_dir = base + "/bulk100"
   let _ = fs_mkdir_p(w, bulk_dir)
+  let _ = st.control_run(w, ["source", "add", "local-bulk", bulk_dir])
   st.spaces.push(("local-bulk", "Bulk 100", bulk_dir, true))
   let _ = fs_write(w, data_dir + "/cli.log", "")
   synch_worker_step(w, st, SynchCmd::Refresh, emit)
@@ -1679,6 +1689,7 @@ fn smoke_synchronicity_local_drive(w : World, dir : String, mark : (String) -> U
   for s in st.spaces { if s.0 != "local-bulk" { keep_sp.push(s) } }
   st.spaces.clear()
   for s in keep_sp { st.spaces.push(s) }
+  let _ = st.control_run(w, ["source", "rm", "local-bulk"])
   if bulk_file_count != 100 || bulk_status_calls != 0 || bulk_lines > 12 || after_status_calls != 1 || loaded_vers_count != 2 {
     failures.push("synchronicity_e2e_r3_o1_lazy_versions: bulk=" + bulk_file_count.to_string() + " st0=" + bulk_status_calls.to_string() + " lines=" + bulk_lines.to_string() + " st1=" + after_status_calls.to_string() + " vers=" + loaded_vers_count.to_string())
     return

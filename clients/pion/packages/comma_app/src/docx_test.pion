@@ -1,0 +1,1226 @@
+// A Word document read, set and drawn (docx_read.pion, docx_set.pion, docx_view.pion). Where a place or a size is asserted
+// it is the one the Electron client's renderer gives the same document.
+
+import "comma_ui"
+import "pixels"
+import "signals"
+import "ui"
+import "view"
+import "zip"
+
+let dxt_ns : String = "xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\""
+
+// (each paragraph's words, those in a table's cells too, in the order they stand)
+fn docx_said(f : WordFile) -> Array[String] {
+  let out : Array[String] = []
+  for p in f.pages {
+    for x in p.flows {
+      dxt_say(x.blocks, out)
+    }
+  }
+  out
+}
+
+fn dxt_say(blocks : ImmArray[WordBlock], out : Array[String]) -> Unit {
+  for b in blocks {
+    match b {
+      WordBlock::BlockPara(p) => {
+        let sb = StringBuilder()
+        for x in p.pieces {
+          match x {
+            WordPiece::PieceWords(s, _, _) => sb.write_string(s)
+            _ => ()
+          }
+        }
+        out.push(sb.to_string())
+      }
+      WordBlock::BlockTable(t) => {
+        for r in t.rows {
+          for c in r.cells {
+            dxt_say(c.blocks, out)
+          }
+        }
+      }
+    }
+  }
+}
+
+// (a page 600 by 800 px with margins of 60)
+let dxt_page : String = "<w:sectPr><w:pgSz w:w=\"9000\" w:h=\"12000\"/><w:pgMar w:top=\"900\" w:right=\"900\" w:bottom=\"900\" w:left=\"900\" w:header=\"0\" w:footer=\"0\"/></w:sectPr>"
+
+fn dxt_file(body : String, parts~ : Array[(String, String)] = []) -> Bytes {
+  let all = [("word/document.xml", ct_head + "<w:document " + dxt_ns + "><w:body>" + body + "</w:body></w:document>")]
+  for p in parts {
+    all.push(p)
+  }
+  op_package(all)
+}
+
+fn dxt_read(body : String, parts~ : Array[(String, String)] = []) -> WordFile {
+  match read_office("a.docx", dxt_file(body, parts~)) {
+    OfficeDoc::WordDoc(f) => f
+    _ => abort("not read as a Word document")
+  }
+}
+
+fn dxt_p(words : String, look~ : String = "") -> String {
+  "<w:p>" + (if look == "" { "" } else { "<w:pPr>" + look + "</w:pPr>" }) + "<w:r><w:t xml:space=\"preserve\">" + words + "</w:t></w:r></w:p>"
+}
+
+// (`file` in a column that scrolls, `w` wide)
+fn dxt_open(file : WordFile, w~ : Double = 1000.0, h~ : Double = 800.0, open~ : (String) -> Unit = fn(_u : String) { () }, keep~ : Array[view::View] = []) -> ui::Tester {
+  comma_ui::set_dark(Some(false))
+  ui::set_pointing(None)
+  ui::Tester::tree(fn(r : view::View) {
+    keep.push(r)
+    let _ = r.box(fn(lane : view::View) -> Unit {
+      let _ = lane.fill().clips(view::Live::Is(true))
+      let _ = lane.scrolls(view::Scroll::new(), fn(col : view::View) { docx_node(col, file, open) })
+    })
+  }, w~, h~, theme=comma_ui::ui_theme, platform=0)
+}
+
+// (the numbers of the paragraphs drawn)
+fn dxt_drawn(t : ui::Tester) -> Array[Int] {
+  let out : Array[Int] = []
+  for d in t.drawn() {
+    if d.alpha > 0.5 && d.words.starts_with("Paragraph ") {
+      match int_of(d.words.slice(10, d.words.length()).to_string()) {
+        Some(i) => out.push(i)
+        None => ()
+      }
+    }
+  }
+  out
+}
+
+test "docx: a long document makes only what is near the view, the middle and the end there as it is scrolled" {
+  let n = 5200
+  let body = StringBuilder()
+  for i in 0..<n {
+    if i % 500 == 250 {
+      body.write_string("<w:tbl><w:tr><w:tc>" + dxt_p("Cell \{i}") + "</w:tc></w:tr></w:tbl>")
+    } else {
+      body.write_string(dxt_p("Paragraph \{i}"))
+    }
+  }
+  let file = dxt_read(body.to_string() + dxt_page)
+  debug_assert(docx_said(file).length() == n, "every block read")
+  let root : Array[view::View] = []
+  let t = dxt_open(file, keep=root)
+  t.run_for(400.0)
+  debug_assert(op_nodes(root[0]) < 1000, "the page's nodes bounded: \{op_nodes(root[0])}")
+  debug_assert(dxt_drawn(t).contains(1), "the first paragraph drawn")
+  t.run_for(3000.0)
+  // (to the middle)
+  t.wheel(500.0, 400.0, 60000.0)
+  t.run_for(800.0)
+  let mid = dxt_drawn(t)
+  debug_assert(mid.length() > 0 && !mid.contains(1) && op_nodes(root[0]) < 1000, "the middle drawn, the top gone: \{mid.length()} of \{op_nodes(root[0])} nodes")
+  // (to the end)
+  t.wheel(500.0, 400.0, 10000000.0)
+  t.run_for(800.0)
+  let end = dxt_drawn(t)
+  debug_assert(end.contains(n - 1) && op_nodes(root[0]) < 1000, "the last paragraph drawn: \{end.length()}, to \{if end.length() > 0 { end[end.length() - 1] } else { -1 }}, of \{op_nodes(root[0])} nodes")
+  t.dispose()
+}
+
+// ---- What is read
+
+fn dxt_styles(says : String) -> (String, String) {
+  ("word/styles.xml", ct_head + "<w:styles " + dxt_ns + ">" + says + "</w:styles>")
+}
+
+fn dxt_again(s : String, n : Int) -> String {
+  let sb = StringBuilder()
+  for _i in 0..<n {
+    sb.write_string(s)
+  }
+  sb.to_string()
+}
+
+// (a run looking as `look` says)
+fn dxt_r(words : String, look : String) -> String {
+  "<w:r><w:rPr>" + look + "</w:rPr><w:t xml:space=\"preserve\">" + words + "</w:t></w:r>"
+}
+
+fn dxt_paras(blocks : ImmArray[WordBlock], out : Array[WordPara]) -> Unit {
+  for b in blocks {
+    match b {
+      WordBlock::BlockPara(p) => out.push(p)
+      WordBlock::BlockTable(t) => {
+        for r in t.rows {
+          for c in r.cells {
+            dxt_paras(c.blocks, out)
+          }
+        }
+      }
+    }
+  }
+}
+
+// (the look of the words `words`)
+fn dxt_look(f : WordFile, words : String) -> WordLook {
+  let all : Array[WordPara] = []
+  for p in f.pages {
+    dxt_paras(p.head, all)
+    for x in p.flows {
+      dxt_paras(x.blocks, all)
+    }
+    dxt_paras(p.notes, all)
+    dxt_paras(p.foot, all)
+  }
+  for p in all {
+    for x in p.pieces {
+      match x {
+        WordPiece::PieceWords(s, look, _) => if s == words { return f.looks[look] }
+        _ => ()
+      }
+    }
+  }
+  abort("no words " + words)
+}
+
+fn dxt_near(a : Double, b : Double, by~ : Double = 0.02) -> Bool {
+  (a - b).abs() <= by
+}
+
+test "docx: words look as their run says, then their styles, then the document's own" {
+  let styles = dxt_styles("<w:docDefaults><w:rPrDefault><w:rPr><w:sz w:val=\"20\"/><w:color w:val=\"112233\"/></w:rPr></w:rPrDefault></w:docDefaults>" +
+    "<w:style w:type=\"paragraph\" w:styleId=\"Base\"><w:rPr><w:b/><w:sz w:val=\"40\"/></w:rPr></w:style>" +
+    "<w:style w:type=\"paragraph\" w:styleId=\"Child\"><w:basedOn w:val=\"Base\"/><w:rPr><w:i/></w:rPr></w:style>" +
+    "<w:style w:type=\"character\" w:styleId=\"Loud\"><w:rPr><w:color w:val=\"FF0000\"/></w:rPr></w:style>")
+  let run = fn(words : String, look : String) -> String { "<w:p>" + dxt_r(words, look) + "</w:p>" }
+  let f = dxt_read(dxt_p("plain") + "<w:p><w:pPr><w:pStyle w:val=\"Child\"/></w:pPr>" + dxt_r("child", "") + dxt_r("light", "<w:b w:val=\"0\"/><w:rStyle w:val=\"Loud\"/>") + "</w:p>" +
+    run("under", "<w:u w:val=\"single\" w:color=\"00FF00\"/>") + run("dashes", "<w:u w:val=\"dash\"/>") + run("dots", "<w:u w:val=\"dotted\"/>") + run("two", "<w:u w:val=\"double\"/>") + run("struck", "<w:strike/>") +
+    run("lit", "<w:highlight w:val=\"yellow\"/>") + run("up", "<w:vertAlign w:val=\"superscript\"/>") + run("low", "<w:vertAlign w:val=\"subscript\"/>") +
+    run("ab", "<w:caps/>") + run("Cd", "<w:smallCaps/>") + run("unseen", "<w:vanish/>"), parts=[styles])
+  let plain = dxt_look(f, "plain")
+  // (sizes in half points: a point is 4/3 px)
+  debug_assert(dxt_near(plain.size, 40.0 / 3.0) && plain.weight == 400 && plain.ink == 0x112233FFL && !plain.italic, "the document's own: \{plain.size}")
+  let child = dxt_look(f, "child")
+  debug_assert(dxt_near(child.size, 80.0 / 3.0) && child.weight == 700 && child.italic && child.ink == 0x112233FFL, "a style and what it is based on")
+  let light = dxt_look(f, "light")
+  debug_assert(light.weight == 400 && light.italic && light.ink == 0xFF0000FFL, "the run's own over its styles")
+  let under = dxt_look(f, "under")
+  debug_assert(under.line == WordLine::LineUnder && under.line_ink == 0x00FF00FFL, "a line under, in its own ink")
+  debug_assert(dxt_look(f, "dashes").line == WordLine::LineDashed && dxt_look(f, "dots").line == WordLine::LineDotted && dxt_look(f, "two").line == WordLine::LineDouble && dxt_look(f, "struck").line == WordLine::LineThrough, "the other lines")
+  debug_assert(dxt_look(f, "lit").ground == 0xFFFF00FFL && plain.ground == 0L, "highlighted")
+  let up = dxt_look(f, "up")
+  let low = dxt_look(f, "low")
+  debug_assert(up.lift == WordLift::LiftUp && low.lift == WordLift::LiftDown && dxt_near(up.size, 10.0) && dxt_near(low.size, 10.0), "raised and lowered, 75% as big")
+  let said = docx_said(f)
+  debug_assert(said.contains("AB") && said.contains("CD") && !said.contains("unseen") && dxt_near(dxt_look(f, "D").size, plain.size * 0.7) && dxt_near(dxt_look(f, "C").size, plain.size), "capitals, small ones, and what is hidden: " + said.join("|"))
+}
+
+test "docx: a style takes what it lacks from the one it is based on and the one it is linked to; the default one is every paragraph's, one with no name nobody's" {
+  let style = fn(of : String, id : String, says : String) -> String { "<w:style w:type=\"" + of + "\"" + (if id == "" { "" } else { " w:styleId=\"" + id + "\"" }) + ">" + says + "</w:style>" }
+  let styles = dxt_styles("<w:style w:type=\"paragraph\" w:default=\"1\" w:styleId=\"Normal\"><w:rPr><w:i/></w:rPr></w:style>" +
+    style("paragraph", "Base", "<w:rPr><w:sz w:val=\"40\"/></w:rPr>") + style("paragraph", "Child", "<w:basedOn w:val=\"Base\"/>") +
+    style("paragraph", "Linked", "<w:link w:val=\"Loud\"/>") + style("character", "Loud", "<w:rPr><w:color w:val=\"FF0000\"/></w:rPr>") +
+    style("paragraph", "", "<w:rPr><w:b/></w:rPr>") + style("numbering", "", "<w:rPr><w:b/></w:rPr>"))
+  let of = fn(id : String) -> String { dxt_p(id, look="<w:pStyle w:val=\"" + id + "\"/>") }
+  let f = dxt_read(dxt_p("plain") + of("Child") + of("Linked"), parts=[styles])
+  debug_assert(dxt_look(f, "plain").italic, "the default style's")
+  debug_assert(dxt_near(dxt_look(f, "Child").size, 80.0 / 3.0), "all of what it is based on: \{dxt_look(f, "Child").size}")
+  debug_assert(dxt_look(f, "Linked").ink == 0xFF0000FFL && dxt_look(f, "Child").ink == 0x000000FFL, "its linked one's")
+  debug_assert(dxt_look(f, "plain").weight == 400 && dxt_look(f, "Child").weight == 400, "none of the nameless one's")
+}
+
+test "docx: a theme's inks and fonts are used, unknown ones as if not said" {
+  let theme = ("word/theme/theme1.xml", ct_head + "<a:theme xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"><a:themeElements><a:clrScheme name=\"o\"><a:accent1><a:srgbClr val=\"4472C4\"/></a:accent1></a:clrScheme><a:fontScheme name=\"o\"><a:minorFont><a:latin typeface=\"Aptos\"/></a:minorFont></a:fontScheme></a:themeElements></a:theme>")
+  let f = dxt_read("<w:p>" + dxt_r("accent", "<w:color w:themeColor=\"accent1\"/>") + dxt_r("own", "<w:color w:val=\"102030\" w:themeColor=\"accent1\"/>") + dxt_r("themed", "<w:rFonts w:asciiTheme=\"minorHAnsi\"/>") + dxt_r("named", "<w:rFonts w:ascii=\"Georgia\" w:eastAsia=\"SimSun\"/>") + dxt_r("lost", "<w:rFonts w:asciiTheme=\"nothing\"/>") + "</w:p>", parts=[theme])
+  debug_assert(dxt_look(f, "accent").ink == 0x4472C4FFL && dxt_look(f, "own").ink == 0x102030FFL, "the theme's ink, where the words say none of their own")
+  let font = fn(words : String) -> String { let i = dxt_look(f, words).font; if i < 0 { "" } else { f.fonts[i].to_array().join(",") } }
+  debug_assert(font("themed") == "Aptos" && font("named") == "Georgia,SimSun" && font("lost") == "", font("themed") + "|" + font("named") + "|" + font("lost"))
+}
+
+test "docx: a list's items are counted by level, a level under begins again, each in its own format" {
+  let level = fn(i : Int, format : String, words : String) -> String { "<w:lvl w:ilvl=\"\{i}\"><w:start w:val=\"1\"/><w:numFmt w:val=\"" + format + "\"/><w:lvlText w:val=\"" + words + "\"/><w:pPr><w:ind w:left=\"\{720 * (i + 1)}\" w:hanging=\"360\"/></w:pPr></w:lvl>" }
+  let numbering = ("word/numbering.xml", ct_head + "<w:numbering " + dxt_ns + "><w:abstractNum w:abstractNumId=\"0\">" + level(0, "decimal", "%1.") + level(1, "lowerLetter", "%1.%2)") + level(2, "upperRoman", "%3") + "</w:abstractNum><w:abstractNum w:abstractNumId=\"1\">" + level(0, "bullet", "•") + "</w:abstractNum><w:num w:numId=\"1\"><w:abstractNumId w:val=\"0\"/></w:num><w:num w:numId=\"2\"><w:abstractNumId w:val=\"1\"/></w:num></w:numbering>")
+  let item = fn(words : String, level : Int, list : Int) -> String { dxt_p(words, look="<w:numPr><w:ilvl w:val=\"\{level}\"/><w:numId w:val=\"\{list}\"/></w:numPr>") }
+  let f = dxt_read(item("one", 0, 1) + item("two", 0, 1) + item("under", 1, 1) + item("under", 1, 1) + item("deep", 2, 1) + item("three", 0, 1) + item("again", 1, 1) + item("dot", 0, 2), parts=[numbering])
+  debug_assert(docx_said(f) == ["1. one", "2. two", "b.a) under", "b.b) under", "I deep", "3. three", "c.a) again", "• dot"], docx_said(f).join("|"))
+  let all : Array[WordPara] = []
+  dxt_paras(f.pages[0].flows[0].blocks, all)
+  // (an inch of 96 px is 1440)
+  debug_assert(dxt_near(all[0].left, 48.0) && dxt_near(all[0].first, -24.0) && dxt_near(all[2].left, 96.0), "\{all[0].left} \{all[0].first} \{all[2].left}")
+}
+
+test "docx: a counter in each format" {
+  let said = fn(format : String, all : Array[Int]) -> String {
+    let out : Array[String] = []
+    for v in all {
+      out.push(count_said(v, format))
+    }
+    out.join(" ")
+  }
+  debug_assert(said("lowerLetter", [1, 26, 27, 703]) == "a z aa aaa", said("lowerLetter", [1, 26, 27, 703]))
+  debug_assert(said("upperRoman", [4, 9, 44, 1999, 4000]) == "IV IX XLIV MCMXCIX 4000", said("upperRoman", [4, 9, 44, 1999, 4000]))
+  debug_assert(said("decimalZero", [3, 12]) == "03 12" && said("none", [3]) == "" && said("decimal", [7]) == "7", "figures")
+  debug_assert(said("chineseCounting", [10, 12, 20, 105, 110, 1001, 0]) == "十 十二 二十 一百零五 一百一十 一千零一 零", said("chineseCounting", [10, 12, 20, 105, 110, 1001, 0]))
+}
+
+test "docx: a page ends where Word broke it, at a break of its own, and where a style says; what follows one of another size is another page" {
+  let broken = "<w:p><w:r><w:t>before</w:t><w:br w:type=\"page\"/><w:t>after</w:t></w:r><w:r><w:t> it</w:t></w:r></w:p>"
+  let f = dxt_read(broken + dxt_p("next", look="<w:pageBreakBefore/>") + "<w:p><w:r><w:lastRenderedPageBreak/><w:t>last</w:t></w:r></w:p>" + dxt_page)
+  let on = fn(f : WordFile, i : Int) -> String { docx_said(WordFile::{ ..f, pages: [f.pages[i]].to_imm() }).join("|") }
+  debug_assert(f.pages.length() == 4 && on(f, 0) == "before" && on(f, 1) == "after it" && on(f, 2) == "next|" && on(f, 3) == "last", "\{f.pages.length()} pages: " + on(f, 0) + " / " + on(f, 1) + " / " + on(f, 2))
+  let styled = dxt_read(dxt_p("over") + dxt_p("chapter", look="<w:pStyle w:val=\"Chapter\"/>") + dxt_page, parts=[dxt_styles("<w:style w:type=\"paragraph\" w:styleId=\"Chapter\"><w:pPr><w:pageBreakBefore/></w:pPr></w:style>")])
+  debug_assert(styled.pages.length() == 2 && on(styled, 0) == "over" && on(styled, 1) == "chapter", "a style's own: \{styled.pages.length()} pages")
+  let wide = "<w:p><w:pPr><w:sectPr><w:pgSz w:w=\"15840\" w:h=\"12240\" w:orient=\"landscape\"/></w:sectPr></w:pPr><w:r><w:t>across</w:t></w:r></w:p>"
+  // (the renderer ends a page after the section whose size is not the last one's: that one is still on it)
+  let on_end = "<w:p><w:pPr>" + dxt_page + "</w:pPr><w:r><w:t>down</w:t></w:r></w:p>"
+  let g = dxt_read(wide + on_end + dxt_p("under") + dxt_page)
+  debug_assert(g.pages.length() == 2 && on(g, 0) == "across|down" && on(g, 1) == "under" && dxt_near(g.pages[0].w, 1056.0) && dxt_near(g.pages[0].h, 816.0) && dxt_near(g.pages[1].w, 600.0) && dxt_near(g.pages[1].left, 60.0), "\{g.pages.length()} pages, \{g.pages[0].w}")
+  match zip::ZipReader::open(dxt_file(broken + dxt_page)) {
+    Ok(z) => debug_assert(docx_said(read_docx(z, never, true).unwrap_or(f)) == ["before"], "the first page alone")
+    Err(_) => debug_assert(false, "no package")
+  }
+}
+
+test "docx: each page has its header and footer, the first and the even ones their own, and the notes it refers to" {
+  let part = fn(name : String, of : String, words : String) -> (String, String) { ("word/" + name + ".xml", ct_head + "<w:" + of + " " + dxt_ns + ">" + words + "</w:" + of + ">") }
+  let rel = fn(id : String, to : String) -> String { "<Relationship Id=\"" + id + "\" Type=\"t\" Target=\"" + to + "\"/>" }
+  let refs = "<w:headerReference w:type=\"default\" r:id=\"h1\"/><w:headerReference w:type=\"first\" r:id=\"h2\"/><w:headerReference w:type=\"even\" r:id=\"h3\"/><w:footerReference w:type=\"default\" r:id=\"f1\"/><w:titlePg/>"
+  let body = "<w:p><w:r><w:t>one</w:t><w:footnoteReference w:id=\"7\"/><w:endnoteReference w:id=\"3\"/><w:br w:type=\"page\"/><w:t>two</w:t></w:r></w:p><w:p><w:r><w:br w:type=\"page\"/><w:t>three</w:t></w:r></w:p><w:sectPr>" + refs + "<w:pgSz w:w=\"9000\" w:h=\"12000\"/></w:sectPr>"
+  let parts = [
+    ("word/_rels/document.xml.rels", ct_head + "<Relationships>" + rel("h1", "header1.xml") + rel("h2", "header2.xml") + rel("h3", "header3.xml") + rel("f1", "footer1.xml") + "</Relationships>"),
+    part("header1", "hdr", dxt_p("Every")), part("header2", "hdr", dxt_p("First")), part("header3", "hdr", dxt_p("Even")), part("footer1", "ftr", dxt_p("Foot")),
+    part("footnotes", "footnotes", "<w:footnote w:id=\"7\">" + dxt_p("A note") + "</w:footnote>"),
+    part("endnotes", "endnotes", "<w:endnote w:id=\"3\">" + dxt_p("At the end") + "</w:endnote>"),
+  ]
+  let plain = dxt_read(body, parts~)
+  parts.push(part("settings", "settings", "<w:evenAndOddHeaders/>"))
+  let f = dxt_read(body, parts~)
+  let of = fn(b : ImmArray[WordBlock]) -> String { let out : Array[String] = []; dxt_say(b, out); out.join("|") }
+  let out : Array[String] = []
+  for p in f.pages {
+    out.push(of(p.head) + "/" + of(p.foot) + "/" + of(p.notes))
+  }
+  debug_assert(out == ["First/Foot/A note", "Even/Foot/", "Every/Foot/At the end"], out.join(" "))
+  debug_assert(docx_said(f)[0].starts_with("one1"), "the note's number: " + docx_said(f)[0])
+  debug_assert(of(plain.pages[1].head) == "Every", "no even ones where the document has none: " + of(plain.pages[1].head))
+  // (800 px tall, no margins)
+  let foot = dxt_set(f)[0].at("Foot").1
+  debug_assert(foot > 700.0 && foot < 800.0, "at the page's foot: \{foot}")
+}
+
+// ---- What is set
+
+struct DxtPage {
+  w : Double
+  h : Double
+  items : Array[SetItem]
+}
+
+// (every page as it is set, a column `room` wide)
+fn dxt_set(f : WordFile, room~ : Double = 816.0, most~ : Int = 1000000000) -> Array[DxtPage] {
+  let bits : Array[Int] = Array::make(f.fonts.length(), 0)
+  // (words are measured in a run)
+  let t = ui::Tester::tree(fn(_r : view::View) { }, w=100.0, h=100.0, theme=comma_ui::ui_theme, platform=0)
+  let d = DocxSet::new(f, bits)
+  d.starts(room)
+  let mut n = 0
+  while !d.all_set() && n < 1000000 {
+    d.step(most, 0.0, 1.0)
+    n = n + 1
+  }
+  let out : Array[DxtPage] = []
+  for i, p in d.pages {
+    let items : Array[SetItem] = []
+    for x in p.tall {
+      items.push(x)
+    }
+    for b in p.bands {
+      for x in b {
+        items.push(x)
+      }
+    }
+    out.push(DxtPage::{ w: d.sizes[i].0, h: d.sizes[i].1, items })
+  }
+  t.dispose()
+  out
+}
+
+// (where the words that begin with `words` stand: left, top, right)
+fn DxtPage::at(self : DxtPage, words : String) -> (Double, Double, Double) {
+  for i in self.items {
+    match i.what {
+      SetWhat::SetWords(s, _, _) => if s.starts_with(words) { return (i.x, i.y, i.x + i.w) }
+      _ => ()
+    }
+  }
+  abort("no words " + words)
+}
+
+fn DxtPage::grounds(self : DxtPage, ink : Int64) -> Array[(Double, Double, Double, Double)] {
+  let out : Array[(Double, Double, Double, Double)] = []
+  for i in self.items {
+    match i.what { SetWhat::SetGround(g) => if g == ink { out.push((i.x, i.y, i.w, i.h)) }; _ => () }
+  }
+  out
+}
+
+fn DxtPage::rules(self : DxtPage, ink : Int64) -> Array[(Double, Double, Double, Double)] {
+  let out : Array[(Double, Double, Double, Double)] = []
+  for i in self.items {
+    match i.what { SetWhat::SetRule(_, g) => if g == ink { out.push((i.x, i.y, i.w, i.h)) }; _ => () }
+  }
+  out
+}
+
+test "docx: a paragraph stands by its alignment and indents between the page's margins, a line set to both edges reaches both" {
+  let many = dxt_again("word ", 63)
+  let f = dxt_read(dxt_p("left") + dxt_p("middle", look="<w:jc w:val=\"center\"/>") + dxt_p("right", look="<w:jc w:val=\"right\"/>") + dxt_p("in", look="<w:ind w:left=\"720\" w:firstLine=\"360\"/>") + dxt_p("out", look="<w:ind w:left=\"720\" w:hanging=\"360\"/>") +
+    dxt_p("both " + many, look="<w:jc w:val=\"both\"/>") + dxt_page)
+  let p = dxt_set(f)[0]
+  // (600 px, 60 at each side, inside the page's own edge of half a pixel)
+  let (a, b) = (60.5, 539.5)
+  debug_assert(dxt_near(p.at("left").0, a) && dxt_near(p.at("right").2, b), "\{p.at("left").0} \{p.at("right").2}")
+  let mid = p.at("middle")
+  debug_assert(dxt_near(mid.0 + mid.2, a + b), "\{mid.0} \{mid.2}")
+  debug_assert(dxt_near(p.at("in").0, a + 48.0 + 24.0) && dxt_near(p.at("out").0, a + 48.0 - 24.0), "\{p.at("in").0} \{p.at("out").0}")
+  // (each line's end, the last aside: the space it broke at hangs past the edge, as wide as one of "left"'s letters)
+  let one = (p.at("left").2 - p.at("left").0) / 4.0
+  let top = p.at("both").1
+  let ends : Map[Int, Double] = Map::new()
+  let mut last = 0
+  for i in p.items {
+    if i.y >= top - 0.01 && i.what is SetWhat::SetWords(_, _, _) {
+      let k = (i.y * 2.0).to_int()
+      ends.set(k, most_of(ends.get(k).unwrap_or(0.0), i.x + i.w))
+      last = if k > last { k } else { last }
+    }
+  }
+  debug_assert(ends.length() > 3, "several lines: \{ends.length()}")
+  for k in ends.keys() {
+    let e = ends.get(k).unwrap_or(0.0)
+    debug_assert(if k == last { e < b - 1.0 } else { dxt_near(e, b + one, by=0.3) }, "a line ends at \{e}, a space \{one}")
+  }
+}
+
+test "docx: blocks stand apart by the wider of two margins, a line as tall as it says" {
+  let space = fn(before : Int, after : Int) -> String { "<w:spacing w:before=\"\{before}\" w:after=\"\{after}\" w:line=\"600\" w:lineRule=\"exact\"/>" }
+  let p = dxt_set(dxt_read(dxt_p("one", look=space(0, 300)) + dxt_p("two", look=space(150, 0)) + dxt_p("three", look=space(0, 0)) + dxt_page))[0]
+  // (a line of 30 points is 40 px; 300 twentieths of a point are 20)
+  debug_assert(dxt_near(p.at("two").1 - p.at("one").1, 60.0) && dxt_near(p.at("three").1 - p.at("two").1, 40.0), "\{p.at("one").1} \{p.at("two").1} \{p.at("three").1}")
+  let two = dxt_set(dxt_read("<w:p><w:pPr>" + space(0, 0) + "</w:pPr><w:r><w:t>upper</w:t><w:br/><w:t>lower</w:t></w:r></w:p>" + dxt_page))[0]
+  debug_assert(dxt_near(two.at("lower").1 - two.at("upper").1, 40.0), "each line of a paragraph: \{two.at("upper").1} \{two.at("lower").1}")
+  debug_assert(p.h == 800.0 && p.w == 600.0, "the page as it says: \{p.w} by \{p.h}")
+  let long = dxt_set(dxt_read(dxt_again(dxt_p("line", look=space(0, 0)), 30) + dxt_page))[0]
+  debug_assert(dxt_near(long.h, 30.0 * 40.0 + 120.0 + 1.0), "as tall as what is on it: \{long.h}")
+}
+
+test "docx: a first line's indent is that line's alone; words stand beside a picture at a side, and under it again" {
+  // (479 px of words, 24 of them the first line's indent)
+  let p = dxt_set(dxt_read(dxt_p(dxt_again("word ", 30), look="<w:ind w:firstLine=\"360\"/>") + dxt_page))[0]
+  let starts : Array[Double] = []
+  let mut y = -1.0
+  for i in p.items {
+    if i.what is SetWhat::SetWords(_, _, _) && i.y > y + 1.0 {
+      starts.push(i.x)
+      y = i.y
+    }
+  }
+  debug_assert(starts.length() >= 2 && dxt_near(starts[0], 84.5), "\{starts.length()} lines, from \{starts[0]}")
+  for i in 1..<starts.length() {
+    debug_assert(dxt_near(starts[i], 60.5), "line \{i} from \{starts[i]}")
+  }
+  let at_side = "<w:p><w:r><w:drawing><wp:anchor xmlns:wp=\"w\"><wp:extent cx=\"952500\" cy=\"571500\"/><wp:positionH><wp:align>left</wp:align></wp:positionH></wp:anchor></w:drawing></w:r><w:r><w:t>beside</w:t></w:r></w:p>"
+  let q = dxt_set(dxt_read(at_side + dxt_again(dxt_p("more"), 9) + dxt_p("under") + dxt_page))[0]
+  debug_assert(dxt_near(q.at("beside").0, 160.5) && dxt_near(q.at("under").0, 60.5), "100 px beside it: \{q.at("beside").0}, \{q.at("under").0} under")
+}
+
+let dxt_edges : String = "<w:tblBorders><w:top w:val=\"single\" w:sz=\"8\" w:color=\"00AA00\"/><w:left w:val=\"single\" w:sz=\"8\" w:color=\"00AA00\"/><w:bottom w:val=\"single\" w:sz=\"8\" w:color=\"00AA00\"/><w:right w:val=\"single\" w:sz=\"8\" w:color=\"00AA00\"/><w:insideH w:val=\"single\" w:sz=\"8\" w:color=\"00AA00\"/><w:insideV w:val=\"single\" w:sz=\"8\" w:color=\"00AA00\"/></w:tblBorders>"
+
+fn dxt_tc(words : String, look~ : String = "") -> String {
+  "<w:tc><w:tcPr>" + look + "</w:tcPr>" + (if words == "" { "<w:p/>" } else { dxt_p(words) }) + "</w:tc>"
+}
+
+test "docx: a table's cells stand in its columns, one over several of them or several rows, lines between them drawn once" {
+  let shade = fn(ink : String) -> String { "<w:shd w:val=\"clear\" w:fill=\"" + ink + "\"/>" }
+  let table = "<w:tbl><w:tblPr><w:tblW w:w=\"6000\" w:type=\"dxa\"/><w:tblLayout w:type=\"fixed\"/>" + dxt_edges + "</w:tblPr><w:tblGrid><w:gridCol w:w=\"3000\"/><w:gridCol w:w=\"1500\"/><w:gridCol w:w=\"1500\"/></w:tblGrid>" +
+    "<w:tr>" + dxt_tc("tall", look="<w:vMerge w:val=\"restart\"/>" + shade("FF0000")) + dxt_tc("wide", look="<w:gridSpan w:val=\"2\"/>" + shade("0000FF")) + "</w:tr>" +
+    "<w:tr><w:trPr><w:trHeight w:val=\"600\"/></w:trPr>" + dxt_tc("", look="<w:vMerge/>") + dxt_tc("b", look=shade("FFFF00")) + dxt_tc("c", look="<w:vAlign w:val=\"bottom\"/>") + "</w:tr></w:tbl>"
+  let p = dxt_set(dxt_read(table + dxt_page))[0]
+  let red = p.grounds(0xFF0000FFL)
+  let blue = p.grounds(0x0000FFFFL)
+  let yellow = p.grounds(0xFFFF00FFL)
+  debug_assert(red.length() == 1 && blue.length() == 1 && yellow.length() == 1, "one ground a cell")
+  // (200, 100 and 100 px of 400, less the halves of the outer lines, shared by the columns as they are wide)
+  debug_assert(dxt_near(red[0].2, 199.5, by=0.6) && dxt_near(blue[0].2, 199.5, by=0.6) && dxt_near(yellow[0].2, 100.0, by=0.6), "\{red[0].2} \{blue[0].2} \{yellow[0].2}")
+  debug_assert(dxt_near(blue[0].0, red[0].0 + red[0].2) && dxt_near(yellow[0].0, blue[0].0) && dxt_near(red[0].3, blue[0].3 + yellow[0].3) && dxt_near(yellow[0].3, 40.0), "over two rows: \{red[0].3} of \{blue[0].3} and \{yellow[0].3}")
+  debug_assert(p.at("c").1 > p.at("b").1 + 5.0, "at its cell's foot")
+  // (its top, foot and left and right sides; between the rows beside the tall cell; between the first two columns, and the
+  // last two in the second row)
+  let rules = p.rules(0x00AA00FFL)
+  debug_assert(rules.length() == 7, "\{rules.length()} lines")
+  for r in rules {
+    debug_assert(dxt_near(least_of(r.2, r.3), 1.0), "each a pixel: \{r.2} by \{r.3}")
+  }
+}
+
+test "docx: a table as wide as its share, a row that begins further in, the thicker of two lines that meet, a tall cell over two rows" {
+  let shade = "<w:shd w:val=\"clear\" w:fill=\"FF0000\"/>"
+  let table = fn(says : String, columns : Int, rows : String) -> DxtPage {
+    dxt_set(dxt_read("<w:tbl><w:tblPr>" + says + "</w:tblPr><w:tblGrid>" + dxt_again("<w:gridCol w:w=\"1500\"/>", columns) + "</w:tblGrid>" + rows + "</w:tbl>" + dxt_page))[0]
+  }
+  // (half of 479 px)
+  let half = table("<w:tblW w:w=\"2500\" w:type=\"pct\"/>", 1, "<w:tr>" + dxt_tc("a", look=shade) + "</w:tr>").grounds(0xFF0000FFL)
+  debug_assert(half.length() == 1 && dxt_near(half[0].2, 239.5, by=0.6), "half as wide as the page's words: \{half[0].2}")
+  let further = table("<w:tblLayout w:type=\"fixed\"/><w:tblW w:w=\"3000\" w:type=\"dxa\"/>", 2, "<w:tr>" + dxt_tc("a") + dxt_tc("b") + "</w:tr><w:tr><w:trPr><w:gridBefore w:val=\"1\"/></w:trPr>" + dxt_tc("c") + "</w:tr>")
+  debug_assert(dxt_near(further.at("c").0, further.at("b").0) && further.at("b").0 > further.at("a").0 + 50.0, "under the second column: \{further.at("c").0} of \{further.at("b").0}")
+  // (3 px and 1 px, the thick one said by the first of the two cells)
+  let edge = fn(side : String, size : Int) -> String { "<w:tcBorders><w:" + side + " w:val=\"single\" w:sz=\"\{size}\" w:color=\"0000FF\"/></w:tcBorders>" }
+  let met = table("", 2, "<w:tr>" + dxt_tc("a", look=edge("right", 18)) + dxt_tc("b", look=edge("left", 6)) + "</w:tr>").rules(0x0000FFFFL)
+  debug_assert(met.length() == 1 && dxt_near(met[0].2, 3.0), "\{met.length()} lines, \{if met.length() > 0 { met[0].2 } else { 0.0 }} thick")
+  // (three lines of 40 px over two rows, the first of them one line tall)
+  let line = "<w:spacing w:line=\"600\" w:lineRule=\"exact\"/>"
+  let tall = table("", 2, "<w:tr><w:tc><w:tcPr><w:vMerge w:val=\"restart\"/>" + shade + "</w:tcPr>" + dxt_again(dxt_p("tall", look=line), 3) + "</w:tc><w:tc>" + dxt_p("b", look=line) + "</w:tc></w:tr><w:tr>" + dxt_tc("", look="<w:vMerge/>") + "<w:tc>" + dxt_p("c", look=line) + "</w:tc></w:tr>").grounds(0xFF0000FFL)
+  debug_assert(tall.length() == 1 && dxt_near(tall[0].3, 120.0), "no taller than its words: \{tall[0].3}")
+}
+
+test "docx: a table's style looks different on its first row, and its cells' own over it" {
+  let styles = dxt_styles("<w:style w:type=\"table\" w:styleId=\"T\"><w:tblPr>" + dxt_edges + "</w:tblPr><w:tblStylePr w:type=\"firstRow\"><w:rPr><w:b/><w:color w:val=\"FFFFFF\"/></w:rPr><w:tcPr><w:shd w:val=\"clear\" w:fill=\"4472C4\"/></w:tcPr></w:tblStylePr></w:style>")
+  let row = fn(kinds : String, cells : String) -> String { "<w:tr><w:trPr><w:cnfStyle w:val=\"" + kinds + "\"/></w:trPr>" + cells + "</w:tr>" }
+  let f = dxt_read("<w:tbl><w:tblPr><w:tblStyle w:val=\"T\"/></w:tblPr><w:tblGrid><w:gridCol w:w=\"3000\"/></w:tblGrid>" + row("100000000000", dxt_tc("head")) + row("000000000000", dxt_tc("body")) + "</w:tbl>", parts=[styles])
+  let head = dxt_look(f, "head")
+  debug_assert(head.weight == 700 && head.ink == 0xFFFFFFFFL && dxt_look(f, "body").weight == 400, "the first row's words")
+  match f.pages[0].flows[0].blocks[0] {
+    WordBlock::BlockTable(t) => debug_assert(t.rows[0].cells[0].ground == 0x4472C4FFL && t.rows[1].cells[0].ground == 0L && t.rows[1].cells[0].edges[0].w > 0.0, "its ground, and every cell's lines")
+    _ => debug_assert(false, "no table")
+  }
+}
+
+test "docx: a flow in columns fills them alike, the next one under them all" {
+  let cols = "<w:p><w:pPr><w:sectPr><w:type w:val=\"continuous\"/><w:pgSz w:w=\"9000\" w:h=\"12000\"/><w:pgMar w:top=\"900\" w:right=\"900\" w:bottom=\"900\" w:left=\"900\"/><w:cols w:num=\"2\" w:space=\"600\"/></w:sectPr></w:pPr><w:r><w:t>line 9</w:t></w:r></w:p>"
+  let lines = StringBuilder()
+  for i in 0..<9 {
+    lines.write_string(dxt_p("line \{i}"))
+  }
+  for most in [1000000000, 20] {
+    let p = dxt_set(dxt_read(lines.to_string() + cols + dxt_p("under") + dxt_page), most~)[0]
+    // (479 px less a gap of 40, in two)
+    let second = 60.5 + 219.5 + 40.0
+    debug_assert(dxt_near(p.at("line 4").0, 60.5) && dxt_near(p.at("line 5").0, second) && dxt_near(p.at("line 5").1, p.at("line 0").1), "five to a column: \{p.at("line 4").0} \{p.at("line 5").0}")
+    debug_assert(p.at("under").1 > p.at("line 4").1 + 5.0 && dxt_near(p.at("under").0, 60.5), "under both")
+  }
+}
+
+test "docx: what is set a little at a time is what is set at once" {
+  let f = dxt_read(dxt_again(dxt_p(dxt_again("some words ", 40)) + "<w:tbl><w:tblGrid><w:gridCol w:w=\"3000\"/><w:gridCol w:w=\"1500\"/></w:tblGrid><w:tr>" + dxt_tc("a") + dxt_tc("b") + "</w:tr><w:tr>" + dxt_tc("c") + dxt_tc("d") + "</w:tr></w:tbl>", 6) + dxt_page)
+  let whole = dxt_set(f)[0]
+  let parts = dxt_set(f, most=1)[0]
+  debug_assert(whole.items.length() == parts.items.length() && whole.h == parts.h, "\{whole.items.length()} things, \{parts.items.length()}")
+  for i, x in whole.items {
+    debug_assert(x.x == parts.items[i].x && x.y == parts.items[i].y, "thing \{i}")
+  }
+}
+
+// ---- Pictures
+
+// (a picture `cx` by `cy` px in its line; `more`: what its graphic says besides)
+fn dxt_pic(id : String, cx : Int, cy : Int, crop~ : String = "") -> String {
+  "<w:p><w:r><w:drawing><wp:inline xmlns:wp=\"http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing\"><wp:extent cx=\"\{cx * 9525}\" cy=\"\{cy * 9525}\"/><a:graphic xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"><a:graphicData><pic:pic xmlns:pic=\"http://schemas.openxmlformats.org/drawingml/2006/picture\"><pic:blipFill><a:blip r:embed=\"" + id + "\"/>" + crop + "</pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"
+}
+
+fn dxt_shots(p : DxtPage) -> Array[(Int, Double, Double)] {
+  let out : Array[(Int, Double, Double)] = []
+  for i in p.items {
+    match i.what { SetWhat::SetShot(s, _) => out.push((s.picture, i.w, i.h)); _ => () }
+  }
+  out
+}
+
+// (a package of `body` and `files`, the relationship of each its place among them)
+fn dxt_pictured(body : String, files : Array[(String, Bytes)]) -> Bytes {
+  let z = zip::ZipWriter::new()
+  let rels = StringBuilder()
+  for i, f in files {
+    rels.write_string("<Relationship Id=\"p\{i}\" Type=\"image\" Target=\"" + f.0 + "\"/>")
+    let _ = z.add_file_stored("word/" + f.0, f.1)
+  }
+  let _ = z.add_file_stored("word/_rels/document.xml.rels", (ct_head + "<Relationships>" + rels.to_string() + "</Relationships>").to_bytes())
+  let _ = z.add_file_stored("word/document.xml", (ct_head + "<w:document " + dxt_ns + "><w:body>" + body + "</w:body></w:document>").to_bytes())
+  z.finish().unwrap_or(Bytes::new(0))
+}
+
+fn dxt_doc(b : Bytes) -> WordFile {
+  match read_office("a.docx", b) { OfficeDoc::WordDoc(f) => f; _ => abort("not read as a Word document") }
+}
+
+test "docx: a picture is drawn at its size, one drawn twice held once, one that is none an empty room" {
+  let body = dxt_pic("p0", 120, 80) + dxt_pic("p0", 60, 40, crop="<a:srcRect l=\"25000\" r=\"25000\"/>") + dxt_pic("p1", 50, 50) + dxt_pic("nothing", 50, 50) + dxt_page
+  let f = dxt_doc(dxt_pictured(body, [("media/a.png", sample_png()), ("media/b.png", "no picture".to_bytes())]))
+  debug_assert(f.pictures.length() == 1 && !f.cut, "\{f.pictures.length()} pictures")
+  let p = dxt_set(f)[0]
+  debug_assert(dxt_shots(p) == [(0, 120.0, 80.0), (0, 60.0, 40.0), (-1, 50.0, 50.0), (-1, 50.0, 50.0)], "\{dxt_shots(p).length()} drawn")
+  let t = dxt_open(f)
+  t.run_for(200.0)
+  let mut wide : Array[Double] = []
+  for d in t.drawn() {
+    if d.image is Some(_) {
+      wide.push(d.w)
+    }
+  }
+  // (half of the second is cut: the whole of it is twice as wide)
+  debug_assert(wide == [120.0, 120.0], "\{wide.length()} pictures in view")
+  t.dispose()
+}
+
+test "docx: past the pictures' bounds a picture is an empty room and the document says there is more" {
+  let files : Array[(String, Bytes)] = []
+  let body = StringBuilder()
+  let small = pixels::png(3, 3, FixedArray::make(36, (90).to_byte()))
+  for i in 0..<(docx_pictures_max + 3) {
+    files.push(("media/\{i}.png", small))
+    body.write_string(dxt_pic("p\{i}", 10, 10))
+  }
+  let f = dxt_doc(dxt_pictured(body.to_string() + dxt_page, files))
+  debug_assert(f.pictures.length() == docx_pictures_max && f.cut, "\{f.pictures.length()} pictures")
+  debug_assert(dxt_shots(dxt_set(f)[0]).length() == docx_pictures_max + 3, "each its room")
+  // (a picture's header alone says how large it is: 20,000 by 20,000)
+  let head = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0x0D, 0x49, 0x48, 0x44, 0x52, 0, 0, 0x4E, 0x20, 0, 0, 0x4E, 0x20, 8, 6, 0, 0, 0, 0, 0, 0, 0]
+  let png = Bytes::new(head.length())
+  for i, x in head {
+    png[i] = x.to_byte()
+  }
+  let huge = dxt_doc(dxt_pictured(dxt_pic("p0", 10, 10) + dxt_p("after") + dxt_page, [("media/a.png", png)]))
+  debug_assert(huge.pictures.length() == 0 && huge.cut && docx_said(huge).contains("after"), "one of 400 million pixels")
+}
+
+// ---- Links
+
+test "docx: a link opens in the browser or goes to its place in the document; no other address is one" {
+  let rels = ("word/_rels/document.xml.rels", ct_head + "<Relationships><Relationship Id=\"a\" Type=\"h\" Target=\"https://example.com/a\" TargetMode=\"External\"/><Relationship Id=\"b\" Type=\"h\" Target=\"javascript:alert(1)\" TargetMode=\"External\"/><Relationship Id=\"c\" Type=\"h\" Target=\"file:///etc/hosts\" TargetMode=\"External\"/></Relationships>")
+  let link = fn(says : String, words : String) -> String { "<w:p><w:hyperlink " + says + "><w:r><w:t>" + words + "</w:t></w:r></w:hyperlink></w:p>" }
+  let f = dxt_read(link("r:id=\"a\"", "web") + link("r:id=\"b\"", "script") + link("r:id=\"c\"", "local") + link("w:anchor=\"far\"", "down") + dxt_again(dxt_p("between"), 120) + "<w:p><w:bookmarkStart w:id=\"1\" w:name=\"far\"/><w:r><w:t>Paragraph 7</w:t></w:r></w:p>" + dxt_again(dxt_p("after"), 60) + dxt_page, parts=[rels])
+  let opened : Array[String] = []
+  let t = dxt_open(f, open=fn(u : String) { opened.push(u) })
+  t.run_for(600.0)
+  debug_assert(t.query(view::Role::Link, label="script") is None && t.query(view::Role::Link, label="local") is None, "no links")
+  t.click(view::Role::Link, label="web")
+  debug_assert(opened == ["https://example.com/a"], opened.join(" "))
+  debug_assert(dxt_drawn(t).length() == 0, "the place is out of view")
+  t.click(view::Role::Link, label="down")
+  t.run_for(600.0)
+  debug_assert(dxt_drawn(t) == [7] && opened.length() == 1, "gone to its place")
+  for d in t.drawn() {
+    if d.words == "Paragraph 7" {
+      debug_assert(d.y >= -1.0 && d.y < 30.0, "at the view's top: \{d.y}")
+    }
+  }
+  t.dispose()
+}
+
+test "docx: a link to a place not set yet goes there once it is; of two places of one name to the first" {
+  let place = fn(words : String) -> String { "<w:p><w:bookmarkStart w:id=\"1\" w:name=\"far\"/><w:r><w:t>" + words + "</w:t></w:r></w:p>" }
+  let f = dxt_read("<w:p><w:hyperlink w:anchor=\"far\"><w:r><w:t>down</w:t></w:r></w:hyperlink></w:p>" + dxt_again(dxt_p("between"), 6000) + place("Paragraph 7") + dxt_again(dxt_p("after"), 100) + place("Paragraph 8") + dxt_again(dxt_p("after"), 100) + dxt_page)
+  let t = dxt_open(f)
+  t.click(view::Role::Link, label="down")
+  t.run_for(20.0)
+  debug_assert(dxt_drawn(t).length() == 0, "not all of it is set as it opens")
+  t.run_for(3000.0)
+  debug_assert(dxt_drawn(t) == [7], "gone to once set: \{dxt_drawn(t).length()} there")
+  t.dispose()
+  // (with all of it set, the second place of the name too)
+  let t = dxt_open(f)
+  t.run_for(3000.0)
+  t.click(view::Role::Link, label="down")
+  t.run_for(1000.0)
+  debug_assert(dxt_drawn(t) == [7], "to the first: \{dxt_drawn(t).length()} there")
+  t.dispose()
+}
+
+// ---- The pages in their column
+
+test "docx: pages scrolled past are let go of" {
+  let f = dxt_read(dxt_again("<w:p><w:r><w:t>one</w:t><w:br w:type=\"page\"/></w:r></w:p>", 400) + dxt_p("Paragraph 9") + dxt_page)
+  let root : Array[view::View] = []
+  let t = dxt_open(f, keep=root)
+  t.run_for(3000.0)
+  t.wheel(500.0, 400.0, 10000000.0)
+  t.run_for(800.0)
+  debug_assert(dxt_drawn(t) == [9] && op_nodes(root[0]) < 200, "\{op_nodes(root[0])} nodes at the last of \{f.pages.length()} pages")
+  t.dispose()
+}
+
+test "docx: pages stand one under another in the middle, all made smaller where one is wider than the column" {
+  let f = dxt_read(dxt_p("first") + "<w:p><w:r><w:br w:type=\"page\"/><w:t>second</w:t></w:r></w:p>" + dxt_page)
+  let at = fn(w : Double, words : String) -> (Double, Double) {
+    let t = dxt_open(f, w~, h=2000.0)
+    t.run_for(300.0)
+    let mut out = (-1.0, -1.0)
+    for d in t.drawn() {
+      if d.words == words {
+        out = (d.x, d.y)
+      }
+    }
+    t.dispose()
+    out
+  }
+  let (x, y) = at(1000.0, "first")
+  debug_assert(dxt_near(x, 200.0 + 60.5), "in the middle: \{x}")
+  debug_assert(dxt_near(at(1000.0, "second").1 - y, 816.0, by=0.6), "the next page 16 px under: \{at(1000.0, "second").1 - y}")
+  let (x, y) = at(300.0, "first")
+  debug_assert(dxt_near(x, 30.25) && dxt_near(at(300.0, "second").1 - y, 408.0, by=0.6), "half as big: \{x}")
+}
+
+test "docx: a document's faces and pictures are let go of with it" {
+  let taken = fn() -> Int {
+    let mut n = 0
+    for f in docx_faces {
+      n = n + f.1
+    }
+    n
+  }
+  let before = taken()
+  let f = dxt_doc(dxt_pictured(dxt_pic("p0", 20, 20) + "<w:p>" + dxt_r("set", "<w:rFonts w:ascii=\"Georgia\"/>") + "</w:p>" + dxt_page, [("media/a.png", sample_png())]))
+  // (the app goes on without it: as a preview, and as a chat card's picture)
+  for card in [false, true] {
+    let open = signals::signal(true)
+    let t = ui::Tester::tree(fn(r : view::View) {
+      r.show(fn() { open.get() }, fn(v : view::View) {
+        let _ = v.fill()
+        if card { docx_card_node(v, f, fn() { 400.0 }, fn() { 300.0 }) } else { docx_node(v, f, fn(_u : String) { () }) }
+      })
+    }, w=800.0, h=600.0, theme=comma_ui::ui_theme, platform=0)
+    t.run_for(200.0)
+    let mut key = ""
+    for d in t.drawn() {
+      match d.image { Some((k, _, _)) => key = k; None => () }
+    }
+    let held = taken()
+    debug_assert(key != "" && ui::has_image(key), "its picture is held")
+    open.set(false)
+    t.run_for(1000.0)
+    debug_assert(!ui::has_image(key) && taken() == before, "let go of: \{taken()} faces of \{held}, \{before} before")
+    t.dispose()
+  }
+}
+
+// ---- Bounds
+
+test "docx: a document past its bounds is shown as far as they go, and says so" {
+  let f = dxt_read(dxt_again("<w:p/>", docx_blocks_max + 5))
+  debug_assert(f.cut && docx_said(f).length() == docx_blocks_max, "\{docx_said(f).length()} paragraphs")
+  let t = dxt_open(f)
+  t.run_for(50.0)
+  debug_assert(shows(t, msg("file_preview_docx_cut")), "said over the pages: " + drawn_words(t).join("|"))
+  t.dispose()
+  let g = dxt_read(dxt_p("short"))
+  let t = dxt_open(g)
+  t.run_for(50.0)
+  debug_assert(!g.cut && !shows(t, msg("file_preview_docx_cut")), "not of a whole one")
+  t.dispose()
+  let count = fn(f : WordFile) -> Int {
+    let all : Array[WordPara] = []
+    for p in f.pages {
+      for x in p.flows {
+        dxt_paras(x.blocks, all)
+      }
+    }
+    let mut n = 0
+    for p in all {
+      n = n + p.pieces.length()
+    }
+    n
+  }
+  let runs = dxt_read("<w:p>" + dxt_again("<w:r><w:t>a</w:t></w:r>", docx_pieces_max + 5) + "</w:p>")
+  debug_assert(runs.cut && count(runs) == docx_pieces_max, "\{count(runs)} runs")
+  // (words one run holds, cut in many by its own look or its lines)
+  for look in ["<w:smallCaps/>", ""] {
+    let one = dxt_read("<w:p>" + dxt_r(dxt_again(if look == "" { "a\n" } else { "aB" }, docx_pieces_max), look) + "</w:p>")
+    debug_assert(one.cut && count(one) <= docx_pieces_max, "\{count(one)} pieces of one run")
+  }
+  let rows = dxt_read("<w:tbl>" + dxt_again("<w:tr/>", docx_blocks_max + 5) + "</w:tbl>")
+  debug_assert(rows.cut, "rows of nothing")
+}
+
+test "docx: a header counts on each page it is on, and is read once" {
+  let refs = "<w:sectPr><w:headerReference w:type=\"default\" r:id=\"h\"/></w:sectPr>"
+  let pages = 60
+  let head = 500
+  let f = dxt_read(dxt_again("<w:p><w:r><w:br w:type=\"page\"/></w:r></w:p>", pages) + refs, parts=[
+    ("word/_rels/document.xml.rels", ct_head + "<Relationships><Relationship Id=\"h\" Type=\"h\" Target=\"header1.xml\"/></Relationships>"),
+    ("word/header1.xml", ct_head + "<w:hdr " + dxt_ns + ">" + dxt_again("<w:p/>", head) + "</w:hdr>"),
+  ])
+  let mut n = 0
+  for p in f.pages {
+    n = n + p.head.length()
+  }
+  debug_assert(f.cut && n <= docx_blocks_max && n > docx_blocks_max - 2 * head, "\{n} of them in \{f.pages.length()} pages")
+}
+
+test "docx: a section's properties are walked once, not again for each of its pages" {
+  let pages = 8000
+  let f = dxt_read(dxt_again("<w:p><w:r><w:br w:type=\"page\"/></w:r></w:p>", pages) + dxt_p("end") + "<w:sectPr>" + dxt_again("<w:x/>", 5000) + "<w:headerReference w:type=\"default\" r:id=\"h\"/></w:sectPr>", parts=[
+    ("word/_rels/document.xml.rels", ct_head + "<Relationships><Relationship Id=\"h\" Type=\"h\" Target=\"header1.xml\"/></Relationships>"),
+    ("word/header1.xml", ct_head + "<w:hdr " + dxt_ns + "><w:p/></w:hdr>"),
+  ])
+  debug_assert(!f.cut && f.pages.length() == pages + 1 && f.pages[pages].head.length() == 1, "\{f.pages.length()} pages")
+}
+
+test "docx: a package a renderer does not open is not read" {
+  let many = [("word/document.xml", ct_head + "<w:document " + dxt_ns + "><w:body>" + dxt_p("here") + "</w:body></w:document>")]
+  for i in 0..<docx_entries_max {
+    many.push(("x/\{i}", ""))
+  }
+  debug_assert(read_office("a.docx", op_package(many)) is OfficeDoc::OfficeUnread(_), "10,001 entries")
+  let _ = many.pop()
+  debug_assert(read_office("a.docx", op_package(many)) is OfficeDoc::WordDoc(_), "10,000 are")
+}
+
+test "docx: a reading let go of stops at the next block, run or part" {
+  let body = dxt_again("<w:p>" + dxt_again("<w:r><w:t>a</w:t></w:r>", 10) + "</w:p>", 200)
+  let read = fn(most : Int) -> (Int, Bool) {
+    let asked = signals::ref_new(0)
+    match zip::ZipReader::open(dxt_file(body, parts=[dxt_styles(dxt_again("<w:style w:type=\"paragraph\" w:styleId=\"a\"/>", 3))])) {
+      Ok(z) => {
+        let f = read_docx(z, fn() { asked.v = asked.v + 1; asked.v > most }, false)
+        (asked.v, f is Some(_))
+      }
+      Err(_) => abort("no package")
+    }
+  }
+  let (all, whole) = read(1000000000)
+  debug_assert(whole && all > 2000, "asked \{all} times")
+  for most in [0, 1, 5, 500, 1500] {
+    let (n, whole) = read(most)
+    // (each of what holds it asks once more on the way out)
+    debug_assert(!whole && n <= most + 16, "let go of at \{most}, asked \{n} times")
+  }
+}
+
+test "docx: a name, an address or a length no document has is as if not said" {
+  let long = dxt_again("n", 300)
+  let styles = dxt_styles("<w:style w:type=\"paragraph\" w:styleId=\"" + long + "\"><w:rPr><w:b/></w:rPr></w:style><w:style w:type=\"paragraph\" w:styleId=\"Two\"><w:rPr><w:i/></w:rPr></w:style><w:style w:type=\"paragraph\" w:styleId=\"Two\"><w:rPr><w:b/></w:rPr></w:style>")
+  let f = dxt_read(dxt_p("styled", look="<w:pStyle w:val=\"" + long + "\"/>") + dxt_p("twice", look="<w:pStyle w:val=\"Two\"/>") + "<w:p><w:hyperlink r:id=\"a\"><w:r><w:t>linked</w:t></w:r></w:hyperlink></w:p>" + dxt_p("far", look="<w:spacing w:before=\"2000000000\"/><w:ind w:left=\"-2000000000\"/>") + "<w:p>" + dxt_r("font", "<w:rFonts w:ascii=\"" + long + "\"/>") + "</w:p>", parts=[
+    styles,
+    ("word/_rels/document.xml.rels", ct_head + "<Relationships><Relationship Id=\"a\" Type=\"h\" Target=\"https://example.com/" + dxt_again("a", 8192) + "\" TargetMode=\"External\"/></Relationships>"),
+  ])
+  debug_assert(dxt_look(f, "styled").weight == 400 && dxt_look(f, "font").font == -1 && f.links.length() == 0, "no style, font or link: \{dxt_look(f, "styled").weight} \{dxt_look(f, "font").font} \{f.links.length()}")
+  debug_assert(dxt_look(f, "twice").italic && dxt_look(f, "twice").weight == 400, "a style said twice is its first")
+  let all : Array[WordPara] = []
+  dxt_paras(f.pages[0].flows[0].blocks, all)
+  debug_assert(all[3].top == 4096.0 && all[3].left == -4096.0, "\{all[3].top} \{all[3].left}")
+}
+
+test "docx: things taller than a strip are made only where they are in view, however many" {
+  let f = dxt_read(dxt_again(dxt_p("tall", look="<w:spacing w:line=\"12000\" w:lineRule=\"exact\"/><w:pBdr><w:left w:val=\"single\" w:sz=\"8\" w:color=\"00AA00\"/></w:pBdr>"), 400) + dxt_page)
+  let root : Array[view::View] = []
+  let t = dxt_open(f, keep=root)
+  t.run_for(800.0)
+  debug_assert(op_nodes(root[0]) < 200, "\{op_nodes(root[0])} nodes")
+  t.dispose()
+  // (and words set over one another in one place)
+  let g = dxt_read(dxt_again(dxt_p("over", look="<w:spacing w:line=\"0\" w:lineRule=\"exact\"/>"), 15000) + dxt_page)
+  let root : Array[view::View] = []
+  let t = dxt_open(g, keep=root)
+  t.run_for(800.0)
+  debug_assert(op_nodes(root[0]) < 4 * docx_band_most, "\{op_nodes(root[0])} nodes")
+  t.dispose()
+}
+
+// ---- How much is done at once
+
+// (words no two alike, `bytes` of them)
+fn dxt_many(bytes : Int) -> String {
+  let sb = StringBuilder()
+  for i in 0..<(bytes / 7) {
+    let mut v = i
+    for _k in 0..<6 {
+      sb.write_char((0x61 + v % 26).unsafe_to_char())
+      v = v / 26
+    }
+    sb.write_char(' ')
+  }
+  sb.to_string()
+}
+
+fn dxt_han(n : Int) -> String {
+  let sb = StringBuilder()
+  for i in 0..<n {
+    sb.write_char((0x4E00 + (i * 7) % 20000).unsafe_to_char())
+  }
+  sb.to_string()
+}
+
+fn dxt_nested(inner : String, deep : Int) -> String {
+  let mut s = inner
+  for _i in 0..<deep {
+    s = "<w:tbl><w:tr><w:tc>" + s + "<w:p/></w:tc></w:tr></w:tbl>"
+  }
+  s
+}
+
+let dxt_both : String = "<w:jc w:val=\"both\"/>"
+
+// How a document was set a frame at a time: the steps, the most new words any of them measured and things any of them set,
+// and all the work.
+struct DxtSteps {
+  steps : Int
+  words : Int
+  things : Int
+  worked : Int
+}
+
+fn dxt_steps(f : WordFile) -> DxtSteps {
+  let bits : Array[Int] = Array::make(f.fonts.length(), 0)
+  let t = ui::Tester::tree(fn(_r : view::View) { }, w=100.0, h=100.0, theme=comma_ui::ui_theme, platform=0)
+  let d = DocxSet::new(f, bits)
+  d.starts(816.0)
+  debug_assert(d.meter.worked == 0, "nothing measured before the first step")
+  let things = fn() -> Int {
+    let mut n = 0
+    for p in d.pages {
+      match p.set { Some(s) => n = n + s.items.length(); None => () }
+    }
+    n
+  }
+  let mut n = 0
+  let mut words = 0
+  let mut most = 0
+  while !d.all_set() && n < 100000 {
+    let (a, b) = (d.meter.widths.length(), things())
+    d.step(docx_step, 0.0, 1.0)
+    let (c, e) = (d.meter.widths.length(), things())
+    words = if c - a > words { c - a } else { words }
+    most = if e - b > most { e - b } else { most }
+    n = n + 1
+  }
+  debug_assert(d.all_set(), "all set in \{n} steps")
+  t.dispose()
+  DxtSteps::{ steps: n, words, things: most, worked: d.meter.worked }
+}
+
+test "docx: however a document's words stand, a frame measures no more of them than its share" {
+  let bytes = 200000
+  let words = dxt_many(bytes)
+  let rows = StringBuilder()
+  for i in 0..<400 {
+    rows.write_string("<w:tr>" + dxt_tc(words.slice(i * 490, i * 490 + 245).to_string()) + dxt_tc(words.slice(i * 490 + 245, i * 490 + 490).to_string()) + "</w:tr>")
+  }
+  let cols = "<w:sectPr><w:pgSz w:w=\"9000\" w:h=\"12000\"/><w:cols w:num=\"3\" w:space=\"300\"/></w:sectPr>"
+  let frame = "<w:framePr w:dropCap=\"drop\" w:lines=\"3\"/>"
+  let floating = "<w:tbl><w:tblPr><w:tblpPr w:leftFromText=\"100\"/></w:tblPr><w:tr>" + dxt_tc(words) + "</w:tr></w:tbl><w:p/>"
+  for x in [
+    ("a paragraph", dxt_p(words) + dxt_page), ("set to both edges", dxt_p(words, look=dxt_both) + dxt_page), ("in tables in tables", dxt_nested(dxt_p(words), 7) + dxt_page),
+    ("a table's rows", "<w:tbl>" + rows.to_string() + "</w:tbl>" + dxt_page), ("in columns", dxt_p(words) + cols), ("on a page of no size", dxt_nested(dxt_p(words), 3)),
+    ("a dropped capital", dxt_p(words, look=frame) + dxt_page), ("a table at a side", floating + dxt_page),
+  ] {
+    let s = dxt_steps(dxt_read(x.1))
+    // (a word of six letters is so much of a step's work, and one chunk may go past that)
+    debug_assert(s.words <= docx_step / (6 + docx_word_work) + docx_chunk / 7 + 8, x.0 + ": \{s.words} new words in one step of \{s.steps}")
+    debug_assert(s.steps > bytes / (2 * docx_step), x.0 + ": \{s.steps} steps")
+  }
+  let han = dxt_steps(dxt_read(dxt_nested(dxt_p(dxt_han(60000), look=dxt_both), 3) + dxt_page))
+  debug_assert(han.words <= docx_step / (3 + docx_word_work) + docx_chunk / 3 + 8 && han.steps > 30, "\{han.words} new letters in one step of \{han.steps}")
+}
+
+test "docx: what is in tables in tables is measured once and set once, however deep" {
+  let words = dxt_many(60000)
+  let one = dxt_steps(dxt_read(dxt_nested(dxt_p(words), 1) + dxt_page)).worked
+  let seven = dxt_steps(dxt_read(dxt_nested(dxt_p(words), 7) + dxt_page)).worked
+  debug_assert(seven < one * 5 / 4, "\{one} of work in one, \{seven} in seven")
+}
+
+test "docx: things set are carried from table to table and to the page a part at a time" {
+  // (80,000 lines of a letter, each a few things, in one cell; and at the foot of the page)
+  let lines = "<w:p><w:r><w:t>" + dxt_again("a ", 40000) + "</w:t></w:r></w:p>"
+  let thin = "<w:p><w:pPr><w:ind w:right=\"8900\"/></w:pPr><w:r><w:t>" + dxt_again("a ", 40000) + "</w:t></w:r></w:p>"
+  for body in [dxt_nested(thin, 4), thin, lines] {
+    let s = dxt_steps(dxt_read(body + dxt_page))
+    debug_assert(s.things <= 2 * docx_step, "\{s.things} things in one step of \{s.steps}")
+  }
+}
+
+test "docx: a long paragraph's lines are each as full as they can be, wherever it was cut to be measured" {
+  // (what is measured at once ends within a word, at each place of a line in turn, the line a letter
+  // narrower each time)
+  let all = dxt_many(9000)
+  for shift in 0..<24 {
+    let words = "one " + all.slice(7 * shift, all.length()).to_string()
+    let look = "<w:ind w:right=\"\{shift % 7 * 120}\"/>" + (if shift % 2 == 0 { "" } else { dxt_both })
+    let p = dxt_set(dxt_read(dxt_p(words, look~) + dxt_page), most=1)[0]
+    let lines : Array[(Double, String, Double)] = []
+    for i in p.items {
+      match i.what {
+        SetWhat::SetWords(s, _, _) => {
+          let n = lines.length()
+          if n > 0 && lines[n - 1].0 == i.y {
+            lines[n - 1] = (i.y, lines[n - 1].1 + s, lines[n - 1].2 + i.w)
+          } else {
+            lines.push((i.y, s, i.w))
+          }
+        }
+        _ => ()
+      }
+    }
+    let said = StringBuilder()
+    for i, l in lines {
+      said.write_string(l.1)
+      debug_assert(l.1.ends_with(" "), "line \{i} ends between two words: " + l.1)
+      // (words alike in width: as many in each line)
+      debug_assert(i == 0 || i == lines.length() - 1 || l.1.length() == lines[1].1.length(), "line \{i} holds \{l.1.length()} bytes, the second \{lines[1].1.length()}")
+    }
+    debug_assert(said.to_string() == words, "all of it is there: \{said.to_string().length()} bytes of \{words.length()}")
+  }
+}
+
+test "docx: a word longer than is measured at once goes on in its line, broken between its letters" {
+  let word = dxt_again("m", 20000)
+  let p = dxt_set(dxt_read(dxt_p("so " + word + " on") + dxt_page), most=1)[0]
+  let lines : Map[Int, Int] = Map::new()
+  let mut last = 0
+  let mut all = 0
+  for i in p.items {
+    match i.what {
+      SetWhat::SetWords(s, _, _) => {
+        let k = i.y.to_int()
+        lines.set(k, lines.get(k).unwrap_or(0) + s.length())
+        last = if k > last { k } else { last }
+        all = all + s.length()
+      }
+      _ => ()
+    }
+  }
+  let mut full = 0
+  for k in lines.keys() {
+    full = if lines.get(k).unwrap_or(0) > full { lines.get(k).unwrap_or(0) } else { full }
+  }
+  let mut short = 0
+  for k in lines.keys() {
+    if k != last && lines.get(k).unwrap_or(0) < full - 1 {
+      short = short + 1
+    }
+  }
+  // (the line before the word, the only one not filled)
+  debug_assert(all == 20006 && short <= 1, "\{short} lines not full of \{lines.length()}, \{all} letters")
+}
+
+test "docx: what is not seen does not make a line without end" {
+  for blank in [" ", "\u{200B}"] {
+    let p = dxt_set(dxt_read(dxt_p("before" + dxt_again(blank, 60000) + "after") + dxt_page), most=1)[0]
+    let mut most = 0
+    let mut n = 0
+    for i in p.items {
+      match i.what {
+        SetWhat::SetWords(s, _, _) => { n = n + 1; most = if s.length() > most { s.length() } else { most } }
+        _ => ()
+      }
+    }
+    debug_assert(most <= docx_line_most + 2 * docx_chunk && n <= 3, "\{n} lines, the longest of \{most} bytes")
+    debug_assert(p.at("before").1 <= p.at(if blank == " " { "after" } else { "before" }).1, "in their order")
+  }
+}
+
+test "docx: a page that says no width is as wide as what is on it, up to its room, and the width it has before that is its room's" {
+  let none = "<w:sectPr><w:pgMar w:left=\"900\" w:right=\"900\"/></w:sectPr>"
+  let wide = fn(body : String) -> Double { dxt_set(dxt_read(body + none), room=700.0)[0].w }
+  let one = wide(dxt_p("short"))
+  debug_assert(one > 121.0 && one < 250.0 && wide(dxt_p("short words")) > one && wide(dxt_p(dxt_many(3000))) == 700.0, "\{one} \{wide(dxt_p("short words"))} \{wide(dxt_p(dxt_many(3000)))}")
+  // (and no more of it is measured than there is time for)
+  debug_assert(wide(dxt_again(dxt_p("a"), 100)) < 250.0 && wide(dxt_again(dxt_p("a"), 15000)) == 700.0, "\{wide(dxt_again(dxt_p("a"), 100))} \{wide(dxt_again(dxt_p("a"), 15000))}")
+  let d = DocxSet::new(dxt_read(dxt_p("short") + none), [])
+  d.starts(700.0)
+  debug_assert(d.sizes[0].0 == 700.0 && d.widest == 0.0, "\{d.sizes[0].0} \{d.widest}")
+}
+
+test "docx: a picture most of which is cut off is held no larger than its room is worth" {
+  let f = dxt_doc(dxt_pictured(dxt_pic("p0", 100, 50) + dxt_pic("p0", 100, 50, crop="<a:srcRect l=\"99000\" t=\"99000\"/>") + dxt_pic("p0", 400, 400, crop="<a:srcRect l=\"99000\"/>") + dxt_page, [("media/a.png", sample_png())]))
+  let t = dxt_open(f)
+  t.run_for(200.0)
+  let out : Array[(Double, Int)] = []
+  let said = StringBuilder()
+  for d in t.drawn() {
+    match d.image { Some((_, _, most)) => { out.push((d.w, most)); said.write_string(" \{d.w} at \{most}") }; None => () }
+  }
+  debug_assert(out.length() == 3 && out[0].0 == 100.0 && out[0].1 >= 200 && out[1].0 > 9000.0 && out[1].1 == 1600 && out[2].1 == docx_shot_px, said.to_string())
+  t.dispose()
+}
+
+// (a chat card's picture of `f`, 400 by `tall`)
+fn dxt_card(f : WordFile, tall : Double) -> ui::Tester {
+  comma_ui::set_dark(Some(false))
+  ui::Tester::tree(fn(r : view::View) {
+    let _ = r.box(fn(v : view::View) -> Unit {
+      let _ = v.fill()
+      docx_card_node(v, f, fn() { 400.0 }, fn() { tall })
+    })
+  }, w=400.0, h=tall, theme=comma_ui::ui_theme, platform=0)
+}
+
+test "docx: a chat card's picture is set a part a frame too, till it is full or has had its share" {
+  let shown = fn(t : ui::Tester) -> Int {
+    let mut n = 0
+    for d in t.drawn() {
+      if d.words != "" && d.alpha > 0.0 {
+        n = n + 1
+      }
+    }
+    n
+  }
+  let body = StringBuilder()
+  let words = dxt_many(120000)
+  for i in 0..<300 {
+    body.write_string(dxt_p(words.slice(i * 399, i * 399 + 399).to_string()))
+  }
+  let t = dxt_card(dxt_read(body.to_string() + dxt_page), 6000.0)
+  let first = shown(t)
+  t.run_for(3000.0)
+  debug_assert(first > 0 && shown(t) > first + 50, "\{first} lines at first, \{shown(t)} then")
+  t.dispose()
+  // (a table is on the page once all of it is set: one within the share, one past it)
+  for x in [(40000, true), (400000, false)] {
+    let t = dxt_card(dxt_read(dxt_nested(dxt_p(dxt_many(x.0)), 1) + dxt_page), 300.0)
+    debug_assert(shown(t) == 0, "\{x.0} bytes are not set at once")
+    t.run_for(20000.0)
+    debug_assert((shown(t) > 0) == x.1, "\{shown(t)} lines of \{x.0} bytes")
+    t.dispose()
+  }
+}
+
+// ---- The bounds of what is read
+
+// (the package `b`, each of these entries said to be so many bytes unpacked)
+fn dxt_claims(b : Bytes, sizes : Array[(String, Int)]) -> Bytes {
+  let out = Bytes::new(b.length())
+  for i in 0..<b.length() {
+    out[i] = b[i]
+  }
+  let at = fn(i : Int) -> Int { b[i].to_int() }
+  let mut i = 0
+  while i + 46 <= b.length() {
+    if at(i) == 0x50 && at(i + 1) == 0x4B && at(i + 2) == 1 && at(i + 3) == 2 {
+      let n = at(i + 28) + at(i + 29) * 256
+      let sb = StringBuilder()
+      for k in 0..<n {
+        sb.write_char(at(i + 46 + k).unsafe_to_char())
+      }
+      for s in sizes {
+        if s.0 == sb.to_string() {
+          for k in 0..<4 {
+            out[i + 24 + k] = ((s.1 >> (8 * k)) & 0xFF).to_byte()
+          }
+        }
+      }
+      i = i + 46 + n
+    } else {
+      i = i + 1
+    }
+  }
+  out
+}
+
+test "docx: a package said to unpack to more than half a gigabyte is not read" {
+  let parts : Array[(String, String)] = []
+  let sizes : Array[(String, Int)] = []
+  for i in 0..<4 {
+    parts.push(("x/\{i}", "x"))
+    sizes.push(("x/\{i}", 134217728))
+  }
+  let b = dxt_file(dxt_p("here"), parts~)
+  debug_assert(read_office("a.docx", dxt_claims(b, sizes)) is OfficeDoc::OfficeUnread(_), "512 MB and a little")
+  let _ = sizes.pop()
+  debug_assert(read_office("a.docx", dxt_claims(b, sizes)) is OfficeDoc::WordDoc(_), "384 MB")
+}
+
+test "docx: past 64 MB of its parts no more are read, the document's own counted" {
+  let refs = StringBuilder()
+  let rels = StringBuilder()
+  let parts : Array[(String, String)] = []
+  let sizes : Array[(String, Int)] = []
+  // (the renderer puts the second section on the first one's page: four headers of the five are read)
+  for i in 0..<5 {
+    refs.write_string(dxt_p("page \{i}", look="<w:sectPr><w:pgSz w:w=\"\{9000 + i}\" w:h=\"12000\"/><w:headerReference w:type=\"default\" r:id=\"h\{i}\"/></w:sectPr>"))
+    rels.write_string("<Relationship Id=\"h\{i}\" Type=\"h\" Target=\"header\{i}.xml\"/>")
+    parts.push(("word/header\{i}.xml", ct_head + "<w:hdr " + dxt_ns + ">" + dxt_p("head") + "</w:hdr>"))
+    sizes.push(("word/header\{i}.xml", 15900000))
+  }
+  parts.push(("word/_rels/document.xml.rels", ct_head + "<Relationships>" + rels.to_string() + "</Relationships>"))
+  let cut = fn(more : Int) -> Bool {
+    dxt_doc(dxt_claims(dxt_file("<!--" + dxt_again("x", more) + "-->" + refs.to_string(), parts~), sizes)).cut
+  }
+  debug_assert(!cut(10), "63.6 MB of headers")
+  debug_assert(cut(4000000), "and a document of 4 MB")
+}
+
+test "docx: each part is asked for only while the reading goes on" {
+  let asks = fn(n : Int, there : Bool) -> Int {
+    let body = StringBuilder()
+    let rels = StringBuilder()
+    let parts : Array[(String, String)] = []
+    for i in 0..<n {
+      body.write_string(dxt_p("page \{i}", look="<w:sectPr><w:pgSz w:w=\"\{9000 + i}\" w:h=\"12000\"/><w:headerReference w:type=\"default\" r:id=\"h\{i}\"/></w:sectPr>"))
+      rels.write_string("<Relationship Id=\"h\{i}\" Type=\"h\" Target=\"header\{i}.xml\"/>")
+      if there {
+        parts.push(("word/header\{i}.xml", ct_head + "<w:hdr " + dxt_ns + "></w:hdr>"))
+      }
+    }
+    parts.push(("word/_rels/document.xml.rels", ct_head + "<Relationships>" + rels.to_string() + "</Relationships>"))
+    let asked = signals::ref_new(0)
+    match zip::ZipReader::open(dxt_file(body.to_string(), parts~)) {
+      Ok(z) => { let _ = read_docx(z, fn() { asked.v = asked.v + 1; false }, false) }
+      Err(_) => abort("no package")
+    }
+    asked.v
+  }
+  debug_assert(asks(30, true) > asks(30, false) + 20, "\{asks(30, true)} times, \{asks(30, false)} with no headers there")
+}
+
+test "docx: the rules of its styles are looked through only so many times" {
+  let styles = StringBuilder()
+  let body = StringBuilder()
+  for i in 0..<3000 {
+    styles.write_string("<w:style w:type=\"paragraph\" w:styleId=\"s\{i}\"><w:pPr><w:jc w:val=\"right\"/></w:pPr></w:style>")
+    body.write_string("<w:p><w:pPr><w:pStyle w:val=\"s\{i}\"/></w:pPr></w:p>")
+  }
+  let f = fn(deep : Int) -> Bool { dxt_read(dxt_nested(body.to_string(), deep) + dxt_page, parts=[dxt_styles(styles.to_string())]).cut }
+  debug_assert(!f(1) && f(7), "in one table it is whole, in seven it is not")
+}
+
+test "docx: pictures past 32 MB in all are empty rooms" {
+  let head = sample_png()
+  let png = Bytes::new(17000000)
+  for i in 0..<head.length() {
+    png[i] = head[i]
+  }
+  let f = dxt_doc(dxt_pictured(dxt_pic("p0", 10, 10) + dxt_pic("p1", 10, 10) + dxt_page, [("media/a.png", png), ("media/b.png", png)]))
+  debug_assert(f.pictures.length() == 1 && f.cut, "\{f.pictures.length()} pictures of 17 MB")
+}
+
+test "docx: tables in tables are read eight deep, a row 200 columns wide, a sheet of 5,000 styles" {
+  let deep = fn(n : Int) -> WordFile { dxt_read(dxt_nested(dxt_p("inmost"), n) + dxt_page) }
+  debug_assert(!deep(docx_depth_max).cut && docx_said(deep(docx_depth_max)).contains("inmost"), "eight")
+  debug_assert(deep(docx_depth_max + 1).cut && !docx_said(deep(docx_depth_max + 1)).contains("inmost"), "nine")
+  let row = fn(n : Int) -> WordFile { dxt_read("<w:tbl><w:tr>" + dxt_again(dxt_tc("c"), n) + "</w:tr></w:tbl>" + dxt_page) }
+  debug_assert(!row(docx_columns_max).cut && row(docx_columns_max + 5).cut && docx_said(row(docx_columns_max + 5)).length() == docx_columns_max, "\{docx_said(row(docx_columns_max + 5)).length()} cells")
+  let styles = StringBuilder()
+  for i in 0..<docx_styles_max {
+    styles.write_string("<w:style w:type=\"paragraph\" w:styleId=\"s\{i}\"" + (if i == docx_styles_max - 1 { "><w:rPr><w:b/></w:rPr></w:style>" } else { "/>" }))
+  }
+  styles.write_string("<w:style w:type=\"paragraph\" w:styleId=\"past\"><w:rPr><w:b/></w:rPr></w:style>")
+  let f = dxt_read(dxt_p("last", look="<w:pStyle w:val=\"s\{docx_styles_max - 1}\"/>") + dxt_p("after", look="<w:pStyle w:val=\"past\"/>") + dxt_page, parts=[dxt_styles(styles.to_string())])
+  debug_assert(dxt_look(f, "last").weight > 400 && dxt_look(f, "after").weight == 400, "\{dxt_look(f, "last").weight} \{dxt_look(f, "after").weight}")
+}
+
+test "docx: a header's words count on each page it is on" {
+  let f = dxt_read(dxt_again("<w:p><w:r><w:br w:type=\"page\"/></w:r></w:p>", 500) + "<w:sectPr><w:headerReference w:type=\"default\" r:id=\"h\"/></w:sectPr>", parts=[
+    ("word/_rels/document.xml.rels", ct_head + "<Relationships><Relationship Id=\"h\" Type=\"h\" Target=\"header1.xml\"/></Relationships>"),
+    ("word/header1.xml", ct_head + "<w:hdr " + dxt_ns + ">" + dxt_p(dxt_again("word ", 4000)) + "</w:hdr>"),
+  ])
+  // (20,000 bytes to each, of four million)
+  let mut n = 0
+  for p in f.pages {
+    n = n + p.head.length()
+  }
+  debug_assert(f.cut && n <= 201 && n > 150, "on \{n} pages of \{f.pages.length()}")
+}
+
+test "docx: only so many pictures at a paragraph's side are gone round" {
+  let side = "<w:r><w:drawing><wp:anchor xmlns:wp=\"w\"><wp:extent cx=\"9525\" cy=\"9525000\"/><wp:positionH><wp:align>left</wp:align></wp:positionH></wp:anchor></w:drawing></w:r>"
+  let x = fn(n : Int) -> Double { dxt_set(dxt_read("<w:p>" + dxt_again(side, n) + "<w:r><w:t>beside</w:t></w:r></w:p>" + dxt_page))[0].at("beside").0 }
+  debug_assert(dxt_near(x(10), 70.5) && dxt_near(x(docx_asides_max + 40), 60.5 + docx_asides_max.to_double()), "\{x(10)} \{x(docx_asides_max + 40)}")
+}

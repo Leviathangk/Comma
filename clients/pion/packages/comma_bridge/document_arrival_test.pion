@@ -1,0 +1,31 @@
+// Documents that come into the chat the person is in (ConversationView.tsx's `documentsSince`), through the core.
+
+import "comma_app_state"
+import "comma_core"
+import "signals"
+
+fn dv_message(seq : Int, who : String, name : String) -> String {
+  "{\"message_id\":\"m\{seq}\",\"seq\":\{seq},\"kind\":\"message\",\"actor_type\":\"" + who + "\",\"content\":[{\"type\":\"text\",\"text\":\"Here\"}" + (if name == "" { "" } else { ",{\"type\":\"file\",\"file_name\":\"" + name + "\",\"mime_type\":\"text/markdown\",\"size_bytes\":9}" }) + "]}"
+}
+
+fn dv_reads(r : Run, messages : Array[String]) -> Unit {
+  (r.b.ports.dispatch)(comma_core::CoreCmd::RefreshChat("t-doc"))
+  debug_assert(cub_answer_detail(r.app.host, "/v1/comma/groups/g_demo/conversations/t-doc", 200, "{\"id\":\"t-doc\",\"group_id\":\"g_demo\",\"title\":\"Plan\",\"status\":\"active\",\"kind\":\"agent_task\",\"messages\":[" + messages.join(",") + "]}"), "read")
+  r.b.sync()
+}
+
+test "P-566 arrival: only a document that comes while the chat is open opens, and an open one takes the next version" {
+  let r = signed_in()
+  let m = r.b.model
+  let tabs = fn() { signals::untracked(fn() { m.more.preview_tabs.get() }).tabs }
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-doc"))))
+  dv_reads(r, [dv_message(1, "agent", "old.md")])
+  debug_assert(m.more.chat_files.get().length() == 1 && tabs().length() == 0, "opening a chat opens none of its files")
+  dv_reads(r, [dv_message(1, "agent", "old.md"), dv_message(2, "user", "mine.md"), dv_message(3, "agent", "plan.md")])
+  debug_assert(tabs() == ["att:m3:1"] && m.right_sidebar_open.get(), "the Agent's, in front: " + tabs().join(" "))
+  dv_reads(r, [dv_message(1, "agent", "old.md"), dv_message(2, "user", "mine.md"), dv_message(3, "agent", "plan.md"), dv_message(4, "agent", "")])
+  debug_assert(tabs() == ["att:m3:1"], "nothing new")
+  r.b.act(comma_app_state::AppAction::ToggleRightSidebar)
+  dv_reads(r, [dv_message(3, "agent", "plan.md"), dv_message(4, "agent", ""), dv_message(5, "agent", "plan.md")])
+  debug_assert(tabs() == ["att:m5:1"] && !m.right_sidebar_open.get(), "its next version, the closed sidebar left closed: " + tabs().join(" "))
+}

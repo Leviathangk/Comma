@@ -68,6 +68,10 @@ pub enum LoginStage {
 }
 
 ///|
+/// How long Resend waits where nothing else is said (Login.tsx DEFAULT_LOGIN_COPY's countdown start).
+pub let resend_seconds : Int = 60
+
+///|
 /// A refusal sign-in shows: the address malformed (under the field), a server's words (under the stage, or under the
 /// code with a retry), Google's sign-in refused (under its button, which then says Retry Google sign-in), or a security
 /// check to pass first (CaptchaChallenge: a dialog over the stage).
@@ -77,6 +81,8 @@ pub enum LoginTrouble {
   BadEmail
   Refused(String)
   CodeRejected(String)
+  // The code's check got no answer: the same code may be sent again (Try again; LoginScreen.tsx `retrySameCode`).
+  CodeUnchecked(String)
   GoogleRefused(String)
   SecurityCheck
 }
@@ -88,9 +94,11 @@ pub enum LoginTrouble {
 /// (SessionRecoveryScreen: `auth_session_unconfirmed_title` over the problem's code, Try again).
 #derive(Eq)
 ///|
-/// Host OS permission status reported by the desktop host (P1-8: never fabricated on click).
+/// Host OS permission status reported by the desktop host (P1-8: never fabricated on click). `PermChecking`: the system
+/// has not answered yet (systemPermissions.ts `checking`); `PermUnreadable`: its answer could not be read at all.
 #derive(Eq)
 pub enum PermStatus {
+  PermChecking
   PermUnknown
   PermDenied
   PermGranted
@@ -107,8 +115,31 @@ pub struct HostPermissions {
   pub camera : PermStatus
   pub calendar : PermStatus
   pub location : PermStatus
+  // Accessibility and Screen Recording are being read again now: what is said of them is the last answer.
+  pub reading : Bool
 }
 
+/// What came of asking for grant `id`: whether its prompt or settings opened, and how many times it was answered (the
+/// same answer twice is still two).
+#derive(Eq)
+pub struct HostPermissionAsk {
+  pub id : String
+  pub opened : Bool
+  pub times : Int
+}
+
+///|
+/// How many times asking for grant `id` was answered.
+pub fn host_permission_asks(asked : Array[HostPermissionAsk], id : String) -> Int {
+  for a in asked {
+    if a.id == id {
+      return a.times
+    }
+  }
+  0
+}
+
+///|
 pub let host_permissions_default : HostPermissions = HostPermissions::{
   available: false,
   accessibility: PermStatus::PermUnknown,
@@ -118,6 +149,7 @@ pub let host_permissions_default : HostPermissions = HostPermissions::{
   camera: PermStatus::PermUnknown,
   calendar: PermStatus::PermUnknown,
   location: PermStatus::PermUnknown,
+  reading: false,
 }
 
 ///|
@@ -166,6 +198,7 @@ pub enum Effect {
   RenameAssistant(Int, String)
   // Ask the desktop host to open/request a system permission or refresh local compute status.
   RequestHostPermission(String)
+  ReadHostPermissions
   // Toggle workspace Share location (P1-267): host must authorize OS location & read coordinates before enabling.
   SetLocationSharing(Bool)
   LocalComputeRefresh
@@ -192,8 +225,8 @@ pub enum Effect {
   // and the model (a catalog model's id; "" Comma's built-in one, named).
   StartCloudTask(String, String, String, String)
   // A new Task on one of the account's own computers, over the device mesh (`stations.newTask`): its key, its first
-  // message, the station, and the run chosen (runtime, profile, model; "" its default).
-  StartComputerTask(String, String, String, String, String, String)
+  // message, the station, the run chosen (runtime, profile, model; "" its default) and its effort ("" its default).
+  StartComputerTask(String, String, String, String, String, String, String)
   // A Team Workspace's cloud Task bound to one of the member's computers (#7034): its key, its first message, the
   // computer's Connector device, and the cloud model (as `StartCloudTask`).
   StartWorkDeviceTask(String, String, String, String, String)
@@ -204,6 +237,13 @@ pub enum Effect {
   KeepNewTaskChoice(String, String)
   // The New task window's per-device still.fail runtime+model choice kept for the workspace (`dev_id`, `provider`, `model`).
   KeepNewTaskStillfailRun(String, String, String)
+  // The run (its key) and effort ("" its default) chosen on a computer, kept for the workspace: its station, run, effort.
+  KeepNewTaskStationRun(String, String, String)
+  // The run (its key) and effort ("" its default) chosen for a coding sandbox, kept for the workspace with its place:
+  // the place (`new_task_place_code`), run, effort.
+  KeepNewTaskSandboxRun(String, String, String)
+  // The same of a coding sandbox a Task was just made in, picked by the person or not: the host knows what runs it.
+  KeepNewTaskSandboxNow(NewTaskTarget)
   SignOut
   // A card's answer: the card and the choice or option picked ("" skipped, or a question answered by its Other words
   // alone: its whole answer is its state, `AppModel::card_state`).
@@ -317,6 +357,12 @@ pub enum AppAction {
   Navigate(Route)
   // The computer-use card's history to follow again (its chat, its Worker, the switch changed): `computer_use_read`.
   FollowComputerUse
+  // The person's computers shown outside Settings (a screen's card in a message), or one fewer: read while any is.
+  WatchComputers(Bool)
+  // What a Task can be switched to shown (its dialog or its blocked card), or no more: the person's computers read as
+  // `WatchComputers`, and the workspace's models while it is being set up.
+  WatchTaskRuns(Bool)
+  TaskRunModelsLoaded(TaskRunModels)
   ReplaceRoute(Route)
   // A screenshot asked about (the screen panel it was taken in, its PNG): held to mark in that panel, as the corner's
   // thumbnail is (ScreenStreamPanel.tsx `holdPicture`).
@@ -367,6 +413,8 @@ pub enum AppAction {
   LoginSettled
   // The server said to wait on this address so many seconds (429 `retry-after`).
   LoginCooldown(String, Int)
+  // Another code for the address on the code step may be asked for in so many seconds, as the core counts them.
+  LoginResendIn(Int)
   // The session as the sign-in page shows it, and whether a sign-out still waits on the server (revocation pending).
   SessionShown(SessionGate, Bool)
   // Try again on the session's problem.
@@ -389,6 +437,10 @@ pub enum AppAction {
   // Host OS permission status & local compute state (P1-8, P1-10, P1-187, P1-267).
   HostPermissionsLoaded(HostPermissions)
   RequestHostPermission(String)
+  // Whether the system's prompt or settings opened for the grant last asked for (`RequestHostPermission`).
+  HostPermissionAsked(String, Bool)
+  // The grants read again from the system, now.
+  ReadHostPermissions
   SetLocationSharing(Bool)
   LocationSharingLoaded(Bool, Bool)
   LocalComputeLoaded(LocalComputeState)
@@ -600,6 +652,11 @@ pub enum AppAction {
   ChooseSuggestion(String, String)
   // The message the next send of its thread replies to, or none.
   SetReplyTarget(ReplyTarget)
+  // A card waiting for the person answered in its message's reply thread: the message, which of how many such cards it
+  // is, and whether it takes over from the thread open now (`ReplyThread`).
+  OpenCardThread(ReplyTarget, Option[(Int, Int)], Bool)
+  // The person pressed or typed in the reply thread open on a conversation, or in its composer.
+  ReplyThreadTouched(String)
   ClearReplyTarget
   // A conversation's reply thread has a layer to show in (true as one is made over it, false as it is let go): only
   // there does a thread stay open after its first reply (`AppModel::take_reply_to`).
@@ -640,9 +697,16 @@ pub enum AppAction {
   // What the window's place depends on: the account's stations once its machines are known (None while they are read),
   // each with whether it is reached now, and whether the still.fail devices are known (an answer came, empty or not).
   NewTaskPlacesKnown(Option[Array[(String, Bool)]], Bool)
-  // What can run a new Task on a computer, as its station said (`stations.profiles`); the one chosen (its key).
+  // What can run a new Task on a computer, as its station said (`stations.profiles`); the one chosen (its key) and
+  // its reasoning effort ("" its default); what was chosen on each computer in the workspace, put back
+  // (`new_task_station_runs`).
   NewTaskComputerRunsLoaded(NewTaskComputerRuns)
-  NewTaskComputerRun(String)
+  NewTaskComputerRun(String, String)
+  NewTaskStationRunsRestore(Array[(String, String, String)])
+  // What runs a new Task's coding sandbox: the one chosen (its key) and its reasoning effort ("" its default); what was
+  // chosen in the workspace, put back.
+  NewTaskSandboxRun(String, String)
+  NewTaskSandboxRunRestore(String, String)
   // The computers a Team Workspace's Task can be bound to now: each online station's id, or a `work-device:` place,
   // with its Connector device (`deviceOfStation`); one offline is not among them.
   NewTaskComputerDevices(Array[(String, String)])
@@ -701,6 +765,8 @@ pub struct AppModel {
   // versions whose edits went with a message of a thread, until it is in or let go (document_versions.pion).
   doc_edits_held : signals::Signal[Option[Array[DocEdit]]]
   mut doc_carried : Array[(String, String)]
+  // The pictures a person put in a chat's documents, for the message that carries them (document_pictures.pion).
+  doc_pictures : Array[DocPictureStaged]
   attachment_order : Map[String, Int]
   mut attachment_order_seq : Int
   route : signals::Signal[Route]
@@ -732,8 +798,8 @@ pub struct AppModel {
   google_retry : signals::Signal[Bool]
   // The address the server said to wait on, the seconds it said, and a count that moves with each time it said so.
   login_cooldown : signals::Signal[(String, Int, Int)]
-  // How many codes have been sent (or gone back to): Resend's countdown starts again with each.
-  code_sent : signals::Signal[Int]
+  // The seconds Resend waits, and a count that moves each time they are said: its countdown starts again with each.
+  resend_wait : signals::Signal[(Int, Int)]
   session_gate : signals::Signal[SessionGate]
   revocation_pending : signals::Signal[Bool]
   tasks : signals::Signal[Array[TaskItem]]
@@ -838,6 +904,12 @@ pub struct AppModel {
   settings_net : signals::Signal[SettingsNet]
   // Settings › Devices as the core read it (devices_state.pion).
   devices : signals::Signal[DevicesFeed]
+  // How many outside Settings show the person's computers now (`WatchComputers`).
+  computers_watched : signals::Signal[Int]
+  // How many show what a Task can be switched to now (`WatchTaskRuns`), and the models it can inside Comma
+  // (task_details.pion).
+  task_runs_watched : signals::Signal[Int]
+  task_run_models : signals::Signal[TaskRunModels]
   // Add device's Bluetooth setup of a Comma device (device_setup.pion).
   device_setup : signals::Signal[DeviceSetupFeed]
   // Add device's ask for the Router's help (devices_state.pion `RouterAsk`).
@@ -931,9 +1003,10 @@ pub struct AppModel {
   // stations already tried and found to have no runnable profiles during this New task window.
   mut new_task_auto_computer : String
   new_task_exhausted_auto : Array[String]
-  // The computer's runs the window shows, and the one chosen ("" its first).
+  // The computer's runs the window shows, and the run and effort last chosen on each computer in the workspace
+  // (`(station, run key, effort)`, 32 at most; newTaskChoice.ts `stationRuns`, `stationEfforts`).
   new_task_computer : signals::Signal[NewTaskComputerRuns]
-  new_task_computer_pick : signals::Signal[String]
+  new_task_station_runs : signals::Signal[Array[(String, String, String)]]
   new_task_computer_devices : signals::Signal[Array[(String, String)]]
   // Per-device still.fail runtime+model choices `(device_id, provider, model)` kept for the workspace (capped at 32).
   new_task_stillfail_models : signals::Signal[Array[(String, String, String)]]
@@ -946,7 +1019,8 @@ pub struct AppModel {
   // (none of them read yet: the model chip spins in place of its mark, NewStationTaskDialog.tsx PropertyChip `loading`)
   new_task_models_loading : signals::Signal[Bool]
   new_task_pending : signals::Signal[Array[NewTaskPending]]
-  new_task_sandbox_run : signals::Signal[String]
+  // (the run chosen for a coding sandbox, its key ("" none: the first), and its reasoning effort ("" its default))
+  new_task_sandbox_run : signals::Signal[(String, String)]
   mut new_task_stays : Bool
   // The Agent request card (`rq:<request>`) the draft is the choices of ("" the window's own), each Task a card asked
   // for (its key, the card, task | request | together, where or whom, the model), and the cards whose remembered
@@ -989,6 +1063,8 @@ pub struct AppModel {
   onboarding_name_active_req : signals::Ref[Int]
   // Host OS permissions & local compute status (P1-8, P1-10, P1-187, P1-267).
   host_permissions : signals::Signal[HostPermissions]
+  // The last answer to each grant asked for (`HostPermissionAsked`), one a grant.
+  host_permission_asked : signals::Signal[Array[HostPermissionAsk]]
   location_sharing : signals::Signal[Bool]
   location_sharing_pending : signals::Signal[Bool]
   location_sharing_denied : signals::Signal[Bool]
@@ -1035,6 +1111,7 @@ pub fn AppModel::new(
     pending_send_files: None,
     doc_edits_held: signals::signal(None),
     doc_carried: [],
+    doc_pictures: [],
     attachment_order: Map::new(),
     attachment_order_seq: 0,
     route: signals::signal(route),
@@ -1059,7 +1136,7 @@ pub fn AppModel::new(
     login_busy: signals::signal(false),
     google_retry: signals::signal(false),
     login_cooldown: signals::signal(("", 0, 0)),
-    code_sent: signals::signal(0),
+    resend_wait: signals::signal((0, 0)),
     session_gate: signals::signal(SessionGate::GateOpen),
     revocation_pending: signals::signal(false),
     tasks: signals::signal(tasks),
@@ -1131,6 +1208,9 @@ pub fn AppModel::new(
     settings_feed: signals::signal(settings_feed_empty),
     settings_net: signals::signal(settings_net_empty),
     devices: signals::signal(devices_feed_empty),
+    computers_watched: signals::signal(0),
+    task_runs_watched: signals::signal(0),
+    task_run_models: signals::signal(task_run_models_none),
     device_setup: signals::signal(device_setup_empty),
     devices_router: signals::signal(RouterAsk::AskIdle),
     local_models: signals::signal(local_models_feed_empty),
@@ -1187,14 +1267,14 @@ pub fn AppModel::new(
     new_task_auto_computer: "",
     new_task_exhausted_auto: [],
     new_task_computer: signals::signal(new_task_computer_none),
-    new_task_computer_pick: signals::signal(""),
+    new_task_station_runs: signals::signal([]),
     new_task_computer_devices: signals::signal([]),
     new_task_stillfail_models: signals::signal([]),
     new_task_cloud_effort: signals::signal(""),
     new_task_models: signals::signal([]),
     new_task_models_loading: signals::signal(false),
     new_task_pending: signals::signal([]),
-    new_task_sandbox_run: signals::signal(""),
+    new_task_sandbox_run: signals::signal(("", "")),
     new_task_stays: false,
     new_task_for: signals::signal(""),
     new_task_asks: [],
@@ -1221,6 +1301,7 @@ pub fn AppModel::new(
     onboarding_name_next_req: signals::ref_new(0),
     onboarding_name_active_req: signals::ref_new(0),
     host_permissions: signals::signal(host_permissions_default),
+    host_permission_asked: signals::signal([]),
     location_sharing: signals::signal(false),
     location_sharing_pending: signals::signal(false),
     location_sharing_denied: signals::signal(false),
@@ -1322,14 +1403,14 @@ fn AppModel::blocked_by_failed_attachment(self : AppModel, thread : String) -> B
 
 // (send `words` with any staged attachments to an explicit `thread`, never depending on the background route)
 fn AppModel::send_to_thread(self : AppModel, thread : String, words : String) -> Array[Effect] {
-  if signals::untracked(fn() { self.chat_error_for(thread) }) == "cannot-open" {
+  if signals::untracked(fn() { self.chat_error_for(thread) == "cannot-open" || self.task_archived(thread) }) {
     return []
   }
   // Home suggestions and other direct sends consume the same draft as the composer.
   if self.blocked_by_failed_attachment(thread) {
     return []
   }
-  // (files AirDrop is still bringing to this draft: it is not sent without them (core `attachment_not_ready`))
+  // (files still on their way to this draft: it is not sent without them (core `attachment_not_ready`))
   if self.intake_in_flight(thread) {
     self.say("Wait for the attachments to upload", title_zh="附件还在上传，请稍候")
     return []
@@ -1489,6 +1570,67 @@ pub fn AppModel::menu_shortcuts(self : AppModel) -> Array[Shortcut] {
   out
 }
 
+fn AppModel::has_app_menu(self : AppModel) -> Bool {
+  signals::untracked(fn() { self.more.abilities.get().contains(app_menu) })
+}
+
+///|
+/// Whether `press` is a shortcut's chord that what has the focus is asked for first, before the page and the application
+/// menu: all but those a text field leaves too (`runs_in_text`), where the host has that menu.
+pub fn AppModel::waits_for_focus(self : AppModel, press : KeyPress) -> Bool {
+  if self.has_app_menu() {
+    for e in signals::untracked(fn() { self.shortcut_table() }) {
+      if e.1 == Binding::Chord(press) {
+        return !runs_in_text(e.0, press, self.platform, true)
+      }
+    }
+  }
+  false
+}
+
+///|
+/// Whether `press` is a shortcut's chord that the page takes itself, whatever it then does (useAppShortcutListener
+/// prevents the event: Back with nowhere to go, Home at Home), so that it never goes on to the application menu.
+pub fn AppModel::page_chord(self : AppModel, press : KeyPress, typing : Bool) -> Bool {
+  let on = signals::untracked(fn() { self.menu_shortcuts() })
+  for e in signals::untracked(fn() { self.shortcut_table() }) {
+    if e.1 == Binding::Chord(press) {
+      return (!typing || runs_in_text(e.0, press, self.platform, self.has_app_menu())) &&
+        (on.contains(e.0) || (on.length() > 0 && (e.0 == Shortcut::HistoryBack || e.0 == Shortcut::HistoryForward)))
+    }
+  }
+  false
+}
+
+///|
+/// What the application menu's accelerators do with `press` once the page has left it (application-menu.ts; none where
+/// the host has no such menu): a chord bound to a shortcut the menu enables now runs it, but where a field (`typing`)
+/// edits with it (`text_keeps`). Off macOS, whose own menu has both, Ctrl+M minimizes the window and Ctrl+W closes it
+/// while the Chat Sidebar has no tab to close (`sidebarTabCommand`).
+pub fn AppModel::menu_key(self : AppModel, press : KeyPress, typing : Bool) -> Option[MenuKey] {
+  if !self.has_app_menu() {
+    return None
+  }
+  let ctrl_only = self.platform != Platform::MacOS && press.control && !press.meta && !press.alt && !press.shift
+  for e in signals::untracked(fn() { self.shortcut_table() }) {
+    if e.1 == Binding::Chord(press) {
+      // (the menu's last item with an accelerator has it: Window's Minimize)
+      if ctrl_only && press.code == "KeyM" {
+        return Some(MenuKey::MenuMinimizes)
+      }
+      let on = !(typing && text_keeps(press, self.platform)) && signals::untracked(fn() { self.menu_shortcuts() }).contains(e.0)
+      return if on { Some(MenuKey::MenuRuns(e.0)) } else { None }
+    }
+  }
+  if ctrl_only && press.code == "KeyM" {
+    Some(MenuKey::MenuMinimizes)
+  } else if ctrl_only && press.code == "KeyW" && self.sidebar_takes(press) is None {
+    Some(MenuKey::MenuCloses)
+  } else {
+    None
+  }
+}
+
 ///|
 /// Whether `s` can be done now, from its keys, the application menu or the palette alike: a guest's Session has none of
 /// Search, New Task, the right sidebar or the floating Comma chat (`guestUnavailableShortcutIds`); New Task is for a
@@ -1501,6 +1643,24 @@ pub fn AppModel::shortcut_on(self : AppModel, s : Shortcut) -> Bool {
     // (the history moves with the route: read with it, so the menu follows)
     Shortcut::HistoryBack => self.can_back()
     Shortcut::HistoryForward => self.can_forward()
+    _ => true
+  }
+}
+
+///|
+/// Whether the recorder takes another meeting now (MeetingRecorderHost.tsx `canStart`): not while one records, nor until
+/// the one stopped last is kept, its file with the queue; then that one is sent behind it. Followed.
+pub fn AppModel::meeting_can_start(self : AppModel) -> Bool {
+  match self.more.meeting.get() {
+    MeetingRecorder::Recording(_, _) => false
+    MeetingRecorder::Uploading(_) => {
+      let path = self.more.meeting_local_path.get()
+      let mut kept = false
+      for it in self.more.meeting_pending_syncs.get() {
+        kept = kept || (path != "" && it.local_path == path)
+      }
+      kept
+    }
     _ => true
   }
 }
@@ -1528,7 +1688,7 @@ pub fn AppModel::palette_menus(self : AppModel) -> Array[MenuCommand] {
     let on = match c {
       MenuCommand::CheckUpdates => self.update.get() != UpdateView::Checking && !self.update_checking.get()
       MenuCommand::RecordStart =>
-        recording && (match meeting { MeetingRecorder::NotRecording | MeetingRecorder::Detected(_) | MeetingRecorder::UploadFailed(_, _) => true; _ => false })
+        recording && self.meeting_can_start()
       MenuCommand::RecordPause => recording && !paused && (match meeting { MeetingRecorder::Recording(_, _) => true; _ => false })
       MenuCommand::RecordResume => recording && paused && (match meeting { MeetingRecorder::Recording(_, _) => true; _ => false })
       MenuCommand::RecordStop => recording && (match meeting { MeetingRecorder::Recording(_, _) => true; _ => false })
@@ -1981,20 +2141,16 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
         None => ()
       }
       // (the Chat Sidebar's tabs: application-menu.ts sidebarTabCommand, its window's keys before any page's)
-      match sidebar_key(press, self.platform) {
-        Some(k) if !modal =>
-          match self.sidebar_keyed(k) {
-            Some(fx) => {
-              self.keys.set(keys_idle)
-              return fx
-            }
-            None => ()
-          }
+      match self.sidebar_takes(press) {
+        Some(k) if !modal => {
+          self.keys.set(keys_idle)
+          return self.sidebar_keyed(k)
+        }
         _ => ()
       }
       // (a letter sequence runs over Settings and the New Task window too, while no field has the keys)
       let palette = signals::untracked(fn() { self.palette.get() }) != None
-      let (hit, next) = key_step(signals::untracked(fn() { self.keys.get() }), press, at, self.platform, typing~, palette~, bindings=signals::untracked(fn() { self.shortcut_table() }))
+      let (hit, next) = key_step(signals::untracked(fn() { self.keys.get() }), press, at, self.platform, typing~, palette~, menu=self.has_app_menu(), bindings=signals::untracked(fn() { self.shortcut_table() }))
       self.keys.set(next)
       match hit {
         Some(s) if signals::untracked(fn() { self.shortcut_on(s) }) => shortcut_effect(self, s)
@@ -2150,7 +2306,8 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       self.trouble.set(LoginTrouble::NoTrouble)
       self.login_busy.set(false)
       self.google_retry.set(false)
-      self.code_sent.set(signals::untracked(fn() { self.code_sent.get() }) + 1)
+      let (_, n) = signals::untracked(fn() { self.resend_wait.get() })
+      self.resend_wait.set((resend_seconds, n + 1))
       self.login.set(LoginStage::Code(addr, ""))
       none
     }
@@ -2227,6 +2384,11 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       self.login_cooldown.set((addr, seconds, n + 1))
       none
     }
+    AppAction::LoginResendIn(seconds) => {
+      let (_, n) = signals::untracked(fn() { self.resend_wait.get() })
+      self.resend_wait.set((seconds, n + 1))
+      none
+    }
     AppAction::SessionShown(gate, pending) => {
       if signals::untracked(fn() { self.session_gate.get() }) != gate {
         self.session_gate.set(gate)
@@ -2287,12 +2449,14 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
         // A direct account switch can keep the workspace id. Drop the previous composer's
         // state before publishing the new user, even when no WorkspaceSwitched follows.
         self.more.forget_drafts()
+        self.more.forget_recorder()
         self.ui.attachments.set([])
         self.ui.draft.set((0, ""))
         self.ui.draft_queue.clear()
         self.rich.quotes.set([])
         self.rich.last_sent_quotes.clear()
         self.attachment_order.clear()
+        self.doc_pictures.clear()
         self.rt_signed_out()
         // (the Inbox's filters are the account's: the next one starts with none)
         self.inbox_filters.set(inbox_unfiltered())
@@ -2359,6 +2523,18 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       none
     }
     AppAction::RequestHostPermission(id) => [Effect::RequestHostPermission(id)]
+    AppAction::HostPermissionAsked(id, opened) => {
+      let was = signals::untracked(fn() { self.host_permission_asked.get() })
+      let next : Array[HostPermissionAsk] = [HostPermissionAsk::{ id, opened, times: host_permission_asks(was, id) + 1 }]
+      for a in was {
+        if a.id != id {
+          next.push(a)
+        }
+      }
+      self.host_permission_asked.set(next)
+      none
+    }
+    AppAction::ReadHostPermissions => [Effect::ReadHostPermissions]
     AppAction::SetLocationSharing(on) => {
       self.location_sharing_pending.set(true)
       self.location_sharing_denied.set(false)
@@ -2437,6 +2613,7 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       }
       self.more.keep_screen_notes([], none)
       self.more.forget(true)
+      self.doc_pictures.clear()
       self.mac.forget(true)
       self.quick_chat.forget()
       self.rich.forget()
@@ -2467,6 +2644,7 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       self.new_task_open.set(false)
       self.new_task_pending.set([])
       self.new_task_models.set([])
+      self.task_run_models.set(task_run_models_none)
       self.new_task_models_loading.set(false)
       self.new_task_stillfail_models.set([])
       self.new_task_cloud_effort.set("")
@@ -2515,7 +2693,7 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       self.personal_meeting_failed.set(None)
       self.personal_meetings_stale.set(false)
       self.personal_meeting_joining_urls.set([])
-      self.new_task_sandbox_run.set("")
+      self.new_task_sandbox_run.set(("", ""))
       self.forget_deck()
       self.ui.draft.set((0, ""))
       self.ui.draft_queue.clear()
@@ -2559,6 +2737,7 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       self.mac.forget(false)
       self.rich.forget()
       self.new_task_models.set([])
+      self.task_run_models.set(task_run_models_none)
       self.new_task_models_loading.set(false)
       self.new_task_stillfail_models.set([])
       self.new_task_cloud_effort.set("")
@@ -2613,7 +2792,7 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       self.personal_meeting_failed.set(None)
       self.personal_meetings_stale.set(false)
       self.personal_meeting_joining_urls.set([])
-      self.new_task_sandbox_run.set("")
+      self.new_task_sandbox_run.set(("", ""))
       self.forget_deck()
       self.ui.draft.set((0, ""))
       self.ui.draft_queue.clear()
@@ -2655,7 +2834,7 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
     }
     AppAction::SendTo(thread, words) => self.send_to_thread(thread, words)
     AppAction::SendDirect(thread, words, key, replaces) => {
-      if words.trim(" \t\r\n").to_string() == "" {
+      if words.trim(" \t\r\n").to_string() == "" || signals::untracked(fn() { self.task_archived(thread) }) {
         self.direct_send_set(key, 2, "refused")
         return []
       }
@@ -2664,6 +2843,9 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
     }
     AppAction::DirectSendSaid(key, state, why) => {
       self.direct_send_set(key, state, why)
+      if state == 2 {
+        self.control_released(key)
+      }
       none
     }
     AppAction::SignOut => [Effect::SignOut]
@@ -2926,6 +3108,7 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
           more
         }
         PaletteEntry::PaletteMenu(c) => self.run_menu_command(c)
+        PaletteEntry::PaletteMeetingBot => self.dispatch(AppAction::Settings(SettingsAction::Dialog(SettingsDialog::MeetingBotJoin)))
         PaletteEntry::PaletteAction(s) => shortcut_effect(self, s)
         PaletteEntry::PaletteFile(id) =>
           match find_file(signals::untracked(fn() { self.files.get() }), id) {
@@ -2942,6 +3125,22 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       fx
     }
     AppAction::FollowComputerUse => self.computer_use_read()
+    AppAction::WatchComputers(on) => {
+      let n = self.computers_watched.untracked() + (if on { 1 } else { -1 })
+      self.computers_watched.set(if n < 0 { 0 } else { n })
+      none
+    }
+    AppAction::WatchTaskRuns(on) => {
+      let n = self.task_runs_watched.untracked() + (if on { 1 } else { -1 })
+      self.task_runs_watched.set(if n < 0 { 0 } else { n })
+      self.dispatch(AppAction::WatchComputers(on))
+    }
+    AppAction::TaskRunModelsLoaded(x) => {
+      if self.task_run_models.untracked() != x {
+        self.task_run_models.set(x)
+      }
+      none
+    }
     AppAction::SetSidebarTab(t) => {
       self.sidebar_tab.set(t)
       self.sidebar_opened(true)
@@ -3350,6 +3549,9 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
         } else if status == "unauthorized" {
           // (the account may not read it: said until another notice takes its place (`duration: Infinity`), no Retry)
           self.say("", said="chat_unauthorized", tone=NoticeTone::NoticeFailed, key=home_resolution_notice, stays=true)
+        } else {
+          // (over: asked again, or found)
+          self.unsay(home_resolution_notice)
         }
         // (Add device's ask for the Router waited for this chat: done once it is ready, failed as it cannot be)
         return self.devices_router_said(status)
@@ -3547,14 +3749,15 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
     self.new_task_act(a)
     AppAction::Surface(sa) => self.surface(sa)
     AppAction::SuggestionsLoaded(_, _, _) | AppAction::AcceptSuggestion(_, _) | AppAction::ChooseSuggestion(_, _) |
-    AppAction::SetReplyTarget(_) | AppAction::ClearReplyTarget | AppAction::ReplyThreadLayer(_, _) | AppAction::RecommendationsLoaded(_) |
+    AppAction::SetReplyTarget(_) | AppAction::OpenCardThread(_, _, _) | AppAction::ReplyThreadTouched(_) | AppAction::ClearReplyTarget | AppAction::ReplyThreadLayer(_, _) | AppAction::RecommendationsLoaded(_) |
     AppAction::UpcomingMeetingsLoaded(_) |
     AppAction::PersonalMeetingBotsLoaded(_) | AppAction::PersonalMeetingFailedLoaded(_, _, _) |
     AppAction::PersonalMeetingJoiningLoaded(_) |
     AppAction::StartRecommendations | AppAction::RefreshRecommendations | AppAction::RevisitRecommendations | AppAction::HandleRecommendation(_) | AppAction::DismissRecommendation(_) | AppAction::RecommendationDismissSettled |
     AppAction::SetTaskFacets(_) | AppAction::TaskFacetHits(_) | AppAction::TaskFacetOptionsLoaded(_) | AppAction::McpServersLoaded(_) | AppAction::TasksPaging(_) | AppAction::LoadMoreTasks |
     AppAction::ChatLoading(_) | AppAction::NewTaskSetTarget(_) | AppAction::NewTaskDevicesLoaded(_) | AppAction::NewTaskPlacesKnown(_, _) |
-    AppAction::NewTaskComputerRunsLoaded(_) | AppAction::NewTaskComputerRun(_) | AppAction::NewTaskComputerDevices(_) |
+    AppAction::NewTaskComputerRunsLoaded(_) | AppAction::NewTaskComputerRun(_, _) | AppAction::NewTaskStationRunsRestore(_) | AppAction::NewTaskComputerDevices(_) |
+    AppAction::NewTaskSandboxRun(_, _) | AppAction::NewTaskSandboxRunRestore(_, _) |
     AppAction::OauthHandleCaptured(_) => self.followups(a)
     AppAction::OnboardingTasksLoaded(t) => {
       if signals::untracked(fn() { self.onboarding_tasks.get() }) != t {

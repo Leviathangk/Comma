@@ -1,0 +1,716 @@
+// What one version of a document changes of another, as one page that shows both (documentDiff.ts, drawn as
+// documentExport.ts `documentBodyHtml` writes it): text and blocks the newer version added wear `PmAdded`, those it took
+// away `PmTaken`. The comparison is of the parsed documents, so a change of Markdown's spelling that draws the same is
+// no change. Blocks are matched first; one that changed in place (a paragraph, a heading, a list, a table) is compared
+// inside, down to its words. What the page keeps as written (an equation, HTML, a container) is its source here.
+//
+// A comparison of more than `diff_most` pairs (blocks of one level, or words of one block) is not made: the older side
+// shows as taken away and the newer as added.
+
+import "unicode_segment"
+import "utf16"
+
+let diff_most : Int64 = 4000000L
+
+// --- The two trees ------------------------------------------------------------------------------------------------
+
+// (a block; `DfWords`, `DfHeading` and `DfCell` have words in them, `DfWhole` is compared whole)
+#derive(Eq)
+enum DfKind {
+  DfText
+  DfWords
+  DfHeading
+  DfList
+  DfItem
+  DfQuote
+  DfTable
+  DfRow
+  DfCell
+  DfWhole
+}
+
+// (a block of a tree: `id` is the same for two that say the same; `num`: a heading's level, a list's first number, 1 for
+// a cell of the header; `word`: a cell's alignment; `diff`: 1 added, -1 taken away)
+struct DfNode {
+  kind : DfKind
+  id : Int
+  num : Int
+  word : String
+  words : Array[DfWord]
+  kids : Array[DfNode]
+  whole : Option[MdNode]
+  diff : Int
+}
+
+// (a word, or one thing in a line: what it is drawn as, its number, and its marks' as they stand around it; `diff`: 1
+// added, -1 taken away)
+struct DfWord {
+  id : Int
+  path : Int
+  node : PmNode
+  length : Int
+  diff : Int
+}
+
+// (`ids`: every thing said so far, by what it says; `word_end`: a dictionary's words)
+struct Differ {
+  ids : Map[String, Int]
+  word_end : (String, Int) -> Int
+}
+
+fn Differ::id(self : Differ, said : String) -> Int {
+  match self.ids.get(said) {
+    Some(n) => n
+    None => {
+      let n = self.ids.length() + 1
+      self.ids.set(said, n)
+      n
+    }
+  }
+}
+
+// (said so that what is in it cannot read as what is around it)
+fn quoted_part(t : String) -> String {
+  "\{t.length()}:" + t
+}
+
+// (whether a dictionary finds the words of it: Chinese, Japanese, Thai and those written as they are, with no spaces)
+fn is_run_on(cp : Int) -> Bool {
+  if cp < 0x0E00 {
+    return false
+  }
+  (cp <= 0x0EFF) || (cp >= 0x1000 && cp <= 0x109F) || (cp >= 0x1780 && cp <= 0x17FF) || (is_cjk_letter(cp) && !(cp <= 0x11FF) && !(cp >= 0x3131 && cp <= 0x318E) && !(cp >= 0xA960 && cp <= 0xD7FB))
+}
+
+// The most of a run the dictionary is handed at once (UTF-16): it reads all it is handed for each word it finds, so the
+// whole of a long run each time takes minutes. The next part starts at a word, half a part before the end of the last:
+// far more than a word is long, so none is cut.
+let run_part : Int = 512
+
+// (the letters of `run` from `at` on, `run_part` at the most)
+fn run_piece(run : String, at : Int) -> String {
+  let mut b = at
+  let mut u = 0
+  while b < run.length() {
+    let (cp, n) = letter_at(run, b)
+    u += if cp > 0xFFFF { 2 } else { 1 }
+    if u > run_part {
+      break
+    }
+    b += if n < 1 { 1 } else { n }
+  }
+  part(run, at, b)
+}
+
+///|
+/// The words of `t` and what is between them, in order (`Intl.Segmenter`, by words). `word_end`: where the word of a
+/// text at a place ends (UTF-16), as the system's dictionary has it; no further than the place where it has none.
+pub fn words_of(t : String, word_end : (String, Int) -> Int) -> Array[String] {
+  let out : Array[String] = []
+  let spans = unicode_segment::word_bounds(t)
+  let mut i = 0
+  while i < spans.length() {
+    let from = spans[i].start
+    if !is_run_on(letter_at(t, from).0) {
+      out.push(part(t, from, spans[i].end))
+      i += 1
+      continue
+    }
+    // (words written with nothing between them: the run of them, cut by the dictionary, a letter alone where it has none)
+    let edges = [0]
+    let mut to = from
+    while i < spans.length() && is_run_on(letter_at(t, spans[i].start).0) {
+      to = spans[i].end
+      edges.push(to - from)
+      i += 1
+    }
+    let run = part(t, from, to)
+    let mut at = 0
+    // (`units`: where `at` is in `held`, the part of it handed over, UTF-16)
+    let mut units = 0
+    let mut held = run_piece(run, 0)
+    let mut to_end = held.length() == run.length()
+    let mut e = 0
+    while at < run.length() {
+      if !to_end && units >= run_part / 2 {
+        held = run_piece(run, at)
+        to_end = at + held.length() == run.length()
+        units = 0
+      }
+      let end = word_end(held, units)
+      let start = at
+      e += 1
+      let mut b = at
+      let mut u = units
+      let next = edges[e]
+      while b < run.length() && (b < next || u < end) {
+        let (cp, n) = letter_at(run, b)
+        b += if n < 1 { 1 } else { n }
+        u += if cp > 0xFFFF { 2 } else { 1 }
+      }
+      while e < edges.length() - 1 && edges[e] < b {
+        e += 1
+      }
+      // (never inside what stands together)
+      if edges[e] > b {
+        u += utf16::len(part(run, b, edges[e]))
+        b = edges[e]
+      }
+      at = b
+      units = u
+      out.push(part(run, start, at))
+    }
+  }
+  out
+}
+
+// (a link another program may follow: the web, mail, or a place in the document (`safeHref`))
+fn is_followed(href : String) -> Bool {
+  str_at_any_case(href, 0, "http://") || str_at_any_case(href, 0, "https://") || str_at_any_case(href, 0, "http:") || str_at_any_case(href, 0, "https:") || str_at_any_case(href, 0, "mailto:") || href.starts_with("#")
+}
+
+// (what is in a line as words, each with the marks it is in (`tokens`), drawn as `inlineHtml` draws it)
+fn Differ::line(self : Differ, nodes : Array[MdNode], marks : EdMarks, path : Int, out : Array[DfWord]) -> Unit {
+  let one = fn(said : String, node : PmNode) -> Unit { out.push(DfWord::{ id: self.id("w\{path} " + said), path, node, length: 1, diff: 0 }) }
+  let words = fn(t : String, code : Bool) -> PmNode { pm_text(t, marks=page_marks(marks, code)) }
+  let within = fn(said : String, kids : Array[MdNode], worn : EdMarks, plain : String) -> Unit {
+    if kids.length() > 0 { self.line(kids, worn, self.id("p\{path} " + said), out) } else { one(said, words(plain, false)) }
+  }
+  for n in nodes {
+    match n {
+      MdNode::MdText(t) => {
+        for w in words_of(t, self.word_end) {
+          out.push(DfWord::{ id: self.id("t\{path} " + w), path, node: words(w.replace("\n", " "), false), length: utf16::len(w), diff: 0 })
+        }
+      }
+      MdNode::MdSpan(mark, kids) => {
+        let (name, worn) = match mark {
+          MdMark::MarkBold => ("b", EdMarks::{ ..marks, bold: true })
+          MdMark::MarkItalic => ("i", EdMarks::{ ..marks, italic: true })
+          MdMark::MarkStrike => ("s", EdMarks::{ ..marks, strike: true })
+          MdMark::MarkHighlight => ("highlight", EdMarks::{ ..marks, ground: "yellow" })
+          MdMark::MarkInsert => ("insert", marks)
+          MdMark::MarkSubscript => ("sub", marks)
+          MdMark::MarkSuperscript => ("sup", marks)
+        }
+        within(name, kids, worn, "")
+      }
+      MdNode::MdLink(href, title, kids) => within("a" + quoted_part(href) + title, kids, if is_followed(href) { EdMarks::{ ..marks, linked: true, href, title } } else { marks }, "")
+      MdNode::MdTag(tag) => one("tag" + tag, words(tag, false))
+      MdNode::MdElement(tag, kids, _) =>
+        match color_of_tag(tag) {
+          Some((ground, name)) => within("tag" + tag, kids, if ground { EdMarks::{ ..marks, ground: name } } else { EdMarks::{ ..marks, color: name } }, "")
+          None => within("tag" + tag, kids, marks, tag)
+        }
+      MdNode::MdColored(ground, name, kids) => within((if ground { "ground" } else { "color" }) + name, kids, if ground { EdMarks::{ ..marks, ground: name } } else { EdMarks::{ ..marks, color: name } }, "")
+      MdNode::MdCode(code) => one("code" + code, words(code, true))
+      MdNode::MdMath(tex) => one("math" + tex, words(tex.replace("\n", " "), true))
+      // (a picture is its words: the page's own rules load none from an address)
+      MdNode::MdImage(src, alt, title) => one("img" + quoted_part(src) + quoted_part(alt) + title, words(alt, false))
+      MdNode::MdNote(id) => one("note" + id, words("[" + id + "]", false))
+      MdNode::MdBox(on) => one(if on { "box!" } else { "box" }, words(if on { "☑" } else { "☐" }, false))
+      MdNode::MdBreak => one("br", pm_node(PmKind::PmBreak, []))
+      MdNode::MdKept(source) => one("kept" + source, words(source, false))
+      MdNode::MdNoteEnd => one("end", words("", false))
+      // (a block is in no line)
+      _ => ()
+    }
+  }
+}
+
+// (a block of `kind` that says `said` and what is in it)
+fn Differ::made(self : Differ, kind : DfKind, said : String, num~ : Int = 0, word~ : String = "", words~ : Array[DfWord] = [], kids~ : Array[DfNode] = [], whole~ : Option[MdNode] = None) -> DfNode {
+  let sb = StringBuilder::new()
+  sb.write_string(said)
+  for w in words { sb.write_string(" \{w.id}") }
+  for k in kids { sb.write_string(" \{k.id}") }
+  DfNode::{ kind, id: self.id(sb.to_string()), num, word, words, kids, whole, diff: 0 }
+}
+
+fn Differ::block(self : Differ, n : MdNode) -> DfNode {
+  let line = fn(nodes : Array[MdNode]) -> Array[DfWord] {
+    let out : Array[DfWord] = []
+    self.line(nodes, no_marks(), 0, out)
+    out
+  }
+  match n {
+    MdNode::MdText(t) => self.made(DfKind::DfText, "T" + t, words=line([n]))
+    MdNode::MdWords(kids) => self.made(DfKind::DfWords, "P", words=line(kids))
+    MdNode::MdHeading(level, kids) => self.made(DfKind::DfHeading, "H\{level}", num=level, words=line(kids))
+    MdNode::MdList(start, items) => {
+      let kids : Array[DfNode] = []
+      for item in items {
+        kids.push(self.made(DfKind::DfItem, "I", kids=self.blocks(item)))
+      }
+      self.made(DfKind::DfList, "L\{start}", num=start, kids~)
+    }
+    MdNode::MdQuote(kids) => self.made(DfKind::DfQuote, "Q", kids=self.blocks(kids))
+    MdNode::MdTable(rows) => {
+      let kids : Array[DfNode] = []
+      for r, row in rows {
+        let cells : Array[DfNode] = []
+        for at, c in row {
+          // (a cell past the header's is drawn by no reader)
+          if at >= rows[0].length() {
+            break
+          }
+          let head = if r == 0 { 1 } else { 0 }
+          // (to the left is where a column is that says nothing of it)
+          cells.push(self.made(DfKind::DfCell, "C\{head}" + (if c.align == "left" { "" } else { c.align }), num=head, word=c.align, words=line(c.words)))
+        }
+        kids.push(self.made(DfKind::DfRow, "R", kids=cells))
+      }
+      self.made(DfKind::DfTable, "G", kids~)
+    }
+    MdNode::MdFence(language, code) => self.made(DfKind::DfWhole, "F" + quoted_part(language) + code, whole=Some(n))
+    MdNode::MdMathBlock(tex) => self.made(DfKind::DfWhole, "M" + tex, whole=Some(n))
+    MdNode::MdHtml(html) => self.made(DfKind::DfWhole, "W" + html, whole=Some(n))
+    MdNode::MdFootnote(id, kids) => {
+      let held = self.blocks(kids)
+      self.made(DfKind::DfWhole, "N" + quoted_part(id), kids=held, whole=Some(n))
+    }
+    MdNode::MdGroup(source, kids) => self.made(DfKind::DfWhole, "O" + part(source, 0, line_end(source, 0)), kids=self.blocks(kids), whole=Some(n))
+    MdNode::MdKeptBlock(source) => self.made(DfKind::DfWhole, "K" + source, whole=Some(n))
+    MdNode::MdRule => self.made(DfKind::DfWhole, "-", whole=Some(n))
+    // (what stands in a line, alone)
+    _ => self.made(DfKind::DfWords, "P", words=line([n]))
+  }
+}
+
+fn Differ::blocks(self : Differ, nodes : Array[MdNode]) -> Array[DfNode] {
+  let out : Array[DfNode] = []
+  for n in nodes {
+    out.push(self.block(n))
+  }
+  out
+}
+
+// --- What changed -------------------------------------------------------------------------------------------------
+
+// (a step from the older to the newer: `how` 0 kept, -1 taken away, 1 added; its place in each, -1 none)
+struct DfStep {
+  how : Int
+  before : Int
+  after : Int
+}
+
+// (the steps from `before` to `after`, a run's removals before its additions)
+fn diff_steps(before : Array[Int], after : Array[Int]) -> Array[DfStep] {
+  let n = before.length()
+  let k = after.length()
+  let mut head = 0
+  while head < n && head < k && before[head] == after[head] {
+    head += 1
+  }
+  let mut tail = 0
+  while tail < n - head && tail < k - head && before[n - 1 - tail] == after[k - 1 - tail] {
+    tail += 1
+  }
+  let rows = n - head - tail
+  let columns = k - head - tail
+  let out : Array[DfStep] = []
+  for i in 0..<head {
+    out.push(DfStep::{ how: 0, before: i, after: i })
+  }
+  if rows.to_int64() * columns.to_int64() > diff_most {
+    for i in 0..<rows {
+      out.push(DfStep::{ how: -1, before: head + i, after: -1 })
+    }
+    for i in 0..<columns {
+      out.push(DfStep::{ how: 1, before: -1, after: head + i })
+    }
+  } else {
+    // (the longest run both share, from the end, so that the walk forward takes removals first)
+    let width = columns + 1
+    let longest : Array[Int] = Array::make((rows + 1) * width, 0)
+    let mut r = rows - 1
+    while r >= 0 {
+      let mut c = columns - 1
+      while c >= 0 {
+        longest[r * width + c] = if before[head + r] == after[head + c] {
+          longest[(r + 1) * width + c + 1] + 1
+        } else {
+          let down = longest[(r + 1) * width + c]
+          let right = longest[r * width + c + 1]
+          if down > right { down } else { right }
+        }
+        c -= 1
+      }
+      r -= 1
+    }
+    let mut x = 0
+    let mut y = 0
+    while x < rows || y < columns {
+      if x < rows && y < columns && before[head + x] == after[head + y] {
+        out.push(DfStep::{ how: 0, before: head + x, after: head + y })
+        x += 1
+        y += 1
+      } else if x < rows && (y == columns || longest[(x + 1) * width + y] >= longest[x * width + y + 1]) {
+        out.push(DfStep::{ how: -1, before: head + x, after: -1 })
+        x += 1
+      } else {
+        out.push(DfStep::{ how: 1, before: -1, after: head + y })
+        y += 1
+      }
+    }
+  }
+  for i in 0..<tail {
+    out.push(DfStep::{ how: 0, before: n - tail + i, after: k - tail + i })
+  }
+  out
+}
+
+// (words kept for this many letters end a stretch of changes; a stretch that keeps less than this share of what it
+// changed was written anew)
+let diff_anchor : Int = 16
+let diff_kept_share : Double = 0.6
+
+// (the steps with a passage written anew shown as one: where a stretch of changes keeps only a few words between them,
+// those read as part of what was taken away and what was added, not as text that stayed)
+fn diff_settled(steps : Array[DfStep], olds : Array[DfWord], news : Array[DfWord]) -> Array[DfStep] {
+  let out : Array[DfStep] = []
+  let mut at = 0
+  while at < steps.length() {
+    if steps[at].how == 0 {
+      out.push(steps[at])
+      at += 1
+      continue
+    }
+    let mut last = at
+    let mut next = at
+    while next < steps.length() {
+      if steps[next].how != 0 {
+        last = next
+        next += 1
+        continue
+      }
+      let mut end = next
+      let mut stays = 0
+      while end < steps.length() && steps[end].how == 0 {
+        stays += news[steps[end].after].length
+        end += 1
+      }
+      if stays >= diff_anchor || end == steps.length() {
+        break
+      }
+      next = end
+    }
+    let mut kept = 0
+    let mut removed = 0
+    let mut added = 0
+    for i in at..<(last + 1) {
+      let s = steps[i]
+      if s.how == 0 { kept += news[s.after].length } else if s.how < 0 { removed += olds[s.before].length } else { added += news[s.after].length }
+    }
+    let most = if removed > added { removed } else { added }
+    if kept > 0 && kept.to_double() < most.to_double() * diff_kept_share {
+      for i in at..<(last + 1) {
+        if steps[i].how <= 0 {
+          out.push(DfStep::{ how: -1, before: steps[i].before, after: -1 })
+        }
+      }
+      for i in at..<(last + 1) {
+        if steps[i].how >= 0 {
+          out.push(DfStep::{ how: 1, before: -1, after: steps[i].after })
+        }
+      }
+    } else {
+      for i in at..<(last + 1) {
+        out.push(steps[i])
+      }
+    }
+    at = last + 1
+  }
+  out
+}
+
+fn word_marked(w : DfWord, how : Int) -> DfWord {
+  if w.node.kind != PmKind::PmText { return DfWord::{ ..w, diff: how } }
+  let marks = w.node.marks.copy()
+  marks.push(diff_mark(how, ""))
+  DfWord::{ ..w, node: pm_text(w.node.word, marks~), diff: how }
+}
+
+fn words_diff(olds : Array[DfWord], news : Array[DfWord]) -> Array[DfWord] {
+  let ids = fn(words : Array[DfWord]) -> Array[Int] {
+    let out : Array[Int] = []
+    for w in words { out.push(w.id) }
+    out
+  }
+  let out : Array[DfWord] = []
+  for s in diff_settled(diff_steps(ids(olds), ids(news)), olds, news) {
+    out.push(if s.how == 0 { news[s.after] } else if s.how < 0 { word_marked(olds[s.before], -1) } else { word_marked(news[s.after], 1) })
+  }
+  out
+}
+
+fn DfNode::marked(self : DfNode, how : Int) -> DfNode {
+  DfNode::{ ..self, diff: how }
+}
+
+// (two blocks of one kind, compared inside; None where the kind is compared whole)
+fn block_changed(old : DfNode, now : DfNode) -> Option[DfNode] {
+  if old.kind != now.kind {
+    return None
+  }
+  match now.kind {
+    DfKind::DfWords | DfKind::DfHeading | DfKind::DfCell => Some(DfNode::{ ..now, words: words_diff(old.words, now.words) })
+    // (a bulleted list that became a numbered one is another list)
+    DfKind::DfList => if (old.num < 0) != (now.num < 0) { None } else { Some(DfNode::{ ..now, kids: blocks_diff(old.kids, now.kids) }) }
+    DfKind::DfItem | DfKind::DfQuote | DfKind::DfTable => Some(DfNode::{ ..now, kids: blocks_diff(old.kids, now.kids) })
+    // (a row's cells place by place: a table's columns do not move)
+    DfKind::DfRow => {
+      let kids : Array[DfNode] = []
+      for i in 0..<(if old.kids.length() > now.kids.length() { old.kids.length() } else { now.kids.length() }) {
+        kids.push(if i >= old.kids.length() {
+          now.kids[i].marked(1)
+        } else if i >= now.kids.length() {
+          old.kids[i].marked(-1)
+        } else {
+          match block_changed(old.kids[i], now.kids[i]) { Some(c) => c; None => now.kids[i] }
+        })
+      }
+      Some(DfNode::{ ..now, kids })
+    }
+    DfKind::DfText | DfKind::DfWhole => None
+  }
+}
+
+fn blocks_diff(before : Array[DfNode], after : Array[DfNode]) -> Array[DfNode] {
+  let ids = fn(nodes : Array[DfNode]) -> Array[Int] {
+    let out : Array[Int] = []
+    for n in nodes { out.push(n.id) }
+    out
+  }
+  let steps = diff_steps(ids(before), ids(after))
+  let out : Array[DfNode] = []
+  let mut at = 0
+  while at < steps.length() {
+    if steps[at].how == 0 {
+      out.push(after[steps[at].after])
+      at += 1
+      continue
+    }
+    // (a run of blocks taken away and added: those of one kind, in order, changed in place)
+    let removed : Array[DfNode] = []
+    let added : Array[DfNode] = []
+    while at < steps.length() && steps[at].how != 0 {
+      if steps[at].how < 0 { removed.push(before[steps[at].before]) } else { added.push(after[steps[at].after]) }
+      at += 1
+    }
+    let pairs = if removed.length() < added.length() { removed.length() } else { added.length() }
+    for i in 0..<pairs {
+      match block_changed(removed[i], added[i]) {
+        Some(inside) => out.push(inside)
+        None => {
+          out.push(removed[i].marked(-1))
+          out.push(added[i].marked(1))
+        }
+      }
+    }
+    for i in pairs..<removed.length() {
+      out.push(removed[i].marked(-1))
+    }
+    for i in pairs..<added.length() {
+      out.push(added[i].marked(1))
+    }
+  }
+  out
+}
+
+fn diff_marks_any(nodes : Array[DfNode]) -> Bool {
+  for n in nodes {
+    if n.diff != 0 || diff_marks_any(n.kids) {
+      return true
+    }
+    for w in n.words {
+      if w.diff != 0 {
+        return true
+      }
+    }
+  }
+  false
+}
+
+// --- As a page ----------------------------------------------------------------------------------------------------
+
+///|
+/// The mark of what a comparison added (`how` 1) or took away (-1). `as_part`, how it is seen: "" words on a ground of
+/// their own, a line through or under them; "line" the line alone, the ground being the block's; "clear" that, and no
+/// ground of code's own; "bare" that and no line (a table that came or went whole).
+fn diff_mark(how : Int, as_part : String) -> PmMark {
+  pm_mark(if how < 0 { PmMarkKind::PmTaken } else { PmMarkKind::PmAdded }, value=as_part)
+}
+
+///|
+/// What `marks` say of two versions compared: 1 added, -1 taken away, 0 neither.
+pub fn diff_of(marks : Array[PmMark]) -> Int {
+  for m in marks {
+    if m.kind == PmMarkKind::PmTaken {
+      return -1
+    }
+    if m.kind == PmMarkKind::PmAdded {
+      return 1
+    }
+  }
+  0
+}
+
+// (`worn`: what the block these are in wears, on its words)
+fn diff_words(words : Array[DfWord], worn : Array[PmMark], out : Array[PmNode]) -> Unit {
+  let mut i = 0
+  while i < words.length() {
+    let n = words[i].node
+    if n.kind != PmKind::PmText {
+      out.push(n)
+      i += 1
+      continue
+    }
+    // (words beside one another in the same marks as one)
+    let sb = StringBuilder::new()
+    let from = i
+    while i < words.length() && words[i].node.kind == PmKind::PmText && words[i].node.marks == n.marks {
+      sb.write_string(words[i].node.word)
+      i += 1
+    }
+    let t = sb.to_string()
+    if t != "" {
+      let marks = words[from].node.marks.copy()
+      marks.extend(worn)
+      pm_push(out, pm_text(t, marks~))
+    }
+  }
+}
+
+fn DfNode::words_in(self : DfNode, out : Array[DfWord]) -> Unit {
+  out.extend(self.words)
+  for k in self.kids {
+    k.words_in(out)
+  }
+}
+
+fn DfNode::page(self : DfNode, worn : Array[PmMark], out : Array[PmNode]) -> Unit {
+  let marks = if self.diff != 0 { [diff_mark(self.diff, "")] } else { pm_no_marks }
+  let wears = fn(as_part : String) -> Array[PmMark] { if self.diff != 0 { [diff_mark(self.diff, as_part)] } else { worn } }
+  let line = fn(kind : PmKind, num : Int) -> Unit {
+    let kids : Array[PmNode] = []
+    diff_words(self.words, wears("line"), kids)
+    if kids.length() > 0 {
+      out.push(pm_node(kind, kids, num~, marks~))
+    }
+  }
+  let code = fn(source : String) -> Unit {
+    out.push(pm_node(PmKind::PmCode, if source != "" { [pm_text(source, marks=wears("clear"))] } else { [] }, marks~))
+  }
+  match self.kind {
+    DfKind::DfText => if self.words.length() != 1 || trim_all(self.words[0].node.word, written=true) != "" { line(PmKind::PmParagraph, -1) }
+    DfKind::DfWords => line(PmKind::PmParagraph, -1)
+    DfKind::DfHeading => line(PmKind::PmHeading, if self.num < 1 { 1 } else if self.num > 6 { 6 } else { self.num })
+    DfKind::DfList => {
+      let kids : Array[PmNode] = []
+      for k in self.kids {
+        k.page(wears("line"), kids)
+      }
+      if kids.length() > 0 {
+        out.push(if self.num >= 0 { pm_node(PmKind::PmNumbers, kids, num=self.num, marks~) } else { pm_node(PmKind::PmBullets, kids, marks~) })
+      }
+    }
+    DfKind::DfItem => {
+      let blocks : Array[PmNode] = []
+      for k in self.kids {
+        k.page(wears("line"), blocks)
+      }
+      out.push(pm_node(PmKind::PmItem, if blocks.length() > 0 && blocks[0].kind == PmKind::PmParagraph { blocks } else { pm_joined([pm_node(PmKind::PmParagraph, [])], blocks) }, marks~))
+    }
+    DfKind::DfQuote => {
+      let blocks : Array[PmNode] = []
+      for k in self.kids {
+        k.page(wears("clear"), blocks)
+      }
+      out.push(pm_node(PmKind::PmQuote, if blocks.length() > 0 { blocks } else { [pm_node(PmKind::PmParagraph, [])] }, marks~))
+    }
+    DfKind::DfTable => {
+      let rows : Array[PmNode] = []
+      for r in self.kids {
+        r.page(wears("bare"), rows)
+      }
+      if rows.length() > 0 {
+        out.push(pm_node(PmKind::PmTable, rows, marks~))
+      }
+    }
+    DfKind::DfRow => {
+      // (a row that came has a ground alone, one that went a line through its words too)
+      let cells : Array[PmNode] = []
+      for c in self.kids {
+        c.page(if self.diff > 0 { [] } else { wears("line") }, cells)
+      }
+      if cells.length() > 0 {
+        out.push(pm_node(PmKind::PmRow, cells, marks~))
+      }
+    }
+    DfKind::DfCell => {
+      let kids : Array[PmNode] = []
+      diff_words(self.words, wears("line"), kids)
+      out.push(pm_node(if self.num == 1 { PmKind::PmHead } else { PmKind::PmCell }, [pm_node(PmKind::PmParagraph, kids)], word=self.word, marks~))
+    }
+    DfKind::DfWhole =>
+      match self.whole {
+        Some(MdNode::MdFence(_, source)) => code(if source.ends_with("\n") { part(source, 0, source.length() - 1) } else { source })
+        Some(MdNode::MdMathBlock(tex)) => code(trim_all(tex, written=true))
+        Some(MdNode::MdHtml(source)) | Some(MdNode::MdKeptBlock(source)) => code(trim_newlines(source))
+        // (a container is the words in it, one after another)
+        Some(MdNode::MdGroup(_, _)) => {
+          let words : Array[DfWord] = []
+          for k in self.kids {
+            k.words_in(words)
+          }
+          let kids : Array[PmNode] = []
+          diff_words(words, wears("line"), kids)
+          if kids.length() > 0 {
+            out.push(pm_node(PmKind::PmParagraph, kids, marks~))
+          }
+        }
+        Some(MdNode::MdRule) => out.push(pm_node(PmKind::PmRule, [], marks~))
+        Some(MdNode::MdFootnote(id, _)) => {
+          // (its name, then its paragraphs one after another; any other block of it under them)
+          let kids = [pm_text("[" + id + "] ", marks=wears("line"))]
+          let under : Array[PmNode] = []
+          for i, k in self.kids {
+            if k.kind == DfKind::DfWords {
+              if i > 0 { pm_push(kids, pm_text(" ", marks=wears("line"))) }
+              diff_words(k.words, wears("line"), kids)
+            } else {
+              k.page(wears("line"), under)
+            }
+          }
+          out.push(pm_node(PmKind::PmParagraph, kids, marks~))
+          out.extend(under)
+        }
+        _ => ()
+      }
+  }
+}
+
+///|
+/// Two versions of a document as one page, `after` with what it changed of `before` marked, and whether anything is.
+pub fn document_compared(before : String, after : String, word_end : (String, Int) -> Int) -> (PmNode, Bool) {
+  let d = Differ::{ ids: Map::new(), word_end }
+  let diff = blocks_diff(d.blocks(document_tree(document_parts(before).1, drawn=true)), d.blocks(document_tree(document_parts(after).1, drawn=true)))
+  let kids : Array[PmNode] = []
+  for n in diff {
+    n.page([], kids)
+  }
+  (pm_node(PmKind::PmDoc, if kids.length() > 0 { kids } else { [pm_node(PmKind::PmParagraph, [])] }), diff_marks_any(diff))
+}
+
+///|
+/// The words of a line without those a comparison took away.
+pub fn line_text_now(n : PmNode) -> String {
+  let kids : Array[PmNode] = []
+  for k in n.kids {
+    if diff_of(k.marks) >= 0 {
+      kids.push(k)
+    }
+  }
+  line_text(pm_node(n.kind, kids, num=n.num, word=n.word))
+}

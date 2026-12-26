@@ -1,0 +1,500 @@
+// The composer's dictation as it is spoken (dictation_live.pion), the core, the bridge, the shell and the recording
+// thread's own step together; the socket's worker is told by the test, the clock is the test's. Its words come while it
+// records; whatever becomes of the stream none is lost, and every way it ends lets the microphone and the socket go.
+// Old behavior: nothing was shown until the recording, a minute at most, had been transcribed whole.
+
+import "comma_app_state"
+import "comma_bridge"
+import "comma_core"
+import "comma_net"
+import "comma_protocol"
+import "comma_tls"
+import "signals"
+import "ui"
+import "view"
+
+let lv_ticket_route : String = "/v1/comma/me/dictation/tickets"
+
+struct LvRig {
+  r : DlRig
+  live : DictationLive
+  asked : Array[AudioCmd]
+  // The sockets asked of the worker: each one's gen, address and way to interrupt it.
+  sockets : Array[(Int, String, comma_tls::Interrupt)]
+  clock : signals::Ref[Int64]
+  wakes : Array[Int64]
+}
+
+fn lv_rig() -> LvRig {
+  let r = dl_rig()
+  let sockets : Array[(Int, String, comma_tls::Interrupt)] = []
+  let ws : ui::Worker[QcWsCmd, QcDictEv] = ui::Worker::inline(fn(cmd : QcWsCmd, _emit : (QcDictEv) -> Unit) {
+    match cmd {
+      QcWsCmd::Compose(gen, url, _, _, _, intr) => sockets.push((gen, url, intr))
+      _ => ()
+    }
+  })
+  let asked : Array[AudioCmd] = []
+  let worker : ui::Worker[AudioCmd, AudioEv] = ui::Worker::inline(fn(cmd : AudioCmd, _emit : (AudioEv) -> Unit) {
+    if cmd is AudioCmd::Dictate(_, _, _, _, _, _) { asked.push(cmd) }
+  })
+  let clock = signals::ref_new(1000L)
+  let wakes : Array[Int64] = []
+  let live = DictationLive::new(r.b, ws, now=fn() { clock.v }, wake_at=fn(at : Int64) { wakes.push(at) })
+  let audio = AudioHost::new(r.b, worker, r.dir, scripted=48000, live~)
+  r.shell.audio = Some(audio)
+  LvRig::{ r: DlRig::{ ..r, audio, asked }, live, asked, sockets, clock, wakes }
+}
+
+fn lv_later(l : LvRig, ms : Int64) -> Unit {
+  l.clock.v = l.clock.v + ms
+  l.live.poll()
+  dl_settle(l.r)
+}
+
+fn lv_ticket(l : LvRig, status~ : Int = 200) -> Unit {
+  debug_assert(l.r.host.respond("POST", lv_ticket_route, status, if status == 200 { "{\"url\":\"wss://voice.example.com/v1/dictation\",\"ticket\":\"tk 1\",\"expires_at\":2000000000}" } else { "{\"error\":\"dictation_unavailable\"}" }), "a ticket asked")
+  dl_settle(l.r)
+}
+
+// A ticket that comes when it is no longer waited for: no socket is opened with it.
+fn lv_late_ticket(l : LvRig) -> Unit {
+  let sockets = l.sockets.length()
+  while l.r.host.has_request("POST", lv_ticket_route) { lv_ticket(l) }
+  debug_assert(l.sockets.length() == sockets, "a late ticket opens nothing")
+}
+
+fn lv_say(l : LvRig, ev : QcDictEv) -> Unit {
+  l.live.heard(ev)
+  dl_settle(l.r)
+}
+
+// Listening, the stream open, `words` heard as its first stretch of speech.
+fn lv_streaming(l : LvRig, words : String) -> Unit {
+  dl_dictate(l.r, comma_app_state::DictationEvent::Start)
+  l.r.audio.heard(AudioEv::Started(48000, 2))
+  lv_ticket(l)
+  lv_say(l, QcDictEv::ModeLive(0, l.live.gen))
+  if words != "" {
+    lv_say(l, QcDictEv::LivePartial(0, l.live.gen, 0, words, None))
+  }
+  debug_assert(l.live.at == LiveAt::LiveOn, "streaming")
+}
+
+fn dictation_said_as(d : comma_app_state::Dictation) -> String {
+  match d {
+    comma_app_state::Dictation::DictationIdle => "idle"
+    comma_app_state::Dictation::Requesting => "asked"
+    comma_app_state::Dictation::Listening(_, _) => "listening"
+    comma_app_state::Dictation::Finishing(_) => "finishing"
+    comma_app_state::Dictation::Transcribing => "transcribing"
+    comma_app_state::Dictation::DictationFailed(why) => "failed: " + why
+  }
+}
+
+fn lv_words(l : LvRig) -> String {
+  dl_dictation(l.r).words()
+}
+
+fn lv_given(l : LvRig) -> String {
+  signals::untracked(fn() { l.r.b.model.more.dictated.get() }).1
+}
+
+// The capture's end told as its thread tells it, a little WAV kept.
+fn lv_saved(w : World, l : LvRig) -> Unit {
+  let path = l.r.audio.active_path
+  debug_assert(l.r.audio.ctl.load() == 2, "stopped, to be kept")
+  let sink = WavSink::new(16000, 1)
+  sink.write(scripted_frames(0, 1600))
+  let (wav, _) = sink.finalize()
+  debug_assert(fs_write_bytes(w, path, wav) is Ok(_), "kept")
+  let small : Array[Byte] = []
+  for i in 0..<wav.length() { small.push(wav[i]) }
+  l.r.audio.heard(AudioEv::Saved(path, 100L, small.to_imm()))
+  dl_settle(l.r)
+}
+
+fn lv_answered(l : LvRig, transcript : String) -> Unit {
+  debug_assert(l.r.host.respond("POST", dl_route, 200, "event: transcription\ndata: {\"status\":\"ready\",\"result\":{\"transcript\":\"" + transcript + "\",\"duration_seconds\":1,\"chunks\":[]}}\n\n"), "the recording transcribed")
+  dl_settle(l.r)
+}
+
+fn lv_refused(l : LvRig) -> Unit {
+  debug_assert(l.r.host.respond("POST", dl_route, 200, "event: transcription\ndata: {\"status\":\"error\",\"reason\":\"provider\"}\n\n"), "the recording's transcription failed")
+  dl_settle(l.r)
+}
+
+// Nothing of the stream held any more, nor told of by whatever comes late.
+fn lv_let_go(l : LvRig, gen : Int, tap : LiveTap, intr : comma_tls::Interrupt, how : String) -> Unit {
+  debug_assert(l.live.at == LiveAt::LiveNone && l.live.held is None && l.live.segments.length() == 0, how + ": over")
+  debug_assert(intr.fired() && tap.off.load() == 1, how + ": its socket interrupted, no more sent")
+  debug_assert(l.live.latest.load() > gen, how + ": a socket still waiting its turn is not opened")
+  let before = dl_dictation(l.r)
+  let given = signals::untracked(fn() { l.r.b.model.more.dictated.get() })
+  lv_late_ticket(l)
+  for ev in [QcDictEv::ModeLive(0, gen), QcDictEv::LiveFinal(0, gen, 0, "late", None), QcDictEv::LiveDone(0, gen), QcDictEv::LiveDropped(0, gen)] {
+    lv_say(l, ev)
+  }
+  lv_later(l, 400000L)
+  debug_assert(dl_dictation(l.r) == before && signals::untracked(fn() { l.r.b.model.more.dictated.get() }) == given, how + ": nothing late is heard")
+}
+
+test "dictation live: its words come as they are spoken, and go in once the server is done; the recording is not transcribed" (w : World) {
+  let t = ui::Tester::tree(fn(_r : view::View) { () }, w=64.0, h=64.0)
+  let l = lv_rig()
+  dl_dictate(l.r, comma_app_state::DictationEvent::Start)
+  debug_assert(l.r.host.has_request("POST", lv_ticket_route), "its ticket asked as the microphone comes on")
+  let said = dl_capture(w, l.r, fn() {
+    lv_ticket(l)
+    debug_assert(l.sockets.length() == 1 && l.sockets[0].1 == "wss://voice.example.com/v1/dictation?ticket=tk%201", "the socket opened with it")
+    lv_say(l, QcDictEv::ModeLive(0, l.live.gen))
+    lv_say(l, QcDictEv::LivePartial(0, l.live.gen, 0, "ship", None))
+    debug_assert(lv_words(l) == "ship", "shown while it is spoken")
+    lv_say(l, QcDictEv::LiveFinal(0, l.live.gen, 0, " shipped it ", None))
+    lv_say(l, QcDictEv::LivePartial(0, l.live.gen, 2, "你好", None))
+    lv_say(l, QcDictEv::LivePartial(0, l.live.gen, 1, "today", None))
+    debug_assert(lv_words(l) == "shipped it today你好", "each stretch as last said, in order: " + lv_words(l))
+    dl_dictate(l.r, comma_app_state::DictationEvent::Stop)
+  })
+  debug_assert(said[said.length() - 1] is AudioEv::Saved(_, _, _), "the recording kept")
+  dl_settle(l.r)
+  // (what went up: all the recording has, then its end)
+  let up : Array[Byte] = []
+  let mut ends = 0
+  let _ = l.live.tap.out.drain_raw(fn(m : QcWsOut) {
+    match m {
+      QcWsOut::Chunk(c) => {
+        debug_assert(ends == 0 && c.length() <= dictation_chunk_bytes, "a frame, before the end")
+        for i in 0..<c.length() { up.push(c[i]) }
+      }
+      QcWsOut::Finish => ends += 1
+      _ => ()
+    }
+  })
+  let wav = l.r.audio.last_bytes
+  let mut same = up.length() == wav.length() - 44 && up.length() > 0
+  for i in 0..<up.length() { if same && up[i] != wav[44 + i] { same = false } }
+  debug_assert(ends == 1 && same, "every sample recorded went up, then the end: \{up.length()} of \{wav.length() - 44}, \{ends}")
+  debug_assert(dl_dictation(l.r) == comma_app_state::Dictation::Finishing("shipped it today你好") && dl_transcriptions(l.r) == 0, "the last words waited on")
+  lv_say(l, QcDictEv::LiveFinal(0, l.live.gen, 2, "你好吗", None))
+  debug_assert(lv_words(l) == "shipped it today你好吗", "still shown as they come")
+  let (gen, tap, intr) = (l.live.gen, l.live.tap, l.sockets[0].2)
+  lv_say(l, QcDictEv::LiveDone(0, gen))
+  debug_assert(lv_given(l) == "shipped it today你好吗" && dl_dictation(l.r) == comma_app_state::Dictation::DictationIdle && dl_transcriptions(l.r) == 0, "in the composer once: " + lv_given(l))
+  lv_let_go(l, gen, tap, intr, "done")
+  unsafe { comma_wav_discard(0, l.r.audio.last_path.as_cstr()) }
+  t.dispose()
+}
+
+test "dictation live: three minutes where it streams, one where it is only recorded; then it confirms by itself" (w : World) {
+  let t = ui::Tester::tree(fn(_r : view::View) { () }, w=64.0, h=64.0)
+  let l = lv_rig()
+  lv_streaming(l, "on")
+  debug_assert(l.wakes[l.wakes.length() - 1] == 181000L, "woken for it, a window drawn or not")
+  lv_later(l, 179999L)
+  debug_assert(l.r.audio.ctl.load() == 0 && lv_words(l) == "on", "not before three minutes (old behavior: one)")
+  lv_later(l, 1L)
+  debug_assert(l.r.audio.ctl.load() == 2 && dl_dictation(l.r) == comma_app_state::Dictation::Finishing("on"), "confirmed")
+  lv_saved(w, l)
+  lv_say(l, QcDictEv::LiveDone(0, l.live.gen))
+  debug_assert(lv_given(l) == "on", "its words")
+  l.r.audio.discard_active()
+  // (a stream that drops: a minute in all from when it began to listen, nothing said of it, its words still shown)
+  lv_streaming(l, "early words")
+  lv_later(l, 40000L)
+  lv_say(l, QcDictEv::LiveDropped(0, l.live.gen))
+  debug_assert(l.r.audio.ctl.load() == 0 && lv_words(l) == "early words" && signals::untracked(fn() { l.r.b.model.ui.notice.get() }) is None, "it records on, what was heard stays")
+  lv_later(l, 19999L)
+  debug_assert(l.r.audio.ctl.load() == 0, "not before the minute")
+  lv_later(l, 1L)
+  debug_assert(l.r.audio.ctl.load() == 2, "confirmed at the minute")
+  lv_saved(w, l)
+  lv_answered(l, "early words and the rest")
+  debug_assert(lv_given(l) == "early words and the rest" && dl_dictation(l.r) == comma_app_state::Dictation::DictationIdle, "the whole recording's words, once: " + lv_given(l))
+  // (dropped past the minute: confirmed there and then)
+  lv_streaming(l, "long")
+  lv_later(l, 100000L)
+  lv_say(l, QcDictEv::LiveDropped(0, l.live.gen))
+  debug_assert(l.r.audio.ctl.load() == 2, "past it already: confirmed")
+  lv_saved(w, l)
+  lv_answered(l, "all of the long one")
+  debug_assert(lv_given(l) == "all of the long one", "transcribed whole")
+  t.dispose()
+}
+
+test "dictation live: no ticket, no socket, a stalled one: the recording is transcribed, nothing said of it" (w : World) {
+  let t = ui::Tester::tree(fn(_r : view::View) { () }, w=64.0, h=64.0)
+  let l = lv_rig()
+  for how in 0..<6 {
+    dl_dictate(l.r, comma_app_state::DictationEvent::Start)
+    if how == 1 {
+      // (refused before the microphone is on)
+      lv_ticket(l, status=503)
+      debug_assert(l.live.at == LiveAt::LiveWaiting, "not before it listens")
+    }
+    l.r.audio.heard(AudioEv::Started(48000, 2))
+    match how {
+      0 => {
+        lv_later(l, 1999L)
+        debug_assert(l.live.at == LiveAt::LiveWaiting, "2 s for its ticket")
+        lv_later(l, 1L)
+      }
+      1 => ()
+      2 => lv_ticket(l, status=503)
+      3 => {
+        lv_ticket(l)
+        lv_later(l, 2999L)
+        debug_assert(l.live.at == LiveAt::LiveWaiting, "3 s for its socket")
+        lv_later(l, 1L)
+      }
+      4 => {
+        lv_ticket(l)
+        lv_say(l, QcDictEv::LiveDropped(0, l.live.gen))
+      }
+      _ => {
+        lv_ticket(l)
+        l.r.audio.heard(AudioEv::LiveJammed)
+      }
+    }
+    debug_assert(l.live.at == LiveAt::LiveOff && l.live.tap.off.load() == 1, "given up (\{how})")
+    lv_late_ticket(l)
+    debug_assert(dl_dictation(l.r) is comma_app_state::Dictation::Listening(_, _) && l.r.audio.ctl.load() == 0 && signals::untracked(fn() { l.r.b.model.ui.notice.get() }) is None, "it records on (\{how})")
+    dl_dictate(l.r, comma_app_state::DictationEvent::Stop)
+    lv_saved(w, l)
+    lv_answered(l, "take \{how}")
+    debug_assert(lv_given(l) == "take \{how}" && dl_dictation(l.r) == comma_app_state::Dictation::DictationIdle && l.live.at == LiveAt::LiveNone, "the recording's words (\{how})")
+  }
+  // (confirmed before the socket opened: not waited for)
+  dl_dictate(l.r, comma_app_state::DictationEvent::Start)
+  l.r.audio.heard(AudioEv::Started(48000, 2))
+  lv_ticket(l)
+  let intr = l.sockets[l.sockets.length() - 1].2
+  dl_dictate(l.r, comma_app_state::DictationEvent::Stop)
+  debug_assert(intr.fired() && l.live.tap.off.load() == 1, "the socket given up")
+  lv_saved(w, l)
+  lv_answered(l, "quick")
+  debug_assert(lv_given(l) == "quick", "transcribed at once")
+  t.dispose()
+}
+
+test "dictation live: dropped once confirmed, or its end never coming: the words heard go in; none heard, the recording" (w : World) {
+  let t = ui::Tester::tree(fn(_r : view::View) { () }, w=64.0, h=64.0)
+  let l = lv_rig()
+  for how in 0..<4 {
+    let heard = how % 2 == 0
+    let over = fn() {
+      if how < 2 {
+        lv_say(l, QcDictEv::LiveDropped(0, l.live.gen))
+      } else {
+        lv_later(l, 14999L)
+        debug_assert(l.live.at == LiveAt::LiveOn, "15 s for its last words")
+        lv_later(l, 1L)
+      }
+    }
+    lv_streaming(l, if heard { "part \{how}" } else { "" })
+    dl_dictate(l.r, comma_app_state::DictationEvent::Stop)
+    // (the stream over before the recording is put away, or after)
+    if how == 0 { over() }
+    let sent = dl_transcriptions(l.r)
+    lv_saved(w, l)
+    if how != 0 { over() }
+    if heard {
+      debug_assert(dl_transcriptions(l.r) == sent && lv_given(l) == "part \{how}", "its words (\{how}): " + lv_given(l))
+    } else {
+      debug_assert(dl_dictation(l.r) == comma_app_state::Dictation::Transcribing, "the recording has them (\{how})")
+      lv_answered(l, "whole \{how}")
+      debug_assert(lv_given(l) == "whole \{how}", "its words (\{how})")
+    }
+    debug_assert(dl_dictation(l.r) == comma_app_state::Dictation::DictationIdle && l.live.at == LiveAt::LiveNone, "over (\{how})")
+  }
+  // (done, and not a word: said)
+  lv_streaming(l, "")
+  dl_dictate(l.r, comma_app_state::DictationEvent::Stop)
+  lv_saved(w, l)
+  lv_say(l, QcDictEv::LiveDone(0, l.live.gen))
+  debug_assert(dl_dictation(l.r) == comma_app_state::Dictation::DictationFailed("transcribe:empty"), "nothing was said")
+  t.dispose()
+}
+
+test "dictation live: where the recording brings nothing either, or the microphone goes, the words heard go in, said to be cut short" (w : World) {
+  let t = ui::Tester::tree(fn(_r : view::View) { () }, w=64.0, h=64.0)
+  let l = lv_rig()
+  for how in 0..<4 {
+    lv_streaming(l, "kept \{how}")
+    if how < 3 {
+      lv_say(l, QcDictEv::LiveDropped(0, l.live.gen))
+      dl_dictate(l.r, comma_app_state::DictationEvent::Stop)
+      lv_saved(w, l)
+      debug_assert(lv_words(l) == "kept \{how}", "shown meanwhile")
+      match how {
+        0 => lv_refused(l)
+        1 => lv_answered(l, " ")
+        _ => {
+          // (10 s without an answer)
+          l.r.host.advance(10000L)
+          dl_settle(l.r)
+        }
+      }
+    } else {
+      let bytes : Array[Byte] = [0.to_byte()]
+      l.r.audio.heard(AudioEv::SavedInterrupted(l.r.audio.active_path, 100L, bytes.to_imm(), "the microphone stopped"))
+      dl_settle(l.r)
+    }
+    debug_assert(lv_given(l) == "kept \{how}" && dl_dictation(l.r) == comma_app_state::Dictation::DictationFailed("interrupted"), "in the composer, and said (\{how}): \{lv_given(l)} \{dictation_said_as(dl_dictation(l.r))}")
+    debug_assert(l.live.at == LiveAt::LiveNone && signals::untracked(fn() { l.r.audio.phase.get() }) == RecPhase::RecIdle, "over (\{how})")
+    dl_dictate(l.r, comma_app_state::DictationEvent::Dismiss)
+  }
+  t.dispose()
+}
+
+test "dictation live: given up, signed out, another workspace or session, quitting: at every step all of it is let go" (w : World) {
+  let t = ui::Tester::tree(fn(_r : view::View) { () }, w=64.0, h=64.0)
+  for how in 0..<5 {
+    // (its ticket waited on, its socket, streaming, its last words, dropped and recording on)
+    for step in 0..<5 {
+      let l = lv_rig()
+      let at = "\{how} \{step}"
+      match step {
+        0 => {
+          dl_dictate(l.r, comma_app_state::DictationEvent::Start)
+          l.r.audio.heard(AudioEv::Started(48000, 2))
+        }
+        1 => {
+          dl_dictate(l.r, comma_app_state::DictationEvent::Start)
+          l.r.audio.heard(AudioEv::Started(48000, 2))
+          lv_ticket(l)
+        }
+        _ => lv_streaming(l, "secret")
+      }
+      if step == 3 {
+        dl_dictate(l.r, comma_app_state::DictationEvent::Stop)
+        lv_saved(w, l)
+      }
+      if step == 4 { lv_say(l, QcDictEv::LiveDropped(0, l.live.gen)) }
+      let path = if step == 3 { l.r.audio.last_path } else { l.r.audio.active_path }
+      let (gen, tap, intr) = (l.live.gen, l.live.tap, l.live.intr)
+      match how {
+        0 => dl_dictate(l.r, comma_app_state::DictationEvent::Cancel)
+        1 => {
+          l.r.host.cmd(comma_core::CoreCmd::SignOut)
+          dl_settle(l.r)
+        }
+        2 => {
+          l.r.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::SelectWorkspace("ws_2")))
+          dl_settle(l.r)
+        }
+        3 => dl_session_changed(l.r, "s_2")
+        _ => {
+          let _ = l.r.audio.shutdown_and_wait_with(fn(_ms : Int) { l.r.audio.done.store(1) })
+        }
+      }
+      if step != 3 { debug_assert(l.r.audio.ctl.load() == 3, "the microphone let go, nothing kept (\{at})") }
+      debug_assert(!ls_fs_exists(path), "no file left (\{at})")
+      if how < 4 {
+        debug_assert(dl_dictation(l.r) == comma_app_state::Dictation::DictationIdle && signals::untracked(fn() { l.r.b.model.ui.voice.get() }) == comma_app_state::VoiceState::VoiceIdle, "idle (\{at})")
+      }
+      debug_assert(lv_given(l) == "" && dl_transcriptions(l.r) == 0, "no word of it anywhere (\{at})")
+      lv_let_go(l, gen, tap, intr, at)
+    }
+  }
+  t.dispose()
+}
+
+test "dictation live: what is not taken stops being sent at eight seconds, said once; the rest is not piled up" {
+  let tap = live_tap()
+  let feed = LiveFeed::new(tap, 48000, 2)
+  let mut jams = 0
+  for i in 0..<100 {
+    if !feed.push(scripted_frames(i * 9600, 9600)) { jams += 1 }
+  }
+  feed.finish()
+  let mut bytes = 0
+  let mut ends = 0
+  let _ = tap.out.drain_raw(fn(m : QcWsOut) { match m { QcWsOut::Chunk(c) => bytes += c.length(); QcWsOut::Finish => ends += 1; _ => () } })
+  debug_assert(jams == 1 && bytes == 262144 && ends == 0 && tap.off.load() == 1, "\{jams} \{bytes} \{ends}")
+}
+
+// A server's text frame, short.
+fn lv_frame(text : String) -> String {
+  let b = text.to_bytes()
+  let out = Bytes::new(2 + b.length())
+  out[0] = 0x81.to_byte()
+  out[1] = b.length().to_byte()
+  for i in 0..<b.length() { out[2 + i] = b[i] }
+  out.to_string()
+}
+
+// The composer's socket against a server on this machine: it takes the handshake, says "ship" as a word still changing,
+// waits for the sound and its end, then answers as `how` says: 0 done, 1 an error frame and a word after it, 2 the connection closed. What
+// the worker said, and how many bytes the server was sent.
+fn lv_served(w : World, how : Int) -> (Array[String], Int) {
+  let listener = tcp_listen(w, "127.0.0.1", 0)
+  debug_assert(listener >= 0, "listening")
+  let port = tcp_local_port(w, listener)
+  let said : Array[String] = []
+  let got = AtomicInt::new(0)
+  let met = AtomicInt::new(0)
+  let tap = live_tap()
+  let feed = LiveFeed::new(tap, 16000, 2)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let c = tcp_accept(w, listener)
+      met.store(1)
+      let mut raw = ""
+      while !raw.contains("\r\n\r\n") {
+        let more = tcp_read(w, c, 4096)
+        if more.length() == 0 { break }
+        raw = raw + more
+      }
+      let mut key = ""
+      for line in raw.split("\r\n") {
+        if comma_protocol::ascii_lower(line.to_string()).starts_with("sec-websocket-key:") { key = line.slice(18, line.length()).trim().to_string() }
+      }
+      let _ = tcp_write(w, c, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + comma_net::ws_accept_key(key) + "\r\n\r\n" + lv_frame("{\"type\":\"partial\",\"segment\":0,\"text\":\"ship\"}"))
+      // (one frame of 4096 bytes with its 8 of header, one of 904, and `{"type":"end"}` with its 6)
+      while got.load() < 4104 + 912 + 20 {
+        let more = tcp_read(w, c, 8192)
+        if more.length() == 0 { break }
+        let _ = got.fetch_add(more.length())
+      }
+      if how == 0 {
+        let _ = tcp_write(w, c, lv_frame("{\"type\":\"final\",\"segment\":0,\"text\":\"shipped\"}") + lv_frame("{\"type\":\"done\"}"))
+      } else if how == 1 {
+        let _ = tcp_write(w, c, lv_frame("{\"type\":\"error\"}") + lv_frame("{\"type\":\"final\",\"segment\":0,\"text\":\"late\"}"))
+      }
+      if how != 2 {
+        // (the worker closes)
+        while tcp_read(w, c, 4096).length() > 0 { () }
+      }
+      tcp_close(w, c)
+    })
+    let latest = AtomicInt::new(7)
+    qc_ws_step(w, QcWsCmd::Compose(7, "ws://127.0.0.1:" + port.to_string() + "/v1/dictation?ticket=t", tap.out, tap.queued, latest, comma_tls::Interrupt::new()), fn(ev : QcDictEv) {
+      match ev {
+        QcDictEv::ModeLive(_, 7) => {
+          said.push("open")
+          let _ = feed.push(scripted_frames(0, 2500))
+          feed.finish()
+        }
+        QcDictEv::LivePartial(_, 7, 0, words, _) => said.push("… " + words)
+        QcDictEv::LiveFinal(_, 7, 0, words, _) => said.push(words)
+        QcDictEv::LiveDone(_, 7) => said.push("done")
+        QcDictEv::LiveDropped(_, 7) => said.push("dropped")
+        _ => said.push("?")
+      }
+    })
+    // (it never came: the server is not left waiting for it)
+    if met.load() == 0 { tcp_close(w, tcp_connect(w, "127.0.0.1", port)) }
+  })
+  tcp_close(w, listener)
+  debug_assert(tap.queued.load() == 0, "all of it taken")
+  (said, got.load())
+}
+
+test "dictation live: over a socket: the sound and its end go up, words and their end come back; an error or a close is a drop" (w : World) {
+  for how in 0..<3 {
+    let (said, got) = lv_served(w, how)
+    let end = if how == 0 { ["shipped", "done"] } else { ["dropped"] }
+    debug_assert(said.join("|") == "open|… ship|" + end.join("|") && got == 5036, "\{how}: \{said.join("|")} \{got}")
+  }
+}

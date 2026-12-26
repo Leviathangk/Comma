@@ -149,6 +149,9 @@ fn new_chat(group : String, conv : String) -> ChatState {
     unverified_question_ids: Map::new(),
     q_cur: 0,
     qp_cur: 0,
+    origin_conversation: "",
+    origin_messages: [],
+    origin_said: false,
   }
 }
 
@@ -428,6 +431,37 @@ fn Core::desired_home_thread_scope(self : Core) -> Option[comma_protocol::Thread
   }
 }
 
+// (the rows kept of a transcript, those that still read)
+fn kept_messages(rows : Option[json::Json]) -> Array[comma_protocol::SalixMessage] {
+  let out : Array[comma_protocol::SalixMessage] = []
+  if rows is Some(json::Json::Array(xs)) {
+    for x in xs { if comma_protocol::decode_message(x, "$") is Ok(m) { out.push(m) } }
+  }
+  out
+}
+
+fn kept_ranges(rows : Option[json::Json]) -> Array[(Int64, Int64)] {
+  let out : Array[(Int64, Int64)] = []
+  if rows is Some(json::Json::Array(xs)) {
+    for x in xs {
+      if x is json::Json::Array(pair) && pair.length() == 2 && pair[0] is json::Json::Int(first) && pair[1] is json::Json::Int(last) {
+        out.push((first, last))
+      }
+    }
+  }
+  out
+}
+
+// (the questions' deciders kept, those not confirmed told apart)
+fn Core::restore_deciders(self : Core, c : ChatState, rows : json::Json) -> Unit {
+  rec_qd(c, kept_messages(Some(rows)), accept_unseen=true, verified=true)
+  if self.kept_json("chat_uqd:" + c.conversation_id) is Some(json::Json::Array(us)) {
+    for u in us {
+      if u is json::Json::Str(id) && c.question_deciders.contains(id) { c.unverified_question_ids.set(id, true) }
+    }
+  }
+}
+
 fn Core::restore_chat(self : Core, c : ChatState) -> Unit {
   let snap = self.snapshot(self.task_key(c.group_id, c.conversation_id))
   let field = fn(k : String, legacy : String) {
@@ -435,13 +469,7 @@ fn Core::restore_chat(self : Core, c : ChatState) -> Unit {
   }
   match field("messages", "chat:") {
     Some(json::Json::Array(rows)) => {
-      let ms : Array[comma_protocol::SalixMessage] = []
-      for r in rows {
-        match comma_protocol::decode_message(r, "$") {
-          Ok(m) => ms.push(m)
-          Err(_) => ()
-        }
-      }
+      let ms = kept_messages(Some(json::Json::Array(rows)))
       // (a `scope=main` chat kept with questions but before its deciders were kept: what it shows of them may be
       // stale, so none of it is shown and it is read again from the server; its draft and sends stay: persist.ts
       // `isMissingMainDeciders`)
@@ -488,49 +516,19 @@ fn Core::restore_chat(self : Core, c : ChatState) -> Unit {
       c.history_known = ms.length() > 0
       c.canonical = ms.length() > 0
       // (the ranges read, as kept with it; none kept (an earlier core's), none known: persist.ts `keptHistory`)
-      match field("ranges", "chat_ranges:") {
-        Some(json::Json::Array(rs)) => {
-          let ranges : Array[(Int64, Int64)] = []
-          for r in rs {
-            match r {
-              json::Json::Array(pair) =>
-                if pair.length() == 2 {
-                  match (pair[0], pair[1]) {
-                    (json::Json::Int(x), json::Json::Int(y)) => ranges.push((x, y))
-                    _ => ()
-                  }
-                }
-              _ => ()
-            }
-          }
-          c.coverage = if ms.length() == 0 { [] } else { ranges }
+      c.coverage = if ms.length() == 0 { [] } else { kept_ranges(field("ranges", "chat_ranges:")) }
+      if snap is Some(v) && ms.length() == rows.length() {
+        self.restore_task_metadata(c, v)
+        // (kept by a core that knew nothing of where it was delegated from: read whole once as it opens, for an answer
+        // read on from what is kept never says it)
+        if !c.origin_said {
+          self.update_has_older(c)
+          c.coverage = []
+          c.etag = ""
         }
-        _ => ()
       }
-      if snap is Some(v) && ms.length() == rows.length() { self.restore_task_metadata(c, v) }
-      match kept_qd {
-        Some(json::Json::Array(qrows)) if ms.length() > 0 => {
-          let ds : Array[comma_protocol::SalixMessage] = []
-          for r in qrows {
-            match comma_protocol::decode_message(r, "$") {
-              Ok(m) => ds.push(m)
-              Err(_) => ()
-            }
-          }
-          rec_qd(c, ds, accept_unseen=true, verified=true)
-          match self.kept_json("chat_uqd:" + c.conversation_id) {
-            Some(json::Json::Array(us)) => {
-              for u in us {
-                match u {
-                  json::Json::Str(id) => if c.question_deciders.contains(id) { c.unverified_question_ids.set(id, true) }
-                  _ => ()
-                }
-              }
-            }
-            _ => ()
-          }
-        }
-        _ => ()
+      if ms.length() > 0 && kept_qd is Some(qrows) {
+        self.restore_deciders(c, qrows)
       }
       // (a kept transcript still asking the Router waits on a reply from now: `initialState` then `rebuildState`)
       self.note_awaiting(c)
@@ -788,7 +786,7 @@ fn Core::keep_sends(self : Core, c : ChatState) -> Unit {
 
 ///|
 /// A conversation as this device kept it, read with no request (`chat.peekKept`, Cue #6554): its title as the Task list
-/// knows it, how many messages were kept and the newest.
+/// knows it, how many of the messages its transcript shows were kept and the newest of them.
 pub struct PeekedChat {
   pub conversation_id : String
   pub title : Option[String]
@@ -800,21 +798,29 @@ pub let PEEK_MAX : Int = 6
 
 ///|
 /// The kept snapshots of up to six conversations (group, conversation), for a Task stepped to without a flash: none is
-/// read from the server, an empty one is skipped.
+/// read from the server, one asked twice is read once, and one whose transcript shows nothing is skipped (prepare.ts
+/// `readKeptPreparedConversations`).
 pub fn Core::peek_kept(self : Core, targets : Array[(String, String)]) -> Array[PeekedChat] {
   let out : Array[PeekedChat] = []
+  let seen : Array[(String, String)] = []
   for t in targets {
-    if out.length() >= PEEK_MAX {
+    if seen.contains(t) {
+      continue
+    }
+    if seen.length() >= PEEK_MAX {
       break
     }
+    seen.push(t)
     let conv = t.1
-    let msgs : Array[comma_protocol::SalixMessage] = match self.chats.get(conv) {
-      Some(c) => c.messages
-      None => {
+    let held : Array[comma_protocol::SalixMessage] = match self.chats.get(conv) {
+      Some(c) if c.group_id == t.0 => c.messages
+      _ => {
         let ms : Array[comma_protocol::SalixMessage] = []
         let cached = match self.snapshot(self.task_key(t.0, conv), touch=false) {
           Some(v) => v.get("messages")
-          None => self.kept_json("chat:" + conv)
+          // (a chat that is no Task is kept by its id alone: read only where it was kept for this Group)
+          None if self.kept_chats().contains(t) => self.kept_json("chat:" + conv)
+          None => None
         }
         match cached {
           Some(json::Json::Array(rows)) => {
@@ -830,12 +836,14 @@ pub fn Core::peek_kept(self : Core, targets : Array[(String, String)]) -> Array[
         ms
       }
     }
+    let msgs : Array[comma_protocol::SalixMessage] = []
+    for m in held { if m.shown_in_transcript() { msgs.push(m) } }
     if msgs.length() == 0 {
       continue
     }
     let mut title : Option[String] = None
     for task in self.tasks.items {
-      if task.id == conv && task.title != "" {
+      if task.id == conv && task.group_id == t.0 && task.title != "" {
         title = Some(task.title)
       }
     }
@@ -845,6 +853,17 @@ pub fn Core::peek_kept(self : Core, targets : Array[(String, String)]) -> Array[
 }
 
 fn Core::keep_chat(self : Core, c : ChatState) -> Unit {
+  if c.kind == "agent_task" {
+    let (rows, ranges) = kept_rows(c)
+    self.keep_task_snapshot(c, rows, ranges)
+  } else {
+    self.keep_chat_rows(c)
+    self.remember_kept_chat(c.group_id, c.conversation_id)
+  }
+  self.kept_sync()
+}
+
+fn kept_rows(c : ChatState) -> (Array[json::Json], Array[json::Json]) {
   // The newest page is what a cold start shows; older pages are read again when scrolled to.
   let rows : Array[json::Json] = []
   let start = if c.messages.length() > HISTORY_PAGE { c.messages.length() - HISTORY_PAGE } else { 0 }
@@ -866,12 +885,14 @@ fn Core::keep_chat(self : Core, c : ChatState) -> Unit {
       None => ()
     }
   }
-  if c.kind == "agent_task" {
-    self.keep_task_snapshot(c, rows, kept_ranges)
-    return
-  }
+  (rows, kept_ranges)
+}
+
+fn Core::keep_chat_rows(self : Core, c : ChatState) -> Unit {
+  let (rows, ranges) = kept_rows(c)
+  let start = c.messages.length() - rows.length()
   self.put_kept("chat:" + c.conversation_id, json::Json::Array(rows))
-  self.put_kept("chat_ranges:" + c.conversation_id, json::Json::Array(kept_ranges))
+  self.put_kept("chat_ranges:" + c.conversation_id, json::Json::Array(ranges))
   // (the scope it was read in, and `scope=main`'s deciders of the questions kept, those confirmed told apart: a
   // `main` chat writes its deciders even when none, so one kept before deciders were is known by their absence:
   // persist.ts `qdFields`, `pruneDeciders`, `pruneUnverified`)
@@ -2597,6 +2618,7 @@ fn Core::on_sent(self : Core, conv : String, crid : String, v : json::Json) -> U
       self.prune_migrated_home_send(crid)
       c.title = conversation.title
       c.kind = conversation.kind
+      take_origin(c, conversation)
       c.conv_status = conversation.status
       // (the send taken confirms its own send only: the wait began as the send did, and the newest send's stands
       // (`beginLocalReplyWait` only at a send))
@@ -2881,7 +2903,7 @@ fn Core::stop_reply(self : Core, conv : String) -> Unit {
 }
 
 fn Core::on_stream_opened(self : Core, id : Int, status : Int, body : Bytes) -> Unit {
-  if self.agent_browser_stream_opened(id, status, body) || self.station_events_opened(id, status, body) {
+  if self.agent_browser_stream_opened(id, status, body) || self.station_events_opened(id, status, body) || self.background_stream_opened(id, status, body) || self.kept_opened(id, status, body) {
     return
   }
   if self.meeting_stream_opened(id, status, body) {
@@ -2930,7 +2952,7 @@ fn Core::on_stream_opened(self : Core, id : Int, status : Int, body : Bytes) -> 
 }
 
 fn Core::on_stream_chunk(self : Core, id : Int, bytes : Bytes) -> Unit {
-  if self.agent_browser_stream_chunk(id, bytes) || self.station_events_chunk(id, bytes) {
+  if self.agent_browser_stream_chunk(id, bytes) || self.station_events_chunk(id, bytes) || self.background_stream_chunk(id, bytes) || self.kept_chunk(id, bytes) {
     return
   }
   if self.meeting_stream_chunk(id, bytes) {
@@ -2956,7 +2978,7 @@ fn Core::on_stream_chunk(self : Core, id : Int, bytes : Bytes) -> Unit {
 }
 
 fn Core::on_stream_ended(self : Core, id : Int, reason : Option[String]) -> Unit {
-  if self.agent_browser_stream_ended(id, reason) || self.station_events_closed(id) {
+  if self.agent_browser_stream_ended(id, reason) || self.station_events_closed(id) || self.background_stream_ended(id, reason) || self.kept_ended(id) {
     return
   }
   if self.meeting_stream_ended(id, reason) {
@@ -2988,7 +3010,10 @@ fn Core::reopen_streams(self : Core) -> Unit {
   if self.current_workspace.is_some() {
     self.refresh_tasks()
   }
+  self.background_follow()
+  self.kept_sync()
   self.recheck_active_preview()
+  self.reread_task_refs()
   for conv in self.chats.keys() {
     match self.chats.get(conv) {
       Some(c) =>

@@ -939,8 +939,7 @@ defmodule SalixIM.OperatorAudience do
     end
   end
 
-  @doc false
-  def read_only_or_non_im_outbound?(provider, api, params) do
+  defp read_only_or_non_im_outbound?(provider, api, params) do
     cond do
       MapSet.member?(@read_media_apis, api) ->
         true
@@ -959,20 +958,17 @@ defmodule SalixIM.OperatorAudience do
     end
   end
 
-  @doc false
-  def resolve_outbound_targets(connect, provider, api, params, opts \\ [])
-
-  def resolve_outbound_targets(_connect, "slack", "slack.create_channel", _params, _opts),
+  defp resolve_outbound_targets(_connect, "slack", "slack.create_channel", _params),
     do: :allow_no_target
 
-  def resolve_outbound_targets(_connect, "slack", "slack.send_dm", params, _opts) do
+  defp resolve_outbound_targets(_connect, "slack", "slack.send_dm", params) do
     case trim(params["user_id"]) do
       "" -> {:error, :audience_unknown}
       user_id -> {:ok, [{:slack_user, user_id}]}
     end
   end
 
-  def resolve_outbound_targets(_connect, "slack", "slack.invite_users", params, _opts) do
+  defp resolve_outbound_targets(_connect, "slack", "slack.invite_users", params) do
     channel = trim(params["channel"])
     users = parse_slack_users(params["users"])
 
@@ -983,7 +979,7 @@ defmodule SalixIM.OperatorAudience do
     end
   end
 
-  def resolve_outbound_targets(_connect, "slack", "slack.upload_file", params, _opts) do
+  defp resolve_outbound_targets(_connect, "slack", "slack.upload_file", params) do
     channels =
       [params["channel_id"], params["channel"], params["channels"]]
       |> Enum.flat_map(&split_csv/1)
@@ -994,14 +990,14 @@ defmodule SalixIM.OperatorAudience do
       else: {:ok, Enum.map(channels, &{:channel, &1})}
   end
 
-  def resolve_outbound_targets(_connect, "slack", "slack.create_canvas", params, _opts) do
+  defp resolve_outbound_targets(_connect, "slack", "slack.create_canvas", params) do
     case trim(params["channel"]) do
       "" -> :allow_no_target
       channel -> {:ok, [{:channel, channel}]}
     end
   end
 
-  def resolve_outbound_targets(_connect, "slack", "slack.set_canvas_access", params, _opts) do
+  defp resolve_outbound_targets(_connect, "slack", "slack.set_canvas_access", params) do
     channel_targets =
       params["channel_ids"]
       |> List.wrap()
@@ -1022,7 +1018,7 @@ defmodule SalixIM.OperatorAudience do
     end
   end
 
-  def resolve_outbound_targets(_connect, "slack", api, params, _opts) do
+  defp resolve_outbound_targets(_connect, "slack", api, params) do
     if MapSet.member?(@slack_channel_write_apis, api) do
       channel =
         [params["channel"], params["channel_id"]]
@@ -1036,24 +1032,14 @@ defmodule SalixIM.OperatorAudience do
     end
   end
 
-  def resolve_outbound_targets(connect, provider, api, params, opts)
-      when provider in ["feishu", "lark"] do
+  defp resolve_outbound_targets(connect, provider, api, params)
+       when provider in ["feishu", "lark"] do
     cond do
       api in ["feishu.send_message", "lark.send_message"] ->
-        resolve_lark_send_message_targets(
-          connect,
-          provider,
-          params,
-          Keyword.put(opts, :allow_origin_default?, true)
-        )
+        resolve_lark_send_message_targets(connect, provider, params, allow_origin_default?: true)
 
       api in ["feishu.forward_message", "lark.forward_message"] ->
-        resolve_lark_send_message_targets(
-          connect,
-          provider,
-          params,
-          Keyword.put(opts, :allow_origin_default?, false)
-        )
+        resolve_lark_send_message_targets(connect, provider, params, allow_origin_default?: false)
 
       api in ["feishu.send_text", "feishu.send_image", "feishu.send_file"] ->
         id_type = blank_default(params["receive_id_type"], "chat_id")
@@ -1068,7 +1054,7 @@ defmodule SalixIM.OperatorAudience do
 
       MapSet.member?(@lark_suite_message_target_apis, api) ->
         with {:ok, chat_id} <-
-               resolve_lark_message_chat_id(api(provider), connect, params["message_id"], opts) do
+               resolve_lark_message_chat_id(api(provider), connect, params["message_id"]) do
           {:ok, [{:chat, chat_id}]}
         end
 
@@ -1079,7 +1065,7 @@ defmodule SalixIM.OperatorAudience do
         cond do
           chat_id != "" and reply_msg_id != "" ->
             with {:ok, msg_chat_id} <-
-                   resolve_lark_message_chat_id(api(provider), connect, reply_msg_id, opts) do
+                   resolve_lark_message_chat_id(api(provider), connect, reply_msg_id) do
               {:ok, Enum.uniq([{:chat, chat_id}, {:chat, msg_chat_id}])}
             end
 
@@ -1088,7 +1074,7 @@ defmodule SalixIM.OperatorAudience do
 
           reply_msg_id != "" ->
             with {:ok, msg_chat_id} <-
-                   resolve_lark_message_chat_id(api(provider), connect, reply_msg_id, opts) do
+                   resolve_lark_message_chat_id(api(provider), connect, reply_msg_id) do
               {:ok, [{:chat, msg_chat_id}]}
             end
 
@@ -1126,7 +1112,7 @@ defmodule SalixIM.OperatorAudience do
 
   # All other managed providers (telegram, wecom, qq, wechat, line, signal,
   # imessage, voice) have no enterprise audience proof -> fail closed.
-  def resolve_outbound_targets(_connect, _provider, _api, _params, _opts),
+  defp resolve_outbound_targets(_connect, _provider, _api, _params),
     do: {:error, :audience_unknown}
 
   defp resolve_lark_send_message_targets(connect, provider, params, opts) do
@@ -1158,7 +1144,7 @@ defmodule SalixIM.OperatorAudience do
 
         reply_to != "" ->
           with {:ok, reply_chat_id} <-
-                 resolve_lark_message_chat_id(api(provider), connect, reply_to, opts) do
+                 resolve_lark_message_chat_id(api(provider), connect, reply_to) do
             {:ok, Enum.uniq([{:chat, chat_id}, {:chat, reply_chat_id}])}
           end
 
@@ -1180,18 +1166,13 @@ defmodule SalixIM.OperatorAudience do
     end
   end
 
-  defp resolve_lark_message_chat_id(api, connect, message_id, opts) do
+  defp resolve_lark_message_chat_id(api, connect, message_id) do
     message_id = trim(message_id)
 
     if message_id == "" do
       {:error, :audience_unknown}
     else
-      fetch_message =
-        Keyword.get(opts, :fetch_message, fn id ->
-          read_lark(api, connect, "/im/v1/messages/#{URI.encode(id)}")
-        end)
-
-      case fetch_message.(message_id) do
+      case read_lark(api, connect, "/im/v1/messages/#{URI.encode(message_id)}") do
         {:ok, %{"items" => [%{"chat_id" => chat_id} | _]}} when is_binary(chat_id) ->
           case String.trim(chat_id) do
             "" -> {:error, :audience_unknown}

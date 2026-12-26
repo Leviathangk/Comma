@@ -1,0 +1,32 @@
+test "meeting: one kept and being sent, or not sent, leaves the recorder free for another; one that records does not" {
+  let up = MeetingRecorder::Uploading(1000L)
+  let failed = MeetingRecorder::UploadFailed("upload_failed", 1000L)
+  for s in [up, failed] {
+    debug_assert(meeting_step(s, MeetingEvent::MeetingOffered("zoom:1", "Zoom")) == MeetingRecorder::Detected("Zoom"), "another offered")
+    for e in [MeetingEvent::RecordDetected(5000L, "zoom:1", "Zoom"), MeetingEvent::StartManual(5000L), MeetingEvent::StartManualFor(5000L, "cal:1")] {
+      debug_assert(meeting_step(s, e) == MeetingRecorder::Recording(5000L, false), "another recorded")
+    }
+  }
+  let live = MeetingRecorder::Recording(1000L, false)
+  debug_assert(meeting_step(live, MeetingEvent::MeetingOffered("zoom:1", "Zoom")) == live && meeting_step(live, MeetingEvent::StartManual(5000L)) == live, "one at a time")
+  let m = AppModel::new(platform=Platform::MacOS)
+  let fx : Array[Effect] = []
+  m.on_effect(fn(e : Effect) { fx.push(e) })
+  m.act(AppAction::More(MoreAct::Fed(MoreFeed::Abilities(["meeting", app_menu]))))
+  m.act(AppAction::More(MoreAct::Meeting(MeetingEvent::StartManual(1000L))))
+  debug_assert(!m.palette_menus().contains(MenuCommand::RecordStart), "no second start while it records")
+  m.act(AppAction::More(MoreAct::Meeting(MeetingEvent::StopRecording(2000L))))
+  debug_assert(!m.palette_menus().contains(MenuCommand::RecordStart), "nor until it is kept")
+  m.act(AppAction::More(MoreAct::Meeting(MeetingEvent::StartManual(3000L))))
+  m.act(AppAction::More(MoreAct::Meeting(MeetingEvent::MeetingOffered("zoom:0", "Zoom"))))
+  debug_assert(m.more.meeting.get() == MeetingRecorder::Uploading(1000L), "held")
+  let queued = MeetingPendingSync::{ id: "o_1", title: "", file_name: "a.m4a", local_path: "/data/a.m4a", cloud_path: "", workspace_id: "w", workspace_name: "", workspace_kind: "personal", status: "uploading", archive: "", error: "", uploaded_parts: 0, total_parts: 1, task_id: "" }
+  m.act(AppAction::More(MoreAct::Fed(MoreFeed::MeetingPendingSyncs([MeetingPendingSync::{ ..queued, local_path: "/data/older.m4a" }]))))
+  m.act(AppAction::More(MoreAct::Fed(MoreFeed::MeetingLocalPath("/data/a.m4a"))))
+  debug_assert(!m.meeting_can_start(), "another recording's place in the queue is not its own")
+  m.act(AppAction::More(MoreAct::Fed(MoreFeed::MeetingPendingSyncs([queued]))))
+  debug_assert(m.palette_menus().contains(MenuCommand::RecordStart), "started from the menu while the last is sent")
+  m.act(AppAction::Settings(SettingsAction::Do(SettingsCmd::SetPref("meetingStartRecording", "auto"))))
+  m.act(AppAction::More(MoreAct::Meeting(MeetingEvent::MeetingOffered("zoom:1", "Zoom"))))
+  debug_assert(m.more.meeting.get() is MeetingRecorder::Recording(_, _) && fx.contains(Effect::More(MoreCmd::RecordMeetingFor("zoom:1", "Zoom"))), "recorded by itself")
+}

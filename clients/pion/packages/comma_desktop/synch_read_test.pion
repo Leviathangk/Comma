@@ -1,0 +1,343 @@
+// Attaching a Drive file whose picked version is another device's (src/synch_read.pion): the ranges read through the
+// node and held to one version, every way it can fail or be given up, and that it never takes this device's bytes.
+
+import "comma_app_state"
+import "comma_net"
+import "comma_protocol"
+import "json"
+
+fn sr_bytes(n : Int) -> Bytes {
+  let b = Bytes::new(n)
+  for i in 0..<n {
+    b[i] = ((i * 7 + i / 251) % 256).to_byte()
+  }
+  b
+}
+
+// (a node that holds `data`, a read of it at most `cap` bytes; what was asked of it in `asked`)
+fn sr_node(data : Bytes, cap : Int, asked : Array[(Int64, Int64)], spoil~ : (Int, SynchRange) -> SynchRange = fn(_i, r) { r }) -> (json::Json) -> Result[SynchRange, String] {
+  fn(args : json::Json) {
+    let at = args.get_i64("offset").unwrap_or(-1L)
+    let want = args.get_i64("length").unwrap_or(-1L)
+    asked.push((at, want))
+    let size = data.length()
+    let from = at.to_int()
+    let mut n = if want.to_int() < cap { want.to_int() } else { cap }
+    if from + n > size { n = size - from }
+    let bytes = Bytes::new(n)
+    data.blit_to(bytes, from, 0, n)
+    Ok(spoil(asked.length(), SynchRange::{ offset: at, size: size.to_int64(), eof: from + n >= size, root: "r1", bytes }))
+  }
+}
+
+fn sr_same(got : Result[ImmBytes, String], want : Bytes) -> Bool {
+  match got {
+    Ok(b) => b.to_bytes() == want
+    Err(_) => false
+  }
+}
+
+fn sr_why(got : Result[ImmBytes, String]) -> String {
+  match got {
+    Ok(b) => "read " + b.to_bytes().length().to_string()
+    Err(e) => e
+  }
+}
+
+test "P-474 node read: a file over two ranges arrives whole, each range where the last one ended" {
+  let data = sr_bytes(20000300)
+  let asked : Array[(Int64, Int64)] = []
+  debug_assert(sr_same(read_node_file("notes", "a.bin", "key:peer", 0L, sr_node(data, 10000000, asked)), data), "the same bytes")
+  debug_assert(asked == [(0L, 10000000L), (10000000L, 10000000L), (20000000L, 300L)], "three ranges")
+  // (a size listed: no more than it asked for; a node that gives less a time: as many as it takes)
+  let small = sr_bytes(1000)
+  let (once, bits) : (Array[(Int64, Int64)], Array[(Int64, Int64)]) = ([], [])
+  debug_assert(sr_same(read_node_file("notes", "a.bin", "key:peer", 1000L, sr_node(small, 10000000, once)), small) && once == [(0L, 1000L)], "one range of its size")
+  debug_assert(sr_same(read_node_file("notes", "a.bin", "key:peer", 1000L, sr_node(small, 300, bits)), small), "from short ranges")
+  debug_assert(bits == [(0L, 1000L), (300L, 700L), (600L, 400L), (900L, 100L)], "four short ranges")
+  // (listed smaller than it is now: the node's own size stands)
+  let grown : Array[(Int64, Int64)] = []
+  debug_assert(sr_same(read_node_file("notes", "a.bin", "key:peer", 400L, sr_node(small, 10000000, grown)), small) && grown == [(0L, 400L), (400L, 600L)], "read to its real end")
+  let none : Array[(Int64, Int64)] = []
+  debug_assert(sr_same(read_node_file("notes", "empty", "key:peer", 0L, sr_node(Bytes::new(0), 10, none)), Bytes::new(0)) && none.length() == 1, "an empty file")
+}
+
+test "P-474 node read: asks for the picked device's version, else the newest" {
+  let said : Array[String] = []
+  let node = fn(args : json::Json) -> Result[SynchRange, String] {
+    said.push(args.get_str("space").unwrap_or("") + "/" + args.get_str("path").unwrap_or("") + " " + args.get_str("policy").unwrap_or(""))
+    Err("tool error not-found")
+  }
+  debug_assert(read_node_file("notes", "docs/a.md", "key:peer", 5L, node) is Err("tool error not-found"), "its failure as it is")
+  let _ = read_node_file("notes", "docs/a.md", "", 5L, node)
+  debug_assert(said == ["notes/docs/a.md origin=key:peer", "notes/docs/a.md newest"], said.join(", "))
+}
+
+test "P-474 node read: a range of another version, out of place, empty or cut fails the whole read" {
+  let data = sr_bytes(1000)
+  let spoilt : Array[(String, Int, (SynchRange) -> SynchRange)] = [
+    ("replaced by a file of the same size", 2, fn(r) { SynchRange::{ ..r, root: "r2" } }),
+    ("its root gone", 2, fn(r) { SynchRange::{ ..r, root: "" } }),
+    ("grown", 2, fn(r) { SynchRange::{ ..r, size: 1001L } }),
+    ("another offset", 2, fn(r) { SynchRange::{ ..r, offset: 0L } }),
+    ("ended early", 2, fn(r) { SynchRange::{ ..r, eof: true } }),
+    ("empty and not the end", 2, fn(r) { SynchRange::{ ..r, bytes: Bytes::new(0) } }),
+    ("past its size", 4, fn(r) { SynchRange::{ ..r, bytes: Bytes::new(101) } }),
+    ("past its size and not the end", 4, fn(r) { SynchRange::{ ..r, bytes: Bytes::new(101), eof: false } }),
+    ("whole and not the end", 4, fn(r) { SynchRange::{ ..r, eof: false } }),
+    ("no root at all", 1, fn(r) { SynchRange::{ ..r, root: "" } }),
+    ("a size below none", 1, fn(r) { SynchRange::{ ..r, size: -1L } }),
+  ]
+  for s in spoilt {
+    let (what, at, spoil) = s
+    let asked : Array[(Int64, Int64)] = []
+    let got = read_node_file("notes", "a.bin", "key:peer", 1000L, sr_node(data, 300, asked, spoil=fn(i, r) { if i == at { spoil(r) } else { r } }))
+    debug_assert(got is Err("bad_response"), what + ": " + sr_why(got))
+    debug_assert(asked.length() == at, what + ": nothing asked after it")
+  }
+}
+
+test "P-474 node read: a file over 256 MB is refused, before a read by the listing, else by the node's own size" {
+  let asked : Array[(Int64, Int64)] = []
+  let huge = sr_node(Bytes::new(10), 10, asked, spoil=fn(_i, r) { SynchRange::{ ..r, size: 268435457L, eof: false } })
+  debug_assert(read_node_file("notes", "a.bin", "key:peer", 268435457L, huge) is Err("too_large") && asked.is_empty(), "nothing asked")
+  debug_assert(read_node_file("notes", "a.bin", "key:peer", 0L, huge) is Err("too_large") && asked.length() == 1, "one range")
+  let short = sr_node(Bytes::new(10), 10, asked, spoil=fn(_i, r) { SynchRange::{ ..r, size: 268435457L, eof: true } })
+  debug_assert(read_node_file("notes", "a.bin", "key:peer", 0L, short) is Err("too_large"), "its size, whatever else its range says")
+}
+
+fn sr_result(said : String, content : String) -> json::Json {
+  match json::parse("{\"content\":[" + content + "],\"structuredContent\":{" + said + "}}") {
+    Ok(v) => v
+    Err(_) => abort("fixture")
+  }
+}
+
+test "P-474 node read: `synch_read`'s text and base64 are the file's bytes; anything short of its account is no range" {
+  let of = fn(encoding : String, length : Int) -> String { "\"encoding\":\"\{encoding}\",\"length\":\{length},\"offset\":3,\"size\":20,\"eof\":false,\"content_root\":\"r1\"" }
+  let text = "{\"type\":\"text\",\"text\":\"a\\u0000你\"}"
+  let blob = "{\"type\":\"resource\",\"resource\":{\"uri\":\"synch://notes/a\",\"blob\":\"/wDk\"}}"
+  match parse_synch_range(sr_result(of("text", 5), text)) {
+    Ok(r) => debug_assert(r.bytes == "a\u{0}你".to_bytes() && r.offset == 3L && r.size == 20L && !r.eof && r.root == "r1", "text")
+    Err(e) => abort(e)
+  }
+  match parse_synch_range(sr_result(of("base64", 3), blob)) {
+    Ok(r) => debug_assert(r.bytes.length() == 3 && r.bytes[0].to_int() == 255 && r.bytes[1].to_int() == 0 && r.bytes[2].to_int() == 228, "base64")
+    Err(e) => abort(e)
+  }
+  let bad = [
+    ("text shorter than said", of("text", 6), text), ("bytes longer than said", of("base64", 2), blob),
+    ("bytes under the other name", of("text", 3), blob), ("text under the other name", of("base64", 5), text),
+    ("an unknown encoding", of("gzip", 5), text), ("no content", of("text", 0), ""), ("two items", of("text", 5), text + "," + text),
+    ("not base64", of("base64", 3), "{\"type\":\"resource\",\"resource\":{\"blob\":\"*\"}}"),
+    ("no end said", "\"encoding\":\"text\",\"length\":5,\"offset\":0,\"size\":5,\"content_root\":\"r1\"", text),
+  ]
+  for b in bad {
+    debug_assert(parse_synch_range(sr_result(b.1, b.2)) is Err("bad_response"), b.0)
+  }
+}
+
+// (a node's CLI whose `synch_read` answers as the file's name says: `slow…` never, `late…` after 3 s, `gone…` ends, `odd…` not there)
+let sr_cli : String = "#!/bin/sh\ncd \"$2\"\nshift 2\necho \"$*\" >> calls\n" +
+  "[ \"$1\" = mcp ] || exit 1\n" +
+  "theirs='{\"content\":[{\"type\":\"text\",\"text\":\"theirs\"}],\"isError\":false,\"structuredContent\":{\"encoding\":\"text\",\"offset\":0,\"length\":6,\"size\":6,\"eof\":true,\"content_root\":\"r1\"}}'\n" +
+  "while IFS= read -r line; do\n" +
+  "  id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9][0-9]*\\).*/\\1/p')\n" +
+  "  [ -n \"$id\" ] || continue\n" +
+  "  case \"$line\" in *initialize*) result='{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{}}' ;;\n" +
+  "  *slow*) echo slow >> asked; continue ;;\n" +
+  "  *gone*) exit 0 ;;\n" +
+  "  *late*) sleep 3; result=\"$theirs\" ;;\n" +
+  "  *odd*) result='{\"content\":[],\"isError\":true,\"structuredContent\":{\"code\":\"not-found\"}}' ;;\n" +
+  "  *) result=\"$theirs\" ;; esac\n" +
+  "  printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":%s}\\n' \"$id\" \"$result\"\n" +
+  "done\n"
+
+fn sr_state(dir : String, stop : AtomicInt) -> SynchWorkerState {
+  let st = SynchWorkerState::new(abort=stop)
+  st.data_dir = dir
+  st.synch_bin = dir + "/synch"
+  st.own_origin = "key:own"
+  st.node_status = "ready"
+  st.spaces.push(("notes", "Notes", dir, true))
+  st
+}
+
+fn sr_fixture(w : World) -> String {
+  let dir = auto_fixture(w)
+  let _ = fs_write(w, dir + "/synch", sr_cli)
+  let _ = fs_write(w, dir + "/plan.md", "mine")
+  dir
+}
+
+fn sr_take(w : World, link : SynchLink, got : Array[String]) -> Unit {
+  let _ = link.events.drain(fn(ev : SynchEv) {
+    match ev {
+      SynchEv::FileReadForAttach(req, r) => got.push(req.to_string() + " " + (match r { Ok(b) => b.to_bytes().to_string(); Err(e) => e }))
+      _ => ()
+    }
+  })
+  sleep_ms(w, 10)
+}
+
+// (until `done` says so: false where it never does, and the test then waits for nothing more)
+fn sr_until(w : World, link : SynchLink, got : Array[String], done : () -> Bool) -> Bool {
+  let mut tries = 0
+  while !done() && tries < 1000 {
+    tries = tries + 1
+    sr_take(w, link, got)
+  }
+  done()
+}
+
+test "P-474 worker: a device that does not answer holds up no other attachment and no command; given up, its read ends" (w : World) {
+  if desktop_os() == DesktopOs::Windows { return }
+  let dir = sr_fixture(w)
+  let link = SynchLink::new()
+  let stop = AtomicInt::new(0)
+  let got : Array[String] = []
+  let own : Channel[String] = Channel::new(0)
+  let mut before = ""
+  let mut mine = ""
+  scope(w, fn(sc : Scope) -> Unit {
+    spawn(sc, fn() -> Unit {
+      synch_commands(w, sr_state(dir, stop), link, fn(ev) {
+        if ev is SynchEv::FileReadForAttach(_, Ok(b)) { let _ = own.send(b.to_bytes().to_string()) }
+      })
+    })
+    link.send(SynchCmd::ReadFileForAttach(1, "synch:notes:slow.md", "key:peer", "r1"))
+    link.send(SynchCmd::ReadFileForAttach(2, "synch:notes:plan.md", "key:peer", "r1"))
+    link.send(SynchCmd::ReadFileForAttach(3, "synch:notes:plan.md", "", ""))
+    link.send(SynchCmd::ReadFileForAttach(4, "synch:notes:odd.md", "key:peer", "r1"))
+    link.send(SynchCmd::ReadFileForAttach(5, "synch:notes:gone.md", "key:peer", "r1"))
+    mine = match own.recv_timeout(10_000L) { Ok(Some(s)) => s; _ => "" }
+    let asked = fn() -> String { fs_read(w, dir + "/asked").unwrap_or("") }
+    if sr_until(w, link, got, fn() { got.length() >= 3 && asked() == "slow\n" }) {
+      got.sort()
+      before = got.join(", ")
+      // (signed out: up to 5 let go; one asked after is read)
+      link.drop_reads(5)
+      link.send(SynchCmd::ReadFileForAttach(6, "synch:notes:plan.md", "key:peer", "r1"))
+      if sr_until(w, link, got, fn() { got.length() >= 5 }) {
+        // (and the app closing with one under way)
+        link.send(SynchCmd::ReadFileForAttach(7, "synch:notes:slow.md", "key:peer", "r1"))
+        let _ = sr_until(w, link, got, fn() { asked() == "slow\nslow\n" })
+      }
+    }
+    link.close(stop)
+  })
+  // (every thread has ended: what they said is all there)
+  sr_take(w, link, got)
+  got.sort()
+  let calls = fs_read(w, dir + "/calls").unwrap_or("")
+  let _ = remove_tree(w, dir, [])
+  debug_assert(mine == "mine", "this device's own version from its folder: " + mine)
+  debug_assert(before == "2 theirs, 4 not_found, 5 unavailable", "the others answered while the first waits: " + before)
+  debug_assert(got == ["1 cancelled", "2 theirs", "4 not_found", "5 unavailable", "6 theirs", "7 cancelled"], got.join(", "))
+  debug_assert(calls.contains("mcp --max-read-bytes 10000000"), "ranges as large as asked: " + calls)
+}
+
+test "P-474 worker: a read ends at its deadline, and does not begin where it was given up or the node is not there" (w : World) {
+  if desktop_os() == DesktopOs::Windows { return }
+  let dir = sr_fixture(w)
+  let st = sr_state(dir, AtomicInt::new(0))
+  let job = fn(id : String) -> SynchAttachRead {
+    match st.attach_read(1, id, "key:peer") { Ok(j) => j; Err(e) => abort(e) }
+  }
+  let late = job("synch:notes:late.md").run(w, fn() { false }, timeout_ms=400L)
+  let _ = fs_write(w, dir + "/calls", "")
+  let dropped = job("synch:notes:plan.md").run(w, fn() { true })
+  let after = fs_read(w, dir + "/calls").unwrap_or("?")
+  let _ = fs_write(w, dir + "/control.token", "")
+  let no_node = job("synch:notes:plan.md").run(w, fn() { false })
+  let given_up = job("synch:notes:plan.md").run(w, fn() { true })
+  let bad = st.attach_read(1, "task:t1:m1:0", "key:peer")
+  // (its listed size taken along: one over 256 MB refused with nothing run)
+  let _ = fs_write(w, dir + "/control.token", "0123456789abcdef0123456789abcdef")
+  st.listed_files.push(("notes", [comma_app_state::DriveFile::{ id: "synch:notes:film.mov", space: "notes", path: [], name: "film.mov", folder: false, size: 268435457L, modified_ms: 1L, versions: 1, kind: comma_app_state::FileKind::KindOther, body: "", mime: "" }]))
+  let film = job("synch:notes:film.mov").run(w, fn() { false })
+  let _ = remove_tree(w, dir, [])
+  debug_assert(late is Err("timed_out"), "its deadline: " + sr_why(late))
+  debug_assert(dropped is Err("cancelled") && after == "", "nothing run: " + sr_why(dropped) + after)
+  debug_assert(no_node is Err("unavailable"), sr_why(no_node))
+  debug_assert(given_up is Err("cancelled"), "given up before the node is looked for: " + sr_why(given_up))
+  debug_assert(bad is Err("invalid_path"), "not a node's file")
+  debug_assert(film is Err("too_large"), sr_why(film))
+}
+
+test "P-474, on two real nodes (COMMA_REAL_SYNCH_BIN): the other device's file, never this one's of the same path; replaced or cut off, a failure" (w : World) {
+  let real = env_get(w, "COMMA_REAL_SYNCH_BIN").unwrap_or("")
+  if real == "" || desktop_os() == DesktopOs::Windows { return }
+  let r = ss_rig(w)
+  r.st.synch_bin = real
+  let (own, peer) = (r.dir + "/own", r.dir + "/peer")
+  let port = 20000 + (comma_net::os_random_i64().abs() % 20000L).to_int()
+  let cli = fn(dir : String, args : Array[String]) -> String {
+    match synch_cli_exec(w, real, dir, args) { Ok(out) => out; Err(e) => abort(args.join(" ") + ": " + e) }
+  }
+  let key = fn(dir : String) -> String {
+    let _ = fs_mkdir_p(w, dir)
+    for line in cli(dir, ["init"]).split("\n") {
+      if line.starts_with("device key:") { return line.slice(11, line.length()).trim(" ").to_string() }
+    }
+    abort("no key")
+  }
+  let (a, b) = (key(own), key(peer))
+  let _ = cli(own, ["daemon", "start", "--offline", "--bind", "127.0.0.1:\{port}"])
+  let _ = cli(peer, ["daemon", "start", "--offline", "--bind", "127.0.0.1:\{port + 1}"])
+  let _ = cli(own, ["trust", "add", b, "--addr", "127.0.0.1:\{port + 1}"])
+  let _ = cli(peer, ["trust", "add", a, "--addr", "127.0.0.1:\{port}"])
+  let theirs = r.dir + "/theirs"
+  let _ = fs_mkdir_p(w, theirs)
+  let big = sr_bytes(10500000)
+  let _ = fs_write(w, r.dir + "/root/plan.md", "mine")
+  let _ = fs_write(w, theirs + "/plan.md", "theirs 你好")
+  let _ = fs_write(w, theirs + "/empty.txt", "")
+  debug_assert(fs_write_bytes(w, theirs + "/big.bin", big) is Ok(_), "the large file written")
+  let _ = cli(peer, ["source", "add", "comma-drive", theirs])
+  let _ = cli(peer, ["source", "scan", "comma-drive"])
+  let _ = cli(own, ["source", "add", "comma-drive", r.dir + "/root"])
+  let _ = cli(own, ["source", "scan", "comma-drive"])
+  let _ = cli(own, ["peer", "sync"])
+  r.st.data_dir = own
+  r.st.spaces.clear()
+  r.st.spaces.push(("comma-drive", "", r.dir + "/root", false))
+  synch_worker_step(w, r.st, SynchCmd::Refresh, fn(_) { () })
+  let (from, _) = r.st.listed_said.get("synch:comma-drive:big.bin").unwrap_or(("", ""))
+  debug_assert(from != "" && from != r.st.own_origin, "listed from the other device: " + r.st.node_reason)
+  let read = fn(name : String) -> Result[ImmBytes, String] {
+    synch_worker_step(w, r.st, SynchCmd::ReadFileForAttach(1, "synch:comma-drive:" + name, from, ""), fn(_) { () })
+    let jobs = r.st.pending_reads
+    r.st.pending_reads = []
+    debug_assert(jobs.length() == 1, name + ": through the node")
+    jobs[0].run(w, fn() { false })
+  }
+  let plan = read("plan.md")
+  let empty = read("empty.txt")
+  let whole = read("big.bin")
+  let none = read("none.md")
+  // (the file replaced by one of the same size once its first range is here)
+  let never = fn() -> Bool { false }
+  let mcp = match SynchMcp::open(w, real, own, 30000L, never, flags=["--max-read-bytes", "10000000"]) { Ok(m) => m; Err(e) => abort(e) }
+  let mut ranges = 0
+  let mixed = read_node_file("comma-drive", "big.bin", from, 0L, fn(args : json::Json) {
+    ranges = ranges + 1
+    if ranges == 2 {
+      let _ = fs_write_bytes(w, theirs + "/big.bin", Bytes::new(10500000))
+      let _ = cli(peer, ["source", "scan", "comma-drive"])
+      let _ = cli(own, ["peer", "sync"])
+    }
+    match mcp.tool_result(w, "synch_read", args, 30000L, never) { Ok(v) => parse_synch_range(v); Err(e) => Err(e) }
+  })
+  mcp.close(w, true)
+  let _ = cli(own, ["daemon", "stop"])
+  let off = read("plan.md")
+  let _ = cli(peer, ["daemon", "stop"])
+  ss_done(w, r)
+  debug_assert(sr_same(plan, "theirs 你好".to_bytes()), "the picked device's words: " + sr_why(plan))
+  debug_assert(sr_same(empty, Bytes::new(0)), "an empty file: " + sr_why(empty))
+  debug_assert(sr_same(whole, big), "over one range, byte for byte: " + sr_why(whole))
+  debug_assert(none is Err("not_found"), sr_why(none))
+  debug_assert(mixed is Err("bad_response") && ranges == 2, "never two versions in one file: " + sr_why(mixed))
+  debug_assert(off is Err("unavailable"), "its node stopped: " + sr_why(off))
+}

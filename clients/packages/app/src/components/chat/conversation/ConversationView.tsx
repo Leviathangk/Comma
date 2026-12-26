@@ -21,7 +21,15 @@ import {
   MediaMenuContext,
   mediaElementSource,
   useMediaContextMenu,
+  type MediaMenuSource,
 } from "../../file-preview/useMediaContextMenu";
+import { measureImageBlobDimensions } from "../../whiteboard/cropExport";
+import { createCoreWhiteboardClient } from "../../whiteboard/whiteboardApi";
+import {
+  defaultConversationBoardId,
+  whiteboardTaskConversationId,
+} from "../../whiteboard/engine/schema";
+import { enqueueIncomingWhiteboardImage } from "../../whiteboard/whiteboardStore";
 import {
   DynamicUiDraftContext,
   DynamicUiLinkContext,
@@ -111,7 +119,7 @@ import { filePreviewKind } from "../../file-preview/FilePreviewContent";
 import { sentDocuments } from "../../chat-sidebar/sentDocuments";
 import { createConversationAnalytics } from "../../../analytics/experience";
 import { beginCommaMessageSend } from "../../../analytics/client";
-import { FocusComputerUseScreen } from "../../remote-screen/WorkerComputerUseScreen";
+import { FocusComputerUseScreens } from "../../remote-screen/WorkerComputerUseScreen";
 import { CodingScreenInline } from "../tasks/CodingScreenInline";
 import { useCodingScreenLive } from "../tasks/useCodingScreenLive";
 import { ParticipantStatusSlot } from "../thread/activity/ActivityLine";
@@ -409,9 +417,10 @@ export const ConversationView = memo(function ConversationView({
   // Its actions only: the view does not show the sidebar, so the sidebar's own changes do not render it.
   const sidebar = useOptionalChatSidebarActions();
   const productLease = useChatProductLease();
+  const clientSettings = useOptionalCommaClientSettings();
   const sessionHistories =
-    useOptionalCommaClientSettings()?.sessionHistoryEnabled === true &&
-    Boolean(productLease);
+    clientSettings?.sessionHistoryEnabled === true && Boolean(productLease);
+  const whiteboardEnabled = clientSettings?.whiteboardEnabled === true;
   const router = useRouter({ warn: false });
   const { openSettings } = useCommaSettingsOverlay();
   const routeRef = useRef<HTMLElement | null>(null);
@@ -960,9 +969,131 @@ export const ConversationView = memo(function ConversationView({
         : undefined,
     [attachFiles, heicToastId, messages, transcodesImages]
   );
+  const optionalSidebarActions = useOptionalChatSidebarActions();
+  // Only a Task's own board takes images, and only those its agent made (`whiteboard-contract.md` v4).
+  const whiteboardConversationId = whiteboardTaskConversationId(state.conversation);
+  const handleAddToWhiteboard = useCallback(
+    async (source: MediaMenuSource, resolvedBlob?: Blob) => {
+      if (!whiteboardEnabled) return;
+      const resolvedGroupId = groupId ?? stateRef.current.conversation?.group_id;
+      const resolvedWorkspaceId = workspaceId;
+      const resolvedConversationId =
+        whiteboardConversationId ?? stateRef.current.conversation?.id;
+      if (
+        !resolvedGroupId ||
+        !resolvedWorkspaceId ||
+        !resolvedConversationId ||
+        !optionalSidebarActions ||
+        !source.fromAgent ||
+        !source.attachment
+      ) {
+        return;
+      }
+      const boardClient = createCoreWhiteboardClient(callCore);
+
+      let filePath = "";
+      let blob = resolvedBlob;
+
+      try {
+        if (source.attachment) {
+          const pinned = await boardClient.pinMessageAttachment(
+            resolvedGroupId,
+            source.attachment.conversationId,
+            source.attachment.messageId,
+            source.attachment.attachmentIndex
+          );
+          filePath = pinned.path;
+          if (!blob) {
+            blob =
+              (await boardClient.fetchGroupFileBlob(resolvedGroupId, filePath)) ??
+              undefined;
+          }
+        } else if (blob) {
+          const uploaded = await boardClient.uploadGroupFile(
+            resolvedGroupId,
+            blob,
+            source.fileName || "image.png"
+          );
+          filePath = uploaded.path;
+        }
+      } catch {
+        toast.error(messages.whiteboard_error_pin());
+        return;
+      }
+
+      if (!filePath) {
+        toast.error(messages.whiteboard_error_pin());
+        return;
+      }
+
+      const mimeType =
+        source.attachment?.mimeType || resolvedBlob?.type || blob?.type || "image/png";
+
+      const dims = blob
+        ? await measureImageBlobDimensions(blob)
+        : { width: 1024, height: 1024 };
+
+      // One board per Task.
+      const targetBoardId = defaultConversationBoardId(resolvedConversationId);
+      const targetBoardTitle =
+        stateRef.current.conversation?.title?.trim() ||
+        messages.whiteboard_default_title();
+
+      enqueueIncomingWhiteboardImage({
+        id: `${filePath}-${uiClock.now()}`,
+        groupId: resolvedGroupId,
+        conversationId: resolvedConversationId,
+        boardId: targetBoardId,
+        title: (source.fileName || "Image").replace(/\.[^.]+$/, ""),
+        asset: {
+          file_path: filePath,
+          mime_type: mimeType,
+          source_conversation_id:
+            source.attachment?.conversationId ?? resolvedConversationId,
+          source_message_id: source.attachment?.messageId ?? null,
+          source_attachment_index: source.attachment?.attachmentIndex ?? null,
+        },
+        naturalWidth: dims.width,
+        naturalHeight: dims.height,
+        blob,
+      });
+
+      optionalSidebarActions.openWhiteboard(
+        {
+          workspaceId: resolvedWorkspaceId,
+          groupId: resolvedGroupId,
+          conversationId: resolvedConversationId,
+        },
+        {
+          boardId: targetBoardId,
+          title: targetBoardTitle,
+          groupId: resolvedGroupId,
+          conversationId: resolvedConversationId,
+          workspaceId: resolvedWorkspaceId,
+        }
+      );
+    },
+    [
+      callCore,
+      groupId,
+      messages,
+      optionalSidebarActions,
+      whiteboardConversationId,
+      whiteboardEnabled,
+      workspaceId,
+    ]
+  );
+
   const { open: openImageMenu, menu: imageMenu } = useMediaContextMenu(
     handleAttachFiles,
-    actions.attachConversationFiles
+    actions.attachConversationFiles,
+    whiteboardEnabled &&
+      optionalSidebarActions &&
+      groupId &&
+      workspaceId &&
+      whiteboardConversationId
+      ? handleAddToWhiteboard
+      : undefined
   );
   // handleSend only needs the state at click time. Reading it through a ref
   // keeps the callback identity stable across emits, which keeps the memoized
@@ -1186,6 +1317,18 @@ export const ConversationView = memo(function ConversationView({
     retryAttachment,
     previewLocalFile: previewQuestionImage,
   } = actions;
+  const handleDismissQuestion = useMemo(
+    () =>
+      answerQuestion
+        ? (questionMessageId: string) =>
+            answerQuestion({
+              choiceIds: [],
+              questionMessageId,
+              skipped: true,
+            })
+        : undefined,
+    [answerQuestion]
+  );
   // A card's images go through the composer's own attach, remove and retry, named by the question.
   const questionCardActions = useMemo<QuestionCardActions | undefined>(
     () =>
@@ -1284,13 +1427,18 @@ export const ConversationView = memo(function ConversationView({
         id: selection.id,
         // A passage staged with no note is named by its own words.
         name:
-          selection.note ||
-          (selection.about.kind === "document" ? selection.about.quote : ""),
+          selection.about.kind === "whiteboard"
+            ? selection.about.title
+            : selection.note ||
+              (selection.about.kind === "document" ? selection.about.quote : ""),
         onRemove: () =>
           setDraftSelections((current) =>
             current.filter((one) => one.id !== selection.id)
           ),
-        type: "selection" as const,
+        type:
+          selection.about.kind === "whiteboard"
+            ? ("whiteboard" as const)
+            : ("selection" as const),
         ...(selection.thumbnail ? { thumbnailSrc: selection.thumbnail } : {}),
       })),
     [draftSelections, setDraftSelections]
@@ -2939,13 +3087,20 @@ export const ConversationView = memo(function ConversationView({
           workerStarting={taskStarting}
           liveMilestone={isTask ? state.taskActivity?.liveMilestone : undefined}
         />
-        {threadGroupId && state.participantStatus?.state === "active" ? (
-          <FocusComputerUseScreen
-            conversationId={state.participantStatus.conversationId}
-            groupId={threadGroupId}
-            participantId={state.participantStatus.participantId}
-          />
-        ) : null}
+        <FocusComputerUseScreens
+          activeParticipant={
+            threadGroupId &&
+            state.participantStatus?.state === "active" &&
+            Boolean(state.participantStatus.participantId)
+              ? {
+                  conversationId: state.participantStatus.conversationId,
+                  groupId: threadGroupId,
+                  participantId: state.participantStatus.participantId,
+                }
+              : undefined
+          }
+          focus={activityFocus}
+        />
       </>
     ),
     [
@@ -3496,6 +3651,7 @@ export const ConversationView = memo(function ConversationView({
                 includeWorkspaceReviewTasks={variant === "home"}
                 labelCatalog={isTask ? undefined : labelCatalog}
                 messages={state.messages}
+                onDismissQuestion={handleDismissQuestion}
                 openReplyThread={openMessageReplyThread}
                 replyRootId={threadHost ? hostRootId : replyThread?.rootId}
                 replyTouched={

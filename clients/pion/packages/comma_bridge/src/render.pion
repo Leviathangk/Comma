@@ -173,13 +173,15 @@ pub fn handle_window_key(root : view::View, b : Bridge, code : Int, mods : Int) 
   handle_window_key_with(root, b, code, mods, None)
 }
 
-fn handle_window_key_with(
-  root : view::View,
-  b : Bridge,
-  code : Int,
-  mods : Int,
-  held : Option[Map[Int, Bool]],
-) -> Bool {
+// (a key down, till it is let go: down once, again as it is held, or a shortcut's recorder's)
+#derive(Eq)
+enum KeyHeld {
+  HeldOnce
+  HeldAgain
+  HeldRecorded
+}
+
+fn handle_window_key_with(root : view::View, b : Bridge, code : Int, mods : Int, held : Option[Map[Int, KeyHeld]]) -> Bool {
   if escape_left_to_settings(b.model, code, mods) {
     return false
   }
@@ -192,75 +194,142 @@ fn handle_window_key_with(
     Some(k) => Some(k)
     None => if recording { recorder_press_of(code, mods) } else { None }
   }
-  let repeated = match held {
-    Some(h) => h.get(code) == Some(true)
-    None => false
+  guard press is Some(k) else { return false }
+  let down = match held {
+    Some(h) => h.get(code)
+    None => None
   }
-  if recording && press is Some(k) {
-    if repeated {
-      return true
-    }
+  let hold = fn(as_ : KeyHeld) -> Unit {
     if held is Some(h) {
-      h.set(code, true)
+      h.set(code, as_)
     }
-    // Keep `held` across recording exit so auto-repeat of the committing key cannot fire an app sequence right after.
+  }
+  if recording {
+    if down is None {
+      // Keep `held` across recording exit: the recorder has the committing key till it is let go
+      // (AppKeybindingShortcut.tsx commits at its key up), so none of its repeats runs a shortcut or the menu.
+      hold(KeyHeld::HeldRecorded)
+      b.act(comma_app_state::AppAction::Key(k, hostapi::now(), false))
+    }
+    return true
+  }
+  if down == Some(KeyHeld::HeldRecorded) {
+    return false
+  }
+  // (a menu's or a list's own key: a letter goes to a row by its name, Escape closes it and nothing under it)
+  if mods == 0 && comma_ui::typed_keys_taken(root) {
+    return false
+  }
+  // The page's shortcuts ignore OS auto-repeat, without swallowing text-field or navigation repeats: each goes on to the
+  // menu, whose item with these keys runs again (Electron 45.0.0, macOS and Linux). The Chat Sidebar's tabs, asked before
+  // the page (`sidebarTabCommand`), take each repeat too.
+  let tab = b.model.sidebar_takes(k) is Some(_)
+  if down is Some(_) && !tab {
+    hold(KeyHeld::HeldAgain)
+    return false
+  }
+  hold(KeyHeld::HeldOnce)
+  // (on a control that shows a shortcut's keys, no shortcut of the page's but Search; the application menu's run)
+  if k.code != "Escape" && comma_ui::on_shortcut_keys(root) && !b.model.searches(k) {
+    return false
+  }
+  // (`handle_left_key`'s)
+  if held is Some(_) && !tab && b.model.waits_for_focus(k) {
+    return false
+  }
+  let (r0, p0, n0, s0) = signals::untracked(fn() { (b.model.route.get(), b.model.palette.get(), b.model.new_task.get(), b.model.settings.get()) })
+  let (rs0, k0) = signals::untracked(fn() { (b.model.right_sidebar_open.get(), b.model.keys.get()) })
+  let (ro0, rt0) = signals::untracked(fn() { (b.model.ui.router_open.get(), (b.model.reply_target.get(), b.model.reply_thread.get())) })
+  let v0 = signals::untracked(fn() { b.model.sidebar_view() })
+  let t0 = b.model.rt.keyed.untracked()
+  let h0 = b.model.settings_step.untracked()
+  // (a field being typed in keeps its letters: the model reads no sequence then)
+  let typing = ui::focused_editor_in_node(root)
+  let ours = held is Some(_) && b.model.page_chord(k, typing)
+  b.act(comma_app_state::AppAction::Key(k, hostapi::now(), typing))
+  let (r1, p1, n1, s1) = signals::untracked(fn() { (b.model.route.get(), b.model.palette.get(), b.model.new_task.get(), b.model.settings.get()) })
+  let (rs1, k1) = signals::untracked(fn() { (b.model.right_sidebar_open.get(), b.model.keys.get()) })
+  let (ro1, rt1) = signals::untracked(fn() { (b.model.ui.router_open.get(), (b.model.reply_target.get(), b.model.reply_thread.get())) })
+  let v1 = signals::untracked(fn() { b.model.sidebar_view() })
+  // (a key Home's open thread took: M, K and R, and the Escape that closes it, never passed on)
+  let t1 = b.model.rt.keyed.untracked()
+  let h1 = b.model.settings_step.untracked()
+  ours || r0 != r1 || p0 != p1 || n0 != n1 || s0 != s1 || rs0 != rs1 || k0 != k1 || ro0 != ro1 || rt0 != rt1 || v0 != v1 || t0 != t1 || h0 != h1
+}
+
+// (a key neither the window nor what has the focus took: the page's own chord outside a field, then the application
+// menu's accelerator, `role` its roles')
+fn handle_left_key(root : view::View, b : Bridge, code : Int, mods : Int, held : Map[Int, KeyHeld], role : (Int, Int) -> Bool) -> Bool {
+  let down = held.get(code)
+  if down == Some(KeyHeld::HeldRecorded) || shortcut_recording(b.model) {
+    return false
+  }
+  let press = key_press_of(code, mods)
+  let typing = ui::focused_editor_in_node(root)
+  if !typing && down != Some(KeyHeld::HeldAgain) && press is Some(k) && b.model.page_chord(k, false) && !comma_ui::on_shortcut_keys(root) {
     b.act(comma_app_state::AppAction::Key(k, hostapi::now(), false))
     return true
   }
-  match press {
-    None => false
-    // (a menu's or a list's own key: a letter goes to a row by its name, Escape closes it and nothing under it)
-    Some(_) if mods == 0 && comma_ui::typed_keys_taken(root) => false
-    // (on a control that shows a shortcut's keys, no shortcut but Search)
-    Some(k) if k.code != "Escape" && comma_ui::on_shortcut_keys(root) && !b.model.searches(k) => false
-    Some(k) => {
-      // Ignore OS auto-repeat for shortcut dispatch without swallowing text-field, navigation, or Ctrl+Tab repeats.
-      if repeated && code != ui::key_tab {
-        return false
-      }
-      if held is Some(h) {
-        h.set(code, true)
-      }
-      let (r0, p0, n0, s0) = signals::untracked(fn() { (b.model.route.get(), b.model.palette.get(), b.model.new_task.get(), b.model.settings.get()) })
-      let (rs0, k0) = signals::untracked(fn() { (b.model.right_sidebar_open.get(), b.model.keys.get()) })
-      let (ro0, rt0) = signals::untracked(fn() { (b.model.ui.router_open.get(), (b.model.reply_target.get(), b.model.reply_thread.get())) })
-      let v0 = signals::untracked(fn() { b.model.sidebar_view() })
-      let t0 = b.model.rt.keyed.untracked()
-      let h0 = b.model.settings_step.untracked()
-      // (a field being typed in keeps its letters: the model reads no sequence then)
-      let typing = ui::focused_editor_in_node(root)
-      b.act(comma_app_state::AppAction::Key(k, hostapi::now(), typing))
-      let (r1, p1, n1, s1) = signals::untracked(fn() { (b.model.route.get(), b.model.palette.get(), b.model.new_task.get(), b.model.settings.get()) })
-      let (rs1, k1) = signals::untracked(fn() { (b.model.right_sidebar_open.get(), b.model.keys.get()) })
-      let (ro1, rt1) = signals::untracked(fn() { (b.model.ui.router_open.get(), (b.model.reply_target.get(), b.model.reply_thread.get())) })
-      let v1 = signals::untracked(fn() { b.model.sidebar_view() })
-      // (a key Home's open thread took: M, K and R, and the Escape that closes it, never passed on)
-      let t1 = b.model.rt.keyed.untracked()
-      let h1 = b.model.settings_step.untracked()
-      r0 != r1 || p0 != p1 || n0 != n1 || s0 != s1 || rs0 != rs1 || k0 != k1 || ro0 != ro1 || rt0 != rt1 || v0 != v1 || t0 != t1 || h0 != h1
-    }
+  // (keys two items have: on the Mac the first item's, a shortcut's; elsewhere the last's, a role's)
+  let mac = b.model.platform == comma_app_state::Platform::MacOS
+  if !mac && role(code, mods) {
+    return true
   }
+  let key = match press {
+    Some(k) => b.model.menu_key(k, typing)
+    None => None
+  }
+  match key {
+    Some(comma_app_state::MenuKey::MenuRuns(s)) => b.act(comma_app_state::AppAction::AppMenu(s.slug()))
+    Some(comma_app_state::MenuKey::MenuCloses) => ui::window_act(3)
+    Some(comma_app_state::MenuKey::MenuMinimizes) => ui::window_act(1)
+    None => return mac && role(code, mods)
+  }
+  true
 }
 
-// The window's shortcuts (Cmd/Ctrl+K, Cmd+,, Cmd+Alt+B, G then C/I/T/D/P, Escape, the Chat Sidebar's Ctrl+Tab and Cmd+W),
-// taken before a page or a field. Platform wrappers pass `before` instead of replacing `ui::set_window_key_handler`
-// so the single handler keeps `held` auto-repeat filtering active; `after` gets each key no shortcut took, repeats too.
-pub fn install_keys(root : view::View, b : Bridge, before? : (Int, Int) -> Bool, after? : (Int, Int) -> Bool) -> Unit {
-  let held : Map[Int, Bool] = Map::new()
-  ui::set_window_key_handler(fn(code : Int, mods : Int) -> Bool {
-    b.model.key_went_down()
-    match before {
-      Some(f) => if f(code, mods) { return true }
-      None => ()
-    }
-    if handle_window_key_with(root, b, code, mods, Some(held)) {
-      return true
-    }
+// The window's shortcuts (Cmd/Ctrl+K, Cmd+,, Cmd+Alt+B, G then C/I/T/D/P, Escape, the Chat Sidebar's Ctrl+Tab and Cmd+W).
+// `ui::set_window_key_handler` has those taken before a page or a field; platform wrappers pass `before` instead of
+// replacing it, so the single handler keeps `held` auto-repeat filtering active. The other chords and what the application
+// menu's accelerators take (`AppModel::menu_key`, and `after`: its roles', each repeat too) wait till what has the focus,
+// a web page too, has left the key, as Electron hands them on (`ui::set_window_key_left_handler`: under a dialog too,
+// never while an input method composes).
+// `left` says of a key, once `before` has not taken it, that whatever else has the keyboard (a web page) is asked first:
+// no shortcut is read of it till that has left it. `anew` says the key going down is a press of its own, no repeat of one
+// held: the app hears no release of a key it took from a page, which would else stay `held` and its next press be read as
+// a repeat.
+pub fn install_keys(
+  root : view::View,
+  b : Bridge,
+  before? : (Int, Int) -> Bool,
+  left? : (Int, Int) -> Bool,
+  after? : (Int, Int) -> Bool,
+  anew? : () -> Bool,
+) -> Unit {
+  let held : Map[Int, KeyHeld] = Map::new()
+  let role = fn(code : Int, mods : Int) -> Bool {
     match after {
       Some(f) => f(code, mods)
       None => false
     }
+  }
+  ui::set_window_key_handler(fn(code : Int, mods : Int) -> Bool {
+    b.model.key_went_down()
+    match anew {
+      Some(f) => if f() { held.remove(code) }
+      None => ()
+    }
+    match before {
+      Some(f) => if f(code, mods) { return true }
+      None => ()
+    }
+    match left {
+      Some(f) => if f(code, mods) { return false }
+      None => ()
+    }
+    handle_window_key_with(root, b, code, mods, Some(held))
   })
+  ui::set_window_key_left_handler(fn(code : Int, mods : Int) -> Bool { handle_left_key(root, b, code, mods, held, role) })
   let drop_key_up = ui::on_window_key_up(fn(code : Int, mods : Int) -> Bool {
     held.remove(code)
     if !shortcut_recording(b.model) {

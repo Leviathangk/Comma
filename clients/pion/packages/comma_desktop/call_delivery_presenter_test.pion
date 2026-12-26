@@ -1,5 +1,8 @@
 // Unit tests for Pion `CallDeliveryPresenter` (1:1 with Electron `call-delivery-presenter.test.ts`).
 
+import "json"
+import "ui"
+
 test "call_delivery: filename sanitization strips traversal, bidi overrides, control chars, and empty names" {
   debug_assert(sanitize_call_delivery_file_name("../../etc/passwd") == "passwd", "strip unix traversal")
   debug_assert(sanitize_call_delivery_file_name("a\\b\\ev\u{202e}il.pdf") == "evil.pdf", "strip windows sep and bidi")
@@ -10,10 +13,15 @@ test "call_delivery: filename sanitization strips traversal, bidi overrides, con
 
 test "call_delivery: binary streaming write preserves NUL and non-UTF8 bytes and quarantine timestamp is hex" (w : World) {
   debug_assert(call_delivery_quarantine_value(1734249600000L) == "0083;675e8c80;Comma;", "quarantine timestamp must be lowercase hex")
+  // (macOS's downloads with their quarantine mark: Windows' `comma_call_delivery_open_exclusive` opens none, and the desk
+  // offers none there)
+  if desktop_os() == DesktopOs::Windows {
+    return
+  }
   let dir = proc_exec_capture(w, ["/usr/bin/mktemp", "-d", "/tmp/comma-cd-bin-test.XXXXXX"]).unwrap_or("").trim()
   debug_assert(dir.length() > 0, "mktemp dir")
   let path = dir + "/sample.bin"
-  let fd = comma_call_delivery_open_exclusive(path.as_cstr())
+  let fd = unsafe { comma_call_delivery_open_exclusive(path.as_cstr()) }
   let _ = path.length()
   debug_assert(fd >= 0, "open exclusive O_NOFOLLOW")
   let c1 = Bytes::new(4)
@@ -21,13 +29,13 @@ test "call_delivery: binary streaming write preserves NUL and non-UTF8 bytes and
   let c2 = Bytes::new(5)
   c2[0] = (0x47).to_byte(); c2[1] = (0xff).to_byte(); c2[2] = (0).to_byte(); c2[3] = (0x0d).to_byte(); c2[4] = (0x0a).to_byte()
   debug_assert(call_delivery_write_chunk(fd, c1) && call_delivery_write_chunk(fd, c2), "write binary chunks")
-  comma_call_delivery_close(fd)
+  unsafe { comma_call_delivery_close(fd) }
   let got = fs_read_bytes(w, path).unwrap_or(Bytes::new(0))
   debug_assert(got.length() == 9 && got[0].to_int() == 0 && got[1].to_int() == 0x89 && got[5].to_int() == 0xff && got[6].to_int() == 0 && got[8].to_int() == 0x0a, "exact binary bytes preserved")
   // BB-2 & Sec: incomplete stream (ok=false) or quarantine failure deletes partial file and returns false.
   debug_assert(!call_delivery_finish_file(w, path, false, fn(_p) { true }) && !fs_exists(w, path), "incomplete stream removes file")
   let qpath = dir + "/qfail.bin"
-  let qfd = comma_call_delivery_open_exclusive(qpath.as_cstr()); let _ = qpath.length(); debug_assert(qfd >= 0, "open qfail"); debug_assert(call_delivery_write_chunk(qfd, c1), "write qfail"); comma_call_delivery_close(qfd)
+  let qfd = unsafe { comma_call_delivery_open_exclusive(qpath.as_cstr()) }; let _ = qpath.length(); debug_assert(qfd >= 0, "open qfail"); debug_assert(call_delivery_write_chunk(qfd, c1), "write qfail"); unsafe { comma_call_delivery_close(qfd) }
   debug_assert(!call_delivery_finish_file(w, qpath, true, fn(_p) { false }) && !fs_exists(w, qpath), "quarantine failure is fail-closed and removes file")
   let _ = proc_exec_capture(w, ["/bin/rm", "-rf", "--", dir])
 }
@@ -384,4 +392,47 @@ test "B8 account switch rejects late deliveries before idle and accepts the next
   cd.on_voice_call(Some("new"))
   cd.on_deliveries([comma_core::CallFileDelivery::{ ..old, voice_call_id: "new" }])
   debug_assert(starts == ["new"], "new call takes deliveries")
+}
+
+test "call_delivery: M-37 the card speaks Comma's language and wears its appearance, as they are when it is shown" {
+  let (w, ctx) : (ui::Worker[FileCardWorkerCmd, FileCardWorkerEv], ui::WorkerCtx[FileCardWorkerCmd, FileCardWorkerEv]) = ui::Worker::pair()
+  let presenter = FileCardPresenter::new(Some(w), supported=true)
+  presenter.set_helper_path("/App/ProactiveFileCardHost")
+  let locale = ["zh-CN"]
+  let look = ["dark"]
+  let cd = CallDeliveryPresenter::new(presenter, "/mock/cd-words", on_start_download=Some(fn(_g, _d, _dir, _n, _i) { () }), on_cleanup=Some(fn(_p) { () }), labels=fn() { file_card_labels(locale[0]) }, appearance=fn() { look[0] })
+  cd.on_voice_call(Some("vc_1"))
+  cd.on_downloaded(cd.call_gen, "m_1", "/mock/cd-words/a.pdf", "a.pdf", false)
+  let link = match ctx.recv() {
+    Some(FileCardWorkerCmd::Run(_, _, l)) => l
+    _ => panic("the card host started")
+  }
+  ctx.emit(FileCardWorkerEv::Line(1, "{\"type\":\"ready\"}"))
+  presenter.drain()
+  // (what the host was last told to show: its reason, its button, its close, its appearance)
+  let said = fn() -> (String, String, String, String) {
+    let mut out = ("", "", "", "")
+    for line in link.take() {
+      match json::parse(line) {
+        Ok(v) if v.get_str("type") == Some("show") => {
+          let f = fn(k : String) { v.get_str(k).unwrap_or("") }
+          out = (f("reason"), f("primaryActionLabel"), f("dismissLabel"), f("appearance"))
+        }
+        _ => ()
+      }
+    }
+    out
+  }
+  debug_assert(said() == ("通话中发来", "复制文件", "关闭", "dark"), "Chinese, dark")
+  locale[0] = "en"
+  look[0] = "light"
+  cd.on_downloaded(cd.call_gen, "m_2", "/mock/cd-words/b.pdf", "b.pdf", false)
+  debug_assert(said() == ("Sent during call", "Copy", "Dismiss", "light"), "English, light")
+  // (a file of this computer's: the agent's own words for it, or the same where it gave none)
+  locale[0] = "zh-CN"
+  look[0] = "system"
+  cd.on_local_ready(cd.call_gen, "vc_1", "f_1", "/Users/lin/a.pdf", "a.pdf", "Q4 archive", 10L)
+  debug_assert(said() == ("Q4 archive", "复制文件", "关闭", "system"), "its label")
+  cd.on_local_ready(cd.call_gen, "vc_1", "f_2", "/Users/lin/b.pdf", "b.pdf", "\u{202e} ", 10L)
+  debug_assert(said().0 == "通话中发来", "no label")
 }

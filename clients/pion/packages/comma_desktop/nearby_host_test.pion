@@ -767,3 +767,77 @@ test "nearby_run: signals nearby_stopped only after blocking critical lane exits
   })
   debug_assert(stopped.load() == 1, "nearby_stopped set to 1 after all critical lanes exit")
 }
+
+// (what this process was asked to do itself: the last browse's and the last advertisement's links)
+fn nb_in_process(r : Rig) -> (Option[ChildLink], Option[ChildLink]) {
+  let mut look : Option[ChildLink] = None
+  let mut told : Option[ChildLink] = None
+  for a in r.asked {
+    match a {
+      (NearbyLane::Browse, NearbyCmd::BrowseLan(_, l)) => look = Some(l)
+      (NearbyLane::Advertise, NearbyCmd::AdvertiseLan(_, _, _, _, l)) => told = Some(l)
+      _ => ()
+    }
+  }
+  (look, told)
+}
+
+test "nearby in this process: available, its receiver advertised by name until hidden or renamed, no program run" {
+  let r = rig(odk="", mdns=NEARBY_IN_PROCESS)
+  debug_assert(r.nearby().available, "someone nearby can be looked for")
+  r.host.heard(NearbyLane::Serve, NearbyEv::Serving(48123))
+  let mut said = false
+  for a in r.asked {
+    match a {
+      (NearbyLane::Advertise, NearbyCmd::AdvertiseLan(name, port, id, air, _)) => said = name == r.host.lan_name && name != "" && port == 48123 && id == r.host.lan_id && air == ""
+      (_, NearbyCmd::Child(_, _, _, _, _)) => panic("a program run")
+      _ => ()
+    }
+  }
+  debug_assert(said, "advertised")
+  let first = nb_need(nb_in_process(r).1)
+  debug_assert(first.stop.load() == 0, "kept up")
+  r.model.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("airDropName", "Desk"))))
+  r.host.sync_lan()
+  debug_assert(first.stop.load() != 0, "the old name's ended")
+  r.host.heard(NearbyLane::Serve, NearbyEv::Serving(48124))
+  let second = nb_need(nb_in_process(r).1)
+  debug_assert(second.stop.load() == 0 && r.host.lan_name == "Desk", "the new name's up")
+  r.model.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("showInAirDrop", "false"))))
+  r.host.sync_lan()
+  debug_assert(second.stop.load() != 0, "hidden nearby: ended")
+}
+
+test "nearby in this process: receivers shown as they come, a session change ends the browse and drops its words" {
+  let r = rig(odk="", mdns=NEARBY_IN_PROCESS)
+  let kai = "[{\"name\":\"Kai\",\"id\":\"r-3\",\"airDrop\":\"\",\"addresses\":[\"192.168.1.30\"],\"port\":4000}]"
+  r.host.find()
+  let first = nb_need(nb_in_process(r).0)
+  r.host.heard(NearbyLane::Browse, NearbyEv::Found(kai))
+  debug_assert(r.nearby().peers.length() == 1 && r.nearby().scan == "scanning", "shown while it still looks")
+  r.host.reset()
+  debug_assert(first.stop.load() != 0 && r.nearby().peers.length() == 0, "ended, forgotten")
+  r.host.find()
+  let second = nb_need(nb_in_process(r).0)
+  r.host.heard(NearbyLane::Browse, NearbyEv::Found(kai))
+  r.host.heard(NearbyLane::Browse, NearbyEv::Browsed(true, kai))
+  debug_assert(r.nearby().peers.length() == 0 && r.nearby().scan == "scanning", "the last session's words dropped")
+  r.host.heard(NearbyLane::Browse, NearbyEv::Browsed(true, kai))
+  debug_assert(r.nearby().peers.length() == 1 && r.nearby().scan == "done" && second.stop.load() == 0, "this one's kept")
+  r.host.heard(NearbyLane::Browse, NearbyEv::Found("[{\"name\":\"Mei\",\"id\":\"r-4\",\"airDrop\":\"\",\"addresses\":[\"192.168.1.40\"],\"port\":4000}]"))
+  debug_assert(r.nearby().peers.length() == 1 && r.nearby().scan == "done", "nothing after its end")
+}
+
+test "nearby in this process: the app's quit ends the browse and the advertisement, and begins no other" {
+  let r = rig(odk="", mdns=NEARBY_IN_PROCESS)
+  r.host.heard(NearbyLane::Serve, NearbyEv::Serving(48123))
+  r.host.find()
+  let (look, told) = nb_in_process(r)
+  r.host.shutdown()
+  debug_assert(nb_need(look).stop.load() != 0 && nb_need(told).stop.load() != 0, "both ended")
+  let asked = r.asked.length()
+  r.host.heard(NearbyLane::Serve, NearbyEv::Serving(48124))
+  r.host.find()
+  r.host.sync_lan()
+  debug_assert(r.asked.length() == asked, "nothing more")
+}

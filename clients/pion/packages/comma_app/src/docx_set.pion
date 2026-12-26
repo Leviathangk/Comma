@@ -1,0 +1,1651 @@
+// A page of a Word document set: its blocks (docx_read.pion) as things with a place each (words, grounds, lines,
+// pictures), as a browser lays out what DocxFilePreview.tsx's renderer makes of it. Invar sets a paragraph of its own, but
+// not with a first line's indent, a line set to both edges, words round a picture, or a line as tall as each of its
+// sizes asks, so the lines are broken here (`text::line_breaks`) and their words measured (`ui::measure_text_width`).
+//
+// No frame waits for more than its share of a page: all of it, down to a paragraph's words, a table's rows and what is
+// carried from one place to another, is cut in small pieces of work (`WordMeter::then`), of which a step does as many as it
+// has time for (`PageSet::step`). What does not know how much there is of it never loops over it. All lengths are pixels of
+// the page at its own size.
+//
+// Left out, against the browser: no words are hyphenated, and a page's words all run from the left.
+
+import "hostapi"
+import "text"
+import "ui"
+
+///|
+/// What is set. Words, their look and link (-1 none) stand with their font's top at the item's; a line is as thick as its
+/// item's shorter side.
+enum SetWhat {
+  SetWords(String, Int, Int)
+  SetGround(Int64)
+  SetRule(WordLine, Int64)
+  SetShot(WordShot, Int)
+  SetPlace(String)
+}
+
+// A thing set: where, how large, and which paragraph's (-1 none), for what is copied of it.
+struct SetItem {
+  mut x : Double
+  mut y : Double
+  w : Double
+  h : Double
+  what : SetWhat
+  para : Int
+}
+
+// (sizes as a screen of two device pixels to one has them: whole ones)
+fn on_px(v : Double) -> Double {
+  (v * 2.0).round() / 2.0
+}
+
+fn down_px(v : Double) -> Double {
+  (v * 2.0).floor() / 2.0
+}
+
+// (a border's thickness as a browser draws it: whole device pixels, one at least)
+fn edge_px(w : Double) -> Double {
+  if w <= 0.0 { 0.0 } else if w < 0.5 { 0.5 } else { down_px(w) }
+}
+
+fn most_of(a : Double, b : Double) -> Double {
+  if a > b { a } else { b }
+}
+
+fn least_of(a : Double, b : Double) -> Double {
+  if a < b { a } else { b }
+}
+
+// (how many words' widths are kept, and how many things stand at a flow's sides at once: any more, words go under)
+let docx_widths_max : Int = 40000
+
+let docx_asides_max : Int = 64
+
+// (how many bytes of a paragraph's words, and how many of its pieces, are broken and measured in one piece of work)
+let docx_chunk : Int = 1024
+
+let docx_chunk_pieces : Int = 512
+
+// (how many bytes a line holds at most: more than any screen shows of one, whatever the size of its words)
+let docx_line_most : Int = 8192
+
+// (how many things set are moved, and how many places a column may end at are tried, in one piece of work)
+let docx_moved : Int = 1000
+
+// (what measuring one word more takes besides its bytes: a letter alone, as Chinese is broken, takes no less than a short word)
+let docx_word_work : Int = 24
+
+// What the document's words are measured with. `faces`: the style bits of each of its fonts.
+struct WordMeter {
+  file : WordFile
+  faces : Array[Int]
+  widths : Map[String, Double]
+  metrics : Map[Int, (Double, Double)]
+  // Paragraphs set so far, and all the work done (what a step counts): about the bytes of words measured.
+  mut paras : Int
+  mut worked : Int
+  // What is left to do of the page being set, the next last.
+  mut work : Array[() -> Unit]
+}
+
+// (`f` done next, before all that was asked for earlier: of two things one after the other the second is asked for first)
+fn WordMeter::then(self : WordMeter, f : () -> Unit) -> Unit {
+  self.work.push(f)
+}
+
+// (what is asked for done until about `most` work is, or there is none)
+fn WordMeter::works(self : WordMeter, most : Int) -> Unit {
+  let from = self.worked
+  while self.worked - from < most {
+    match self.work.pop() {
+      Some(f) => {
+        self.worked = self.worked + 1
+        f()
+      }
+      None => break
+    }
+  }
+}
+
+// (`f` of each number from `from` until `n`, what each asks for done before the next; then `done`)
+fn WordMeter::each(self : WordMeter, from : Int, n : Int, f : (Int) -> Unit, done : () -> Unit) -> Unit {
+  if from >= n {
+    done()
+    return
+  }
+  self.then(fn() { self.each(from + 1, n, f, done) })
+  f(from)
+}
+
+// (`f` of each thing in `items` from the one at `from`, however many; then `done`)
+fn WordMeter::items(self : WordMeter, items : Array[SetItem], from : Int, f : (SetItem) -> Unit, done : () -> Unit) -> Unit {
+  let to = if items.length() - from > docx_moved { from + docx_moved } else { items.length() }
+  for i in from..<to {
+    f(items[i])
+  }
+  self.worked = self.worked + (to - from)
+  if to < items.length() {
+    self.then(fn() { self.items(items, to, f, done) })
+  } else {
+    done()
+  }
+}
+
+fn WordMeter::bits(self : WordMeter, l : WordLook) -> Int {
+  (if l.italic { hostapi::style_italic } else { 0 }) | (if l.font >= 0 && l.font < self.faces.length() { self.faces[l.font] } else { 0 })
+}
+
+fn WordMeter::wide(self : WordMeter, look : Int, words : String) -> Double {
+  self.worked = self.worked + 1
+  let l = self.file.looks[look]
+  let key = if words.length() > 48 { "" } else { "\{look} " + words }
+  if key != "" {
+    match self.widths.get(key) { Some(w) => return w; None => () }
+  }
+  self.worked = self.worked + words.length() + docx_word_work
+  let w = ui::measure_text_width(words, l.size, weight=l.weight, style_bits=self.bits(l))
+  if key != "" {
+    if self.widths.length() >= docx_widths_max {
+      self.widths.clear()
+    }
+    self.widths.set(key, w)
+  }
+  w
+}
+
+// (a look's font over and under its baseline)
+fn WordMeter::font(self : WordMeter, look : Int) -> (Double, Double) {
+  match self.metrics.get(look) {
+    Some(m) => m
+    None => {
+      let l = self.file.looks[look]
+      let out = FixedArray::make(6, 0.0)
+      hostapi::font_metrics_base(l.size, l.weight, self.bits(l), out)
+      let m = (on_px(out[0].abs()), on_px(out[1].abs()))
+      self.metrics.set(look, m)
+      m
+    }
+  }
+}
+
+// (how far words in `look` reach over and under their line's baseline, its line as `tall` says)
+fn WordMeter::reach(self : WordMeter, look : Int, tall : WordTall) -> (Double, Double) {
+  let (up, down) = self.font(look)
+  let line = match tall { WordTall::TallShare(k) => self.file.looks[look].size * k; WordTall::TallExact(v) => v }
+  let over = up + down_px((line - up - down) / 2.0)
+  (over, line - over)
+}
+
+// ---- A paragraph's words
+
+// A stretch of a word in one look: a picture where `shot` is one.
+struct SetPart {
+  words : String
+  look : Int
+  link : Int
+  shot : Option[WordShot]
+  w : Double
+  // Spaces at the end of a word: they take no room where the line ends.
+  blank : Bool
+}
+
+// What no line breaks within: a word with the spaces after it, or what is set where the words have come to: a picture at a
+// side, a place.
+struct SetWord {
+  parts : Array[SetPart]
+  // How wide without its last spaces, and with them.
+  w : Double
+  full : Double
+  aside : Option[(WordShot, Int)]
+  place : String
+  // Whether it goes on from the one before, no break between them: a word longer than is looked at at once.
+  joined : Bool
+}
+
+// Pieces of a paragraph read a chunk at a time: up to `to`, the next at `piece`, its words from `byte`.
+struct WordRun {
+  pieces : ImmArray[WordPiece]
+  to : Int
+  mut piece : Int
+  mut byte : Int
+  mut joined : Bool
+}
+
+fn word_run(pieces : ImmArray[WordPiece], from : Int, to : Int) -> WordRun {
+  WordRun::{ pieces, to, piece: from, byte: 0, joined: false }
+}
+
+fn WordRun::over(self : WordRun) -> Bool {
+  self.piece >= self.to
+}
+
+fn docx_blank(c : Int) -> Bool {
+  c == 0x20 || c == 0x09
+}
+
+// (a character that takes room of its own at both sides where a line is set to both edges)
+fn is_wide_letter(c : Int) -> Bool {
+  (c >= 0x2E80 && c < 0xA4D0) || (c >= 0xAC00 && c < 0xD7B0) || (c >= 0xF900 && c < 0xFB00) || (c >= 0xFF01 && c < 0xFF61) || (c >= 0x20000 && c < 0x32000)
+}
+
+// (the next of `r`'s pieces, none of them a break, as words no line breaks within)
+fn WordMeter::words(self : WordMeter, r : WordRun) -> Array[SetWord] {
+  let out : Array[SetWord] = []
+  // (as far as is looked at now: the piece it ends in, and how many bytes of that)
+  let all = StringBuilder()
+  let mut size = 0
+  let mut last = r.piece
+  let mut last_byte = 0
+  while last < r.to && last - r.piece < docx_chunk_pieces && size < docx_chunk {
+    match r.pieces[last] {
+      WordPiece::PieceWords(s, _, _) => {
+        let from = if last == r.piece { r.byte } else { 0 }
+        let mut end = s.length()
+        if end - from > docx_chunk - size {
+          end = from + docx_chunk - size
+          // (not within a letter)
+          while end < s.length() && (s.code_unit_at(end) & 0xC0) == 0x80 {
+            end = end + 1
+          }
+        }
+        all.write_string(s.slice(from, end))
+        size = size + (end - from)
+        if end < s.length() {
+          last_byte = end
+          break
+        }
+      }
+      WordPiece::PiecePicture(shot, _, _) => if shot.side == 0 {
+        all.write_string("\u{FFFC}")
+        size = size + 3
+      }
+      _ => ()
+    }
+    last = last + 1
+  }
+  self.worked = self.worked + size / 4 + (last - r.piece)
+  let breaks = text::line_breaks(all.to_string())
+  // (where there is more, as far as its last break only, what decides one being up to a few letters on; a word longer than
+  // half of this goes on in the next)
+  let n = breaks.length() - 1
+  let mut stop = 1000000000
+  if last < r.to && n > 64 {
+    stop = n - 16
+    while stop > n / 2 && breaks[stop] == 0 {
+      stop = stop - 1
+    }
+    if breaks[stop] == 0 {
+      stop = n - 16
+    }
+  }
+  let mut parts : Array[SetPart] = []
+  let mut w = 0.0
+  let mut full = 0.0
+  let mut joined = r.joined
+  let ends = fn() {
+    if parts.length() > 0 {
+      out.push(SetWord::{ parts, w, full, aside: None, place: "", joined })
+      parts = []
+      w = 0.0
+      full = 0.0
+    }
+    joined = false
+  }
+  let puts = fn(p : SetPart) {
+    parts.push(p)
+    full = full + p.w
+    if !p.blank {
+      w = full
+    }
+  }
+  // (offsets as `line_breaks` counts them)
+  let mut at = 0
+  let mut i = r.piece
+  let mut byte = r.byte
+  while at < stop && (i < last || (i == last && last_byte > 0)) {
+    match r.pieces[i] {
+      WordPiece::PieceWords(s, look, link) => {
+        let to = if i == last { last_byte } else { s.length() }
+        let mut start = byte
+        let mut k = byte
+        let mut blank = false
+        let cut = fn(end : Int) {
+          if end > start {
+            let words = s.slice(start, end)
+            puts(SetPart::{ words, look, link, shot: None, w: self.wide(look, words), blank })
+            start = end
+          }
+        }
+        while k < to && at < stop {
+          let c = s.code_unit_at(k)
+          let n = if c < 0x80 { 1 } else if c < 0xE0 { 2 } else if c < 0xF0 { 3 } else { 4 }
+          if at < breaks.length() && breaks[at] > 0 && at > 0 {
+            cut(k)
+            ends()
+          }
+          if docx_blank(c) != blank {
+            cut(k)
+            blank = docx_blank(c)
+          }
+          k = k + n
+          at = at + (if n == 4 { 2 } else { 1 })
+        }
+        cut(k)
+        byte = k
+        if k < to || i == last {
+          break
+        }
+      }
+      WordPiece::PiecePicture(shot, _look, link) =>
+        if shot.side != 0 {
+          ends()
+          out.push(SetWord::{ parts: [], w: 0.0, full: 0.0, aside: Some((shot, link)), place: "", joined: false })
+        } else {
+          if at > 0 && at < breaks.length() && breaks[at] > 0 {
+            ends()
+          }
+          at = at + 1
+          puts(SetPart::{ words: "", look: 0, link, shot: Some(shot), w: shot.room_w, blank: false })
+        }
+      WordPiece::PiecePlace(name) => {
+        ends()
+        out.push(SetWord::{ parts: [], w: 0.0, full: 0.0, aside: None, place: name, joined: false })
+      }
+      WordPiece::PieceBreak(_) => ()
+    }
+    i = i + 1
+    byte = 0
+  }
+  let open = parts.length() > 0
+  ends()
+  r.joined = open && !(at < breaks.length() && breaks[at] > 0)
+  r.piece = i
+  r.byte = byte
+  out
+}
+
+// ---- A flow of blocks
+
+// What stands at a side of a flow, its words round it: from its left to its right, its top to its bottom.
+struct SetAside {
+  left : Bool
+  x0 : Double
+  x1 : Double
+  y1 : Double
+}
+
+// Blocks one under another in a room `w` wide from `x`: what is set, how far down it has come, the margin under the last
+// block (taken together with the next one's), what stands at its sides, and where it may be cut in two (between lines).
+struct SetFlow {
+  meter : WordMeter
+  x : Double
+  w : Double
+  mut y : Double
+  mut under : Double
+  out : Array[SetItem]
+  asides : Array[SetAside]
+  cuts : Array[Double]
+}
+
+fn WordMeter::flow(self : WordMeter, x : Double, w : Double, y : Double) -> SetFlow {
+  SetFlow::{ meter: self, x, w: most_of(w, 0.0), y, under: 0.0, out: [], asides: [], cuts: [] }
+}
+
+fn SetFlow::put(self : SetFlow, x : Double, y : Double, w : Double, h : Double, what : SetWhat, para~ : Int = -1) -> Unit {
+  self.out.push(SetItem::{ x, y, w, h, what, para })
+}
+
+// (the room a line has at `y`, between what stands at its sides)
+fn SetFlow::room(self : SetFlow, y : Double, x0 : Double, x1 : Double) -> (Double, Double) {
+  let mut a = x0
+  let mut b = x1
+  for s in self.asides {
+    if s.y1 > y + 0.01 {
+      if s.left {
+        a = most_of(a, s.x1)
+      } else {
+        b = least_of(b, s.x0)
+      }
+    }
+  }
+  (a, b)
+}
+
+// (the first end, below `y`, of what stands at a side; None where nothing does)
+fn SetFlow::next_end(self : SetFlow, y : Double) -> Option[Double] {
+  let mut out : Option[Double] = None
+  for s in self.asides {
+    if s.y1 > y + 0.01 && (match out { Some(o) => s.y1 < o; None => true }) {
+      out = Some(s.y1)
+    }
+  }
+  out
+}
+
+// (`w` wide and `h` tall put at a side, no higher than `y`: where it stands)
+fn SetFlow::aside(self : SetFlow, left : Bool, w : Double, h : Double, y : Double, x0 : Double, x1 : Double) -> (Double, Double) {
+  let mut top = y
+  let mut at = self.room(top, x0, x1)
+  while at.1 - at.0 < w {
+    match self.next_end(top) {
+      Some(e) => { top = e; at = self.room(top, x0, x1) }
+      None => break
+    }
+  }
+  let x = if left { at.0 } else { at.1 - w }
+  if self.asides.length() >= docx_asides_max {
+    // (those passed are of no more use)
+    let still : Array[SetAside] = []
+    for s in self.asides {
+      if s.y1 > self.y {
+        still.push(s)
+      }
+    }
+    self.asides.clear()
+    for s in still {
+      self.asides.push(s)
+    }
+  }
+  if self.asides.length() < docx_asides_max {
+    self.asides.push(SetAside::{ left, x0: x, x1: x + w, y1: top + h })
+  }
+  (x, top)
+}
+
+// (every aside passed)
+fn SetFlow::clears(self : SetFlow) -> Unit {
+  for s in self.asides {
+    self.y = most_of(self.y, s.y1)
+  }
+}
+
+fn SetFlow::shot(self : SetFlow, s : WordShot, link : Int, x : Double, y : Double, para : Int) -> Unit {
+  if s.w > 0.0 && s.h > 0.0 {
+    self.put(x + s.x, y + s.y, s.w, s.h, SetWhat::SetShot(s, link), para~)
+  }
+}
+
+// (words in one look from `x`, their baseline at `base`: their ground under them, the line under or through them; `w` wide)
+fn SetFlow::words(self : SetFlow, words : String, look : Int, link : Int, x : Double, base : Double, w : Double, para : Int) -> Unit {
+  let l = self.meter.file.looks[look]
+  let (up, down) = self.meter.font(look)
+  // (preflight.css `sub, sup`: they move by their own size, their line none the taller)
+  let base = match l.lift { WordLift::LiftUp => base - l.size * 0.5; WordLift::LiftDown => base + l.size * 0.25; WordLift::LiftNone => base }
+  if l.ground != 0L {
+    self.put(x, base - up, w, up + down, SetWhat::SetGround(l.ground))
+  }
+  self.put(x, base - up, w, up + down, SetWhat::SetWords(words, look, link), para~)
+  let thick = most_of(on_px(l.size / 14.0), 0.5)
+  let ink = if l.line_ink != 0L { l.line_ink } else { l.ink }
+  match l.line {
+    WordLine::LineNone => ()
+    WordLine::LineThrough => self.put(x, on_px(base - up / 3.0 - thick / 2.0), w, thick, SetWhat::SetRule(WordLine::LineThrough, ink))
+    line => self.put(x, on_px(base + l.size * 0.106), w, if line == WordLine::LineDouble { thick * 3.0 } else { thick }, SetWhat::SetRule(line, ink))
+  }
+}
+
+// A line of a paragraph as it fills.
+struct SetLine {
+  parts : Array[SetPart]
+  mut w : Double
+  mut full : Double
+  // Bytes of words in it, a few more for each part.
+  mut size : Int
+}
+
+fn set_line() -> SetLine {
+  SetLine::{ parts: [], w: 0.0, full: 0.0, size: 0 }
+}
+
+// (`q` at the line's end)
+fn SetLine::put(self : SetLine, q : SetPart) -> Unit {
+  self.parts.push(q)
+  self.size = self.size + q.words.length() + 4
+  self.full = self.full + q.w
+  if !q.blank {
+    self.w = self.full
+  }
+}
+
+// (the line set between `a` and `b` from `y`: its height. `last`: of its paragraph, or before a break, so never set to both
+// edges)
+fn SetFlow::line(self : SetFlow, p : WordPara, line : SetLine, a : Double, b : Double, y : Double, last : Bool, para : Int) -> Double {
+  let m = self.meter
+  let own = m.reach(p.look, p.tall)
+  let mut over = own.0
+  let mut under = own.1
+  for x in line.parts {
+    match x.shot {
+      Some(s) => over = most_of(over, s.room_h)
+      None => if m.file.looks[x.look].lift == WordLift::LiftNone {
+        let (o, u) = m.reach(x.look, p.tall)
+        over = most_of(over, o)
+        under = most_of(under, u)
+      }
+    }
+  }
+  let base = y + over
+  let room = b - a
+  // (the last line's own spaces count, as far as there is room)
+  let taken = if last && line.full <= room { line.full } else { line.w }
+  let mut x = a + (match p.align { WordAlign::AlignMiddle => most_of((room - taken) / 2.0, 0.0); WordAlign::AlignRight => most_of(room - taken, 0.0); _ => 0.0 })
+  let mut end = line.parts.length()
+  while end > 0 && line.parts[end - 1].blank {
+    end = end - 1
+  }
+  let mut extra = 0.0
+  if p.align == WordAlign::AlignBoth && !last && room > line.w {
+    let mut gaps = 0
+    for i in 0..<end {
+      if line.parts[i].shot is None {
+        for c in docx_chars(line.parts[i].words) {
+          let u = c.to_int()
+          if u == 0x20 || u == 0xA0 || is_wide_letter(u) {
+            gaps = gaps + 1
+          }
+        }
+      }
+    }
+    // (none after the line's last letter)
+    if end > 0 && line.parts[end - 1].shot is None {
+      let mut u = 0
+      for c in docx_chars(line.parts[end - 1].words) {
+        u = c.to_int()
+      }
+      if is_wide_letter(u) {
+        gaps = gaps - 1
+      }
+    }
+    if gaps > 0 {
+      extra = (room - line.w) / gaps.to_double()
+    }
+  }
+  let mut i = 0
+  while i < line.parts.length() {
+    let q = line.parts[i]
+    match q.shot {
+      Some(s) => {
+        self.shot(s, q.link, x, base - s.room_h, para)
+        x = x + q.w
+        i = i + 1
+      }
+      None => {
+        // (all that goes on in one look is one)
+        let sb = StringBuilder()
+        let mut w = 0.0
+        // (as wide as its parts were found to be: no more is measured than a part cut in two)
+        while i < line.parts.length() && line.parts[i].shot is None && line.parts[i].look == q.look && line.parts[i].link == q.link {
+          let n = line.parts[i]
+          if extra > 0.0 && i < end {
+            let mut from = 0
+            let mut k = 0
+            for c in docx_chars(n.words) {
+              let u = c.to_int()
+              k = k + c.to_string().length()
+              if u == 0x20 || u == 0xA0 || is_wide_letter(u) {
+                let own = w + (if from == 0 && k == n.words.length() { n.w } else { m.wide(q.look, n.words.slice(from, k)) })
+                sb.write_string(n.words.slice(from, k))
+                from = k
+                let said = sb.to_string()
+                self.words(said, q.look, q.link, x, base, own + (if i == end - 1 && k == n.words.length() { 0.0 } else { extra }), para)
+                x = x + own + extra
+                sb.reset()
+                w = 0.0
+              }
+            }
+            if from == 0 {
+              sb.write_string(n.words)
+              w = w + n.w
+            } else if from < n.words.length() {
+              let rest = n.words.slice(from, n.words.length())
+              sb.write_string(rest)
+              w = m.wide(q.look, rest)
+            }
+          } else {
+            sb.write_string(n.words)
+            w = w + n.w
+          }
+          i = i + 1
+        }
+        let said = sb.to_string()
+        if said != "" {
+          self.words(said, q.look, q.link, x, base, w, para)
+          x = x + w
+        }
+      }
+    }
+  }
+  over + under
+}
+
+// A stretch of a paragraph as it is set in lines from `x0` until `x1`: its words still to come, the line that fills, the room
+// that has and what it is indented by, and whether there is any.
+struct SetLines {
+  p : WordPara
+  run : WordRun
+  x0 : Double
+  x1 : Double
+  para : Int
+  mut indent : Double
+  mut line : SetLine
+  mut at : (Double, Double)
+  mut any : Bool
+}
+
+// (the pieces `from` until `to` set in lines from the flow's `y`, then `done`; `first` the paragraph's first, its indent
+// before it)
+fn SetFlow::lines(self : SetFlow, p : WordPara, from : Int, to : Int, x0 : Double, x1 : Double, first : Bool, para : Int, done : () -> Unit) -> Unit {
+  self.lines_on(SetLines::{ p, run: word_run(p.pieces, from, to), x0, x1, para, indent: if first { p.first } else { 0.0 }, line: set_line(), at: self.room(self.y, x0, x1), any: false }, done)
+}
+
+fn SetFlow::lines_on(self : SetFlow, l : SetLines, done : () -> Unit) -> Unit {
+  for w in self.meter.words(l.run) {
+    self.word(l, w)
+  }
+  if !l.run.over() {
+    self.meter.then(fn() { self.lines_on(l, done) })
+    return
+  }
+  if l.any {
+    self.line_ends(l, true)
+  }
+  done()
+}
+
+fn SetFlow::line_ends(self : SetFlow, l : SetLines, last : Bool) -> Unit {
+  self.y = self.y + self.line(l.p, l.line, l.at.0 + l.indent, l.at.1, self.y, last, l.para)
+  self.meter.worked = self.meter.worked + 8
+  self.cuts.push(self.y)
+  l.indent = 0.0
+  l.line = set_line()
+  l.at = self.room(self.y, l.x0, l.x1)
+}
+
+fn SetFlow::word(self : SetFlow, l : SetLines, w : SetWord) -> Unit {
+  let m = self.meter
+  match w.aside {
+    Some((s, link)) => {
+      // (beside the line it is met in, or under it where that has no room)
+      let strut = m.reach(l.p.look, l.p.tall)
+      let y = if l.line.parts.length() > 0 && l.line.w + s.room_w > l.at.1 - l.at.0 - l.indent { self.y + strut.0 + strut.1 } else { self.y }
+      let (x, top) = self.aside(s.side < 0, s.room_w, s.room_h, y, l.x0, l.x1)
+      self.shot(s, link, x, top, l.para)
+      l.at = self.room(self.y, l.x0, l.x1)
+      return
+    }
+    None => ()
+  }
+  if w.place != "" {
+    self.put(l.at.0, self.y, 0.0, 0.0, SetWhat::SetPlace(w.place))
+    return
+  }
+  l.any = true
+  if l.line.size > docx_line_most {
+    if w.w <= 0.0 {
+      // (more of what is not seen)
+      return
+    }
+    self.line_ends(l, false)
+  }
+  let room = fn() -> Double { l.at.1 - l.at.0 - l.indent + 0.02 }
+  if !w.joined && l.line.parts.length() > 0 && l.line.full + w.w > room() {
+    self.line_ends(l, false)
+  }
+  if l.line.parts.length() == 0 {
+    // (no room beside what stands at a side: under it)
+    while w.w > room() {
+      match self.next_end(self.y) {
+        Some(e) => { self.y = e; l.at = self.room(self.y, l.x0, l.x1) }
+        None => break
+      }
+    }
+  }
+  if !w.joined && w.w <= room() {
+    for q in w.parts {
+      l.line.put(q)
+    }
+    return
+  }
+  // (a word longer than a line: broken between its letters)
+  for q in w.parts {
+    if q.shot is Some(_) || q.blank || l.line.full + q.w <= room() {
+      if q.shot is Some(_) && l.line.parts.length() > 0 && l.line.full + q.w > room() {
+        self.line_ends(l, false)
+      }
+      l.line.put(q)
+      continue
+    }
+    let mut start = 0
+    let mut k = 0
+    let mut wide = 0.0
+    for c in docx_chars(q.words) {
+      let s = c.to_string()
+      let one = m.wide(q.look, s)
+      if l.line.full + wide + one > room() && (k > start || l.line.parts.length() > 0) {
+        if k > start {
+          l.line.put(SetPart::{ ..q, words: q.words.slice(start, k), w: wide })
+        }
+        self.line_ends(l, false)
+        start = k
+        wide = 0.0
+      }
+      wide = wide + one
+      k = k + s.length()
+    }
+    if k > start {
+      l.line.put(SetPart::{ ..q, words: q.words.slice(start, k), w: wide })
+    }
+  }
+}
+
+// (a paragraph's box: its ground and its lines)
+fn SetFlow::box_put(self : SetFlow, x : Double, y : Double, w : Double, h : Double, ground : Int64, edges : ImmArray[WordEdge], at : Int) -> Unit {
+  if ground != 0L {
+    // (under what was set in it)
+    self.out.insert(at, SetItem::{ x, y, w, h, what: SetWhat::SetGround(ground), para: -1 })
+  }
+  let of = fn(i : Int) -> Double { edge_px(edges[i].w) }
+  if of(0) > 0.0 { self.put(x, y, w, of(0), SetWhat::SetRule(edges[0].line, edges[0].ink)) }
+  if of(1) > 0.0 { self.put(x + w - of(1), y, of(1), h, SetWhat::SetRule(edges[1].line, edges[1].ink)) }
+  if of(2) > 0.0 { self.put(x, y + h - of(2), w, of(2), SetWhat::SetRule(edges[2].line, edges[2].ink)) }
+  if of(3) > 0.0 { self.put(x, y, of(3), h, SetWhat::SetRule(edges[3].line, edges[3].ink)) }
+}
+
+// (the first piece from `from` that ends a stretch of words: a break, or a picture on lines of its own; else their end)
+fn WordMeter::stretch(self : WordMeter, p : WordPara, from : Int) -> Int {
+  let mut i = from
+  while i < p.pieces.length() {
+    match p.pieces[i] {
+      WordPiece::PieceBreak(_) => break
+      WordPiece::PiecePicture(s, _, _) if s.side == 0 && s.along >= 0 => break
+      _ => ()
+    }
+    i = i + 1
+  }
+  self.worked = self.worked + (i - from) / 16
+  i
+}
+
+// A paragraph as it is set: the stretch of its words that is next, its first or not, and its box.
+struct SetPara {
+  p : WordPara
+  para : Int
+  top : Double
+  from : Int
+  x : Double
+  w : Double
+  x0 : Double
+  x1 : Double
+  mut start : Int
+  mut first : Bool
+}
+
+fn SetFlow::para(self : SetFlow, p : WordPara, done : () -> Unit) -> Unit {
+  let m = self.meter
+  m.worked = m.worked + 16
+  let para = m.paras
+  m.paras = m.paras + 1
+  if p.floats {
+    // (a dropped capital: as wide as its words, the next paragraphs round it)
+    m.para_wide(p, fn(_least : Double, wide : Double) {
+      let own = m.flow(0.0, wide + 0.05, 0.0)
+      own.para(WordPara::{ ..p, floats: false, top: 0.0, bottom: 0.0, left: 0.0, right: 0.0, align: WordAlign::AlignLeft }, fn() {
+        let y = self.y + self.under
+        let (x, top) = self.aside(true, own.w + p.left + p.right, own.y + p.top + p.bottom, y, self.x, self.x + self.w)
+        self.takes(own.out, x + p.left, top + p.top, done)
+      })
+    })
+    return
+  }
+  self.y = self.y + most_of(self.under, p.top)
+  self.under = p.bottom
+  let top = self.y
+  let x = self.x + p.left
+  let w = most_of(self.w - p.left - p.right, 0.0)
+  self.y = self.y + edge_px(p.edges[0].w)
+  let x0 = x + edge_px(p.edges[3].w)
+  self.para_on(SetPara::{ p, para, top, from: self.out.length(), x, w, x0, x1: most_of(x + w - edge_px(p.edges[1].w), x0), start: 0, first: true }, done)
+}
+
+fn SetFlow::para_on(self : SetFlow, r : SetPara, done : () -> Unit) -> Unit {
+  let m = self.meter
+  let p = r.p
+  let i = m.stretch(p, r.start)
+  let y = self.y
+  self.lines(p, r.start, i, r.x0, r.x1, r.first, r.para, fn() {
+    if i >= p.pieces.length() {
+      self.y = most_of(self.y + edge_px(p.edges[2].w), r.top + p.least)
+      self.cuts.push(self.y)
+      self.box_put(r.x, r.top, r.w, self.y - r.top, p.ground, p.edges, r.from)
+      done()
+      return
+    }
+    match p.pieces[i] {
+      WordPiece::PieceBreak(look) => if self.y == y {
+        // (a break alone is a line of its own)
+        let (o, u) = m.reach(p.look, p.tall)
+        let (o2, u2) = m.reach(look, p.tall)
+        self.y = self.y + most_of(o, o2) + most_of(u, u2)
+        self.cuts.push(self.y)
+      }
+      WordPiece::PiecePicture(s, _, link) => {
+        // (on lines of its own)
+        let at = r.x0 + (match s.along { 1 => (r.x1 - r.x0 - s.room_w) / 2.0; 2 => r.x1 - r.x0 - s.room_w; _ => 0.0 })
+        self.shot(s, link, at, self.y, r.para)
+        self.y = self.y + s.room_h
+        self.cuts.push(self.y)
+      }
+      _ => ()
+    }
+    r.start = i + 1
+    r.first = false
+    m.then(fn() { self.para_on(r, done) })
+  })
+}
+
+// (what is set elsewhere, from its corner to `x` and `y`)
+fn SetFlow::takes(self : SetFlow, items : Array[SetItem], x : Double, y : Double, done : () -> Unit) -> Unit {
+  self.meter.items(items, 0, fn(i : SetItem) {
+    i.x = i.x + x
+    i.y = i.y + y
+    self.out.push(i)
+  }, done)
+}
+
+// ---- How wide blocks are
+
+// How wide a paragraph is as far as it is measured, and the line that is.
+struct ParaWide {
+  mut least : Double
+  mut most : Double
+  mut line : Double
+}
+
+// (how wide a paragraph is at least, broken wherever it may be, and at most, broken nowhere but where it says)
+fn WordMeter::para_wide(self : WordMeter, p : WordPara, done : (Double, Double) -> Unit) -> Unit {
+  self.para_wide_on(p, 0, ParaWide::{ least: 0.0, most: 0.0, line: most_of(p.first, 0.0) }, done)
+}
+
+fn WordMeter::para_wide_on(self : WordMeter, p : WordPara, from : Int, r : ParaWide, done : (Double, Double) -> Unit) -> Unit {
+  let i = self.stretch(p, from)
+  self.words_wide(word_run(p.pieces, from, i), r, fn() {
+    r.most = most_of(r.most, r.line)
+    r.line = 0.0
+    if i >= p.pieces.length() {
+      let round = p.left + p.right + edge_px(p.edges[1].w) + edge_px(p.edges[3].w)
+      done(r.least + round, r.most + round)
+      return
+    }
+    match p.pieces[i] {
+      WordPiece::PiecePicture(s, _, _) => {
+        r.least = most_of(r.least, s.room_w)
+        r.most = most_of(r.most, s.room_w)
+      }
+      _ => ()
+    }
+    self.then(fn() { self.para_wide_on(p, i + 1, r, done) })
+  })
+}
+
+fn WordMeter::words_wide(self : WordMeter, run : WordRun, r : ParaWide, done : () -> Unit) -> Unit {
+  for w in self.words(run) {
+    match w.aside {
+      Some((s, _)) => { r.least = most_of(r.least, s.room_w); r.line = r.line + s.room_w }
+      None => ()
+    }
+    r.least = most_of(r.least, w.w)
+    r.line = r.line + w.full
+  }
+  if run.over() { done() } else { self.then(fn() { self.words_wide(run, r, done) }) }
+}
+
+// (how wide `blocks` are at least and at most; the tables among them, measured, are put in `inner`)
+fn WordMeter::blocks_wide(self : WordMeter, blocks : ImmArray[WordBlock], inner : Array[TableSet], done : (Double, Double) -> Unit) -> Unit {
+  let mut least = 0.0
+  let mut most = 0.0
+  let more = fn(a : Double, z : Double) {
+    least = most_of(least, a)
+    most = most_of(most, z)
+  }
+  self.each(0, blocks.length(), fn(i : Int) {
+    match blocks[i] {
+      WordBlock::BlockPara(p) => self.para_wide(p, more)
+      WordBlock::BlockTable(t) => {
+        let s = TableSet::new(self, t)
+        inner.push(s)
+        s.measures(fn() {
+          match t.wide {
+            WordWide::WidePx(w) => more(most_of(w, s.least()), most_of(w, s.least()))
+            _ => more(s.least(), s.most())
+          }
+        })
+      }
+    }
+  }, fn() { done(least, most) })
+}
+
+// ---- A table
+
+// A cell set, waiting for its last row's end: its things from its corner, how tall they are, and the row it begins in.
+struct CellSet {
+  cell : WordCell
+  row : Int
+  out : Array[SetItem]
+  tall : Double
+}
+
+// A table as it is set, a row at a time: first each row's cells measured for the columns' widths (`measures`), then each row
+// laid (`lays`).
+struct TableSet {
+  meter : WordMeter
+  t : WordTable
+  n : Int
+  // Each column's least and most width, and the width it is said to have.
+  low : Array[Double]
+  high : Array[Double]
+  said : Array[WordWide]
+  // (cells over several columns: first column, how many, least, most)
+  spans : Array[(Int, Int, Double, Double)]
+  // The lines between cells, shared: over each row's cells and beside each column's, by row and column.
+  over : Array[Array[WordEdge]]
+  beside : Array[Array[WordEdge]]
+  // The row each line beside a column is alike from.
+  beside_from : Array[Int]
+  // The tables in its cells, in their order, as they were measured with it, and how many of them are laid: a table in others
+  // is measured once, not once for each of those.
+  inner : Array[TableSet]
+  mut taken : Int
+  mut x : Double
+  mut y : Double
+  mut w : Double
+  xs : Array[Double]
+  ys : Array[Double]
+  open : Array[CellSet]
+}
+
+fn TableSet::shares(self : TableSet) -> Bool {
+  self.t.gap <= 0.0
+}
+
+fn TableSet::new(meter : WordMeter, t : WordTable) -> TableSet {
+  let mut n = t.columns.length()
+  for r in t.rows {
+    for c in r.cells {
+      if c.at + c.across > n {
+        n = c.at + c.across
+      }
+    }
+  }
+  let low : Array[Double] = Array::make(n, 0.0)
+  let high : Array[Double] = Array::make(n, 0.0)
+  let said : Array[WordWide] = Array::make(n, WordWide::WideAuto)
+  for i, w in t.columns {
+    if w > 0.0 {
+      said[i] = WordWide::WidePx(w)
+    }
+  }
+  TableSet::{ meter, t, n, low, high, said, spans: [], over: [], beside: [], beside_from: Array::make(n + 1, 0), inner: [], taken: 0, x: 0.0, y: 0.0, w: 0.0, xs: [], ys: [], open: [] }
+}
+
+// (the lines row `r`'s cells share with those round them: the thicker of two that meet; of two alike the one over or before)
+fn TableSet::shares_of(self : TableSet, r : Int) -> Unit {
+  let puts = fn(a : Array[WordEdge], i : Int, e : WordEdge) {
+    if e.w > a[i].w {
+      a[i] = e
+    }
+  }
+  let rows = self.t.rows.length()
+  for c in self.t.rows[r].cells {
+    let down = if r + c.down > rows { rows } else { r + c.down }
+    for k in c.at..<(c.at + c.across) {
+      puts(self.over[r], k, c.edges[0])
+      puts(self.over[down], k, c.edges[2])
+    }
+    for k in r..<down {
+      puts(self.beside[k], c.at + c.across, c.edges[1])
+      puts(self.beside[k], c.at, c.edges[3])
+    }
+    self.meter.worked = self.meter.worked + (c.across + down - r) / 8
+  }
+}
+
+// (what a cell's lines take of it at its top, right, bottom and left: half of each where the cells share them)
+fn TableSet::rims(self : TableSet, r : Int, c : WordCell) -> (Double, Double, Double, Double) {
+  if self.shares() {
+    let last = if r + c.down > self.t.rows.length() { self.t.rows.length() } else { r + c.down }
+    (edge_px(self.over[r][c.at].w) / 2.0, edge_px(self.beside[r][c.at + c.across].w) / 2.0, edge_px(self.over[last][c.at].w) / 2.0, edge_px(self.beside[r][c.at].w) / 2.0)
+  } else {
+    (edge_px(c.edges[0].w), edge_px(c.edges[1].w), edge_px(c.edges[2].w), edge_px(c.edges[3].w))
+  }
+}
+
+// (its columns' least and most widths found, then `done`)
+fn TableSet::measures(self : TableSet, done : () -> Unit) -> Unit {
+  let m = self.meter
+  let rows = self.t.rows.length()
+  let lined = if self.shares() { rows } else { -1 }
+  m.each(0, lined + 1, fn(_i : Int) {
+    self.over.push(Array::make(self.n, no_edge))
+    self.beside.push(Array::make(self.n + 1, no_edge))
+    m.worked = m.worked + self.n / 8
+  }, fn() {
+    m.each(0, lined, fn(r : Int) { self.shares_of(r) }, fn() {
+      m.each(0, rows, fn(r : Int) {
+        let cells = self.t.rows[r].cells
+        m.each(0, cells.length(), fn(k : Int) {
+          let c = cells[k]
+          // (a fixed layout is by the columns' widths and its first row's alone)
+          if self.t.fixed && self.t.wide != WordWide::WideAuto {
+            self.cell_wide(r, c, 0.0, 0.0)
+          } else {
+            m.blocks_wide(c.blocks, self.inner, fn(a : Double, z : Double) { self.cell_wide(r, c, a, z) })
+          }
+        }, fn() { })
+      }, fn() {
+        for i in 0..<self.n {
+          match self.said[i] { WordWide::WidePx(w) => self.high[i] = most_of(w, self.low[i]); _ => self.high[i] = most_of(self.high[i], self.low[i]) }
+        }
+        m.each(0, self.spans.length(), fn(i : Int) { self.span_wide(self.spans[i]) }, fn() {
+          for i in 0..<self.n {
+            self.high[i] = most_of(self.high[i], self.low[i])
+          }
+          done()
+        })
+      })
+    })
+  })
+}
+
+// (the cell `c` of row `r`, what is in it `a` wide at least and `z` at most)
+fn TableSet::cell_wide(self : TableSet, r : Int, c : WordCell, a : Double, z : Double) -> Unit {
+  let rim = self.rims(r, c)
+  let round = c.pads.0 + c.pads.2 + rim.1 + rim.3
+  let least = a + round
+  let most = match c.wide { WordWide::WidePx(w) => most_of(w, least); _ => z + round }
+  if c.across != 1 {
+    self.spans.push((c.at, c.across, least, most))
+    return
+  }
+  self.low[c.at] = most_of(self.low[c.at], least)
+  self.high[c.at] = most_of(self.high[c.at], most)
+  if !self.t.fixed || r == 0 {
+    self.said[c.at] = match (self.said[c.at], c.wide) {
+      (_, WordWide::WideShare(s)) => match self.said[c.at] { WordWide::WideShare(had) if had > s => WordWide::WideShare(had); _ => WordWide::WideShare(s) }
+      (WordWide::WidePx(had), WordWide::WidePx(w)) => WordWide::WidePx(if self.t.fixed { had } else { most_of(had, w) })
+      (WordWide::WideAuto, WordWide::WidePx(w)) => WordWide::WidePx(w)
+      (had, _) => had
+    }
+  }
+}
+
+// (what a cell over several needs more than they have, shared as they are wide)
+fn TableSet::span_wide(self : TableSet, s : (Int, Int, Double, Double)) -> Unit {
+  self.meter.worked = self.meter.worked + s.1 / 4
+  for pass in 0..<2 {
+    let of = if pass == 0 { self.low } else { self.high }
+    let want = if pass == 0 { s.2 } else { s.3 }
+    let mut had = 0.0
+    let mut by = 0.0
+    for k in s.0..<(s.0 + s.1) {
+      had = had + of[k]
+      by = by + self.high[k]
+    }
+    if want > had {
+      for k in s.0..<(s.0 + s.1) {
+        of[k] = of[k] + (want - had) * (if by > 0.0 { self.high[k] / by } else { 1.0 / s.1.to_double() })
+      }
+    }
+  }
+}
+
+fn sum_of(a : Array[Double]) -> Double {
+  let mut s = 0.0
+  for x in a {
+    s = s + x
+  }
+  s
+}
+
+// (what the table takes besides its columns: its outer lines' halves, or the room between its cells)
+fn TableSet::frame(self : TableSet) -> (Double, Double) {
+  if !self.shares() {
+    return ((self.n + 1).to_double() * self.t.gap, 0.0)
+  }
+  let mut a = 0.0
+  let mut b = 0.0
+  for r in self.beside {
+    a = most_of(a, edge_px(r[0].w) / 2.0)
+    b = most_of(b, edge_px(r[self.n].w) / 2.0)
+  }
+  (a, b)
+}
+
+fn TableSet::least(self : TableSet) -> Double {
+  let f = self.frame()
+  sum_of(self.low) + f.0 + f.1
+}
+
+fn TableSet::most(self : TableSet) -> Double {
+  let f = self.frame()
+  sum_of(self.high) + f.0 + f.1
+}
+
+// (the columns' widths in a table `room` wide: each as wide as it must be, then the shares of it, then those said in pixels,
+// then the rest as their words are, as far as there is room; more than all want goes to the rest, or to all as they are wide)
+fn TableSet::widths(self : TableSet, room : Double) -> Array[Double] {
+  let n = self.n
+  if self.t.fixed && self.t.wide != WordWide::WideAuto {
+    let out : Array[Double] = Array::make(n, 0.0)
+    let mut had = 0.0
+    let mut free = 0
+    for i in 0..<n {
+      match self.said[i] {
+        WordWide::WidePx(w) => out[i] = w
+        WordWide::WideShare(s) => out[i] = room * s
+        WordWide::WideAuto => free = free + 1
+      }
+      had = had + out[i]
+    }
+    for i in 0..<n {
+      if self.said[i] == WordWide::WideAuto {
+        out[i] = most_of((room - had) / free.to_double(), 0.0)
+      } else if free == 0 && had > 0.0 && room > had {
+        out[i] = out[i] * room / had
+      }
+    }
+    return out
+  }
+  let guess = fn(step : Int) -> Array[Double] {
+    let out : Array[Double] = []
+    for i in 0..<n {
+      out.push(match self.said[i] {
+        WordWide::WideShare(s) if step >= 1 => most_of(room * s, self.low[i])
+        WordWide::WidePx(_) if step >= 2 => self.high[i]
+        WordWide::WideAuto if step >= 3 => self.high[i]
+        _ => self.low[i]
+      })
+    }
+    out
+  }
+  let mut now = guess(0)
+  if sum_of(now) >= room {
+    return now
+  }
+  for step in 1..<4 {
+    let next = guess(step)
+    let (a, b) = (sum_of(now), sum_of(next))
+    if b > room {
+      for i in 0..<n {
+        now[i] = now[i] + (next[i] - now[i]) * (room - a) / (b - a)
+      }
+      return now
+    }
+    now = next
+  }
+  let more = room - sum_of(now)
+  let mut by = 0.0
+  let mut free = 0
+  for i in 0..<n {
+    if self.said[i] == WordWide::WideAuto {
+      by = by + self.high[i]
+      free = free + 1
+    }
+  }
+  if free > 0 {
+    for i in 0..<n {
+      if self.said[i] == WordWide::WideAuto {
+        now[i] = now[i] + more * (if by > 0.0 { self.high[i] / by } else { 1.0 / free.to_double() })
+      }
+    }
+    return now
+  }
+  let all = sum_of(now)
+  for i in 0..<n {
+    now[i] = now[i] + more * (if all > 0.0 { now[i] / all } else { 1.0 / n.to_double() })
+  }
+  now
+}
+
+// (how wide it is in a room `room` wide)
+fn TableSet::wide_in(self : TableSet, room : Double) -> Double {
+  match self.t.wide {
+    WordWide::WidePx(w) => most_of(w, self.least())
+    WordWide::WideShare(s) => most_of(room * s, self.least())
+    WordWide::WideAuto => most_of(least_of(self.most(), room), self.least())
+  }
+}
+
+// (measured, its corner put at `x` and `y`, `w` wide)
+fn TableSet::stands(self : TableSet, x : Double, y : Double, w : Double) -> Unit {
+  self.x = x
+  self.y = y
+  self.w = w
+  let f = self.frame()
+  let mut at = x + (if self.shares() { f.0 } else { self.t.gap })
+  self.xs.push(at)
+  for c in self.widths(w - f.0 - f.1) {
+    at = at + c + (if self.shares() { 0.0 } else { self.t.gap })
+    self.xs.push(at)
+  }
+  let mut top = y + self.t.gap
+  if self.shares() {
+    let mut half = 0.0
+    for e in self.over[0] {
+      half = most_of(half, edge_px(e.w) / 2.0)
+    }
+    top = y + half
+  }
+  self.ys.push(top)
+}
+
+// (a line where cells share it: along its middle, over the corners it ends at)
+fn TableSet::rule(self : TableSet, into : SetFlow, e : WordEdge, x0 : Double, y0 : Double, x1 : Double, y1 : Double) -> Unit {
+  let w = edge_px(e.w)
+  let h = w / 2.0
+  if w > 0.0 {
+    if y0 == y1 {
+      into.put(x0 - h, y0 - h, x1 - x0 + w, w, SetWhat::SetRule(e.line, e.ink))
+    } else {
+      into.put(x0 - h, y0 - h, w, y1 - y0 + w, SetWhat::SetRule(e.line, e.ink))
+    }
+  }
+}
+
+// (the lines over row `r` of cells that share them; one to each stretch alike)
+fn TableSet::rules_over(self : TableSet, into : SetFlow, r : Int) -> Unit {
+  let row = self.over[r]
+  let mut from = 0
+  for i in 1..<(self.n + 1) {
+    if i == self.n || row[i] != row[from] {
+      self.rule(into, row[from], self.xs[from], self.ys[r], self.xs[i], self.ys[r])
+      from = i
+    }
+  }
+}
+
+// (its rows set into `into`, then `done`: the table's foot at `ys`' last)
+fn TableSet::lays(self : TableSet, into : SetFlow, done : () -> Unit) -> Unit {
+  let m = self.meter
+  m.each(0, self.t.rows.length(), fn(r : Int) {
+    let row = self.t.rows[r]
+    let gap = if self.shares() { 0.0 } else { self.t.gap }
+    m.each(0, row.cells.length(), fn(k : Int) {
+      let c = row.cells[k]
+      let rim = self.rims(r, c)
+      let (l, t, rr, b) = c.pads
+      let x0 = self.xs[c.at] + rim.3 + l
+      let inner = m.flow(x0, self.xs[c.at + c.across] - gap - rim.1 - rr - x0, 0.0)
+      inner.blocks(c.blocks, Some(self), fn() { self.open.push(CellSet::{ cell: c, row: r, out: inner.out, tall: inner.y + t + b + rim.0 + rim.2 }) })
+    }, fn() { self.row_ends(into, r, gap) })
+  }, done)
+}
+
+// (row `r`, its cells set, as tall as they need: those that end in it put where they stand, then its lines)
+fn TableSet::row_ends(self : TableSet, into : SetFlow, r : Int, gap : Double) -> Unit {
+  let rows = self.t.rows.length()
+  let top = self.ys[r]
+  let mut tall = self.t.rows[r].tall
+  // (a cell over several rows makes the last of them as tall as it needs)
+  let left : Array[CellSet] = []
+  let over : Array[CellSet] = []
+  for c in self.open {
+    if c.row + c.cell.down <= r + 1 || r + 1 == rows {
+      tall = most_of(tall, c.tall - (top - self.ys[c.row]))
+      over.push(c)
+    } else {
+      left.push(c)
+    }
+  }
+  self.meter.worked = self.meter.worked + self.open.length()
+  self.open.clear()
+  for c in left {
+    self.open.push(c)
+  }
+  self.ys.push(top + tall + gap)
+  self.meter.each(0, over.length(), fn(i : Int) {
+    let c = over[i]
+    let y0 = self.ys[c.row]
+    let h = top + tall - y0
+    let x0 = self.xs[c.cell.at]
+    let w = self.xs[c.cell.at + c.cell.across] - gap - x0
+    let ground = if c.cell.ground != 0L { c.cell.ground } else { self.t.rows[c.row].ground }
+    if ground != 0L {
+      into.put(x0, y0, w, h, SetWhat::SetGround(ground))
+    }
+    let rim = self.rims(c.row, c.cell)
+    let free = h - c.tall
+    into.takes(c.out, 0.0, y0 + rim.0 + c.cell.pads.1 + (match c.cell.stands { 1 => free / 2.0; 2 => free; _ => 0.0 }), fn() {
+      if !self.shares() {
+        into.box_put(x0, y0, w, h, 0L, c.cell.edges, 0)
+      }
+    })
+  }, fn() {
+    if self.shares() {
+      self.rules_over(into, r)
+      for i, e in self.beside[r] {
+        // (one line down all the rows that have it alike, set at the last)
+        if r > 0 && self.beside[r - 1][i] != e {
+          self.beside_from[i] = r
+        }
+        if r + 1 == rows || self.beside[r + 1][i] != e {
+          self.rule(into, e, self.xs[i], self.ys[self.beside_from[i]], self.xs[i], self.ys[r + 1])
+        }
+      }
+      self.meter.worked = self.meter.worked + self.n / 4
+      if r + 1 == rows {
+        self.rules_over(into, rows)
+      }
+    }
+    into.cuts.push(self.ys[r + 1])
+  })
+}
+
+// (how tall it is, laid)
+fn TableSet::foot(self : TableSet) -> Double {
+  let mut half = 0.0
+  if self.shares() {
+    for e in self.over[self.over.length() - 1] {
+      half = most_of(half, edge_px(e.w) / 2.0)
+    }
+  }
+  self.ys[self.ys.length() - 1] + half
+}
+
+// (a table measured set where it stands in the flow, then `done`)
+fn SetFlow::table(self : SetFlow, s : TableSet, done : () -> Unit) -> Unit {
+  let t = s.t
+  let w = s.wide_in(self.w)
+  if t.floats {
+    let own = self.meter.flow(0.0, w, 0.0)
+    s.stands(0.0, 0.0, w)
+    s.lays(own, fn() {
+      let h = if t.rows.length() > 0 { s.foot() } else { 0.0 }
+      let (l, tp, r, b) = t.margins
+      let (x, y) = self.aside(true, w + l + r, h + tp + b, self.y + self.under, self.x, self.x + self.w)
+      if t.ground != 0L {
+        self.put(x + l, y + tp, w, h, SetWhat::SetGround(t.ground))
+      }
+      self.takes(own.out, x + l, y + tp, done)
+    })
+    return
+  }
+  self.y = self.y + self.under
+  self.under = 0.0
+  // (under what stands at a side, where there is no room beside it)
+  let mut at = self.room(self.y, self.x, self.x + self.w)
+  while at.1 - at.0 < w {
+    match self.next_end(self.y) {
+      Some(e) => { self.y = e; at = self.room(self.y, self.x, self.x + self.w) }
+      None => break
+    }
+  }
+  let free = at.1 - at.0 - w
+  let x = at.0 + (match t.align { WordAlign::AlignMiddle => most_of(free / 2.0, 0.0); WordAlign::AlignRight => most_of(free, 0.0); _ => t.left })
+  s.stands(x, self.y, w)
+  let from = self.out.length()
+  s.lays(self, fn() {
+    if t.rows.length() > 0 {
+      let y = s.foot()
+      if t.ground != 0L {
+        self.out.insert(from, SetItem::{ x: s.x, y: self.y, w: s.w, h: y - self.y, what: SetWhat::SetGround(t.ground), para: -1 })
+      }
+      self.y = y
+    }
+    done()
+  })
+}
+
+// (`b` set, then `done`; `of`: the table it is in, where that has measured what is in it)
+fn SetFlow::block(self : SetFlow, b : WordBlock, of : Option[TableSet], done : () -> Unit) -> Unit {
+  match b {
+    WordBlock::BlockPara(p) => self.para(p, done)
+    WordBlock::BlockTable(t) => {
+      self.meter.worked = self.meter.worked + 16
+      match of {
+        Some(o) => if o.taken < o.inner.length() {
+          let s = o.inner[o.taken]
+          o.taken = o.taken + 1
+          self.table(s, done)
+          return
+        }
+        None => ()
+      }
+      let s = TableSet::new(self.meter, t)
+      s.measures(fn() { self.table(s, done) })
+    }
+  }
+}
+
+// (all of `blocks`, and what is at their sides, to the last one's foot margin, then `done`)
+fn SetFlow::blocks(self : SetFlow, blocks : ImmArray[WordBlock], of : Option[TableSet], done : () -> Unit) -> Unit {
+  self.meter.each(0, blocks.length(), fn(i : Int) { self.block(blocks[i], of, fn() { }) }, fn() {
+    self.ends()
+    done()
+  })
+}
+
+fn SetFlow::ends(self : SetFlow) -> Unit {
+  self.y = self.y + self.under
+  self.under = 0.0
+  self.clears()
+}
+
+// ---- A page
+
+///|
+/// A page as it is set: what is on it so far, its width and height, and whether that is all.
+struct PageSet {
+  meter : WordMeter
+  page : WordPage
+  // The room it has where it says no width; `w` is that until it is known (`sized`).
+  room : Double
+  mut w : Double
+  mut sized : Bool
+  mut h : Double
+  items : Array[SetItem]
+  mut done : Bool
+  // What is left to do of it (`WordMeter::then`).
+  work : Array[() -> Unit]
+  // How far down the flows have come, and how far down what is on it so far.
+  mut y : Double
+  mut come : Double
+}
+
+// (the page's own edge, `0.5px`, inside its size)
+let page_edge : Double = 0.5
+
+// (how much work goes into how wide a page is that does not say: past it, as wide as there is room)
+let docx_wide_most : Int = 60000
+
+// (how wide a page is that says no size: as what is on it, `room` at most)
+fn WordMeter::page_wide(self : WordMeter, p : WordPage, room : Double, done : (Double) -> Unit) -> Unit {
+  let from = self.worked
+  let mut most = 0.0
+  let mut least = 0.0
+  self.each(0, p.flows.length(), fn(f : Int) {
+    let blocks = p.flows[f].blocks
+    self.each(0, blocks.length(), fn(i : Int) {
+      // (enough of it to know: no more is measured than fills the widest there is)
+      if most > room || self.worked - from > docx_wide_most {
+        most = room
+        return
+      }
+      let one = [blocks[i]]
+      self.blocks_wide(one.to_imm(), [], fn(a : Double, z : Double) {
+        least = most_of(least, a)
+        most = most_of(most, z)
+      })
+    }, fn() { })
+  }, fn() {
+    let round = p.left + p.right + 2.0 * page_edge
+    done(most_of(least_of(most + round, room), least + round))
+  })
+}
+
+fn PageSet::new(meter : WordMeter, page : WordPage, room : Double) -> PageSet {
+  let sized = page.w > 0.0
+  let s = PageSet::{ meter, page, room, w: if sized { page.w } else { room }, sized, h: page.h, items: [], done: false, work: [], y: page_edge + page.top, come: 0.0 }
+  s.work.push(fn() {
+    if sized {
+      s.head()
+    } else {
+      meter.page_wide(page, room, fn(w : Double) {
+        s.w = w
+        s.sized = true
+        s.head()
+      })
+    }
+  })
+  s
+}
+
+fn PageSet::left(self : PageSet) -> Double {
+  page_edge + self.page.left
+}
+
+fn PageSet::wide(self : PageSet) -> Double {
+  most_of(self.w - self.page.left - self.page.right - 2.0 * page_edge, 0.0)
+}
+
+fn PageSet::takes(self : PageSet, f : SetFlow, done : () -> Unit) -> Unit {
+  self.meter.items(f.out, 0, fn(i : SetItem) { self.items.push(i) }, fn() {
+    f.out.clear()
+    done()
+  })
+}
+
+// (how wide each column of `f` is)
+fn PageSet::column(self : PageSet, f : WordFlow) -> Double {
+  most_of((self.wide() - f.gap * (f.columns - 1).to_double()) / f.columns.to_double(), 1.0)
+}
+
+// (where a flow in `n` columns is cut for each to be `h` at most, looked for from the cut `i` on, `out` those before it and
+// `last` the one just before; None told where there are too few columns)
+fn WordMeter::column_cuts(self : WordMeter, cuts : Array[Double], n : Int, h : Double, i : Int, last : Double, out : Array[Double], done : (Option[Array[Double]]) -> Unit) -> Unit {
+  let to = if cuts.length() - i > docx_moved { i + docx_moved } else { cuts.length() }
+  let mut last = last
+  self.worked = self.worked + (to - i) / 4
+  for k in i..<to {
+    let c = cuts[k]
+    if c - out[out.length() - 1] > h && last > out[out.length() - 1] {
+      out.push(last)
+      if out.length() > n {
+        done(None)
+        return
+      }
+    }
+    last = c
+  }
+  if to < cuts.length() {
+    self.then(fn() { self.column_cuts(cuts, n, h, to, last, out, done) })
+  } else {
+    done(if last - out[out.length() - 1] > h { None } else { Some(out) })
+  }
+}
+
+// (a flow in several columns, set in `strip` as one, as tall as one another can be: cut between lines; then `done`)
+fn PageSet::columns(self : PageSet, f : WordFlow, strip : SetFlow, done : () -> Unit) -> Unit {
+  let n = f.columns
+  let w = self.column(f)
+  let mut low = strip.y / n.to_double()
+  let mut high = strip.y
+  let mut best = [0.0]
+  self.meter.each(0, 24, fn(_i : Int) {
+    let mid = (low + high) / 2.0
+    self.meter.column_cuts(strip.cuts, n, mid, 0, 0.0, [0.0], fn(cuts : Option[Array[Double]]) {
+      match cuts {
+        Some(b) => { best = b; high = mid }
+        None => low = mid
+      }
+    })
+  }, fn() {
+    let mut tall = 0.0
+    self.meter.items(strip.out, 0, fn(i : SetItem) {
+      let mut c = best.length() - 1
+      while c > 0 && i.y + 0.01 < best[c] {
+        c = c - 1
+      }
+      i.x = i.x + self.left() + c.to_double() * (w + f.gap)
+      i.y = i.y - best[c] + self.y
+      tall = most_of(tall, i.y + i.h - self.y)
+      self.items.push(i)
+    }, fn() {
+      if f.ruled {
+        for c in 1..<n {
+          self.items.push(SetItem::{ x: self.left() + c.to_double() * (w + f.gap) - f.gap / 2.0 - 0.5, y: self.y, w: 1.0, h: tall, what: SetWhat::SetRule(WordLine::LineUnder, docx_black), para: -1 })
+        }
+      }
+      self.y = self.y + most_of(tall, if best.length() == 1 { strip.y } else { high })
+      done()
+    })
+  })
+}
+
+///|
+/// Set on until about `most` bytes of words more are.
+fn PageSet::step(self : PageSet, most : Int) -> Unit {
+  self.meter.work = self.work
+  self.meter.works(most)
+}
+
+// (its header, then each of its flows, then its notes and footer)
+fn PageSet::head(self : PageSet) -> Unit {
+  let p = self.page
+  let now = self.meter.flow(self.left(), self.wide(), page_edge + p.head_from)
+  let goes_on = fn() { self.meter.each(0, p.flows.length(), fn(i : Int) { self.flow(p.flows[i]) }, fn() { self.foot() }) }
+  now.blocks(p.head, None, fn() {
+    if p.head.length() == 0 {
+      goes_on()
+      return
+    }
+    self.takes(now, fn() {
+      self.y = most_of(self.y, now.y)
+      goes_on()
+    })
+  })
+}
+
+fn PageSet::flow(self : PageSet, f : WordFlow) -> Unit {
+  if f.columns > 1 {
+    let now = self.meter.flow(0.0, self.column(f), 0.0)
+    now.blocks(f.blocks, None, fn() { self.columns(f, now, fn() { self.come = self.y }) })
+    return
+  }
+  let now = self.meter.flow(self.left(), self.wide(), self.y)
+  self.meter.each(0, f.blocks.length(), fn(i : Int) {
+    // (shown as each is set)
+    now.block(f.blocks[i], None, fn() {
+      self.takes(now, fn() {
+        self.come = now.y
+        self.h = most_of(self.h, now.y + self.page.bottom)
+      })
+    })
+  }, fn() {
+    now.ends()
+    self.y = now.y
+  })
+}
+
+// (the notes and the footer, at the page's foot)
+fn PageSet::foot(self : PageSet) -> Unit {
+  let p = self.page
+  let m = self.meter
+  let notes = m.flow(self.left(), self.wide(), 0.0)
+  let foot = m.flow(self.left(), self.wide(), 0.0)
+  notes.blocks(p.notes, None, fn() {
+    foot.blocks(p.foot, None, fn() {
+      let foot_h = if p.foot.length() > 0 { most_of(foot.y, p.bottom - p.foot_from) } else { 0.0 }
+      let under = page_edge + (if p.foot.length() > 0 { p.foot_from } else { p.bottom })
+      self.h = most_of(self.h, self.y + notes.y + foot_h + under)
+      let foot_y = self.h - under - foot_h
+      let puts = fn(from : SetFlow, y : Double, done : () -> Unit) {
+        m.items(from.out, 0, fn(i : SetItem) {
+          i.y = i.y + y
+          self.items.push(i)
+        }, done)
+      }
+      puts(notes, foot_y - notes.y, fn() { puts(foot, foot_y, fn() { self.done = true }) })
+    })
+  })
+}

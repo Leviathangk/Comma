@@ -1,0 +1,113 @@
+// Two versions of a document compared on one page (document_page.pion `document_compared_node`): what the newer lost is
+// struck on red, what it gained underlined on green, by words, cells, rows and whole blocks; the outline is the newer's.
+
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn dct_page(before : String, after : String) -> (DocEditing, ui::Tester) {
+  let page : signals::Ref[Option[DocEditing]] = signals::ref_new(None)
+  let t = dpt_page(620.0, fn(p : view::View, _l : comma_ui::Layer) { page.v = Some(document_compared_node(p, "plan.md", before, after, open_link=fn(_h : String) { () })) })
+  (match page.v { Some(e) => e; None => abort("no page") }, t)
+}
+
+// (the look of `words` in line `at`)
+fn dct_look(e : DocEditing, at : Int, words : String) -> ui::WordsSet {
+  let node = de_line(e, at).node
+  let all = canvas_words(node)
+  for s in line_sets(node) {
+    if utf16::slice(all, s.from, s.to) == words { return s }
+  }
+  abort("no look of its own for \{words} in \{all}")
+}
+
+// (the boxes drawn on `ground`)
+fn dct_on(t : ui::Tester, ground : Int64) -> Array[view::Drawn] {
+  let out : Array[view::Drawn] = []
+  for d in t.drawn() { if d.ground == ground && d.w > 0.0 && d.h > 0.0 { out.push(d) } }
+  out
+}
+
+fn dct_line(s : ui::WordsSet) -> Bool {
+  (s.style & ui::words_set_underline) != 0
+}
+
+test "P-632 compare: a taken word is struck on red, an added one underlined on green, their inks the text's" {
+  let c = comma_ui::colors()
+  let (e, t) = dct_page("Ship **the desktop** build on Monday.\n", "Ship **the desktop** build on Friday.\n")
+  debug_assert(de_words(e, 0) == "Ship the desktop build on MondayFriday.", de_words(e, 0))
+  let gone = dct_look(e, 0, "Monday")
+  debug_assert(gone.strike && !dct_line(gone) && gone.ground == c.utility_error_50 && gone.color == 0L, "taken")
+  let came = dct_look(e, 0, "Friday")
+  debug_assert(!came.strike && dct_line(came) && came.ground == c.utility_success_50 && came.color == 0L, "added")
+  debug_assert(dct_look(e, 0, "the desktop").ground == 0L && dct_look(e, 0, "the desktop").weight == comma_tokens::weight_bold, "what stayed is as it was")
+  debug_assert(dct_on(t, c.utility_error_50).length() == 0 && dct_on(t, c.utility_success_50).length() == 0, "no block marked")
+  t.dispose()
+}
+
+test "P-632 compare: a block that came or went is one ground behind all of it, its words with none of a change" {
+  let c = comma_ui::colors()
+  let (e, t) = dct_page("# Plan\n\nOld `close`.\n", "# Plan\n\n> Hold\n>\n> `on` here\n")
+  let red = dct_on(t, c.utility_error_50)
+  let (x, y, w, h) = de_rect(e, 1)
+  debug_assert(de_words(e, 1) == "Old close." && red.length() == 1, "one ground: \{red.length()}")
+  debug_assert((red[0].x - x).abs() < 0.6 && (red[0].y - y).abs() < 0.6 && (red[0].w - w).abs() < 0.6 && (red[0].h - h).abs() < 0.6, "just the paragraph's box: \{red[0].x},\{red[0].y} \{red[0].w}x\{red[0].h} of \{x},\{y} \{w}x\{h}")
+  debug_assert(dct_look(e, 1, "Old ").strike && dct_look(e, 1, "close").strike && dct_look(e, 1, "close").ground == c.markdown_bg_inline_code, "struck, a paragraph's code on its own ground")
+  // (the quote from its bar on, no gap between its two paragraphs)
+  let green = dct_on(t, c.utility_success_50)
+  let (qx, qy, _, _) = de_rect(e, 2)
+  let (_, ly, _, lh) = de_rect(e, 3)
+  debug_assert(green.length() == 2 && green[0].x < qx - 1.0 && green[1].x == green[0].x, "behind its bar too: \{green.length()}")
+  debug_assert((green[0].y - qy).abs() < 0.6 && (green[0].y + green[0].h - green[1].y).abs() < 0.6 && (green[1].y + green[1].h - ly - lh).abs() < 0.6, "without a seam")
+  debug_assert(dct_line(dct_look(e, 3, "on")) && dct_look(e, 3, "on").ground == 0L, "underlined, a quote's code on the quote's ground")
+  t.dispose()
+}
+
+test "P-632 compare: in a table only the cell, the row or the column that changed is marked" {
+  let c = comma_ui::colors()
+  let (e, t) = dct_page("| A | B |\n| --- | --- |\n| 1 | 2 |\n", "| A | B |\n| --- | --- |\n| 1 | 2 days |\n| 3 | 4 |\n")
+  let green = dct_on(t, c.utility_success_50)
+  // (the row's two cells; the word in its cell has the ground itself)
+  debug_assert(green.length() == 2 && (green[0].y - green[1].y).abs() < 0.6, "the new row's cells: \{green.length()}")
+  debug_assert(green[0].y > de_rect(e, 3).1, "under the row that stayed")
+  debug_assert(dct_look(e, 3, " days").ground == c.utility_success_50, "the word in the cell that stayed")
+  t.dispose()
+  let (_, gone) = dct_page("| A | B |\n| --- | --- |\n| 1 | 2 |\n\nEnd\n", "End\n")
+  debug_assert(dct_on(gone, c.utility_error_50).length() == 1 && dct_on(gone, c.markdown_bg_table).length() == 0, "a whole table: one ground, none for its header")
+  gone.dispose()
+  let (_, code) = dct_page("```js\nlet a = 1\n```\n", "```js\nlet a = 2\n```\n")
+  debug_assert(dct_on(code, c.utility_error_50).length() == 1 && dct_on(code, c.utility_success_50).length() == 1 && dct_on(code, c.markdown_bg_table).length() == 0, "code: the ground is its own box's")
+  debug_assert(code.query(view::Role::Button, label=msg("markdown_copy_code")) is None, "code compared has no button over it")
+  code.dispose()
+}
+
+test "P-632 compare: two versions that draw the same say so over the page; the outline is the newer's headings" {
+  let (_, same) = dct_page("# Plan\n* one\n", "# Plan\n\n- one\n")
+  debug_assert(shows(same, msg("file_preview_document_no_changes")) && same.query(view::Role::Heading, label="Plan") is Some(_), "said, and the page")
+  same.dispose()
+  let (e, t) = dct_page("# Plan A\n\nFirst.\n\n## Old risks\n\nSecond.\n", "# Plan B\n\nFirst.\n\nSecond.\n\n## Owners\n")
+  debug_assert(!shows(t, msg("file_preview_document_no_changes")), "they differ")
+  let heads = e.headings()
+  debug_assert(heads.length() == 2 && heads[0].2 == "Plan B" && heads[1].2 == "Owners", "none that is gone")
+  let before = e.markdown()
+  de_tap(e, t, 1, 2)
+  t.type_text("XY")
+  debug_assert(e.markdown() == before, "it is only read")
+  t.dispose()
+}
+
+test "P-632 compare: an item that came is on its ground from its bullet on; a diagram compared is its source" {
+  let c = comma_ui::colors()
+  let (e, t) = dct_page("- one\n", "- one\n- two\n")
+  let green = dct_on(t, c.utility_success_50)
+  let (x, y, _, _) = de_rect(e, 1)
+  debug_assert(green.length() == 1 && green[0].x < x - 1.0 && green[0].y > de_rect(e, 0).1 && green[0].y <= y + 0.6, "the item's: \{green.length()}")
+  t.dispose()
+  let (d, drawn) = dct_page("```mermaid\ngraph TD; A-->B\n```\n", "```mermaid\ngraph TD; A-->C\n```\n")
+  debug_assert(de_rect(d, 0).3 > 10.0 && de_rect(d, 1).1 > de_rect(d, 0).1, "one source over the other")
+  debug_assert(drawn.query(view::Role::Group, label="Mermaid diagram") is None, "no diagram is drawn")
+  drawn.dispose()
+}

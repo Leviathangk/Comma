@@ -5,8 +5,7 @@
 //   row; after that the briefing is called unavailable),
 // - every 1.5 s while the sources are still being found or a first briefing is being prepared, at most 10 times per
 //   showing (`VisitRecommendations` starts the count over),
-// - shortly after the next daily delivery instant (on the schedule's own wall clock, when the host supplies a timezone
-//   offset resolver via `Core::set_tz_offset_sec`), and
+// - shortly after the next daily delivery instant (on the schedule's own wall clock, via the embedded IANA `tzdb`), and
 // - when the window comes back after a minute or more (`RevisitRecommendations`).
 //
 // A row handled (acted on from Home) or dismissed is marked on the server by its source (`POST …/dismissals`, #6497:
@@ -19,6 +18,8 @@
 
 import "comma_protocol"
 import "json"
+import "time"
+import "tzdb"
 
 pub let REC_RUN_POLL_MS : Int64 = 2000L
 pub let REC_DISCOVERY_MS : Int64 = 1500L
@@ -28,11 +29,47 @@ pub let REC_DELIVERY_GRACE_MS : Int64 = 120000L
 pub let REC_READ_FAILURES : Int = 45
 pub let REC_HIDDEN_MAX : Int = 200
 
+enum ResolvedTz {
+  Utc
+  Zone(time::TimeZone)
+}
+
+fn resolve_iana_tz(name : String) -> Option[ResolvedTz] {
+  if name == "" {
+    return None
+  }
+  // (`Factory` is the database's own "not set": reject it as unknown, matching `loop_zone.pion` and `Intl`.)
+  match tzdb::get_ignore_ascii_case(name) {
+    Some((known, file)) if known != "Factory" =>
+      if known == "UTC" || known == "Etc/UTC" || known == "Etc/GMT" {
+        Some(ResolvedTz::Utc)
+      } else {
+        match time::TimeZone::from_tzif(known, file) {
+          Ok(z) => Some(ResolvedTz::Zone(z))
+          Err(_) => None
+        }
+      }
+    _ => None
+  }
+}
+
+fn resolved_tz_offset_sec(resolved : ResolvedTz, instant_ms : Int64) -> Option[Int] {
+  match resolved {
+    ResolvedTz::Utc => Some(0)
+    ResolvedTz::Zone(zone) =>
+      match time::Timestamp::from_millisecond(instant_ms) {
+        Ok(ts) => Some(zone.to_offset(ts).seconds)
+        Err(_) => None
+      }
+  }
+}
+
 ///|
-/// Supplies the host's IANA timezone offset resolver `(timezone, instant_ms) -> Some(offset_seconds)`
-/// (east of UTC is positive) so Home schedules a daily delivery refresh after the briefing's wall-clock time.
-pub fn Core::set_tz_offset_sec(self : Core, f : (String, Int64) -> Option[Int]) -> Unit {
-  self.tz_offset_sec = Some(f)
+/// Returns the UTC offset in seconds (positive east of UTC) for an IANA timezone name at `instant_ms` (Unix ms),
+/// or `None` if the timezone name is empty, `"Factory"`, unknown, or `instant_ms` is outside `time::Timestamp`'s range.
+pub fn iana_tz_offset_sec(timezone : String, instant_ms : Int64) -> Option[Int] {
+  let resolved = resolve_iana_tz(timezone)?
+  resolved_tz_offset_sec(resolved, instant_ms)
 }
 
 fn floor_div_i64(a : Int64, b : Int64) -> Int64 {
@@ -51,20 +88,20 @@ fn floor_div_i64(a : Int64, b : Int64) -> Int64 {
 /// Additionally validates `0 <= hour <= 23` and `0 <= minute <= 59` (defending against malformed server values),
 /// and rejects `now` outside `[-8640000000000000 + 3*86400000, 8640000000000000 - 3*86400000]` so day-offset probes stay
 /// within the JS Date range.
-/// Returns `None` for invalid inputs, empty timezone, or when `tz_offset_sec` does not know the timezone.
+/// Returns `None` for invalid inputs, empty timezone, or when `timezone` is unknown to the IANA database.
 pub fn ms_until_daily_delivery(
   hour : Int,
   minute : Int,
   timezone : String,
   now : Int64,
-  tz_offset_sec : (String, Int64) -> Option[Int],
 ) -> Option[Int64] {
   if hour < 0 || hour > 23 || minute < 0 || minute > 59 || timezone == "" ||
     now < -8640000000000000L + 3L * 86400000L || now > 8640000000000000L - 3L * 86400000L {
     return None
   }
+  let resolved = resolve_iana_tz(timezone)?
   let day_ms = 86400000L
-  let now_off = match tz_offset_sec(timezone, now) {
+  let now_off = match resolved_tz_offset_sec(resolved, now) {
     Some(off_sec) => off_sec.to_int64()
     None => return None
   }
@@ -77,7 +114,7 @@ pub fn ms_until_daily_delivery(
     let target = day + target_time
     let offsets : Array[Int] = []
     for shift in shifts {
-      match tz_offset_sec(timezone, target + shift) {
+      match resolved_tz_offset_sec(resolved, target + shift) {
         Some(off) => {
           let mut seen = false
           for prev in offsets {
@@ -96,7 +133,7 @@ pub fn ms_until_daily_delivery(
     let mut best : Option[Int64] = None
     for off in offsets {
       let cand = target - off.to_int64() * 1000L
-      if cand > now && tz_offset_sec(timezone, cand) == Some(off) {
+      if cand > now && resolved_tz_offset_sec(resolved, cand) == Some(off) {
         best = match best {
           Some(prev) => if cand < prev { Some(cand) } else { Some(prev) }
           None => Some(cand)
@@ -426,8 +463,8 @@ fn Core::rec_next_wait(self : Core) -> Option[Int64] {
   if r.discovery_wait {
     return Some(REC_DISCOVERY_MS)
   }
-  match (r.envelope, self.tz_offset_sec) {
-    (Some(e), Some(resolver)) =>
+  match r.envelope {
+    Some(e) =>
       if e.settings.schedule_on {
         let h = e.settings.hour
         let m = e.settings.minute
@@ -438,7 +475,7 @@ fn Core::rec_next_wait(self : Core) -> Option[Int64] {
               return Some(due_at - self.now)
           _ => ()
         }
-        match ms_until_daily_delivery(h, m, tz, self.now, resolver) {
+        match ms_until_daily_delivery(h, m, tz, self.now) {
           Some(delay) => {
             let wait = delay + REC_DELIVERY_GRACE_MS
             r.daily_due_at = Some((r.workspace, h, m, tz, self.now + wait))
@@ -453,7 +490,7 @@ fn Core::rec_next_wait(self : Core) -> Option[Int64] {
         r.daily_due_at = None
         None
       }
-    _ => None
+    None => None
   }
 }
 

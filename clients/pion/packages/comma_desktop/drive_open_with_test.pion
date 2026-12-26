@@ -6,6 +6,15 @@ import "comma_app"
 import "comma_app_state"
 import "ui"
 
+// (the system's side on this thread: `takes` whether the application takes the file)
+fn opens_here(takes : (String, String) -> Bool) -> ui::Worker[OpenFileCmd, OpenFileEv] {
+  ui::Worker::inline(fn(c : OpenFileCmd, emit : (OpenFileEv) -> Unit) {
+    match c {
+      OpenFileCmd::OpenFile(id, p, a) => emit(OpenFileEv::OpenedFile(id, if takes(p, a) { OpenAnswer::OpenTaken } else { OpenAnswer::OpenRefused }))
+    }
+  })
+}
+
 test "P2-197 open with: the listing's lines become the menu's apps, the system's default first; a broken line left out" {
   let apps = open_with_lines("/Applications/Preview.app\tPreview\t0\n/Applications/Pixelmator Pro.app\tPixelmator Pro\t1\nbad line\n\tNo id\t0\n")
   debug_assert(apps.length() == 2, "two apps: \{apps.length()}")
@@ -20,7 +29,8 @@ test "P2-197 open with: the file chosen is saved to Downloads, then handed to th
   install_surfaces(b, [])
   let opened : Array[(String, String)] = []
   let takes = [true]
-  let h = MoreHost::new(b, open_app=fn(p : String, a : String) { opened.push((p, a)); takes[0] })
+  let h = MoreHost::new(b)
+  h.opens_with(opens_here(fn(p : String, a : String) { opened.push((p, a)); takes[0] }))
   b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
   h.open_with("synch:comma-drive:greet.ts", "code.desktop")
   debug_assert(opened.length() == 0 && h.waits(), "not before it is saved")
@@ -49,7 +59,8 @@ test "P2-197 open with: two Open in picks of one file open each app once, with i
   let b = signed_in_bridge()
   install_surfaces(b, [])
   let opens : Array[String] = []
-  let h = MoreHost::new(b, open_app=fn(_p : String, app : String) { opens.push(app); true })
+  let h = MoreHost::new(b)
+  h.opens_with(opens_here(fn(_p : String, app : String) { opens.push(app); true }))
   b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
   h.open_with("synch:comma-drive:greet.ts", "first")
   h.open_with("synch:comma-drive:greet.ts", "second")
@@ -63,27 +74,13 @@ test "P2-197 open with: two Open in picks of one file open each app once, with i
   t.dispose()
 }
 
-test "a chat file's Open in: handed to the app, or shown in the file manager with none, and told whether it was taken" {
-  let t = ui::Tester::new(fn(_c : ui::Ctx) -> Unit {}, w=800.0, h=600.0)
-  let b = signed_in_bridge()
-  let got : Array[String] = []
-  let h = MoreHost::new(b, open_app=fn(p : String, app : String) { got.push(p + ">" + app); app != "gone" }, reveal=fn(p : String) { got.push(p + ">Finder"); true })
-  let key = "att:m1:0"
-  h.effect(comma_app_state::MoreCmd::OpenSavedFile(key, "/home/lin/Downloads/notes.md", "words"))
-  h.effect(comma_app_state::MoreCmd::OpenSavedFile(key, "/home/lin/Downloads/notes.md", ""))
-  debug_assert(got == ["/home/lin/Downloads/notes.md>words", "/home/lin/Downloads/notes.md>Finder"], got.join(", "))
-  debug_assert(b.model.file_open_of(key) == comma_app_state::FileOpen::OpenIdle, "taken")
-  h.effect(comma_app_state::MoreCmd::OpenSavedFile(key, "/home/lin/Downloads/notes.md", "gone"))
-  debug_assert(b.model.file_open_of(key) == comma_app_state::FileOpen::OpenFailed, "refused")
-  t.dispose()
-}
-
 test "P-664 open with: a System File is saved to Downloads and handed to the app, as Drive's other files are" {
   let t = ui::Tester::new(fn(_c : ui::Ctx) -> Unit {}, w=800.0, h=600.0, env=[("INVAR_DOWNLOADS_DIR", "/home/lin/Downloads")])
   let b = signed_in_bridge()
   install_surfaces(b, [])
   let opened : Array[(String, String)] = []
-  let h = MoreHost::new(b, open_app=fn(p : String, a : String) { opened.push((p, a)); true })
+  let h = MoreHost::new(b)
+  h.opens_with(opens_here(fn(p : String, a : String) { opened.push((p, a)); true }))
   h.open_with("sys:/memory/notes.md", "editor.desktop")
   for _ in 0..<4 {
     t.draw()
@@ -92,4 +89,15 @@ test "P-664 open with: a System File is saved to Downloads and handed to the app
   }
   debug_assert(opened == [("/home/lin/Downloads/notes.md", "editor.desktop")] && !h.waits(), "by its saved path: \{opened.length()}")
   t.dispose()
+}
+
+test "open with: an app's own icon is a PNG 48 pixels a side on macOS; none for one that is not there, or elsewhere" {
+  let png = system_open_with_icon("/System/Library/CoreServices/Finder.app")
+  if desktop_os() == DesktopOs::MacOS {
+    let at = fn(i : Int) { png[i].to_int() * 256 + png[i + 1].to_int() }
+    debug_assert(png.length() > 24 && png[1].to_int() == 0x50 && at(18) == 48 && at(22) == 48, "Finder's: \{png.length()}")
+  } else {
+    debug_assert(png.length() == 0, "none")
+  }
+  debug_assert(system_open_with_icon("/nowhere/Gone.app").length() == 0 && system_open_with_icon("").length() == 0, "none for one not there")
 }

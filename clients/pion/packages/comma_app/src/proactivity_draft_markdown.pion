@@ -1,0 +1,493 @@
+// A drafted PRD's Markdown in its preview window (ProactiveDraftMarkdown.tsx, ProactiveDraftPreview.css
+// `.comma-draft-markdown`): read by the client core's rules (`comma_ui::parse_chat_markdown`), laid out block by block
+// with nothing that reaches the network: raw HTML is its text, an image a line of words saying what was blocked, and a
+// link opens only as it is pressed, only an `https:` one.
+
+import "comma_app_state"
+import "comma_protocol"
+import "comma_tokens"
+import "comma_ui"
+import "markdown"
+import "signals"
+import "text"
+import "ui"
+import "view"
+
+// (how a stretch of the draft is set: its words' role and ink, inherited as CSS's are)
+struct DraftLook {
+  role : comma_tokens::TypeRole
+  ink : () -> Int64
+  weight : Int
+}
+
+// (what the whole draft shares: the layer a link's address shows in, and what opens one)
+struct DraftHost {
+  layer : comma_ui::Layer
+  open : (String) -> Unit
+}
+
+// (ProactiveDraftPreview.css takes the size and the line of these two and no `letter-spacing`)
+fn draft_text_sm() -> comma_tokens::TypeRole {
+  comma_ui::with_tracking(comma_tokens::type_scale_text_sm, 0.0)
+}
+
+fn draft_text_xs() -> comma_tokens::TypeRole {
+  comma_ui::with_tracking(comma_tokens::type_scale_text_xs, 0.0)
+}
+
+///|
+/// The draft `body` in `parent`. A first heading of the first level that repeats `title`, shown above it, is left out.
+/// `quiet`: under an image or a demo (`.comma-draft-preview__caption`), text-sm in text-secondary. `open` is given a
+/// link's address as it is pressed.
+fn draft_markdown_node(parent : view::View, body : String, title : String, layer : comma_ui::Layer, open : (String) -> Unit, quiet~ : Bool = false) -> Unit {
+  let blocks = comma_ui::parse_chat_markdown(body)
+  let from = if blocks.length() > 0 && draft_repeats_title(blocks[0], title) { 1 } else { 0 }
+  let look = DraftLook::{
+    role: if quiet { draft_text_sm() } else { comma_tokens::type_scale_text_md },
+    ink: if quiet { fn() { comma_ui::colors().text_secondary } } else { fn() { comma_ui::colors().text_primary } },
+    weight: comma_tokens::weight_regular,
+  }
+  let _ = parent.box(fn(col : view::View) -> Unit {
+    let _ = col.fills_across(view::Live::Is(true)).min_width(view::Live::Is(Some(0.0)))
+    draft_blocks(col, blocks, look, DraftHost::{ layer, open }, from~)
+  })
+}
+
+fn draft_repeats_title(first : comma_protocol::ChatBlock, title : String) -> Bool {
+  match first {
+    comma_protocol::ChatBlock::Plain(markdown::Block::Heading(1, inl)) => draft_words(inl).trim(" \t\r\n") == title.trim(" \t\r\n")
+    _ => false
+  }
+}
+
+// (`textOf`)
+fn draft_words(inl : Array[markdown::Inline]) -> String {
+  let sb = StringBuilder::new()
+  for i in inl {
+    match i {
+      markdown::Inline::Text(s) | markdown::Inline::Code(s) | markdown::Inline::HtmlInline(s) | markdown::Inline::Math(_, s) => sb.write_string(s)
+      markdown::Inline::SoftBreak => sb.write_string("\n")
+      markdown::Inline::Emphasis(xs) | markdown::Inline::Strong(xs) | markdown::Inline::Strikethrough(xs) | markdown::Inline::Link(_, _, xs) => sb.write_string(draft_words(xs))
+      _ => ()
+    }
+  }
+  sb.to_string()
+}
+
+// (`.comma-draft-markdown__block + …`: `lg` between blocks, `3xl` over a heading, `sm` under one; within a list's item
+// `xs` between all it holds. A `:::name` container is no block of its own there: what it holds, its title unsaid, against
+// what is over and under it)
+fn draft_blocks(parent : view::View, blocks : Array[comma_protocol::ChatBlock], look : DraftLook, host : DraftHost, from~ : Int = 0, in_item~ : Bool = false) -> Unit {
+  let mut after_heading = false
+  let mut after_block = false
+  for i in from..<blocks.length() {
+    let block = match blocks[i] {
+      comma_protocol::ChatBlock::Plain(b) => b
+      comma_protocol::ChatBlock::Boxed(c) => {
+        let _ = parent.box(fn(held : view::View) -> Unit {
+          let _ = held.min_width(view::Live::Is(Some(0.0)))
+          draft_blocks(held, c.blocks, look, host)
+        })
+        after_block = false
+        after_heading = false
+        continue
+      }
+    }
+    let heading = block is markdown::Block::Heading(_, _)
+    let top = if !after_block {
+      0.0
+    } else if in_item {
+      comma_tokens::space_xs
+    } else if after_heading {
+      comma_tokens::space_sm
+    } else if heading {
+      comma_tokens::space_3xl
+    } else {
+      comma_tokens::space_lg
+    }
+    let _ = parent.box(fn(slot : view::View) -> Unit {
+      let _ = slot.min_width(view::Live::Is(Some(0.0))).margin(view::Live::Is((0.0, top, 0.0, 0.0)))
+      draft_block(slot, block, look, host)
+    })
+    after_block = true
+    after_heading = heading
+  }
+}
+
+// (the parser's own blocks: what a quote, an item or a note holds)
+fn draft_plain(blocks : Array[markdown::Block]) -> Array[comma_protocol::ChatBlock] {
+  let out : Array[comma_protocol::ChatBlock] = []
+  for b in blocks { out.push(comma_protocol::ChatBlock::Plain(b)) }
+  out
+}
+
+fn draft_block(slot : view::View, block : markdown::Block, look : DraftLook, host : DraftHost) -> Unit {
+  match block {
+    markdown::Block::Paragraph(inl) => draft_inline_node(slot, inl, look, host)
+    markdown::Block::Heading(level, inl) => {
+      // (text-lg, text-md, then text-sm in text-secondary, all semibold)
+      let _ = slot.says(view::Live::Is(Some(view::said(view::Role::Heading, label=draft_words(inl).trim(" \t\r\n").to_string()))))
+      let role = if level <= 1 { comma_tokens::type_scale_text_lg } else if level == 2 { comma_tokens::type_scale_text_md } else { draft_text_sm() }
+      let ink = if level <= 2 { fn() { comma_ui::colors().text_primary } } else { fn() { comma_ui::colors().text_secondary } }
+      draft_inline_node(slot, inl, DraftLook::{ role, ink, weight: comma_tokens::weight_semibold }, host, balance=true)
+    }
+    markdown::Block::BlockQuote(inner) => {
+      // (`border-inline-start: 2px solid border-primary`, `lg` before its words)
+      let bar_w = 2.0
+      let _ = slot.padding(view::Live::Is((bar_w + comma_tokens::space_lg, 0.0, 0.0, 0.0)))
+      let _ = slot.box(fn(bar : view::View) -> Unit {
+        let _ = bar.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, Some(0.0))).width(view::Live::Is(Some(bar_w))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
+      })
+      let _ = slot.box(fn(words : view::View) -> Unit {
+        let _ = words.min_width(view::Live::Is(Some(0.0)))
+        draft_blocks(words, draft_plain(inner), DraftLook::{ ..look, ink: fn() { comma_ui::colors().text_secondary } }, host)
+      })
+    }
+    markdown::Block::CodeBlock(_, _, code) => draft_code_node(slot, code_block_strip_trailing_nl(code), look.ink)
+    markdown::Block::List(start, _, items) => draft_list_node(slot, start, items, look, host)
+    markdown::Block::Table(_, head, rows) => draft_table_node(slot, head, rows, look, host)
+    markdown::Block::ThematicBreak => { let _ = comma_ui::divider_node(slot) }
+    markdown::Block::HtmlBlock(s) => draft_inline_node(slot, [markdown::Inline::HtmlInline(s)], look, host)
+    markdown::Block::FootnoteDefinition(_, inner) => draft_blocks(slot, draft_plain(inner), look, host)
+  }
+}
+
+// (`padding-inline-start: 3xl`, items `xs` apart; a disc at every depth or a number, in text-quaternary. A task's box
+// is not drawn: its item is a plain one, as in Electron)
+fn draft_list_node(parent : view::View, start : Option[Int64], items : Array[markdown::ListItem], look : DraftLook, host : DraftHost) -> Unit {
+  let inset = comma_tokens::space_3xl
+  let role = look.role
+  let mark_ink = fn() { comma_ui::colors().text_quaternary }
+  for i, item in items {
+    let _ = parent.box(fn(li : view::View) -> Unit {
+      let _ = li.row(view::Live::Is(true)).min_height(view::Live::Is(Some(role.line))).margin(view::Live::Is((0.0, if i == 0 { 0.0 } else { comma_tokens::space_xs }, 0.0, 0.0)))
+      let _ = li.box(fn(m : view::View) -> Unit {
+        let _ = m.shrink(view::Live::Is(0.0)).width(view::Live::Is(Some(inset))).row(view::Live::Is(true))
+        match start {
+          Some(n) => {
+            let number = (n + i.to_int64()).to_string() + "."
+            number_node(m, fn() { number }, inset - mark_space(role), role, mark_ink)
+          }
+          None => {
+            // (Chromium's disc as measured: 5 across, its middle 14.5 before the words, at text-md; 4 and 13 at text-sm)
+            let large = role.size >= comma_tokens::type_scale_text_md.size
+            let side = if large { 5.0 } else { 4.0 }
+            let before = (if large { 14.5 } else { 13.0 }) - side / 2.0
+            let top = role.line / 2.0 + (if large { -0.5 } else { 1.0 }) - side / 2.0
+            let _ = m.lies_along(view::Live::Is(view::Lies::End)).padding(view::Live::Is((0.0, top, before, 0.0)))
+            let _ = m.box(fn(d : view::View) -> Unit {
+              let _ = d.width(view::Live::Is(Some(side))).height(view::Live::Is(Some(side))).shrink(view::Live::Is(0.0))
+              comma_ui::face(d, fn() { comma_tokens::radius_full }, mark_ink)
+            })
+          }
+        }
+      })
+      let _ = li.box(fn(words : view::View) -> Unit {
+        let _ = words.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+        draft_blocks(words, draft_plain(item.blocks), look, host, in_item=true)
+      })
+    })
+  }
+}
+
+// (`.comma-draft-markdown__pre`: mono text-xs, `lg` round it, a hairline of border-secondary, `radius-md` on
+// bg-secondary, its lines kept whole and scrolled across; no colours of its own)
+fn draft_code_node(slot : view::View, code : String, ink : () -> Int64) -> Unit {
+  let _ = slot.box(fn(pre : view::View) -> Unit {
+    let _ = ui::words_picked(pre)
+    let _ = pre.min_width(view::Live::Is(Some(0.0))).clips(view::Live::Is(true))
+    comma_ui::face(pre, fn() { comma_tokens::radius_md }, fn() { comma_ui::colors().bg_secondary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_secondary) })
+    let _ = pre.scrolls(view::Scroll::across(), fn(inner : view::View) -> Unit {
+      let _ = inner.box(fn(w : view::View) -> Unit {
+        let look = comma_ui::words_in(draft_text_xs())
+        let _ = w
+        .padding(view::Live::By(fn() { let p = comma_tokens::space_lg + comma_ui::line_width(w, comma_tokens::border_width_0_5); (p, p, p, p) }))
+        .words_breaks(view::Live::Is(true))
+        .words_runs(view::Live::Is([code_mono_run(code, 0L, (false, false, false))]), look={ ..look, tracking: view::Spacing::Ems(0.0) })
+        .ink(view::Live::By(ink))
+      })
+    }, slop=ui::touch_slop(), bar=comma_ui::scroll_bar())
+  })
+}
+
+// ---- words
+
+// (what a paragraph is made of: words in pieces, and a blocked image, a line of its own, with the link it stands in)
+enum DraftPiece {
+  Said(Array[text::Run])
+  Blocked(String, String)
+}
+
+struct DraftPieces {
+  out : Array[DraftPiece]
+  mut runs : Array[text::Run]
+  // (white space runs together as one space, none at a line's start: CSS `white-space: normal`)
+  mut spaced : Bool
+}
+
+// (a space at a line's end is not drawn)
+fn DraftPieces::end_space(self : DraftPieces) -> Unit {
+  let n = self.runs.length()
+  if n > 0 && self.runs[n - 1].text.ends_with(" ") {
+    let last = self.runs[n - 1]
+    let words = last.text.slice(0, last.text.length() - 1).to_string()
+    let _ = self.runs.pop()
+    if words != "" { self.runs.push(text::Run::{ ..last, text: words }) }
+  }
+  self.spaced = true
+}
+
+fn DraftPieces::end_line(self : DraftPieces) -> Unit {
+  self.end_space()
+  if self.runs.length() > 0 {
+    self.out.push(DraftPiece::Said(self.runs))
+    self.runs = []
+  }
+}
+
+fn DraftPieces::say(self : DraftPieces, run : text::Run) -> Unit {
+  let sb = StringBuilder::new()
+  let s = run.text
+  let mut mark = 0
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c == 0x20 || c == 0x09 || c == 0x0A || c == 0x0D {
+      sb.write_string(s.slice(mark, i).to_string())
+      mark = i + 1
+      if !self.spaced {
+        sb.write_string(" ")
+        self.spaced = true
+      }
+    } else {
+      self.spaced = false
+    }
+  }
+  sb.write_string(s.slice(mark, s.length()).to_string())
+  let words = sb.to_string()
+  if words != "" {
+    self.runs.push(text::Run::{ ..run, text: words })
+  }
+}
+
+// (CSS `font-weight: bolder`, a `<strong>`'s, from what is round it)
+fn draft_bolder(weight : Int) -> Int {
+  if weight < 350 { 400 } else if weight < 550 { 700 } else { 900 }
+}
+
+// (`/^<br\s*\/?>$/i`)
+fn draft_is_br(html : String) -> Bool {
+  let s = ascii_lower(html)
+  if !s.starts_with("<br") || !s.ends_with(">") {
+    return false
+  }
+  let rest = s.slice(3, s.length() - 1).to_string()
+  let bare = if rest.ends_with("/") { rest.slice(0, rest.length() - 1).to_string() } else { rest }
+  bare.trim(" \t\r\n") == ""
+}
+
+// (`WEB_ADDRESS`, parse.ts: code that is nothing but a web address opens as a link)
+fn draft_code_is_address(code : String) -> Bool {
+  let lower = ascii_lower(code)
+  let from = if lower.starts_with("https://") { 8 } else if lower.starts_with("http://") { 7 } else { return false }
+  if code.length() == from {
+    return false
+  }
+  for i in from..<code.length() {
+    let c = code.code_unit_at(i)
+    if c <= 0x20 || c == 0xA0 || c == 0x3000 || c == 0x3C || c == 0x3E || c == 0x7B || c == 0x7D || c == 0x22 || c == 0x60 {
+      return false
+    }
+  }
+  true
+}
+
+///|
+/// The address a link in a draft opens (`openableUrl`): `href` as `new URL` writes it where it is an `https:` one, else ""
+/// (its words are then plain).
+fn draft_openable_url(href : String) -> String {
+  if !ascii_lower(href.trim(" \t\r\n").to_string()).starts_with("https:") {
+    return ""
+  }
+  comma_app_state::browser_address(href)
+}
+
+// (`base` how the words here are set, its text aside)
+fn draft_pieces(p : DraftPieces, inl : Array[markdown::Inline], base : text::Run) -> Unit {
+  let as_code = fn(s : String, r : text::Run) -> text::Run { text::Run::{ ..r, text: s, code: true } }
+  let linked = fn(href : String) -> text::Run {
+    let url = draft_openable_url(href)
+    if url == "" { base } else { text::Run::{ ..base, link: url, underline: true } }
+  }
+  for i in inl {
+    match i {
+      markdown::Inline::Text(s) | markdown::Inline::FootnoteReference(s) => p.say(text::Run::{ ..base, text: s })
+      markdown::Inline::HtmlInline(s) => if draft_is_br(s) { draft_break(p, base) } else { p.say(text::Run::{ ..base, text: s }) }
+      markdown::Inline::Code(s) => p.say(as_code(s, if draft_code_is_address(s) { linked(s) } else { base }))
+      markdown::Inline::Math(_, s) => p.say(as_code(s, base))
+      markdown::Inline::SoftBreak => p.say(text::Run::{ ..base, text: " " })
+      markdown::Inline::HardBreak => draft_break(p, base)
+      markdown::Inline::Emphasis(xs) => draft_pieces(p, xs, text::Run::{ ..base, italic: true })
+      markdown::Inline::Strong(xs) => draft_pieces(p, xs, text::Run::{ ..base, weight: draft_bolder(base.weight) })
+      markdown::Inline::Strikethrough(xs) => draft_pieces(p, xs, text::Run::{ ..base, strike: true })
+      markdown::Inline::Link(href, _, xs) => draft_pieces(p, xs, linked(href))
+      markdown::Inline::Image(_, _, alt) => {
+        p.end_line()
+        p.out.push(DraftPiece::Blocked(draft_words(alt).trim(" \t\r\n").to_string(), base.link))
+      }
+    }
+  }
+}
+
+fn draft_break(p : DraftPieces, base : text::Run) -> Unit {
+  p.end_space()
+  p.runs.push(text::Run::{ ..base, text: "\n", link: "", underline: false, strike: false })
+}
+
+fn draft_pieces_of(inl : Array[markdown::Inline], weight : Int) -> Array[DraftPiece] {
+  let p = DraftPieces::{ out: [], runs: [], spaced: true }
+  draft_pieces(p, inl, text::Run::{ ..text::plain(""), weight })
+  p.end_line()
+  p.out
+}
+
+fn draft_inline_node(parent : view::View, inl : Array[markdown::Inline], look : DraftLook, host : DraftHost, balance~ : Bool = false) -> Unit {
+  draft_pieces_node(parent, draft_pieces_of(inl, look.weight), look, host, balance~)
+}
+
+fn draft_words_look(look : DraftLook, balance~ : Bool = false) -> view::WordsLook {
+  view::WordsLook::{ ..comma_ui::words_in(look.role, weight=look.weight, wrap=true), balance }
+}
+
+// (code is mono at 0.875em on bg-tertiary in the ink round it, a link in the ink round it too)
+fn draft_runs_look(ink : Int64, code_ground : Int64) -> view::RunsLook {
+  view::RunsLook::{ link: ink, pressed: ink, code_ink: ink, code_ground, code_scale: 0.875, words: false, cjk: None, code_cjk: None }
+}
+
+// (`.comma-draft-markdown__image`: text-xs in text-quaternary)
+fn draft_blocked_look(weight : Int) -> DraftLook {
+  DraftLook::{ role: draft_text_xs(), ink: fn() { comma_ui::colors().text_quaternary }, weight }
+}
+
+fn draft_blocked_runs(alt : String, link : String, weight : Int) -> Array[text::Run] {
+  let words = if alt != "" { msg("ui_proactive_draft_blocked_image_named", args=[("alt", alt)]) } else { msg("ui_proactive_draft_blocked_image") }
+  [text::Run::{ ..text::plain(words), weight, link, underline: link != "" }]
+}
+
+fn draft_pieces_node(parent : view::View, pieces : Array[DraftPiece], look : DraftLook, host : DraftHost, balance~ : Bool = false) -> Unit {
+  for piece in pieces {
+    match piece {
+      DraftPiece::Said(runs) => draft_runs_node(parent, runs, look, host, balance~)
+      DraftPiece::Blocked(alt, link) => draft_runs_node(parent, draft_blocked_runs(alt, link, look.weight), draft_blocked_look(look.weight), host)
+    }
+  }
+}
+
+fn draft_runs_node(parent : view::View, runs : Array[text::Run], look : DraftLook, host : DraftHost, balance~ : Bool = false) -> Unit {
+  let _ = parent.box(fn(w : view::View) -> Unit {
+    let _ = w
+    .min_width(view::Live::Is(Some(0.0)))
+    .words_runs(view::Live::Is(runs), look=draft_words_look(look, balance~))
+    .ink(view::Live::By(look.ink))
+    if runs_need_look(runs) {
+      let _ = w.runs_look(view::Live::By(fn() { draft_runs_look((look.ink)(), comma_ui::colors().bg_tertiary) }))
+    }
+    if runs_have_links(runs) {
+      let _ = ui::runs_links(w, fn() { runs }, host.open)
+      // (`title={url}`: where a link leads, as the pointer rests on it)
+      for k, r in runs {
+        if r.link != "" && (k == 0 || runs[k - 1].link != r.link) {
+          let url = r.link
+          comma_ui::tooltip_node(host.layer, w, fn() { url }, piece=ui::runs_link_piece(w, k, url))
+        }
+      }
+    }
+  })
+}
+
+// ---- table
+
+// (`.comma-draft-markdown__table`: text-sm, `xs md` round a cell's words, a hairline of border-secondary under every row,
+// the head medium in text-secondary, every column from its start whatever its Markdown says; as wide as its words want
+// where there is room, else its columns share it down to a letter's width (`overflow-wrap: anywhere`), then it scrolls
+// across)
+fn draft_table_node(slot : view::View, head : Array[markdown::TableCell], rows : Array[Array[markdown::TableCell]], look : DraftLook, host : DraftHost) -> Unit {
+  let cols = head.length()
+  if cols == 0 {
+    return
+  }
+  let role = draft_text_sm()
+  let head_set = DraftLook::{ role, ink: fn() { comma_ui::colors().text_secondary }, weight: comma_tokens::weight_medium }
+  let body_set = DraftLook::{ ..look, role }
+  // (each row's cells as pieces, the head's first)
+  let table : Array[(DraftLook, Array[Array[DraftPiece]])] = []
+  let read = fn(cells : Array[markdown::TableCell], set : DraftLook) -> Unit {
+    let line : Array[Array[DraftPiece]] = []
+    for c in 0..<cols {
+      line.push(if c < cells.length() { draft_pieces_of(cells[c].inlines, set.weight) } else { [] })
+    }
+    table.push((set, line))
+  }
+  read(head, head_set)
+  for r in rows { read(r, body_set) }
+  // (each piece measured on a row of its own: a cell as wide as its widest)
+  let measured : Array[Array[view::TrackCell]] = []
+  for line in table {
+    let mut most = 0
+    for cell in line.1 { if cell.length() > most { most = cell.length() } }
+    for n in 0..<most {
+      let row : Array[view::TrackCell] = []
+      for cell in line.1 {
+        row.push(if n >= cell.length() {
+          view::TrackCell::Wide(0.0)
+        } else {
+          match cell[n] {
+            DraftPiece::Said(runs) => view::TrackCell::Said(runs, draft_words_look(line.0), draft_runs_look(0L, 1L))
+            DraftPiece::Blocked(alt, link) => view::TrackCell::Said(draft_blocked_runs(alt, link, line.0.weight), draft_words_look(draft_blocked_look(line.0.weight)), draft_runs_look(0L, 1L))
+          }
+        })
+      }
+      measured.push(row)
+    }
+  }
+  let rules : Array[(Bool, Bool, Double)] = Array::make(cols, (false, false, 0.0))
+  let pad = 2.0 * comma_tokens::space_md
+  let share = fn(extents : Array[Array[view::TrackExtent]], room : Double) -> (Array[Double], Double) {
+    let anywhere : Array[Array[view::TrackExtent]] = []
+    for row in extents {
+      let line : Array[view::TrackExtent] = []
+      for e in row { line.push(view::TrackExtent::{ ..e, least: if e.least > role.size { role.size } else { e.least } }) }
+      anywhere.push(line)
+    }
+    table_widths(anywhere, rules, fn(_c : Int) { pad }, room)
+  }
+  let _ = slot.box(fn(t : view::View) -> Unit {
+    let _ = t.fills_across(view::Live::Is(true)).min_width(view::Live::Is(Some(0.0))).clips(view::Live::Is(true))
+    let tracks = t.tracks(fn() { measured }, fn() { match t.laid_size_told() { Some((w, _)) => w; None => -1.0 } }, share)
+    // (the columns are shared out together, and that reaches every cell)
+    let shared = signals::broadcast_computed(fn(_was : Option[(Array[Double], Double)]) { (tracks.widths)() })
+    let _ = t.scrolls(view::Scroll::across(), fn(inner : view::View) -> Unit {
+      let _ = inner.box(fn(grid : view::View) -> Unit {
+        let _ = grid.width(view::Live::By(fn() { Some(shared.get().1) })).shrink(view::Live::Is(0.0))
+        for line in table {
+          let _ = grid.box(fn(tr : view::View) -> Unit {
+            let _ = tr.row(view::Live::Is(true))
+            for c, cell in line.1 {
+              let _ = tr.box(fn(td : view::View) -> Unit {
+                let _ = td
+                .width(view::Live::By(fn() { Some(shared.get().0[c]) }))
+                .shrink(view::Live::Is(0.0))
+                .min_width(view::Live::Is(Some(0.0)))
+                .min_height(view::Live::Is(Some(role.line + 2.0 * comma_tokens::space_xs)))
+                .padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_xs, comma_tokens::space_md, comma_tokens::space_xs)))
+                draft_pieces_node(td, cell, line.0, host)
+              })
+            }
+          })
+          let _ = grid.box(fn(rule : view::View) -> Unit {
+            let _ = rule.height(view::Live::Is(Some(comma_tokens::border_width_0_5))).ground(view::Live::By(fn() { comma_ui::colors().border_secondary }))
+          })
+        }
+      })
+    }, slop=ui::touch_slop(), bar=comma_ui::scroll_bar())
+  })
+}

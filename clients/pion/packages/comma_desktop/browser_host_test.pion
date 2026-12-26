@@ -24,6 +24,8 @@ struct BrowserRig {
   sites : comma_host::SitePermissions
 }
 
+let browser_left : signals::Ref[Int] = signals::ref_new(-1)
+
 fn browser_rig(bridge? : comma_bridge::Bridge,
   download_dir~ : () -> String = fn() { "/output" },
   exists? : (String) -> Bool,
@@ -40,7 +42,9 @@ fn browser_rig(bridge? : comma_bridge::Bridge,
       let (updates, _updates_ctx) : (ui::Worker[UpdateCmd, UpdateEv], ui::WorkerCtx[UpdateCmd, UpdateEv]) = ui::Worker::pair()
       install_shell(b, comma_protocol::CommaChannel::Staging, "", updates, comma_host::install_mini_app_host(b, windows=false)).follow(root)
     } else {
-      browsers_silent_once_closed(root)
+      browsers_close_with_window(root, b)
+      // (the web views left the moment the window is away, before any frame)
+      root.reacts(fn() { ui::window_put_away_of(0) }, fn(away : Bool) { if away { browser_left.v = browser_views.length() } })
     }
     comma_ui::layer_node(root, layer)
     comma_app::set_chat_layer(layer)
@@ -277,8 +281,27 @@ test "browser P1-294, P1-298: what a site may use is the desk's book: read by or
   debug_assert(rig.sites.choices_for("https://meet.google.com").camera == comma_host::SiteChoice::Allow, "a choice that is none changes nothing")
   (rig.port.reset_site)("https://meet.google.com/abc")
   debug_assert((rig.port.site)("https://meet.google.com/") == Some(comma_app::SiteNow::{ origin: "https://meet.google.com", microphone: "ask", camera: "ask" }) && saved[saved.length() - 1] == "{}", "both asked again")
-  debug_assert(rig.port.site_enforced && rig.port.imports, "the web view follows what is kept, and supports importing browser sign-ins")
+  debug_assert(rig.port.imports, "supports importing browser sign-ins")
   rig.done()
+}
+
+test "browser M-28: only macOS's host shows the system's microphone and camera settings, each its own pane, and says whether it could" {
+  let rig = browser_rig(bridge=signed_in_bridge(platform=comma_app_state::Platform::MacOS))
+  let asked : Array[String] = []
+  let mut can = true
+  install_browser(rig.b, open_system=fn(u) { asked.push(u); can })
+  let system = fn() -> Option[(String) -> Bool] { match comma_app::browser_view() { Some(p) => p.system_settings; None => None } }
+  let show = system().unwrap_or(fn(_k : String) -> Bool { false })
+  debug_assert(show("microphone") && show("camera"), "shown")
+  debug_assert(asked == ["x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone", "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera"], "each its pane: \{asked.join(" ")}")
+  can = false
+  debug_assert(!show("camera"), "and said when it could not")
+  rig.done()
+  for os in [comma_app_state::Platform::Windows, comma_app_state::Platform::Linux] {
+    install_browser(signed_in_bridge(platform=os))
+    debug_assert(system() is None, "none offered elsewhere")
+  }
+  comma_app::set_browser_view(None)
 }
 
 // (the page of tab `tab` asks for `kinds`, as its host tells it: the host's name for the ask)
@@ -484,21 +507,19 @@ test "browser downloads: a long extension cannot split the first character" {
   debug_assert(download_candidate(name, 2, 255) == "😀." + download_xs(246) + " (2)", "keep the whole emoji")
 }
 
-test "browser downloads: a dangling link reserves its name" {
-  if desktop_os() != DesktopOs::Windows {
-    let dir = bi_make_temp_root("download")
-    let link = join_path(dir, "report.pdf")
-    debug_assert(al_link("missing-target", link), "make dangling link")
-    let rig = browser_rig(download_dir=fn() { dir })
-    let tab = rig.open("https://example.com/")
-    let id = rig.view(tab)
-    rig.t.browser_downloads(id, "data:,report", name="report.pdf")
-    rig.t.frame(ms=16.0)
-    let numbered = rig.t.views().contains("browser \{id} download save 1\n\{dir}\nreport (2).pdf")
-    rig.done()
-    debug_assert(native_unlink_ok(link) && native_rmdir_ok(dir), "remove temporary directory")
-    debug_assert(numbered, "skip dangling link")
-  }
+test "browser downloads: a dangling link reserves its name" (w : World) {
+  let dir = bi_make_temp_root("download")
+  let link = join_path(dir, "report.pdf")
+  debug_assert(px_link(w, "missing-target", link), "make dangling link")
+  let rig = browser_rig(download_dir=fn() { dir })
+  let tab = rig.open("https://example.com/")
+  let id = rig.view(tab)
+  rig.t.browser_downloads(id, "data:,report", name="report.pdf")
+  rig.t.frame(ms=16.0)
+  let numbered = rig.t.views().contains("browser \{id} download save 1\n\{dir}\nreport (2).pdf")
+  rig.done()
+  debug_assert(native_unlink_ok(link) && native_rmdir_ok(dir), "remove temporary directory")
+  debug_assert(numbered, "skip dangling link")
 }
 
 fn BrowserRig::download_notice(self : BrowserRig) -> comma_app_state::Notice {
@@ -877,52 +898,59 @@ test "P-336 cloud success with local failure stays failed after reopening settin
   late_browser_clear(false, fail_local=true)
 }
 
-test "browser: the main window closed silences its web view until it is back; minimized or hidden, it plays on" {
+// (whether the web view `id` was closed)
+fn BrowserRig::gone(self : BrowserRig, id : Int) -> Bool {
+  self.t.views().contains("close \{id}")
+}
+
+test "browser: the main window closed takes its web page with it, tab, asks and all; minimized or hidden, it goes on" {
   let rig = browser_rig()
-  let tab = rig.open("https://example.com/music")
+  let tab = rig.open("https://meet.google.com/abc")
   let id = rig.view(tab)
-  debug_assert(id != 0 && !rig.t.browser_muted(id), "shown and heard")
   rig.t.set_window_state(0, false, false)
-  debug_assert(!rig.t.browser_muted(id), "minimized, hidden or covered: heard")
+  rig.t.frame(ms=16.0)
+  debug_assert(id != 0 && rig.view(tab) == id && !rig.gone(id) && !rig.t.browser_muted(id), "minimized, hidden or covered: there, and heard")
   rig.t.set_window_state(0, true, true)
-  // (no frame between: none is drawn once the window is away)
+  let _ = rig.asks(tab, ["audio"])
+  debug_assert(rig.asked("microphone") && media_asks.length() == 1, "it asks for the microphone")
+  browser_left.v = -1
   rig.t.set_window_state(0, false, false, put_away=true)
-  debug_assert(rig.t.browser_muted(id), "closed, the app in the tray: silent")
-  // (its tab let go of from view while the window was away, and shown again once it is back)
+  let m = rig.b.model
+  debug_assert(browser_left.v == 0 && rig.gone(id) && browser_views.length() == 0, "closed, the app in the tray: its page is gone at once")
+  debug_assert(m.browser_pages_all().length() == 0 && !m.right_sidebar_open.get(), "its tab with it, the sidebar closed")
+  debug_assert(media_asks.length() == 0 && rig.sites.waiting() == 0 && rig.sites.to_json() == "{}", "what it asked is asked no more, nothing kept")
+  // (its slot let go of, and the window back)
   rig.show(0)
   rig.t.set_window_state(0, true, true)
-  rig.show(tab)
-  debug_assert(rig.view(tab) == id && !rig.t.browser_muted(id), "the same view, heard again")
+  rig.t.run_shown(400.0)
+  debug_assert(browser_views.length() == 0 && !rig.asked("microphone"), "the window back: none made again")
+  let next = rig.open("https://meet.google.com/abc")
+  debug_assert(next != tab && rig.view(next) != 0 && rig.view(next) != id && !rig.t.browser_muted(rig.view(next)), "opened again: a new page, heard")
   rig.done()
 }
 
-test "browser: a tab behind another plays on; the main window closed silences it too, and one opened then" {
+test "browser: a tab behind another plays on; the main window closed takes them all, one opened then is silent till it is back" {
   let rig = browser_rig()
-  let first = rig.open("https://example.com/music")
-  let a = rig.view(first)
-  let second = rig.open("https://example.com/news")
-  let c = rig.view(second)
+  let a = rig.view(rig.open("https://example.com/music"))
+  let c = rig.view(rig.open("https://example.com/news"))
   debug_assert(a != 0 && c != 0 && a != c, "two web views")
-  debug_assert(!rig.t.browser_muted(a) && !rig.t.browser_muted(c), "the tab behind plays on")
   rig.show(0)
-  debug_assert(!rig.t.browser_muted(a) && !rig.t.browser_muted(c), "the sidebar closed, both play on")
+  debug_assert(!rig.gone(a) && !rig.gone(c) && !rig.t.browser_muted(a) && !rig.t.browser_muted(c), "the sidebar closed, both play on")
   rig.t.set_window_state(0, false, false, put_away=true)
-  debug_assert(rig.t.browser_muted(a) && rig.t.browser_muted(c), "the window closed: none heard, shown or not")
-  let third = rig.open("https://example.com/late")
-  debug_assert(rig.view(third) != 0 && rig.t.browser_muted(rig.view(third)), "one opened then starts silent")
+  debug_assert(rig.gone(a) && rig.gone(c), "the window closed: both gone, shown or not")
+  let late = rig.view(rig.open("https://example.com/late"))
+  debug_assert(late != 0 && rig.t.browser_muted(late), "one opened then starts silent")
   rig.t.set_window_state(0, true, true)
-  debug_assert(!rig.t.browser_muted(a) && !rig.t.browser_muted(c) && !rig.t.browser_muted(rig.view(third)), "the window back: all heard")
+  debug_assert(!rig.gone(late) && !rig.t.browser_muted(late), "the window back: there, heard")
   rig.done()
 }
 
-test "browser: the app's own shell, following its main window, silences every tab once it is closed" {
+test "browser: the app's own shell, following its main window, lets go of every tab once it is closed" {
   let rig = browser_rig(shell=true)
   let a = rig.view(rig.open("https://example.com/music"))
   let c = rig.view(rig.open("https://example.com/news"))
-  debug_assert(a != 0 && c != 0 && a != c && !rig.t.browser_muted(a) && !rig.t.browser_muted(c), "two web views, both heard")
+  debug_assert(a != 0 && c != 0 && a != c && !rig.gone(a) && !rig.gone(c), "two web views")
   rig.t.set_window_state(0, false, false, put_away=true)
-  debug_assert(rig.t.browser_muted(a) && rig.t.browser_muted(c), "the window closed: neither heard")
-  rig.t.set_window_state(0, true, true)
-  debug_assert(!rig.t.browser_muted(a) && !rig.t.browser_muted(c), "the window back: both heard")
+  debug_assert(rig.gone(a) && rig.gone(c), "the window closed: neither left")
   rig.done()
 }

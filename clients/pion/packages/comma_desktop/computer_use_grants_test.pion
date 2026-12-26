@@ -1,0 +1,402 @@
+// Accessibility and Screen Recording read from the Computer Use helper and asked for in its window
+// (src/computer_use_grants.pion, os_system.pion; connector.ts, useComputerUsePermissions.ts, systemPermissions.ts).
+
+import "comma_app_state"
+import "comma_bridge"
+import "hostapi"
+import "proc"
+import "signals"
+import "ui"
+import "view"
+
+let cu_yes : comma_app_state::PermStatus = comma_app_state::PermStatus::PermGranted
+let cu_no : comma_app_state::PermStatus = comma_app_state::PermStatus::PermUnknown
+let cu_wait : comma_app_state::PermStatus = comma_app_state::PermStatus::PermChecking
+let cu_unread : comma_app_state::PermStatus = comma_app_state::PermStatus::PermUnreadable
+let cu_app : String = "/Applications/Comma.app/Contents/Helpers/Comma Computer Use.app"
+let cu_own : String = "/Users/lin/Library/Comma/Comma Computer Use.app"
+
+// (a Mac whose helper answers as told; what was run, and what was made and put away, kept)
+struct FakeCu {
+  mut app : String
+  mut prepared : CuRun
+  mut opened : CuRun
+  mut wrote : Option[String]
+  mut dirs : Bool
+  ran : Array[Array[String]]
+  files : Array[String]
+}
+
+fn cu_ran(code : Int, stdout~ : String = "", stderr~ : String = "") -> CuRun {
+  CuRun::{ code, stdout, stderr }
+}
+
+fn fake_cu() -> FakeCu {
+  FakeCu::{ app: cu_app, prepared: cu_ran(0, stdout=cu_own + "\n"), opened: cu_ran(0), wrote: Some("{\"ok\":true,\"permissions\":{\"accessibility\":true,\"screenRecording\":false,\"chosenAppsOnly\":true}}\n"), dirs: true, ran: [], files: [] }
+}
+
+fn FakeCu::ports(self : FakeCu) -> CuPorts {
+  CuPorts::{
+    helper: fn() { self.app },
+    run: fn(argv : Array[String]) {
+      self.ran.push(argv)
+      if argv[0] == "/usr/bin/open" { self.opened } else { self.prepared }
+    },
+    temp_dir: fn() {
+      if self.dirs {
+        self.files.push("made")
+        Some("/mock/p")
+      } else {
+        None
+      }
+    },
+    read: fn(path : String) {
+      self.files.push("read " + path)
+      self.wrote
+    },
+    put_away: fn(dir : String) { self.files.push("gone " + dir) },
+  }
+}
+
+fn cu_why[T](r : Result[T, String]) -> String {
+  match r {
+    Ok(_) => ""
+    Err(e) => e
+  }
+}
+
+test "M-34 helper: its grants are read by its own app, installed first, and what it wrote is put away" {
+  let f = fake_cu()
+  debug_assert(cu_read_grants(f.ports()) == Ok((true, false)), "as the helper says them")
+  debug_assert(f.ran == [
+    [cu_app + "/Contents/MacOS/CommaComputerUseDaemon", "--prepare-app"],
+    ["/usr/bin/open", "-n", "-g", "-W", "--stdout", "/mock/p/status.json", "--stderr", "/mock/p/stderr", cu_own, "--args", "--permissions-status"],
+  ], "installed, then run as the app macOS knows, behind Comma, to its end")
+  debug_assert(f.files == ["made", "read /mock/p/status.json", "gone /mock/p"], "read before it is put away")
+  // (gone before `open` could wait for it: it has answered)
+  f.opened = cu_ran(1, stderr=" Unable to block on applications (initial call to kevent() failed: No such process)\n")
+  debug_assert(cu_read_grants(f.ports()) == Ok((true, false)), "ended at once: its answer stands")
+}
+
+test "M-34 helper: no answer is an error, never a grant, and leaves nothing behind" {
+  let f = fake_cu()
+  let failed = fn(what : String) {
+    f.files.clear()
+    debug_assert(cu_why(cu_read_grants(f.ports())) != "", what)
+    debug_assert(f.files.length() == 0 || f.files[f.files.length() - 1] == "gone /mock/p", what + ": the directory put away")
+  }
+  for w in ["", "  \n", "not json", "[]", "{}", "{\"ok\":true}", "{\"ok\":true,\"permissions\":{\"accessibility\":true}}", "{\"ok\":true,\"permissions\":{\"accessibility\":\"true\",\"screenRecording\":true}}", "{\"ok\":false,\"permissions\":{\"accessibility\":true,\"screenRecording\":true}}", "{\"ok\":1,\"permissions\":{\"accessibility\":true,\"screenRecording\":true}}"] {
+    f.wrote = Some(w)
+    failed("wrote " + w)
+  }
+  f.wrote = Some("{\"ok\":false,\"error\":\"\",\"text\":\"busy\"}")
+  debug_assert(cu_why(cu_read_grants(f.ports())) == "busy", "its own words for it")
+  f.wrote = None
+  failed("wrote nothing")
+  f.wrote = fake_cu().wrote
+  for r in [cu_ran(1, stderr="Command stopped."), cu_ran(1, stderr="No such process"), cu_ran(2, stderr="Unable to block on applications (initial call to kevent() failed: No such process)")] {
+    f.opened = r
+    failed("open: \{r.code} \{r.stderr}")
+  }
+  f.opened = cu_ran(0)
+  f.dirs = false
+  f.ran.clear()
+  failed("no private directory")
+  debug_assert(f.ran.length() == 1, "nothing opened without it")
+  f.dirs = true
+  for r in [cu_ran(1, stdout=cu_own), cu_ran(0), cu_ran(0, stdout=" \n")] {
+    f.prepared = r
+    f.ran.clear()
+    failed("not installed")
+    debug_assert(cu_open_flow(f.ports()) != "" && f.ran.length() == 2, "nor opened: only the installing was tried")
+  }
+  f.app = ""
+  f.ran.clear()
+  failed("no helper")
+  debug_assert(cu_open_flow(f.ports()) != "" && f.ran.length() == 0, "nothing run without one")
+}
+
+test "M-34 helper: Allow opens its window, in front" {
+  let f = fake_cu()
+  debug_assert(cu_open_flow(f.ports()) == "", "opened")
+  debug_assert(f.ran[1] == ["/usr/bin/open", "-n", cu_own, "--args", "--permissions-ui"] && f.files.length() == 0, "the helper's own app")
+  f.opened = cu_ran(1, stderr="LSOpenURLsWithRole() failed\n")
+  debug_assert(cu_open_flow(f.ports()).contains("LSOpenURLsWithRole() failed"), "why it did not")
+}
+
+fn cu_argv(script : String) -> Array[String] {
+  ["/bin/sh", "-c", script]
+}
+
+test "M-34 helper: a command is run to its end, its output read whole, or killed with what it started" (w : World) {
+  if desktop_os() == DesktopOs::Windows {
+    return
+  }
+  let stop = AtomicInt::new(0)
+  let r = cu_run(w, cu_argv("echo out; echo err >&2; exit 3"), stop)
+  debug_assert(r.code == 3 && r.stdout == "out\n" && r.stderr == "err\n", "\{r.code} \{r.stdout} \{r.stderr}")
+  // (more than a pipe holds, on both)
+  let r = cu_run(w, cu_argv("i=0; while [ $i -lt 3000 ]; do echo 0123456789012345678901234567890123456789012345678901234567890123; echo 0123456789012345678901234567890123456789012345678901234567890123 >&2; i=$((i+1)); done"), stop)
+  debug_assert(r.code == 0 && r.stdout.length() == 195000 && r.stderr.length() == 195000, "\{r.stdout.length()} \{r.stderr.length()}")
+  // (its output shut, still running: its end is waited for)
+  let r = cu_run(w, cu_argv("exec >&- 2>&-; sleep 0.3; exit 4"), stop)
+  debug_assert(r.code == 4, "its own end: \{r.code}")
+  debug_assert(cu_run(w, ["/nonexistent/comma-helper"], stop).code != 0, "not there")
+  // (hangs, as does what it started: both killed as its time is up)
+  let dir = cu_temp_dir().unwrap_or("")
+  debug_assert(dir != "", "a private directory")
+  let kept = dir + "/status.json"
+  let from = proc::monotonic_ms(w)
+  let r = cu_run(w, cu_argv("sleep 60 & echo $! $$ > '" + kept + "'; echo said; wait"), stop, ms=400L)
+  let took = proc::monotonic_ms(w) - from
+  debug_assert(r.code == 1 && r.stderr == "Command stopped." && took >= 400L && took < 5000L, "stopped: \{r.code} \{took}")
+  let mut pids = 0
+  for p in ls_fs_read_text(kept).unwrap_or("").trim().to_string().split(" ") {
+    let pid = p.to_string().to_int().unwrap_or(0)
+    if pid > 0 {
+      pids = pids + 1
+      let ended = match proc::pid_wait_exit(w, pid, 5000) { Ok(b) => b; Err(_) => false }
+      debug_assert(ended, "\{pid} is still running")
+    }
+  }
+  debug_assert(pids == 2, "both told")
+  let ports = cu_ports(w, fn() { "" }, stop)
+  (ports.put_away)(dir)
+  debug_assert(!ls_fs_exists(kept) && !ls_fs_exists(dir), "put away")
+  // (Comma quits: none is started any more)
+  stop.store(1)
+  let from = proc::monotonic_ms(w)
+  debug_assert(cu_run(w, cu_argv("sleep 60"), stop).code == 1 && proc::monotonic_ms(w) - from < 1000L, "stopped")
+  debug_assert(cu_run(w, ["/nonexistent/comma-helper"], stop).stderr == "Command stopped.", "never started")
+}
+
+test "M-34 helper: quitting ends a command under way at once, and its thread" (w : World) {
+  if desktop_os() == DesktopOs::Windows {
+    return
+  }
+  let stop = AtomicInt::new(0)
+  let (worker, ctx) : (ui::Worker[CuCmd, CuEv], ui::WorkerCtx[CuCmd, CuEv]) = ui::Worker::pair()
+  let _ = worker.send(CuCmd::Read)
+  let from = proc::monotonic_ms(w)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let ports = CuPorts::{ ..cu_ports(w, fn() { "/x.app" }, stop), run: fn(_a : Array[String]) { cu_run(w, cu_argv("sleep 60"), stop) } }
+      ctx.run_loop(fn(cmd : CuCmd, emit : (CuEv) -> Unit) { cu_grants_step(ports, cmd, emit) })
+    })
+    let _ = proc::pid_wait_exit(w, proc::parent_pid(w), 300)
+    stop.store(1)
+    worker.close()
+  })
+  let took = proc::monotonic_ms(w) - from
+  debug_assert(took < 5000L, "ended: \{took} ms")
+}
+
+// --- The grants in the model (os_system.pion) ------------------------------------------------------------------------
+
+// (the model over a helper whose threads are the test's: `reads` and `opens` what each was sent, answered as told)
+struct CuRig {
+  b : comma_bridge::Bridge
+  o : OsSystem
+  sys : FakeOs
+  t : ui::Tester
+  mut reads : Int
+  opens : Array[String]
+  answer : Array[(CuEv) -> Unit]
+  opened : Array[(CuEv) -> Unit]
+  workers : Array[ui::Worker[CuCmd, CuEv]]
+}
+
+fn cu_rig(attached~ : Bool = true) -> CuRig {
+  let b = signed_in_bridge()
+  let sys = fake_os()
+  // (Comma's own grants, which are not the helper's)
+  sys.granted.push(hostapi::SystemPermission::Accessibility.to_int())
+  sys.granted.push(hostapi::SystemPermission::ScreenRecording.to_int())
+  let o = install_os_system(b, ports=sys.ports(), mac=true)
+  b.on_shell(fn(e : comma_app_state::Effect) { let _ = o.effect(e) })
+  let t = ui::Tester::tree(fn(root : view::View) { o.follow(root) })
+  t.app_state(true, true)
+  t.frame(ms=16.0)
+  let r = CuRig::{ b, o, sys, t, reads: 0, opens: [], answer: [], opened: [], workers: [] }
+  if attached {
+    let read : ui::Worker[CuCmd, CuEv] = ui::Worker::inline(fn(cmd : CuCmd, emit : (CuEv) -> Unit) {
+      debug_assert(cmd is CuCmd::Read, "the reading thread only reads")
+      r.reads = r.reads + 1
+      r.answer.push(emit)
+    })
+    let open : ui::Worker[CuCmd, CuEv] = ui::Worker::inline(fn(cmd : CuCmd, emit : (CuEv) -> Unit) {
+      match cmd {
+        CuCmd::Open(id) => {
+          r.opens.push(id)
+          r.opened.push(emit)
+        }
+        _ => debug_assert(false, "the opening thread only opens")
+      }
+    })
+    o.attach_computer_use(read, open)
+    r.workers.push(read)
+    r.workers.push(open)
+  }
+  r
+}
+
+fn CuRig::act(self : CuRig, a : comma_app_state::AppAction) -> Unit {
+  self.b.act(a)
+  self.t.frame(ms=16.0)
+}
+
+fn CuRig::read(self : CuRig) -> Unit {
+  self.act(comma_app_state::AppAction::ReadHostPermissions)
+}
+
+fn CuRig::says(self : CuRig, got : Result[(Bool, Bool), String]) -> Unit {
+  self.answer[self.answer.length() - 1](CuEv::Grants(got))
+  self.t.frame(ms=16.0)
+}
+
+fn CuRig::shows(self : CuRig, wrong~ : String = "", n : Int) -> Unit {
+  self.opened[n](CuEv::Opened(self.opens[n], wrong))
+  self.t.frame(ms=16.0)
+}
+
+fn CuRig::hp(self : CuRig) -> comma_app_state::HostPermissions {
+  signals::untracked(fn() { self.b.model.host_permissions.get() })
+}
+
+fn CuRig::grants_are(self : CuRig, a : comma_app_state::PermStatus, s : comma_app_state::PermStatus, reading~ : Bool = false) -> Bool {
+  let h = self.hp()
+  h.accessibility == a && h.screen_recording == s && h.reading == reading
+}
+
+fn CuRig::pending(self : CuRig) -> String {
+  signals::untracked(fn() { self.b.model.pref("permissionPending", "") })
+}
+
+fn CuRig::row(self : CuRig) -> String {
+  signals::untracked(fn() { self.b.model.pref("permission.computerUse", "") })
+}
+
+fn CuRig::told(self : CuRig, id : String) -> (Int, Bool) {
+  for a in signals::untracked(fn() { self.b.model.host_permission_asked.get() }) {
+    if a.id == id {
+      return (a.times, a.opened)
+    }
+  }
+  (0, false)
+}
+
+fn CuRig::back(self : CuRig) -> Unit {
+  self.t.app_state(true, false)
+  self.t.frame(ms=16.0)
+  self.t.app_state(true, true)
+  self.t.frame(ms=16.0)
+}
+
+test "M-34 grants: Accessibility and Screen Recording are the helper's, never Comma's own" {
+  let r = cu_rig()
+  r.t.run_for(permission_first_answer_ms + 1000.0)
+  debug_assert(r.reads == 0 && r.grants_are(cu_wait, cu_wait) && r.row() == "", "nobody looks at them: no helper run, nothing made up")
+  r.read()
+  debug_assert(r.reads == 1 && r.grants_are(cu_wait, cu_wait, reading=true), "asked of the helper")
+  r.says(Ok((true, false)))
+  debug_assert(r.grants_are(cu_yes, cu_no) && r.row() == "", "one of the two: the row is not granted")
+  r.read()
+  debug_assert(r.grants_are(cu_yes, cu_no, reading=true), "read again: the last answer meanwhile")
+  r.says(Ok((true, true)))
+  debug_assert(r.grants_are(cu_yes, cu_yes) && r.row() == "true", "both")
+  r.read()
+  r.says(Ok((false, false)))
+  debug_assert(r.grants_are(cu_no, cu_no) && r.row() == "", "taken back in System Settings")
+  debug_assert(r.sys.prompted.length() == 0 && r.sys.panes.length() == 0, "the system asked for nothing in Comma's name")
+  r.t.dispose()
+}
+
+test "M-34 grants: a read that fails is said, tried again, and never takes an answer back" {
+  let r = cu_rig()
+  r.read()
+  r.says(Err("ComputerUse helper is missing."))
+  debug_assert(r.grants_are(cu_unread, cu_unread), "no answer yet: not readable")
+  r.read()
+  debug_assert(r.reads == 2 && r.grants_are(cu_wait, cu_wait, reading=true), "tried again: being read")
+  r.says(Ok((true, false)))
+  debug_assert(r.grants_are(cu_yes, cu_no), "read")
+  r.read()
+  r.says(Err("ComputerUse permissions failed with code 1: Command stopped."))
+  debug_assert(r.grants_are(cu_yes, cu_no), "failed once: the last answer")
+  r.t.dispose()
+}
+
+test "M-34 grants: one read at a time; the system's own refreshes run no helper" {
+  let r = cu_rig()
+  r.read()
+  r.read()
+  r.read()
+  debug_assert(r.reads == 1, "asked again while it reads: that one")
+  r.says(Ok((false, false)))
+  r.back()
+  r.t.post(hostapi::system_channel, "{\"permission_changed\":0}")
+  r.t.frame(ms=16.0)
+  r.sys.notices.set((false, "granted"))
+  r.t.frame(ms=16.0)
+  debug_assert(r.reads == 1 && r.grants_are(cu_no, cu_no) && r.hp().notifications == cu_yes, "only what shows them asks")
+  r.read()
+  debug_assert(r.reads == 2, "and once answered, another")
+  // (another grant told meanwhile leaves the read under way)
+  r.sys.notices.set((false, "denied"))
+  r.t.frame(ms=16.0)
+  debug_assert(r.grants_are(cu_no, cu_no, reading=true), "still being read")
+  // (as in the app, where location and calendar are read on a thread of their own)
+  let (locations, _at) : (ui::Worker[LocCmd, LocEv], ui::WorkerCtx[LocCmd, LocEv]) = ui::Worker::pair()
+  r.o.attach_location(locations)
+  r.sys.notices.set((false, "granted"))
+  r.t.frame(ms=16.0)
+  r.back()
+  debug_assert(r.grants_are(cu_no, cu_no, reading=true) && r.hp().notifications == cu_yes, "still being read, here too")
+  locations.close()
+  r.t.dispose()
+}
+
+test "M-34 grants: Allow opens the helper's window, a read under way or not, and tells when it has" {
+  let r = cu_rig()
+  r.read()
+  r.act(comma_app_state::AppAction::RequestHostPermission("accessibility"))
+  debug_assert(r.opens == ["accessibility"] && r.pending() == "accessibility" && r.told("accessibility") == (0, false), "asked at once, told nothing yet")
+  // (Comma left and back in front before the window is up: still opening)
+  r.back()
+  debug_assert(r.pending() == "accessibility", "still opening")
+  r.act(comma_app_state::AppAction::RequestHostPermission("accessibility"))
+  debug_assert(r.opens.length() == 1, "asked again while it opens: that one")
+  r.act(comma_app_state::AppAction::RequestHostPermission("screenRecording"))
+  debug_assert(r.pending() == "accessibility", "the other waits its turn")
+  r.shows(0)
+  debug_assert(r.told("accessibility") == (1, true) && r.told("screenRecording") == (0, false) && r.pending() == "screenRecording", "opened: told once, the other's turn")
+  r.shows(1, wrong="ComputerUse helper is missing.")
+  debug_assert(r.told("screenRecording") == (1, false) && r.pending() == "", "could not: told")
+  debug_assert(r.reads == 1, "opening it reads nothing: the return does")
+  r.act(comma_app_state::AppAction::RequestHostPermission("computerUse"))
+  debug_assert(r.opens.length() == 3 && r.pending() == "computerUse", "Settings' row: the same window")
+  r.shows(2)
+  debug_assert(r.told("computerUse") == (1, true) && r.pending() == "" && r.row() == "", "opened: not granted by that")
+  debug_assert(r.sys.prompted.length() == 0 && r.sys.panes.length() == 0, "nothing asked in Comma's name")
+  r.t.dispose()
+}
+
+test "M-34 grants: without a helper's threads, or once they are closed, nothing is waited for" {
+  let r = cu_rig(attached=false)
+  r.read()
+  debug_assert(r.grants_are(cu_unread, cu_unread), "not readable, at once")
+  r.act(comma_app_state::AppAction::RequestHostPermission("computerUse"))
+  debug_assert(r.told("computerUse") == (1, false) && r.pending() == "", "nothing opened, at once")
+  r.t.dispose()
+  let r = cu_rig()
+  r.read()
+  for w in r.workers {
+    w.close()
+  }
+  r.answer[0](CuEv::Grants(Ok((true, true))))
+  r.t.frame(ms=16.0)
+  debug_assert(!r.grants_are(cu_yes, cu_yes), "answered after the quit: nobody hears")
+  r.act(comma_app_state::AppAction::RequestHostPermission("accessibility"))
+  debug_assert(r.told("accessibility") == (1, false) && r.pending() == "", "nothing opened")
+  r.t.dispose()
+}

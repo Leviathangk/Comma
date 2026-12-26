@@ -1,0 +1,45 @@
+// A web page handed back to the Agent (SidebarAct::ReturnControl) through the bridge: the server gets one message in the
+// Task open beside the page, though the page is what shows; what was being written there stays.
+
+import "comma_app_state"
+import "comma_core"
+import "signals"
+
+fn brb_posts(host : comma_core::FakeHost, id : String) -> Array[String] {
+  let out : Array[String] = []
+  for s in host.sent {
+    if s.req.method == "POST" && s.req.path.starts_with(ATB_BASE + id + "/messages") { out.push(s.req.body.unwrap_or("")) }
+  }
+  out
+}
+
+test "browser P-592 bridge: the Task beside the page gets one message, the conversation of the route none; the draft and what it replies to stay" {
+  let (host, b, settle) = atb_open("active", 1720000100)
+  let m = b.model
+  let side = fn(a : comma_app_state::SidebarAct) { b.act(comma_app_state::AppAction::Sidebar(a)); settle() }
+  atb_go(b, settle, "t_2")
+  atb_detail(host, settle, "t_2", "active", 1720000050)
+  side(comma_app_state::SidebarAct::OpenTask("t_1"))
+  atb_detail(host, settle, "t_1", "active", 1720000100)
+  for id in ["t_1", "t_2"] {
+    b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::SetDraft(id, "half a thought in " + id))))
+  }
+  b.act(comma_app_state::AppAction::SetReplyTarget(comma_app_state::ReplyTarget::{ message_id: "a1", thread: "t_1", from: "Worker", excerpt: "Done" }))
+  settle()
+  b.act(comma_app_state::AppAction::SetSidebarTab(comma_app_state::SidebarTab::Browser))
+  b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenBrowserTab("https://example.com/")))
+  settle()
+  let page = m.ui.browser_at.untracked()
+  side(comma_app_state::SidebarAct::PageControl(page, Some(comma_app_state::BrowserControl::ByAgent)))
+  side(comma_app_state::SidebarAct::TakeControl(page))
+  debug_assert(brb_posts(host, "t_1").length() == 0, "taken: nothing sent")
+  side(comma_app_state::SidebarAct::ReturnControl(page, "The page is yours again."))
+  side(comma_app_state::SidebarAct::ReturnControl(page, "The page is yours again."))
+  let got = brb_posts(host, "t_1")
+  debug_assert(got.length() == 1 && got[0].contains("The page is yours again.") && !got[0].contains("half a thought"), "one message, those words: \{got.length()}")
+  debug_assert(brb_posts(host, "t_2").length() == 0, "none to the route's")
+  debug_assert(m.draft_for("t_1") == "half a thought in t_1" && m.draft_for("t_2") == "half a thought in t_2", "the drafts as they were")
+  let to = signals::untracked(fn() { m.reply_target.get() })
+  debug_assert(!got[0].contains("reply_to_message_id") && (match to { Some(x) => x.thread == "t_1" && x.message_id == "a1"; None => false }), "a message of its own; the reply being written still one")
+  b.assert_current()
+}

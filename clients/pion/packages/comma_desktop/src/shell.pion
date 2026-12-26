@@ -885,7 +885,7 @@ pub fn install_shell(bridge : comma_bridge::Bridge, channel : comma_protocol::Co
       sh.answer_documents()
     }
     sh.voice_call.poll()
-    match sh.call_delivery { Some(cd) => cd.poll(bridge.ports.core, fn() { comma_point_is_screen_locked() != 0 }, local_device=fn(ws) { bridge.voice_call_local_device(ws) }); None => () }
+    match sh.call_delivery { Some(cd) => cd.poll(bridge.ports.core, fn() { unsafe { comma_point_is_screen_locked() } != 0 }, local_device=fn(ws) { bridge.voice_call_local_device(ws) }); None => () }
     sh.tray_tick()
   })
   // (the security check in the dialog's own web view)
@@ -972,7 +972,7 @@ fn Shell::wall_now(self : Shell) -> Int64 {
 fn Shell::tray_extras_now(self : Shell) -> comma_app::TrayMenuExtras {
   let m = self.bridge.model
   let open_keys = signals::untracked(fn() { tray_open_keys(m.pref("openCommaShortcutStatus", ""), m.pref(comma_app_state::open_comma_pref, comma_app_state::open_comma_default)) })
-  let quick_on = self.quick is Some(_) && signals::untracked(fn() { m.pref_on("quickChatEnabled", true) })
+  let quick_on = self.quick is Some(_) && signals::untracked(fn() { quick_chat_runs(m) })
   let quick_raw = signals::untracked(fn() { m.quick_chat_shortcut() })
   let quick_refused = signals::untracked(fn() { m.pref("quickChatShortcutStatus", "") }) == "unavailable"
   let quick_hint = if !quick_on || quick_refused { "" } else { comma_app::tray_shortcut_display(quick_raw, m.platform) }
@@ -1164,7 +1164,7 @@ pub fn Shell::attach(self : Shell, desk~ : DeskHost, quick? : QuickChat, audio? 
   // (what this desktop can do, told to the pages: the reset is the desk's, the meeting recorder the microphone's, the
   // application menu whose commands the palette offers the window's, sign-ins a browser finishes by coming back to this
   // computer the core's; on macOS, General's 4 macOS rows (P1-148))
-  let can : Array[String] = ["reset", comma_app_state::app_menu, comma_app_state::loopback_sign_in]
+  let can : Array[String] = ["reset", comma_app_state::app_menu, comma_app_state::loopback_sign_in, comma_app_state::full_screen]
   if audio is Some(_) {
     can.push("meeting")
   }
@@ -1225,7 +1225,7 @@ pub fn Shell::open_screen_window(self : Shell, key : String, tab : comma_app_sta
   if key == "" { return false }
   let what = SCREEN_PREFIX + key
   if book.find(what) is None { self.screen_sources.set(what, tab) }
-  let opened = book.show(what, comma_app::screen_title(tab), w~, h~, min_w=360.0, min_h=240.0) > 0
+  let opened = book.show(what, comma_app::screen_title(signals::untracked(fn() { comma_app::screen_shown(self.bridge.model, tab) })), w~, h~, min_w=360.0, min_h=240.0) > 0
   if !opened { self.screen_sources.remove(what) }
   self.screen_change.set(self.screen_change.untracked() + 1)
   opened
@@ -1236,7 +1236,7 @@ fn Shell::screen_window_tree(self : Shell, root : view::View, what : String) -> 
   let _ = root.fill().ground(view::Live::By(fn() { comma_ui::colors().bg_window }))
   comma_app::desktop_screen_page(root, self.bridge.model, tab, fn() {
     match self.desk { Some(d) => d.book.close(what); None => () }
-  })
+  }, titled=fn(name : String) { match self.desk { Some(d) => d.book.retitle(what, name); None => () } })
 }
 
 fn Shell::document_window_tree(self : Shell, root : view::View, what : String) -> Unit {
@@ -1307,14 +1307,14 @@ pub fn router_banner_plan(ns : Array[comma_app_state::RouterNotice], allowed~ : 
 /// the Dock's badge (none on Windows).
 pub fn Shell::follow(self : Shell, root : view::View) -> Unit {
   let m = self.bridge.model
-  root.reacts(fn() { (m.desktop.get().in_menu_bar, comma_app::locale(), m.pref_on("quickChatEnabled", true)) }, fn(_x : (Bool, comma_i18n::Locale, Bool)) { self.say_menus() }, at_start=false)
+  root.reacts(fn() { (m.desktop.get().in_menu_bar, comma_app::locale(), quick_chat_runs(m)) }, fn(_x : (Bool, comma_i18n::Locale, Bool)) { self.say_menus() }, at_start=false)
   // (the shortcuts as this device changed them: the menu bar's keys with them)
   root.reacts(fn() { m.pref(comma_app_state::shortcuts_pref, "") }, fn(_s : String) { self.say_menus() }, at_start=false)
   match self.voice_sample {
     Some(v) => v.stops_once_closed(root)
     None => ()
   }
-  browsers_silent_once_closed(root)
+  browsers_close_with_window(root, self.bridge)
   root.reacts(fn() { m.settings.get() is Some(_) }, fn(open : Bool) {
     if open {
       self.auto_launch_said()
@@ -1380,7 +1380,7 @@ pub fn Shell::follow(self : Shell, root : view::View) -> Unit {
       root.reacts(fn() { m.pref_on("keepAwakeWhenLidClosed", false) }, fn(on : Bool) { d.set_keep_awake_when_lid_closed(on) }, at_start=false)
       root.reacts(fn() { m.pref_on("showInAirDrop", true) }, fn(on : Bool) { d.set_show_in_airdrop(on) }, at_start=false)
       root.reacts(fn() { m.pref("airDropName", "") }, fn(name : String) { d.set_airdrop_name(name) }, at_start=false)
-      root.reacts(fn() { m.pref_on("showInNotch", false) }, fn(on : Bool) { d.set_show_in_notch(on) }, at_start=false)
+      root.reacts(fn() { m.pref_on("showInNotch", comma_app_state::show_in_notch_default) }, fn(on : Bool) { d.set_show_in_notch(on) }, at_start=false)
       // (the Notch's width kept where no Notch helper runs too (the Notch's own follower keeps it only beside its host):
       // on its own, so a width changed asks nothing again of the keep-awake guard, the Notch or AirDrop)
       root.reacts(fn() { comma_app_state::notch_side_width_of(m.pref("notchSideWidth", "")) }, fn(w : Int) { d.set_notch_side_width(w) }, at_start=false)
@@ -1430,7 +1430,7 @@ fn Shell::say_menus(self : Shell) -> Unit {
   let signed_in = signals::untracked(fn() { m.route.get() }) != comma_app_state::Route::Login
   let tasks = if signed_in { tray_tasks(signals::untracked(fn() { m.salix_tasks() })) } else { [] }
   let open_keys = signals::untracked(fn() { tray_open_keys(m.pref("openCommaShortcutStatus", ""), m.pref(comma_app_state::open_comma_pref, comma_app_state::open_comma_default)) })
-  let qc_on = signals::untracked(fn() { m.pref_on("quickChatEnabled", true) })
+  let qc_on = signals::untracked(fn() { quick_chat_runs(m) })
   let json = menus_json(desktop_os() == DesktopOs::MacOS, signals::untracked(fn() { m.desktop.get().in_menu_bar }), tasks~, quick_chat=self.quick is Some(_) && signed_in && qc_on, quick_cua=self.cua_row(), open_keys~, shortcuts=signals::untracked(fn() { m.shortcut_table() }), windows=desktop_os() == DesktopOs::Windows, product=self.product, enabled=signals::untracked(fn() { app_menu_enabled(m) }), checked=signals::untracked(fn() { app_menu_checked(m) }))
   if json != self.menus_said {
     self.menus_said = json
@@ -1507,7 +1507,7 @@ pub fn Shell::follow_hotkeys(self : Shell) -> Unit {
   let open = if suspended { "" } else { signals::untracked(fn() { m.pref(comma_app_state::open_comma_pref, comma_app_state::open_comma_default) }) }
   let quick = signals::untracked(fn() { m.pref(comma_app_state::quick_chat_pref, "") })
   let point_ask = signals::untracked(fn() { m.pref(comma_app_state::point_to_ask_pref, comma_app_state::point_to_ask_default) })
-  let qc_on = signals::untracked(fn() { m.pref_on("quickChatEnabled", true) })
+  let qc_on = signals::untracked(fn() { quick_chat_runs(m) })
   let pa_status = match self.point_ask { Some(pa) => pa.shortcut_status(); None => "" }
   let pa_hotkey_changed = self.point_ask is Some(_) && !self.point_ask_env_override && self.point_ask_hotkey_seen != Some(point_ask)
   let pa_changed = pa_hotkey_changed ||
@@ -1537,7 +1537,8 @@ pub fn Shell::follow_hotkeys(self : Shell) -> Unit {
   }
   if quick != self.hotkeys.1 || qc_on != self.quick_chat_enabled {
     match self.quick {
-      // (disabling quickChatEnabled releases the global shortcut and closes any open Quick Chat; re-enabling rebinds)
+      // (turned off, or a guest's session: the global shortcut let go of and any open Quick Chat closed; back on, bound
+      // again, a refusal said)
       Some(q) => status("quickChatShortcutStatus", q.set_enabled(qc_on, quick, desktop_os() == DesktopOs::MacOS))
       None => ()
     }
@@ -1580,22 +1581,18 @@ pub fn Shell::play(self : Shell, name : String) -> Unit {
 /// else nothing to say).
 pub fn Shell::notice_permission_said(self : Shell) -> Unit {
   let m = self.bridge.model
-  let raw = hostapi::notice_permission()
+  let (reading, raw) = hostapi::notice_permission_state()
   let now = if raw == "denied" { "denied" } else { "" }
   if signals::untracked(fn() { m.pref("notificationPermission", "") }) != now {
     let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("notificationPermission", now))))
   }
   let cur_hp = signals::untracked(fn() { m.host_permissions.get() })
-  let notif_st = if raw == "granted" || raw == "authorized" {
-    comma_app_state::PermStatus::PermGranted
-  } else if raw == "denied" {
-    comma_app_state::PermStatus::PermDenied
-  } else {
-    comma_app_state::PermStatus::PermUnknown
-  }
+  let mac = desktop_os() == DesktopOs::MacOS
+  // (not answered yet: os_system.pion's to say)
+  let notif_st = if mac && reading { cur_hp.notifications } else { notice_perm_of(raw, mac) }
   let next_hp = comma_app_state::HostPermissions::{
     ..cur_hp,
-    available: desktop_os() == DesktopOs::MacOS,
+    available: mac,
     notifications: notif_st,
   }
   let _ = m.dispatch(comma_app_state::AppAction::HostPermissionsLoaded(next_hp))
@@ -1786,15 +1783,20 @@ pub fn Shell::effect(self : Shell, e : comma_app_state::Effect) -> Unit {
     }
     // (P1-8: Onboarding Permissions — open real OS settings pane and re-read notifications permission; never fabricate grant)
     comma_app_state::Effect::RequestHostPermission(id) => {
-      if id == "notifications" {
-        let _ = hostapi::notice_settings()
+      let opened = if id == "notifications" {
+        let opened = hostapi::notice_settings()
         self.notice_permission_said()
+        opened
       } else if id == "accessibility" && desktop_os() == DesktopOs::MacOS {
-        let _ = hostapi::open_url("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
+        hostapi::open_url("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
       } else if id == "screenRecording" && desktop_os() == DesktopOs::MacOS {
-        let _ = hostapi::open_url("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
+        hostapi::open_url("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
+      } else {
+        false
       }
+      let _ = m.dispatch(comma_app_state::AppAction::HostPermissionAsked(id, opened))
     }
+    comma_app_state::Effect::ReadHostPermissions => self.notice_permission_said()
     _ => ()
   }
 }
@@ -2071,7 +2073,7 @@ fn Shell::answer_documents(self : Shell) -> Unit {
           comma_app::html_preview_panel(holder, id, name, bytes, fill=true)
           continue
         }
-        let shown = comma_host::pdf_view(holder, bytes, ask=fn(a : comma_app::PdfAsk) { ask_about_pdf(self.bridge, id, a) })
+        let shown = comma_host::pdf_view(holder, bytes)
         if shown.pages <= 0 {
           let _ = holder.box(fn(slot : view::View) {
             let _ = slot.fill()

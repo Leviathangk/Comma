@@ -1,0 +1,3086 @@
+// The lexer behind highlight.pion: one pass over the code, a line at a time, each byte read once and every look ahead
+// within the line (and where one could be asked again for each byte, no further than `look_far`). What a line leaves
+// open (a comment, a string, a template's hole, brackets) is on a stack carried to the next, so that a block streaming in
+// is lexed on from its last line. The classes are those Shiki's grammars give (its vitesse themes colour them): the
+// languages' words are in highlight_words.pion, markup, styles and data in highlight_markup.pion.
+
+// (how far a look ahead that each byte may ask for goes)
+let look_far : Int = 200
+
+// (how many brackets and holes are told apart; what is deeper is counted alone)
+let deepest : Int = 128
+
+#derive(Eq)
+enum LexKind {
+  // code: the whole, a bracket's inside, or a hole's in a string or markup
+  Base
+  Round
+  Square
+  Curly
+  Angle
+  Hole
+  // to its end, over lines
+  Comment
+  Str
+  Doc
+  // markup
+  Tag
+  Kids
+}
+
+// What a bracket holds, where the language tells its words by it.
+#derive(Eq)
+enum Role {
+  Other
+  Object
+  Pattern
+  ClassBody
+  TypeBody
+  EnumBody
+  Params
+}
+
+struct LexFrame {
+  kind : LexKind
+  lang : Lang
+  // (what closes it, where that is not one bracket)
+  end : String
+  mut role : Role
+  // (what its text may hold: `esc`, `lines`, …, for a string; the tags open inside, for JSX)
+  mut flags : Int
+  // (a type is being read: 1 an annotation, 2 what a function returns)
+  mut ty : Int
+  // (how many `?` wait for their `:`)
+  mut asks : Int
+  // (in a string's hole: names have the string's colour)
+  tint : Bool
+}
+
+// (the flags of a string)
+let str_esc : Int = 1
+let str_lines : Int = 2
+let str_format : Int = 4
+let str_dollar : Int = 8
+let str_braces : Int = 16
+let str_paren : Int = 32
+let str_holes : Int = 64
+let str_hash : Int = 128
+let str_name : Int = 256
+let str_plain_quotes : Int = 512
+let str_php : Int = 1024
+let str_key : Int = 2048
+let str_doubled : Int = 4096
+let str_comment : Int = 8192
+let str_shell : Int = 16384
+let str_marks : Int = 32768
+let str_symbols : Int = 65536
+
+// What the statement being read began with.
+#derive(Eq)
+enum Head {
+  None
+  // `class`, `interface`, `enum`, `type`, before the name and after it
+  Class
+  Interface
+  Enum
+  Alias
+  // `const`, `let`, `var`
+  Decl
+  Import
+  Case
+  Func
+}
+
+///|
+/// All a line leaves to the next.
+struct LexState {
+  stack : Array[LexFrame]
+  mut over : Int
+  // the byte before what comes next but for spaces (0: none, a statement begins), its class and, if it was one, its word
+  mut pc : Int
+  mut pt : Tok
+  mut pw : String
+  mut head : Head
+  // (a line of the preprocessor)
+  mut directive : Bool
+  // (`</script`, `</style` or a Markdown fence: what ends the code within)
+  mut inner_end : String
+  // (how many frames are outside it)
+  mut inner_at : Int
+  // (the quote an attribute's code ends at)
+  mut quote : Int
+  // (a heredoc's word, read on the line before it begins)
+  mut doc : String
+  // (what highlight_markup.pion keeps: where in a rule, a block's indent, …)
+  mut spot : Int
+  mut depth : Int
+  // How many bytes were looked at, one looked at twice counted twice (what the tests bound).
+  mut looks : Int
+}
+
+fn LexState::new(lang : Lang) -> LexState {
+  LexState::{ stack: [frame(LexKind::Base, lang)], over: 0, pc: 0, pt: Tok::Plain, pw: "", head: Head::None, directive: false, inner_end: "", inner_at: 0, quote: 0, doc: "", spot: 0, depth: 0, looks: 0 }
+}
+
+fn LexState::copy(self : LexState) -> LexState {
+  let stack : Array[LexFrame] = Array::with_capacity(self.stack.length())
+  for f in self.stack {
+    stack.push(LexFrame::{ ..f })
+  }
+  LexState::{ ..self, stack }
+}
+
+fn frame(kind : LexKind, lang : Lang) -> LexFrame {
+  LexFrame::{ kind, lang, end: "", role: Role::Other, flags: 0, ty: 0, asks: 0, tint: false }
+}
+
+struct Lexer {
+  code : String
+  n : Int
+  mut i : Int
+  // (the end of the line, or where the code within a line of markup ends)
+  mut eol : Int
+  // (the line itself)
+  mut start : Int
+  mut whole : Int
+  s : LexState
+  // (where the line's first byte that is no space is, told once for the line: -1 until something asks)
+  mut first : Int
+  lines : Array[Array[(String, Tok)]]
+  mut from : Int
+  mut tok : Tok
+}
+
+///|
+/// `code` lexed on from `from`, the start of a line, in the state `state` (which it leaves written over), its lines added
+/// to `lines` (whose last is the line begun). Where the last line begins, how many lines are before it, and the state there.
+fn lex(code : String, from : Int, state : LexState, lines : Array[Array[(String, Tok)]]) -> (Int, Int, LexState) {
+  let n = code.length()
+  let mut last = n
+  while last > from && code.code_unit_at(last - 1) != 0x0A {
+    last -= 1
+  }
+  let x = Lexer::{ code, n, i: from, eol: from, start: from, whole: from, s: state, first: -1, lines, from, tok: Tok::Plain }
+  let mut kept = (from, lines.length() - 1, state.copy())
+  let mut start = from
+  while true {
+    let mut e = start
+    while e < n && code.code_unit_at(e) != 0x0A {
+      e += 1
+    }
+    x.line(start, e)
+    x.flush()
+    if e >= n {
+      return kept
+    }
+    lines.push([])
+    start = e + 1
+    x.i = start
+    x.from = start
+    if start == last {
+      kept = (start, lines.length() - 1, state.copy())
+    }
+  }
+  kept
+}
+
+fn Lexer::flush(self : Lexer) -> Unit {
+  if self.i > self.from {
+    self.lines[self.lines.length() - 1].push((self.code.view(self.from, self.i).to_string(), self.tok))
+    self.from = self.i
+  }
+}
+
+// (what is up to `e` is `t`)
+fn Lexer::to(self : Lexer, e : Int, t : Tok) -> Unit {
+  if e <= self.i {
+    return
+  }
+  if t != self.tok {
+    self.flush()
+    self.tok = t
+  }
+  self.i = e
+}
+
+// (the one byte read last, at `i`, is `t` after all)
+fn Lexer::tok_last(self : Lexer, i : Int, t : Tok) -> Unit {
+  if self.i == i + 1 && self.tok != t {
+    self.i = i
+    self.flush()
+    self.i = i + 1
+    self.from = i
+    self.tok = t
+  }
+}
+
+fn Lexer::at(self : Lexer, i : Int) -> Int {
+  self.s.looks += 1
+  if i >= 0 && i < self.eol { self.code.code_unit_at(i) } else { -1 }
+}
+
+fn Lexer::top(self : Lexer) -> LexFrame {
+  self.s.stack[self.s.stack.length() - 1]
+}
+
+fn Lexer::says(self : Lexer, i : Int, w : String) -> Bool {
+  let n = w.length()
+  if i + n > self.eol {
+    return false
+  }
+  self.s.looks += n
+  for k in 0..<n {
+    if self.code.code_unit_at(i + k) != w.code_unit_at(k) {
+      return false
+    }
+  }
+  true
+}
+
+fn Lexer::part(self : Lexer, a : Int, b : Int) -> String {
+  self.code.view(a, b).to_string()
+}
+
+// (the first byte from `i` that is no space)
+fn Lexer::skip(self : Lexer, i : Int) -> Int {
+  let mut j = i
+  while is_blank(self.at(j)) {
+    j += 1
+  }
+  j
+}
+
+fn Lexer::word_end(self : Lexer, i : Int) -> Int {
+  let mut j = i
+  while is_ident_char(self.at(j)) {
+    j += 1
+  }
+  j
+}
+
+// (the end of the character at `i`)
+fn Lexer::char_end(self : Lexer, i : Int) -> Int {
+  let mut j = i + 1
+  while j < self.eol && (self.code.code_unit_at(j) & 0xC0) == 0x80 {
+    j += 1
+  }
+  if j > self.eol { self.eol } else { j }
+}
+
+fn is_blank(c : Int) -> Bool {
+  c == 0x20 || c == 0x09 || c == 0x0D
+}
+
+fn is_ident_start(c : Int) -> Bool {
+  (c >= 0x61 && c <= 0x7A) || (c >= 0x41 && c <= 0x5A) || c == 0x5F || c == 0x24 || c >= 0x80
+}
+
+fn is_ident_char(c : Int) -> Bool {
+  is_ident_start(c) || (c >= 0x30 && c <= 0x39)
+}
+
+fn is_digit(c : Int) -> Bool {
+  c >= 0x30 && c <= 0x39
+}
+
+fn is_upper(c : Int) -> Bool {
+  c >= 0x41 && c <= 0x5A
+}
+
+// (NAMED_SO: a constant's name)
+fn is_constant_name(w : String) -> Bool {
+  if w.length() < 2 || !is_upper(w.code_unit_at(0)) {
+    return false
+  }
+  for i in 0..<w.length() {
+    let c = w.code_unit_at(i)
+    if !(is_upper(c) || is_digit(c) || c == 0x5F) {
+      return false
+    }
+  }
+  true
+}
+
+fn Lexer::push(self : Lexer, f : LexFrame) -> Unit {
+  self.s.stack.push(f)
+}
+
+fn Lexer::pop(self : Lexer) -> Unit {
+  if self.s.stack.length() > 1 {
+    let _ = self.s.stack.pop()
+  }
+}
+
+// (a bracket opened: its frame, or one more past the deepest)
+fn Lexer::open(self : Lexer, kind : LexKind, role~ : Role = Role::Other) -> Unit {
+  if self.s.stack.length() >= deepest {
+    self.s.over += 1
+    return
+  }
+  let f = self.top()
+  self.push(LexFrame::{ ..frame(kind, f.lang), role, tint: f.tint })
+}
+
+// (a hole in a string or markup, whose code ends at `end`)
+fn Lexer::hole(self : Lexer, lang : Lang, end : String, tint : Bool) -> Unit {
+  self.push(LexFrame::{ ..frame(LexKind::Hole, lang), end, tint })
+  self.begin()
+}
+
+fn Lexer::may_nest(self : Lexer) -> Bool {
+  self.s.over == 0 && self.s.stack.length() < deepest
+}
+
+// (a bracket closed: the frames down to the one it closes, none where it closes none of the last few)
+fn Lexer::close(self : Lexer, kind : LexKind) -> Unit {
+  if self.s.over > 0 {
+    self.s.over -= 1
+    return
+  }
+  let st = self.s.stack
+  let mut k = st.length() - 1
+  let mut left = 8
+  while k > 0 && left > 0 {
+    let f = st[k]
+    if f.kind == kind {
+      while st.length() > k {
+        let _ = st.pop()
+      }
+      return
+    }
+    match f.kind {
+      LexKind::Round | LexKind::Square | LexKind::Curly | LexKind::Angle => ()
+      _ => return
+    }
+    k -= 1
+    left -= 1
+  }
+}
+
+fn Lexer::begin(self : Lexer) -> Unit {
+  self.s.pc = 0
+  self.s.pt = Tok::Plain
+  self.s.pw = ""
+  self.s.head = Head::None
+}
+
+// (what comes before is `c`, of the class `t`)
+fn Lexer::was(self : Lexer, c : Int, t : Tok) -> Unit {
+  self.s.pc = c
+  self.s.pt = t
+  self.s.pw = ""
+}
+
+// (whether what comes before is a value: a name, a number, a string or a closed bracket)
+fn Lexer::after_value(self : Lexer) -> Bool {
+  match self.s.pc {
+    0x61 => self.s.pt != Tok::Keyword && self.s.pt != Tok::Storage || self.s.pw == "null" || self.s.pw == "undefined"
+    0x30 | 0x22 | 0x29 | 0x5D | 0x7D => true
+    _ => false
+  }
+}
+
+fn Lexer::line(self : Lexer, start : Int, end : Int) -> Unit {
+  self.i = start
+  self.start = start
+  self.eol = end
+  self.whole = end
+  self.first = -1
+  self.line_begins()
+  let mut before = -1
+  let mut stuck = 0
+  while true {
+    while self.i < self.eol {
+      if self.i == before {
+        // (a frame that opened or closed reads nothing itself: never more often than there are frames)
+        stuck += 1
+        if stuck > deepest + 8 {
+          self.to(self.char_end(self.i), Tok::Plain)
+        }
+      } else {
+        stuck = 0
+      }
+      before = self.i
+      self.step()
+    }
+    if self.eol >= self.whole {
+      break
+    }
+    // (the code within markup ends here, its line goes on)
+    self.eol = self.whole
+    self.inner_left()
+  }
+  self.line_ends()
+}
+
+// One token, or a frame opened or closed.
+fn Lexer::step(self : Lexer) -> Unit {
+  let f = self.top()
+  match f.kind {
+    LexKind::Comment => self.comment_on(f)
+    LexKind::Str => self.string_on(f)
+    LexKind::Doc => self.to(self.eol, if f.flags == str_comment { Tok::Comment } else { Tok::Str })
+    LexKind::Tag => self.tag_on(f)
+    LexKind::Kids => self.kids_on(f)
+    _ => {
+      let c = self.at(self.i)
+      if is_blank(c) {
+        self.to(self.skip(self.i), Tok::Plain)
+        return
+      }
+      if self.s.quote != 0 && c == self.s.quote {
+        // (an attribute's code ends at its quote whatever it left open)
+        while self.top().kind != LexKind::Hole && self.s.stack.length() > 1 {
+          self.pop()
+        }
+        self.pop()
+        self.s.quote = 0
+        self.s.over = 0
+        self.to(self.i + 1, Tok::Quote)
+        return
+      }
+      match f.lang {
+        Lang::Text => self.to(self.eol, Tok::Plain)
+        Lang::Json | Lang::Jsonc => self.json_on(c)
+        Lang::Css | Lang::Scss | Lang::Less => self.css_on(f, c)
+        Lang::Html | Lang::Vue | Lang::Svelte | Lang::Astro | Lang::Xml => self.kids_on(f)
+        Lang::Bash => self.shell_on(f, c)
+        Lang::Yaml => self.yaml_on(f, c)
+        Lang::Sql => self.sql_on(c)
+        Lang::Graphql => self.graphql_on(f, c)
+        Lang::Dockerfile => self.docker_on(c)
+        Lang::Diff => self.diff_on()
+        Lang::Markdown => self.markdown_on()
+        _ => self.code_on(f, c)
+      }
+    }
+  }
+}
+
+// (a backslash at the line's end)
+fn Lexer::line_goes_on(self : Lexer) -> Bool {
+  self.whole > self.start && self.code.code_unit_at(self.whole - 1) == 0x5C
+}
+
+fn Lexer::line_ends(self : Lexer) -> Unit {
+  let s = self.s
+  // (a string that keeps to its line ends with it, but where a backslash carries it on)
+  while true {
+    let f = self.top()
+    if f.kind == LexKind::Str && (f.flags & str_lines) == 0 && !((f.flags & str_esc) != 0 && self.line_goes_on()) {
+      self.pop()
+      s.pc = 0x22
+      s.pt = Tok::Str
+      s.pw = ""
+    } else {
+      break
+    }
+  }
+  if s.doc != "" {
+    let f = self.top()
+    self.begin()
+    self.push(LexFrame::{ ..frame(LexKind::Doc, f.lang), end: s.doc })
+    s.doc = ""
+  }
+  let f = self.top()
+  match f.kind {
+    LexKind::Comment | LexKind::Str | LexKind::Doc | LexKind::Tag | LexKind::Kids => return
+    _ => ()
+  }
+  if f.lang == Lang::Bash {
+    if !self.line_goes_on() {
+      let patterns = s.head == Head::Enum
+      self.begin()
+      if patterns {
+        s.head = Head::Enum
+      }
+      s.spot = 0
+    }
+    return
+  }
+  // (a statement goes on after an operator, a bracket or a comma)
+  let done = s.pc == 0x61 || self.after_value()
+  if s.head == Head::Import && (f.lang == Lang::Kotlin || f.lang == Lang::Swift || f.lang == Lang::CSharp) || ((f.lang == Lang::C || f.lang == Lang::Cpp) && s.directive) {
+    if !self.line_goes_on() {
+      self.begin()
+      s.directive = false
+    }
+    return
+  }
+  if done {
+    s.pc = 0
+    if f.kind != LexKind::Round && f.kind != LexKind::Square && f.kind != LexKind::Angle {
+      f.ty = 0
+      f.asks = 0
+      if s.head != Head::Class && s.head != Head::Interface && s.head != Head::Enum || f.lang == Lang::Python || f.lang == Lang::Ruby {
+        s.head = Head::None
+      }
+    }
+  }
+  s.pw = ""
+}
+
+// ---- comments and strings ------------------------------------------------------------------------------------------------
+
+fn Lexer::comment_on(self : Lexer, f : LexFrame) -> Unit {
+  let mut j = self.i
+  let c0 = f.end.code_unit_at(0)
+  let nests = f.lang == Lang::Rust || f.lang == Lang::Swift || f.lang == Lang::Kotlin
+  while j < self.eol {
+    let c = self.at(j)
+    if c == c0 && self.says(j, f.end) {
+      j += f.end.length()
+      if f.flags > 0 {
+        f.flags -= 1
+        continue
+      }
+      self.to(j, Tok::Comment)
+      self.pop()
+      return
+    }
+    if f.asks == 1 && c == 0x40 && is_ident_start(self.at(j + 1)) && !is_ident_char(self.at(j - 1)) && !(f.lang == Lang::Java && self.at(j - 1) == 0x7B && !(self.says(j, "@link ") && is_ident_start(self.at(self.skip(j + 5))) && self.at(self.word_end(self.skip(j + 5))) == 0x23)) {
+      self.to(j, Tok::Comment)
+      self.doc_tag(f)
+      return
+    }
+    if nests && c == 0x2F && self.at(j + 1) == 0x2A {
+      f.flags += 1
+      j += 2
+      continue
+    }
+    j += 1
+  }
+  self.to(self.eol, Tok::Comment)
+}
+
+fn Lexer::comment(self : Lexer, lang : Lang, open : Int, end : String) -> Unit {
+  let i = self.i
+  // (a documentation comment begins on a line of its own)
+  let doc = end == "*/" && self.at(i + 2) == 0x2A && self.at(i + 3) != 0x2F
+  let tags = match lang {
+    Lang::Java | Lang::Ts | Lang::Tsx | Lang::Js | Lang::Php => doc
+    _ => false
+  }
+  self.to(i + open, Tok::Comment)
+  self.push(LexFrame::{ ..frame(LexKind::Comment, lang), end, asks: if tags { 1 } else { 0 } })
+}
+
+// (`@param name`, `{@link A#b}`: what a documentation comment names, at its `@`)
+fn Lexer::doc_tag(self : Lexer, f : LexFrame) -> Unit {
+  let i = self.i
+  let e = self.word_end(i + 1)
+  let w = self.part(i + 1, e)
+  self.to(e, Tok::Keyword)
+  if w != "param" && w != "property" && w != "link" && w != "throws" {
+    return
+  }
+  let mut a = self.skip(e)
+  let java = f.lang == Lang::Java
+  if !java && w == "link" {
+    return
+  }
+  if self.at(a) == 0x7B {
+    let shut = self.near(a, "}")
+    if shut < 0 {
+      return
+    }
+    self.to(a, Tok::Comment)
+    self.to(a + 1, Tok::Punct)
+    self.to(shut, Tok::TypeName)
+    self.to(shut + 1, Tok::Punct)
+    a = self.skip(shut + 1)
+  }
+  let b = self.word_end(a)
+  self.to(a, Tok::Comment)
+  self.to(b, if w == "param" || w == "property" { Tok::Variable } else { Tok::TypeName })
+  if java && w == "link" && self.at(b) == 0x23 {
+    self.to(b + 1, Tok::Comment)
+    let mut j = b + 1
+    while j < self.eol && self.at(j) != 0x7D && self.at(j) != 0x2A {
+      j += 1
+    }
+    self.to(j, Tok::Variable)
+  }
+}
+
+// (a comment that begins here, read or its frame opened)
+fn Lexer::comment_begins(self : Lexer, lang : Lang, c : Int) -> Bool {
+  let c1 = self.at(self.i + 1)
+  match lang {
+    Lang::Python | Lang::Ruby | Lang::Elixir | Lang::Graphql =>
+      if c == 0x23 {
+        self.to(self.eol, Tok::Comment)
+        true
+      } else {
+        false
+      }
+    Lang::Lua | Lang::Sql => {
+      if c == 0x2D && c1 == 0x2D {
+        if lang == Lang::Lua && self.at(self.i + 2) == 0x5B && self.at(self.i + 3) == 0x5B {
+          self.comment(lang, 4, "]]")
+        } else {
+          self.to(self.eol, Tok::Comment)
+        }
+        return true
+      }
+      if lang == Lang::Sql && c == 0x2F && c1 == 0x2A {
+        self.comment(lang, 2, "*/")
+        return true
+      }
+      false
+    }
+    _ => {
+      if c == 0x2F && c1 == 0x2F {
+        if lang == Lang::CSharp && self.at(self.i + 2) == 0x2F {
+          self.xml_comment()
+        }
+        self.to(self.eol, Tok::Comment)
+        return true
+      }
+      if c == 0x2F && c1 == 0x2A {
+        self.comment(lang, 2, "*/")
+        return true
+      }
+      if lang == Lang::Php && c == 0x23 && c1 != 0x5B {
+        self.to(self.eol, Tok::Comment)
+        return true
+      }
+      false
+    }
+  }
+}
+
+// (`/// <summary>`: a comment whose tags are read)
+fn Lexer::xml_comment(self : Lexer) -> Unit {
+  let mut j = self.i
+  while j < self.eol {
+    if self.at(j) == 0x3C {
+      let a = if self.at(j + 1) == 0x2F { j + 2 } else { j + 1 }
+      let e = self.word_end(a)
+      let shut = if self.at(e) == 0x3E { e } else { -1 }
+      if e > a && shut >= 0 {
+        self.to(j, Tok::Comment)
+        self.to(a, Tok::Punct)
+        self.to(e, Tok::Keyword)
+        self.to(e + 1, Tok::Punct)
+        j = e
+      }
+    }
+    j += 1
+  }
+}
+
+// (a string begun by the `open` bytes here, which `end` closes)
+fn Lexer::string(self : Lexer, lang : Lang, open : Int, end : String, flags : Int) -> Unit {
+  self.to(self.i + open, if (flags & str_plain_quotes) != 0 { Tok::Str } else if (flags & str_key) != 0 { Tok::KeyQuote } else { Tok::Quote })
+  self.push(LexFrame::{ ..frame(LexKind::Str, lang), end, flags })
+}
+
+fn Lexer::string_on(self : Lexer, f : LexFrame) -> Unit {
+  let fl = f.flags
+  let body = if (fl & str_symbols) != 0 { Tok::Constant } else if (fl & str_key) != 0 { Tok::Property } else if (fl & str_comment) != 0 { Tok::Comment } else if f.lang == Lang::Go && self.s.head == Head::Import { Tok::FunctionName } else { Tok::Str }
+  let e0 = f.end.code_unit_at(0)
+  let mut j = self.i
+  while j < self.eol {
+    let c = self.at(j)
+    if c == e0 && self.says(j, f.end) {
+      if (fl & str_doubled) != 0 && self.at(j + 1) == c {
+        self.to(j, body)
+        self.to(j + 2, Tok::Option)
+        return
+      }
+      self.to(j, body)
+      self.to(j + f.end.length(), if (fl & str_plain_quotes) != 0 { Tok::Str } else if (fl & str_key) != 0 { Tok::KeyQuote } else if (fl & str_comment) != 0 { Tok::Comment } else if (fl & str_marks) != 0 { Tok::Punct } else { Tok::Quote })
+      self.pop()
+      self.was(0x22, Tok::Str)
+      return
+    }
+    if c == 0x5C && (fl & str_esc) != 0 {
+      self.to(j, body)
+      if (fl & str_paren) != 0 && self.at(j + 1) == 0x28 && self.may_nest() {
+        self.to(j + 2, Tok::Punct)
+        self.hole(f.lang, ")", true)
+        return
+      }
+      let mut e = self.char_end(j + 1)
+      let k = self.at(j + 1)
+      let digits = if f.lang == Lang::Java || f.lang == Lang::Kotlin { 0 } else if k == 0x75 { 4 } else if k == 0x78 { 2 } else { 0 }
+      for _ in 0..<digits {
+        if is_hex(self.at(e)) {
+          e += 1
+        }
+      }
+      self.to(if e > self.eol { self.eol } else { e }, Tok::Option)
+      return
+    }
+    if c == 0x24 && (fl & str_dollar) != 0 && self.at(j + 1) == 0x7B && self.may_nest() {
+      self.to(j, body)
+      self.to(j + 2, Tok::Keyword)
+      self.hole(f.lang, "}", true)
+      return
+    }
+    if c == 0x24 && (fl & str_shell) != 0 && self.at(j + 1) == 0x28 && self.may_nest() {
+      self.to(j, body)
+      self.to(j + 2, Tok::Punct)
+      self.hole(Lang::Bash, ")", false)
+      return
+    }
+    if c == 0x24 && (fl & str_shell) != 0 && self.at(j + 1) == 0x7B && (is_ident_char(self.at(j + 2)) || self.at(j + 2) == 0x23) {
+      self.to(j, body)
+      self.shell_expansion(j, Tok::Str)
+      return
+    }
+    if c == 0x23 && (fl & str_hash) != 0 && self.at(j + 1) == 0x7B && self.may_nest() {
+      self.to(j, body)
+      self.to(j + 2, Tok::Punct)
+      self.hole(f.lang, "}", true)
+      return
+    }
+    if c == 0x7B && (fl & str_holes) != 0 {
+      self.to(j, body)
+      if self.at(j + 1) == 0x7B {
+        self.to(j + 2, Tok::Option)
+        return
+      }
+      if self.may_nest() {
+        self.to(j + 1, if f.lang == Lang::Python { Tok::Option } else { Tok::Punct })
+        self.hole(f.lang, "}", f.lang != Lang::Python)
+        return
+      }
+      self.to(j + 1, body)
+      return
+    }
+    if c == 0x7B && (fl & str_braces) != 0 {
+      // (Rust's `{name:>8}`)
+      let mut e = j + 1
+      while e < self.eol && e < j + look_far && self.at(e) != 0x7D && self.at(e) != 0x7B && self.at(e) != 0x22 {
+        e += 1
+      }
+      self.to(j, body)
+      if self.at(e) == 0x7D {
+        self.to(j + 1, Tok::Punct)
+        self.to(e, Tok::Str)
+        self.to(e + 1, Tok::Punct)
+      } else {
+        self.to(j + 1, body)
+      }
+      return
+    }
+    if c == 0x24 && (fl & str_name) != 0 && is_ident_start(self.at(j + 1)) && self.at(j + 1) != 0x24 {
+      self.to(j, body)
+      if f.lang == Lang::Php {
+        self.to(j + 1, Tok::Punct)
+      }
+      self.to(self.word_end(j + 1), body)
+      return
+    }
+    if (fl & str_php) != 0 && c == 0x7B && self.at(j + 1) == 0x24 && self.may_nest() {
+      self.to(j, body)
+      self.to(j + 1, Tok::Punct)
+      self.hole(f.lang, "}", true)
+      return
+    }
+    if c == 0x25 && (fl & str_format) != 0 {
+      let mut e = j + 1
+      while is_digit(self.at(e)) || self.at(e) == 0x2E || self.at(e) == 0x2D || self.at(e) == 0x2B || self.at(e) == 0x23 {
+        e += 1
+      }
+      while self.at(e) == 0x6C || self.at(e) == 0x7A || self.at(e) == 0x68 {
+        e += 1
+      }
+      let v = self.at(e)
+      if v == 0x25 || (v >= 0x61 && v <= 0x7A) || (v >= 0x41 && v <= 0x5A) {
+        self.to(j, body)
+        self.to(e + 1, Tok::Option)
+        return
+      }
+    }
+    j += 1
+  }
+  self.to(self.eol, body)
+}
+
+fn is_hex(c : Int) -> Bool {
+  is_digit(c) || (c >= 0x61 && c <= 0x66) || (c >= 0x41 && c <= 0x46)
+}
+
+// (a string of a language of code that begins here, its frame opened)
+fn Lexer::string_begins(self : Lexer, f : LexFrame, c : Int) -> Bool {
+  let i = self.i
+  let lang = f.lang
+  let quote = c == 0x22 || c == 0x27
+  if c == 0x60 && (lang == Lang::Kotlin || lang == Lang::Swift) {
+    // (a name of any characters)
+    let e = self.near(i + 1, "`")
+    if e > 0 {
+      let named = self.s.head == Head::Func
+      self.to(e + 1, if named { Tok::FunctionName } else { Tok::Plain })
+      self.was(0x61, if named { Tok::FunctionName } else { Tok::Plain })
+      if named && lang == Lang::Swift {
+        self.s.head = Head::None
+      }
+      return true
+    }
+  }
+  match lang {
+    Lang::Ts | Lang::Tsx | Lang::Js => {
+      if quote {
+        self.string(lang, 1, if c == 0x22 { "\"" } else { "'" }, str_esc)
+        return true
+      }
+      if c == 0x60 {
+        self.string(lang, 1, "`", str_esc | str_lines | str_dollar)
+        return true
+      }
+      if c == 0x2F && !self.after_value() {
+        return self.regex(lang)
+      }
+      false
+    }
+    Lang::Go => {
+      if c == 0x60 {
+        self.string(lang, 1, "`", str_lines)
+        return true
+      }
+      if quote {
+        self.string(lang, 1, if c == 0x22 { "\"" } else { "'" }, str_esc | str_format)
+        return true
+      }
+      false
+    }
+    Lang::Python => {
+      // (a prefix: f, r, b, u and their pairs)
+      let mut j = i
+      let mut fmt = false
+      let mut raw = false
+      while j < i + 2 {
+        let p = self.at(j) | 0x20
+        if p == 0x66 {
+          fmt = true
+        } else if p == 0x72 {
+          raw = true
+        } else if p != 0x62 && p != 0x75 {
+          break
+        }
+        j += 1
+      }
+      let q = self.at(j)
+      if q != 0x22 && q != 0x27 {
+        return false
+      }
+      self.to(j, Tok::Storage)
+      let w = if q == 0x22 { "\"" } else { "'" }
+      let three = self.at(j + 1) == q && self.at(j + 2) == q
+      let flags = (if raw { 0 } else { str_esc }) | (if fmt { str_holes | str_plain_quotes } else { str_format })
+      if three {
+        self.string(lang, 3, w + w + w, flags | str_lines)
+      } else {
+        self.string(lang, 1, w, flags)
+      }
+      true
+    }
+    Lang::Rust => {
+      if c == 0x62 && self.at(i + 1) == 0x27 {
+        self.to(i + 1, Tok::Str)
+        self.to(i + 2, Tok::Punct)
+        self.push(LexFrame::{ ..frame(LexKind::Str, lang), end: "'", flags: str_esc | str_marks })
+        return true
+      }
+      if c == 0x27 {
+        // (a character, or a lifetime)
+        let e = if self.at(i + 1) == 0x5C { i + 2 } else { self.char_end(i + 1) }
+        if self.at(e) == 0x27 || (self.at(i + 1) == 0x5C && i + 2 < self.eol) {
+          self.to(i + 1, Tok::Punct)
+          self.push(LexFrame::{ ..frame(LexKind::Str, lang), end: "'", flags: str_esc | str_marks })
+          return true
+        }
+        self.to(i + 1, Tok::Punct)
+        self.to(self.word_end(i + 1), Tok::TypeName)
+        self.was(0x3E, Tok::TypeName)
+        return true
+      }
+      let mut j = i
+      if self.at(j) == 0x62 && (self.at(j + 1) == 0x22 || self.at(j + 1) == 0x27 || self.at(j + 1) == 0x72) {
+        j += 1
+        if self.at(j) != 0x72 {
+          self.to(j, Tok::Str)
+        }
+      }
+      if self.at(j) == 0x72 {
+        let mut h = j + 1
+        while self.at(h) == 0x23 && h < j + 9 {
+          h += 1
+        }
+        if self.at(h) == 0x22 {
+          let end = StringBuilder::new()
+          end.write_string("\"")
+          for _ in 0..<(h - j - 1) {
+            end.write_string("#")
+          }
+          self.string(lang, h + 1 - i, end.to_string(), str_lines)
+          return true
+        }
+      }
+      if self.at(j) == 0x22 {
+        self.string(lang, j + 1 - self.i, "\"", str_esc | str_lines | str_braces)
+        return true
+      }
+      false
+    }
+    Lang::CSharp => {
+      let mut j = i
+      let mut fmt = false
+      let mut raw = false
+      while j < i + 2 && (self.at(j) == 0x24 || self.at(j) == 0x40) {
+        if self.at(j) == 0x24 {
+          fmt = true
+        } else {
+          raw = true
+        }
+        j += 1
+      }
+      if self.at(j) == 0x22 {
+        if self.at(j + 1) == 0x22 && self.at(j + 2) == 0x22 {
+          self.string(lang, j + 3 - i, "\"\"\"", str_lines | (if fmt { str_holes } else { 0 }))
+        } else {
+          self.string(lang, j + 1 - i, "\"", (if raw { str_lines | str_doubled } else { str_esc }) | (if fmt { str_holes } else { 0 }))
+        }
+        return true
+      }
+      if c == 0x27 {
+        self.to(i + 1, Tok::Punct)
+        self.push(LexFrame::{ ..frame(LexKind::Str, lang), end: "'", flags: str_esc | str_marks })
+        return true
+      }
+      false
+    }
+    Lang::Swift => {
+      if c == 0x22 {
+        if self.says(i, "\"\"\"") {
+          self.string(lang, 3, "\"\"\"", str_esc | str_lines | str_paren)
+        } else {
+          self.string(lang, 1, "\"", str_esc | str_paren)
+        }
+        return true
+      }
+      false
+    }
+    Lang::Kotlin => {
+      if c == 0x22 {
+        if self.says(i, "\"\"\"") {
+          self.string(lang, 3, "\"\"\"", str_lines | str_dollar | str_plain_quotes)
+        } else {
+          self.string(lang, 1, "\"", str_esc | str_dollar | str_plain_quotes)
+        }
+        return true
+      }
+      if c == 0x27 {
+        self.string(lang, 1, "'", str_esc | str_plain_quotes)
+        return true
+      }
+      false
+    }
+    Lang::Java => {
+      if c == 0x22 && self.says(i, "\"\"\"") {
+        self.string(lang, 3, "\"\"\"", str_esc | str_lines)
+        return true
+      }
+      if quote {
+        self.string(lang, 1, if c == 0x22 { "\"" } else { "'" }, str_esc)
+        return true
+      }
+      false
+    }
+    Lang::C | Lang::Cpp => {
+      if quote {
+        self.string(lang, 1, if c == 0x22 { "\"" } else { "'" }, str_esc | str_format)
+        return true
+      }
+      if (c == 0x4C || c == 0x75 || c == 0x55) && (self.at(i + 1) == 0x22 || self.at(i + 1) == 0x27) {
+        self.string(lang, 2, if self.at(i + 1) == 0x22 { "\"" } else { "'" }, str_esc | str_format)
+        return true
+      }
+      if lang == Lang::Cpp && c == 0x52 && self.at(i + 1) == 0x22 {
+        let mut j = i + 2
+        while j < i + 20 && self.at(j) != 0x28 && self.at(j) > 0x20 {
+          j += 1
+        }
+        if self.at(j) == 0x28 {
+          self.string(lang, j + 1 - i, ")" + self.part(i + 2, j) + "\"", str_lines)
+          return true
+        }
+      }
+      if c == 0x3C && self.s.head == Head::Import {
+        // (`#include <x>`)
+        self.string(lang, 1, ">", 0)
+        return true
+      }
+      false
+    }
+    Lang::Php => {
+      if c == 0x22 {
+        self.string(lang, 1, "\"", str_esc | str_lines | str_php | str_name)
+        return true
+      }
+      if c == 0x27 {
+        self.string(lang, 1, "'", str_esc | str_lines)
+        return true
+      }
+      if c == 0x3C && self.says(i, "<<<") {
+        let mut j = self.skip(i + 3)
+        let q = self.at(j)
+        if q == 0x22 || q == 0x27 {
+          j += 1
+        }
+        let e = self.word_end(j)
+        if e > j {
+          self.to(i + 3, Tok::Punct)
+          self.to(j, Tok::Plain)
+          self.s.doc = self.part(j, e)
+          self.to(e, Tok::Keyword)
+          if q == 0x22 || q == 0x27 {
+            self.to(e + 1, Tok::Plain)
+          }
+          return true
+        }
+      }
+      false
+    }
+    Lang::Ruby => {
+      if c == 0x22 {
+        self.string(lang, 1, "\"", str_esc | str_lines | str_hash)
+        return true
+      }
+      if c == 0x27 {
+        self.string(lang, 1, "'", str_esc | str_lines)
+        return true
+      }
+      if c == 0x60 {
+        self.string(lang, 1, "`", str_esc | str_lines | str_hash)
+        return true
+      }
+      if c == 0x25 && !self.after_value() {
+        // (%w[a b], %i(a b), %q{…})
+        let k = self.at(i + 1) | 0x20
+        let o = self.at(i + 2)
+        let end = match o {
+          0x5B => "]"
+          0x28 => ")"
+          0x7B => "}"
+          0x3C => ">"
+          0x7C => "|"
+          _ => ""
+        }
+        if end != "" && (k == 0x77 || k == 0x69 || k == 0x71) {
+          self.to(i + 3, Tok::Punct)
+          self.push(LexFrame::{ ..frame(LexKind::Str, lang), end, flags: str_esc | str_lines | str_marks | (if k == 0x69 { str_symbols } else { 0 }) })
+          return true
+        }
+      }
+      if c == 0x3C && self.at(i + 1) == 0x3C && (self.at(i + 2) == 0x7E || self.at(i + 2) == 0x2D || (is_upper(self.at(i + 2)) && !self.after_value())) {
+        return self.heredoc(Tok::Punct)
+      }
+      if c == 0x2F && (!self.after_value() || (self.s.pc == 0x61 && is_blank(self.at(i - 1)) && !is_blank(self.at(i + 1)))) {
+        return self.regex(lang)
+      }
+      false
+    }
+    Lang::Lua => {
+      if quote {
+        self.string(lang, 1, if c == 0x22 { "\"" } else { "'" }, str_esc)
+        return true
+      }
+      if c == 0x5B && self.at(i + 1) == 0x5B {
+        self.string(lang, 2, "]]", str_lines)
+        return true
+      }
+      false
+    }
+    Lang::Elixir => {
+      if c == 0x22 {
+        if self.says(i, "\"\"\"") {
+          self.string(lang, 3, "\"\"\"", str_esc | str_lines | str_hash)
+        } else {
+          self.string(lang, 1, "\"", str_esc | str_lines | str_hash)
+        }
+        return true
+      }
+      if c == 0x27 {
+        self.string(lang, 1, "'", str_esc)
+        return true
+      }
+      false
+    }
+    Lang::Pion => {
+      if quote {
+        self.string(lang, 1, if c == 0x22 { "\"" } else { "'" }, str_esc)
+        return true
+      }
+      false
+    }
+    _ => false
+  }
+}
+
+// (`<<EOF`, `<<~'SQL'`: its word, read here, whose text begins on the next line)
+fn Lexer::heredoc(self : Lexer, arrow : Tok) -> Bool {
+  let i = self.i
+  let mut j = i + 2
+  if self.at(j) == 0x2D || self.at(j) == 0x7E {
+    j += 1
+  }
+  let from = self.skip(j)
+  let q = self.at(from)
+  let a = if q == 0x22 || q == 0x27 || q == 0x5C { from + 1 } else { from }
+  let e = self.word_end(a)
+  if e == a {
+    return false
+  }
+  self.s.doc = self.part(a, e)
+  self.to(j, arrow)
+  self.to(from, Tok::Plain)
+  self.to(if q == 0x22 || q == 0x27 { e + 1 } else { e }, Tok::Quote)
+  self.was(0x22, Tok::Str)
+  true
+}
+
+// (a regular expression that ends on its line)
+fn Lexer::regex(self : Lexer, lang : Lang) -> Bool {
+  let i = self.i
+  let lim = if self.eol < i + look_far { self.eol } else { i + look_far }
+  let mut j = i + 1
+  let mut set = false
+  while j < lim {
+    let c = self.at(j)
+    if c == 0x5C {
+      j += 1
+    } else if c == 0x5B {
+      set = true
+    } else if c == 0x5D {
+      set = false
+    } else if c == 0x2F && !set {
+      break
+    }
+    j += 1
+  }
+  if j >= lim || j == i + 1 {
+    return false
+  }
+  let ruby = lang == Lang::Ruby
+  let end = j
+  self.to(i + 1, if ruby { Tok::Punct } else { Tok::Quote })
+  set = false
+  while self.i < end {
+    let c = self.at(self.i)
+    if c == 0x5C {
+      let k = self.at(self.i + 1)
+      let e = self.char_end(self.i + 1)
+      let shorthand = (k | 0x20) == 0x64 || (k | 0x20) == 0x77 || (k | 0x20) == 0x73 || k == 0x6E || k == 0x72 || k == 0x74 || k == 0x66 || k == 0x76
+      self.to(if e > end { end } else { e }, if ruby { Tok::RegexEscape } else if (k | 0x20) == 0x62 { Tok::Keyword } else if shorthand { Tok::RegexClass } else { Tok::RegexEscape })
+    } else if ruby {
+      self.to(self.char_end(self.i), Tok::Regex)
+    } else if set {
+      if c == 0x5D {
+        set = false
+        self.to(self.i + 1, Tok::Punct)
+      } else {
+        self.to(self.char_end(self.i), if c == 0x5E && self.at(self.i - 1) == 0x5B { Tok::Storage } else { Tok::RegexClass })
+      }
+    } else {
+      match c {
+        0x5B => {
+          set = true
+          self.to(self.i + 1, Tok::Punct)
+        }
+        0x28 => {
+          let e = if self.at(self.i + 1) == 0x3F { self.i + 3 } else { self.i + 1 }
+          self.to(if e > end { end } else { e }, Tok::Punct)
+        }
+        0x29 => self.to(self.i + 1, Tok::Punct)
+        0x7C => self.to(self.i + 1, Tok::Storage)
+        0x5E | 0x24 => self.to(self.i + 1, Tok::Keyword)
+        0x2A | 0x2B | 0x3F => self.to(self.i + 1, Tok::Number)
+        0x2E => self.to(self.i + 1, Tok::RegexClass)
+        0x7B => {
+          let mut e = self.i + 1
+          while e < end && (is_digit(self.at(e)) || self.at(e) == 0x2C) {
+            e += 1
+          }
+          if self.at(e) == 0x7D && e > self.i + 1 {
+            self.to(e + 1, Tok::Number)
+          } else {
+            self.to(self.i + 1, Tok::Regex)
+          }
+        }
+        _ => self.to(self.char_end(self.i), Tok::Regex)
+      }
+    }
+  }
+  self.to(end + 1, if ruby { Tok::Punct } else { Tok::Quote })
+  self.to(self.word_end(end + 1), if ruby { Tok::Punct } else { Tok::Keyword })
+  self.was(0x22, Tok::Str)
+  true
+}
+
+// ---- code ----------------------------------------------------------------------------------------------------------------
+
+fn Lexer::code_on(self : Lexer, f : LexFrame, c : Int) -> Unit {
+  if f.kind == LexKind::Hole && self.s.over == 0 && f.end.code_unit_at(0) == c {
+    self.hole_ends(f)
+    return
+  }
+  if self.comment_begins(f.lang, c) || self.string_begins(f, c) {
+    return
+  }
+  if is_digit(c) || (c == 0x2E && is_digit(self.at(self.i + 1)) && !self.after_value()) {
+    self.number(f.lang)
+    return
+  }
+  if is_ident_start(c) && !(c == 0x24 && f.lang != Lang::Ts && f.lang != Lang::Tsx && f.lang != Lang::Js) {
+    self.word(f)
+    return
+  }
+  self.mark(f, c)
+}
+
+fn Lexer::hole_ends(self : Lexer, f : LexFrame) -> Unit {
+  self.pop()
+  let under = self.top()
+  let t = if under.kind == LexKind::Str {
+    if f.lang == Lang::Python { Tok::Option } else if (under.flags & str_dollar) != 0 { Tok::Keyword } else { Tok::Punct }
+  } else {
+    Tok::Punct
+  }
+  self.to(self.i + 1, t)
+  self.was(0x22, Tok::Str)
+}
+
+fn Lexer::number(self : Lexer, lang : Lang) -> Unit {
+  let i = self.i
+  let mut j = i + 1
+  let base = self.at(i) == 0x30 && ((self.at(j) | 0x20) == 0x78 || (self.at(j) | 0x20) == 0x62 || (self.at(j) | 0x20) == 0x6F)
+  if base && (lang == Lang::C || lang == Lang::Cpp || lang == Lang::Go || lang == Lang::Python) {
+    self.to(i + 2, Tok::Storage)
+    j = i + 2
+  }
+  let c_like = lang == Lang::C || lang == Lang::Cpp
+  while j < self.eol {
+    let c = self.at(j)
+    if c == 0x2E {
+      if base || !is_digit(self.at(j + 1)) {
+        break
+      }
+    } else if (c == 0x2B || c == 0x2D) && !base && (self.at(j - 1) | 0x20) == 0x65 && is_digit(self.at(j + 1)) {
+      j += 1
+      continue
+    } else if !(is_ident_char(c) && c < 0x80) {
+      break
+    }
+    j += 1
+  }
+  // (a unit after it: C++'s 2.0f, Rust's 1_u8)
+  let mut e = j
+  if base && c_like {
+    while e > i + 2 && ((self.at(e - 1) | 0x20) == 0x75 || (self.at(e - 1) | 0x20) == 0x6C) {
+      e -= 1
+    }
+  }
+  if !base && (c_like || lang == Lang::Rust) {
+    while e > i + 1 && is_ident_char(self.at(e - 1)) {
+      e -= 1
+    }
+    while e < j && (is_digit(self.at(e)) || self.at(e) == 0x5F || ((self.at(e) | 0x20) == 0x65 && is_digit(self.at(e + 1)))) {
+      e += 1
+    }
+  }
+  self.to(e, Tok::Number)
+  self.to(j, if lang == Lang::Rust { Tok::TypeName } else { Tok::Storage })
+  self.was(0x30, Tok::Number)
+}
+
+// What `t`, the class of a name, is in a string's hole.
+fn in_hole(t : Tok) -> Tok {
+  match t {
+    Tok::Variable | Tok::Plain => Tok::Str
+    _ => t
+  }
+}
+
+fn Lexer::word(self : Lexer, f : LexFrame) -> Unit {
+  let i = self.i
+  let lang = f.lang
+  let s = self.s
+  let mut e = self.word_end(i + 1)
+  // (a PHP name never holds `$`, a Ruby or Elixir one may end in `?` or `!`)
+  if (lang == Lang::Ruby || lang == Lang::Elixir) && (self.at(e) == 0x3F || self.at(e) == 0x21) && self.at(e + 1) != 0x3D {
+    e += 1
+  }
+  let w = self.part(i, e)
+  let a = self.skip(e)
+  let nc = self.at(a)
+  let t = match lang {
+    Lang::Ts | Lang::Tsx | Lang::Js => self.script_name(f, w, e, a, nc)
+    Lang::Go => self.go_name(f, w, a, nc)
+    Lang::Java => self.java_name(f, w, a, nc)
+    Lang::C | Lang::Cpp => self.c_name(f, w, a, nc)
+    Lang::CSharp => self.csharp_name(f, w, a, nc)
+    Lang::Swift => self.swift_name(f, w, a, nc)
+    Lang::Kotlin => self.kotlin_name(f, w, a, nc)
+    Lang::Php => self.php_name(w, a, nc)
+    Lang::Rust => self.rust_name(f, w, e, a, nc)
+    Lang::Python => self.python_name(f, w, a, nc)
+    Lang::Ruby => self.ruby_name(f, w, e, a, nc)
+    Lang::Lua => self.lua_name(w, nc)
+    Lang::Elixir => self.elixir_name(w, e, nc)
+    Lang::Pion => self.pion_name(w, a, nc)
+    _ => Tok::Plain
+  }
+  if e < self.i {
+    e = self.i
+  }
+  if e > self.eol {
+    e = self.eol
+  }
+  // (Rust's `format!`)
+  if lang == Lang::Rust && t == Tok::FunctionName && self.at(e) == 0x21 && self.at(e + 1) != 0x3D {
+    e += 1
+  }
+  self.to(e, if f.tint { in_hole(t) } else { t })
+  s.pc = 0x61
+  s.pt = t
+  s.pw = w
+}
+
+fn starts_upper(w : String) -> Bool {
+  is_upper(w.code_unit_at(0))
+}
+
+// (whether what comes before ends a type or a name, so that a name here is the one it declares)
+fn Lexer::after_type(self : Lexer) -> Bool {
+  let s = self.s
+  match s.pc {
+    0x61 =>
+      match s.pt {
+        Tok::Keyword | Tok::Constant => s.pw == "int" || s.pw == "string" || s.pw == "bool" || s.pw == "decimal" || s.pw == "object" || s.pw == "double" || s.pw == "float" || s.pw == "long" || s.pw == "char" || s.pw == "byte" || s.pw == "void" || s.pw == "short" || s.pw == "uint" || s.pw == "ulong" || s.pw == "ushort" || s.pw == "sbyte" || s.pw == "dynamic"
+        Tok::Storage =>
+          match s.pw {
+            "class" | "interface" | "enum" | "struct" | "union" | "public" | "private" | "protected" | "static" | "final" | "const" | "new" | "readonly" | "async" | "await" | "internal" | "override" | "virtual" | "abstract" | "is" | "as" | "delete" | "sizeof" | "record" | "namespace" | "typename" | "extends" | "implements" | "throws" | "extern" | "inline" | "explicit" | "sealed" | "partial" | "where" | "in" | "out" | "ref" | "instanceof" | "not" | "and" | "or" => false
+            _ => true
+          }
+        _ => true
+      }
+    0x3E => s.pt == Tok::TypeName
+    0x5D => true
+    _ => false
+  }
+}
+
+// TypeScript and JavaScript.
+fn Lexer::script_name(self : Lexer, f : LexFrame, w : String, e : Int, a : Int, nc : Int) -> Tok {
+  let s = self.s
+  let c1 = self.at(a + 1)
+  let member = s.pc == 0x2E
+  // (Svelte's `{#each xs as x, i (x.id)}`)
+  let each = f.kind == LexKind::Hole && f.lang == Lang::Ts && !f.tint
+  if s.head == Head::Import && f.kind == LexKind::Curly {
+    // (`import { type A, b as c }`)
+    return if w == "type" && is_ident_start(nc) && !self.says(a, "as ") || (w == "as" && s.pc == 0x61) || w == "default" { Tok::Keyword } else { Tok::Variable }
+  }
+  if each && !member && (w == "as" || w == "then" || w == "catch") {
+    s.head = Head::Case
+    return Tok::Keyword
+  }
+  let key = (f.role == Role::Object || f.role == Role::Pattern) && (s.pc == 0x7B || s.pc == 0x2C) && f.ty == 0
+  let calls = nc == 0x28 || (nc == 0x3C && f.ty == 0 && self.generic_call(a))
+  let optional = nc == 0x3F && (c1 == 0x3A || c1 == 0x28)
+  if !member {
+    // (a property is no word of the language, whatever its name)
+    let named = (key && (nc == 0x3A || nc == 0x2C || nc == 0x7D || nc == 0x28)) || ((f.role == Role::ClassBody || f.role == Role::TypeBody) && f.ty == 0 && (nc == 0x3A || nc == 0x3D || nc == 0x3B || optional || (nc == 0x28 && w != "constructor" && w != "new")))
+    if !named {
+      match script_word(w) {
+        Some(t) => {
+          let ok = !soft_word(w) || match w {
+            "constructor" => f.role == Role::ClassBody && nc == 0x28
+            "arguments" => nc == 0x2E || nc == 0x5B
+            "from" => nc == 0x22 || nc == 0x27
+            "of" => is_ident_start(nc) || nc == 0x5B || nc == 0x7B
+            "async" => is_ident_start(nc) || nc == 0x28 || nc == 0x2A
+            "as" | "satisfies" | "is" => s.pc == 0x61 || self.after_value() || s.pc == 0x2A
+            _ => (is_ident_start(nc) || nc == 0x5B || nc == 0x7B || nc == 0x23 || nc == 0x2A || nc == 0x22 || nc == 0x27) && !self.after_value()
+          }
+          if ok {
+            return self.script_keyword(f, w, t, nc)
+          }
+        }
+        None => ()
+      }
+    }
+  }
+  // (a heading: the class's own name, then what it extends)
+  match s.head {
+    Head::Class | Head::Interface | Head::Enum | Head::Alias if f.ty == 0 && (f.kind != LexKind::Angle) =>
+      if s.pt == Tok::Storage && s.pc == 0x61 && s.pw != "extends" && s.pw != "implements" {
+        return Tok::TypeName
+      } else if s.head == Head::Class || s.head == Head::Interface {
+        return Tok::FunctionName
+      }
+    _ => ()
+  }
+  if f.ty > 0 || f.kind == LexKind::Angle {
+    return Tok::TypeName
+  }
+  if f.role == Role::Params && f.kind == LexKind::Round && f.flags == 1 {
+    // (a function type's parameters)
+    return if nc == 0x3A || nc == 0x3F { Tok::Variable } else { Tok::TypeName }
+  }
+  if f.role == Role::TypeBody || f.role == Role::ClassBody {
+    if calls || self.arrow_value(a, nc) {
+      return Tok::FunctionName
+    }
+    return Tok::Variable
+  }
+  if s.head == Head::Func && s.pc != 0x2E && f.kind != LexKind::Round {
+    s.head = Head::None
+    return Tok::FunctionName
+  }
+  if key && nc == 0x3A {
+    return if self.arrow_value(a, nc) { Tok::FunctionName } else if f.role == Role::Pattern { Tok::Property } else { Tok::Property }
+  }
+  if each && s.head == Head::Case {
+    return Tok::Variable
+  }
+  if w == "Promise" && s.pw == "new" {
+    return Tok::Property
+  }
+  if calls || (nc == 0x3F && c1 == 0x2E && self.at(a + 2) == 0x28) {
+    return Tok::FunctionName
+  }
+  if s.head == Head::Decl && s.pc == 0x61 && s.pt == Tok::Storage && self.arrow_value(a, nc) {
+    return Tok::FunctionName
+  }
+  if f.kind == LexKind::Round && nc == 0x3A && f.asks == 0 && self.arrow_value(a, nc) {
+    return Tok::FunctionName
+  }
+  if member && nc == 0x3D && self.arrow_value(a, nc) {
+    return Tok::FunctionName
+  }
+  if member {
+    return if script_property(w) || (w == "exports" && s.pt == Tok::Property) { Tok::Property } else { Tok::Variable }
+  }
+  if (w == "module" || w == "exports") && nc == 0x2E {
+    return Tok::Property
+  }
+  if w == "$" && nc == 0x3A {
+    return Tok::FunctionName
+  }
+  let _ = e
+  Tok::Variable
+}
+
+fn Lexer::script_keyword(self : Lexer, f : LexFrame, w : String, t : Tok, nc : Int) -> Tok {
+  let s = self.s
+  match w {
+    "class" => s.head = Head::Class
+    "interface" => s.head = Head::Interface
+    "enum" => s.head = Head::Enum
+    "type" => {
+      if s.head == Head::Import && s.pw == "import" {
+        return Tok::Keyword
+      }
+      s.head = Head::Alias
+    }
+    "namespace" | "module" => s.head = Head::Class
+    "import" | "export" => s.head = Head::Import
+    "function" => s.head = Head::Func
+    "const" | "let" | "var" => {
+      if s.pw == "as" {
+        f.ty = 0
+        return Tok::Storage
+      }
+      s.head = Head::Decl
+    }
+    "case" | "default" => if s.head != Head::Import { s.head = Head::Case }
+    "as" | "satisfies" => if s.head != Head::Import { f.ty = 1 }
+    _ => ()
+  }
+  if f.ty > 0 || f.kind == LexKind::Angle {
+    // (`void` is a type there; `null` a word of the types)
+    if w == "void" {
+      return Tok::TypeName
+    }
+    if w == "true" || w == "false" || w == "this" {
+      return Tok::Storage
+    }
+  }
+  let _ = nc
+  t
+}
+
+// (`name = (a) => …`, `name?: () => void`: a function by the name before `a`)
+fn Lexer::arrow_value(self : Lexer, a : Int, nc : Int) -> Bool {
+  let mut j = a
+  if nc == 0x3F {
+    j += 1
+  }
+  if self.at(j) == 0x3D && self.at(j + 1) != 0x3D && self.at(j + 1) != 0x3E {
+    j = self.skip(j + 1)
+  } else if self.at(j) == 0x3A {
+    j = self.skip(j + 1)
+  } else {
+    return false
+  }
+  if self.says(j, "async") && !is_ident_char(self.at(j + 5)) {
+    j = self.skip(j + 5)
+  }
+  if self.says(j, "function") && !is_ident_char(self.at(j + 8)) {
+    return true
+  }
+  if self.at(j) == 0x28 {
+    let e = self.closing(j)
+    if e < 0 {
+      // (its parameters go on on the next lines)
+      let last = self.at(self.eol - 1)
+      return self.at(a) == 0x3D && (last == 0x28 || last == 0x7B)
+    }
+    j = self.skip(e)
+    if self.at(j) == 0x3A && self.at(a) == 0x3D {
+      return true
+    }
+  } else {
+    j = self.skip(self.word_end(j))
+  }
+  self.at(j) == 0x3D && self.at(j + 1) == 0x3E
+}
+
+// (past the bracket that closes the one at `i`, on this line and near; -1 where none does)
+fn Lexer::closing(self : Lexer, i : Int) -> Int {
+  let mut depth = 0
+  let mut j = i
+  while j < self.eol && j < i + look_far {
+    let c = self.at(j)
+    if c == 0x28 || c == 0x5B || c == 0x7B {
+      depth += 1
+    } else if c == 0x29 || c == 0x5D || c == 0x7D {
+      depth -= 1
+      if depth == 0 {
+        return j + 1
+      }
+    }
+    j += 1
+  }
+  -1
+}
+
+// (`f<T>(`: the `<` at `i` begins type arguments a call follows)
+fn Lexer::generic_call(self : Lexer, i : Int) -> Bool {
+  let mut depth = 0
+  let mut j = i
+  while j < self.eol && j < i + look_far {
+    let c = self.at(j)
+    if c == 0x3C {
+      depth += 1
+    } else if c == 0x3E && self.at(j - 1) != 0x3D {
+      depth -= 1
+      if depth == 0 {
+        return self.at(j + 1) == 0x28
+      }
+    } else if !(is_ident_char(c) || is_blank(c) || c == 0x2C || c == 0x2E || c == 0x5B || c == 0x5D || c == 0x7C || c == 0x7B || c == 0x7D || c == 0x3A || c == 0x3B || c == 0x22 || c == 0x27 || c == 0x3F || c == 0x28 || c == 0x29 || c == 0x3D || c == 0x3E) || (c == 0x26 && self.at(j + 1) == 0x26) {
+      return false
+    }
+    j += 1
+  }
+  false
+}
+
+fn Lexer::go_name(self : Lexer, f : LexFrame, w : String, a : Int, nc : Int) -> Tok {
+  let s = self.s
+  if s.pc != 0x2E {
+    match known_word(Lang::Go, w) {
+      Some(t) if !(nc == 0x3A && self.at(a + 1) == 0x3D) => {
+        if w == "import" {
+          s.head = Head::Import
+        }
+        if w == "type" {
+          s.head = Head::Alias
+        }
+        return t
+      }
+      _ => ()
+    }
+  }
+  if s.pc == 0x61 && (s.pw == "package" || s.pw == "type") || (s.head == Head::Alias && f.kind == LexKind::Round && s.pc == 0) {
+    return Tok::TypeName
+  }
+  if s.pw == "func" {
+    return Tok::FunctionName
+  }
+  if f.kind == LexKind::Round && f.flags == 2 && nc == 0x29 && s.pc == 0x28 {
+    return Tok::TypeName
+  }
+  if nc == 0x28 && !(s.pc == 0x61 && s.pt == Tok::Variable) {
+    return Tok::FunctionName
+  }
+  // (a name after a name, a `*`, a `]` or what a function takes is its type)
+  let typed = match s.pc {
+    0x61 => s.pt == Tok::Variable || s.pw == "chan"
+    0x2A => s.pt == Tok::TypeName
+    0x5D => s.pt == Tok::TypeName
+    0x26 => nc == 0x7B
+    0x29 => true
+    _ => false
+  }
+  if typed {
+    // (`*http.Request`: both)
+    return Tok::TypeName
+  }
+  if s.pc == 0x2E && s.pt == Tok::TypeName {
+    return Tok::TypeName
+  }
+  if nc == 0x7B && self.at(a - 1) != 0x20 && starts_upper(w) {
+    return Tok::TypeName
+  }
+  if nc == 0x2E && s.pc != 0x2E && is_upper(self.at(a + 1)) && self.at(self.word_end(a + 1)) == 0x7B {
+    return Tok::TypeName
+  }
+  Tok::Variable
+}
+
+fn Lexer::java_name(self : Lexer, f : LexFrame, w : String, a : Int, nc : Int) -> Tok {
+  let s = self.s
+  if s.pc != 0x2E {
+    match known_word(Lang::Java, w) {
+      Some(t) => {
+        match w {
+          "class" | "interface" | "record" => s.head = Head::Class
+          "enum" => s.head = Head::Enum
+          "import" | "package" => s.head = Head::Import
+          _ => ()
+        }
+        return t
+      }
+      None => ()
+    }
+  }
+  if s.head == Head::Import {
+    return Tok::Plain
+  }
+  if f.role == Role::EnumBody && f.kind == LexKind::Curly && (s.pc == 0x7B || s.pc == 0x2C || s.pc == 0) && is_constant_name(w) {
+    return Tok::Option
+  }
+  if (s.head == Head::Class || s.head == Head::Enum) && f.kind != LexKind::Angle && f.kind != LexKind::Round {
+    return if s.pw == "class" || s.pw == "interface" || s.pw == "enum" || s.pw == "record" { Tok::TypeName } else { Tok::FunctionName }
+  }
+  if s.pc == 0x40 || (s.pc == 0x2E && s.pt == Tok::Storage && f.kind != LexKind::Angle) {
+    return Tok::Storage
+  }
+  if nc == 0x28 {
+    return Tok::FunctionName
+  }
+  if f.kind == LexKind::Angle {
+    return Tok::Storage
+  }
+  if nc == 0x3C && self.angle_type(a) {
+    return Tok::Plain
+  }
+  if s.pc == 0x2E || nc == 0x2E {
+    return Tok::Variable
+  }
+  if self.after_type() && s.pt != Tok::Variable {
+    return Tok::Variable
+  }
+  Tok::Plain
+}
+
+// (the `<` at `i` opens a type's arguments: only names and what joins them, up to its `>`)
+fn Lexer::angle_type(self : Lexer, i : Int) -> Bool {
+  let mut depth = 0
+  let mut j = i
+  while j < self.eol && j < i + look_far {
+    let c = self.at(j)
+    if c == 0x3C {
+      depth += 1
+    } else if c == 0x3E {
+      depth -= 1
+      if depth == 0 {
+        return true
+      }
+    } else if !(is_ident_char(c) || is_blank(c) || c == 0x2C || c == 0x2E || c == 0x5B || c == 0x5D || c == 0x3F || c == 0x26 || c == 0x2A || c == 0x3A || c == 0x27 || c == 0x28 || c == 0x29 || c == 0x3D || c == 0x2D) {
+      return false
+    }
+    j += 1
+  }
+  false
+}
+
+fn Lexer::c_name(self : Lexer, f : LexFrame, w : String, a : Int, nc : Int) -> Tok {
+  let s = self.s
+  let c1 = self.at(a + 1)
+  let member = s.pc == 0x2E || s.pc == 3
+  if s.directive && s.pc != 0x23 {
+    if w == "defined" || s.head == Head::Import {
+      return if w == "defined" { Tok::Keyword } else { Tok::Plain }
+    }
+    if s.head == Head::Case {
+      return Tok::FunctionName
+    }
+    if s.head == Head::Interface {
+      return Tok::Variable
+    }
+    if w == "NULL" {
+      return Tok::Keyword
+    }
+    if s.head == Head::Func && f.kind == LexKind::Round {
+      return Tok::Variable
+    }
+    if s.head == Head::Func {
+      s.head = Head::None
+    }
+  }
+  if s.pc == 0x23 && s.directive {
+    // (`#x`, a parameter as text)
+    return Tok::Variable
+  }
+  if s.pc == 0x23 {
+    s.directive = true
+    // (a directive)
+    match w {
+      "include" | "import" => s.head = Head::Import
+      "define" | "ifdef" | "ifndef" | "undef" => s.head = Head::Alias
+      "if" | "elif" => s.head = Head::Case
+      "pragma" => s.head = Head::Interface
+      _ => ()
+    }
+    return Tok::Keyword
+  }
+  if s.head == Head::Alias && s.pt == Tok::Keyword {
+    s.head = if self.at(self.i + w.length()) == 0x28 { Head::Func } else { Head::None }
+    return Tok::FunctionName
+  }
+  if s.pt == Tok::Plain && s.pc == 0x2E {
+    // (`.name = 1`, a member by its name)
+    return Tok::Plain
+  }
+  if !member {
+    match known_word(f.lang, w) {
+      Some(t) => {
+        match w {
+          "delete" => if s.pc == 0x3D { return Tok::Keyword }
+          "class" => if f.kind != LexKind::Angle { s.head = Head::Class }
+          "enum" => s.head = Head::Enum
+          "case" | "default" => {
+            s.head = Head::Case
+            if w == "default" && s.pc == 0x3D {
+              return Tok::Constant
+            }
+          }
+          _ => ()
+        }
+        if s.head == Head::Class && w != "class" && w != "final" && s.pc != 0x3A && s.pc != 0x2C {
+          return t
+        }
+        return t
+      }
+      None => ()
+    }
+  }
+  if s.head == Head::Class && f.kind != LexKind::Round {
+    return Tok::TypeName
+  }
+  if f.lang == Lang::Cpp && f.role == Role::EnumBody && f.kind == LexKind::Curly && (s.pc == 0x7B || s.pc == 0x2C || s.pc == 0) {
+    return Tok::Variable
+  }
+  if f.lang == Lang::Cpp && s.pc == 2 && is_blank(self.at(a - 1)) && (is_ident_start(nc) || nc == 0x26 || nc == 0x2A) && nc != 0x28 && !(c1 == nc) {
+    return Tok::TypeName
+  }
+  if s.pw == "namespace" || (nc == 0x3A && c1 == 0x3A) {
+    return Tok::FunctionName
+  }
+  if s.pw == "typename" || s.pw == "concept" || (f.lang == Lang::Cpp && (s.pw == "struct" || s.pw == "enum" || s.pw == "union")) {
+    return Tok::TypeName
+  }
+  if nc == 0x28 {
+    return Tok::FunctionName
+  }
+  if w.length() > 2 && w.ends_with("_t") {
+    return Tok::Property
+  }
+  if member || (nc == 0x2E && !is_digit(c1)) || (nc == 0x2D && c1 == 0x3E) || nc == 0x5B {
+    return Tok::Variable
+  }
+  // (a type before the name it declares, in a function's parameters and before a function)
+  if f.lang == Lang::Cpp && (is_ident_start(nc) || ((nc == 0x26 || nc == 0x2A) && (is_blank(c1) || is_ident_start(c1)) && s.pt == Tok::Storage)) && (f.kind == LexKind::Round || starts_upper(w)) && self.at(self.word_end(a)) == (if f.kind == LexKind::Round { self.at(self.word_end(a)) } else { 0x28 }) {
+    return Tok::TypeName
+  }
+  if f.lang == Lang::Cpp && (nc == 0x2A || nc == 0x26) && f.kind == LexKind::Round && starts_upper(w) && is_blank(self.at(a - 1)) && is_ident_start(c1) && !self.after_value() {
+    return Tok::TypeName
+  }
+  if f.role == Role::Params && f.kind == LexKind::Round && (nc == 0x2C || nc == 0x29) && (s.pc == 0x61 || s.pc == 0x2A || s.pc == 0x26 || s.pc == 0x3E) {
+    return Tok::Variable
+  }
+  Tok::Plain
+}
+
+fn Lexer::csharp_name(self : Lexer, f : LexFrame, w : String, a : Int, nc : Int) -> Tok {
+  let s = self.s
+  let member = s.pc == 0x2E
+  if !member {
+    match known_word(Lang::CSharp, w) {
+      Some(t) => {
+        match w {
+          "class" | "struct" | "interface" | "record" => s.head = Head::Class
+          "enum" => s.head = Head::Enum
+          "namespace" => s.head = Head::Import
+          "using" => if nc != 0x28 && f.kind == LexKind::Base && !self.says(a, "var ") { s.head = Head::Import }
+          "case" | "default" => s.head = Head::Case
+          _ => ()
+        }
+        return t
+      }
+      None => ()
+    }
+  }
+  if s.head == Head::Import || ((s.head == Head::Class || s.head == Head::Enum) && f.kind != LexKind::Round) || f.kind == LexKind::Angle {
+    return Tok::TypeName
+  }
+  if f.role == Role::EnumBody {
+    return if s.pc == 0x3D { Tok::Variable } else { Tok::FunctionName }
+  }
+  if w == "_" {
+    return Tok::Option
+  }
+  if s.pw == "new" || s.pw == "is" || s.pw == "as" || (f.kind == LexKind::Square && s.pc == 0x5B && f.role == Role::Other && f.flags == 1) {
+    return Tok::TypeName
+  }
+  if f.kind == LexKind::Round && f.flags == 1 {
+    return Tok::TypeName
+  }
+  if self.after_type() || (s.pc == 0x3F && s.pt == Tok::Punct) || (s.pc == 0x2C && s.head == Head::Decl && f.kind != LexKind::Round) || (nc == 0x3D && self.at(a + 1) == 0x3E && s.pc != 0x29) || (nc == 0x3D && self.at(a + 1) != 0x3D && f.kind == LexKind::Round && starts_upper(w) && !member) {
+    if f.kind != LexKind::Round && nc == 0x2C {
+      s.head = Head::Decl
+    }
+    return Tok::FunctionName
+  }
+  if nc == 0x28 {
+    return Tok::FunctionName
+  }
+  if member {
+    return Tok::Variable
+  }
+  if is_ident_start(nc) && !self.says(a, "switch") && !self.says(a, "is ") && !self.says(a, "as ") && !self.says(a, "in ") && !self.says(a, "and ") && !self.says(a, "or ") && !self.says(a, "when ") {
+    return Tok::TypeName
+  }
+  if (nc == 0x3C && self.angle_type(a)) || (nc == 0x3F && is_ident_start(self.at(self.skip(a + 1))) && !self.after_value()) || (nc == 0x5B && self.at(a + 1) == 0x5D) {
+    return Tok::TypeName
+  }
+  Tok::Variable
+}
+
+fn Lexer::swift_name(self : Lexer, f : LexFrame, w : String, a : Int, nc : Int) -> Tok {
+  let s = self.s
+  let member = s.pc == 0x2E
+  if f.kind == LexKind::Angle && f.flags == 4 {
+    // (what a function's type is named by)
+    return Tok::Option
+  }
+  if s.pc == 0x40 {
+    return Tok::Storage
+  }
+  if !member {
+    match known_word(Lang::Swift, w) {
+      Some(t) if !(f.kind == LexKind::Round && (nc == 0x3A || (f.role == Role::Params && is_ident_start(nc) && (s.pc == 0x28 || s.pc == 0x2C)))) => {
+        match w {
+          "class" | "struct" | "protocol" | "extension" | "actor" => s.head = Head::Class
+          "enum" => s.head = Head::Enum
+          "import" => s.head = Head::Import
+          "func" => s.head = Head::Func
+          "case" | "if" | "guard" | "while" | "switch" => s.head = Head::Case
+          "as" | "is" | "try" => if nc == 0x3F || nc == 0x21 || w == "as" {
+            return if w == "try" { Tok::Keyword } else { Tok::Storage }
+          }
+          _ => ()
+        }
+        if t == Tok::Property && nc != 0x28 || t != Tok::Property {
+          return t
+        }
+      }
+      _ => ()
+    }
+    if w == "case" {
+      return if f.role == Role::EnumBody { Tok::Storage } else { Tok::Keyword }
+    }
+  }
+  if s.head == Head::Import {
+    return Tok::TypeName
+  }
+  if s.head == Head::Func {
+    s.head = Head::None
+    return Tok::FunctionName
+  }
+  if (s.head == Head::Class || s.head == Head::Enum) && f.kind != LexKind::Angle {
+    return if s.pt == Tok::Storage { Tok::TypeName } else { Tok::FunctionName }
+  }
+  if nc == 0x28 || (member && nc == 0x7B && s.head != Head::Case) {
+    return Tok::Property
+  }
+  if member && (w == "count" || w == "isEmpty" || w == "first" || w == "last") {
+    return Tok::Property
+  }
+  if member && s.head == Head::Case && f.kind != LexKind::Round {
+    return Tok::Plain
+  }
+  if f.kind == LexKind::Round && f.role != Role::Params && nc == 0x3A && s.pc != 0x3F {
+    // (an argument's label)
+    return Tok::Property
+  }
+  if member || (f.role == Role::EnumBody && (s.pw == "case" || (s.pc == 0x2C && f.kind == LexKind::Curly))) {
+    return Tok::Variable
+  }
+  // (a parameter's label)
+  if f.kind == LexKind::Round && f.role == Role::Params && (s.pc == 0x28 || s.pc == 0x2C) {
+    return Tok::FunctionName
+  }
+  if w == "_" {
+    return Tok::Property
+  }
+  Tok::Plain
+}
+
+fn Lexer::kotlin_name(self : Lexer, f : LexFrame, w : String, a : Int, nc : Int) -> Tok {
+  let s = self.s
+  let member = s.pc == 0x2E
+  if s.pc == 0x40 {
+    return Tok::TypeName
+  }
+  if s.head == Head::Import {
+    if w == "as" && s.pc == 0x61 {
+      return Tok::Keyword
+    }
+    return Tok::FunctionName
+  }
+  if s.pc == 0x2E && s.pt == Tok::TypeName {
+    return Tok::TypeName
+  }
+  if !member {
+    match known_word(Lang::Kotlin, w) {
+      Some(t) if !((nc == 0x3A && w != "object") || (nc == 0x3D && self.at(a + 1) != 0x3D)) || t == Tok::Option => {
+        match w {
+          "package" | "import" => s.head = Head::Import
+          "class" | "interface" | "object" => s.head = Head::Class
+          "fun" => s.head = Head::Func
+          "val" | "var" => s.head = Head::None
+          _ => ()
+        }
+        return t
+      }
+      _ => ()
+    }
+  }
+  if s.head == Head::Class && f.kind != LexKind::Round || f.kind == LexKind::Angle {
+    return Tok::TypeName
+  }
+  if s.head == Head::Func && nc == 0x28 {
+    s.head = Head::None
+    return Tok::FunctionName
+  }
+  if nc == 0x28 || (nc == 0x7B && member) || (nc == 0x3C && self.generic_call(a)) {
+    return Tok::FunctionName
+  }
+  if s.pc == 0x3A || s.pw == "is" || s.pw == "as" || (nc == 0x3C && self.angle_type(a)) {
+    return Tok::TypeName
+  }
+  Tok::Plain
+}
+
+fn Lexer::php_name(self : Lexer, w : String, a : Int, nc : Int) -> Tok {
+  let s = self.s
+  let scoped = s.pc == 0x3A && s.pt == Tok::Operator
+  let arrow = s.pc == 3
+  if s.pc == 0x24 {
+    return if w == "this" { Tok::Option } else { Tok::Variable }
+  }
+  if s.pw == "function" || s.pw == "fn" {
+    return if w.starts_with("__") { Tok::Property } else { Tok::FunctionName }
+  }
+  if s.pw == "const" || (scoped && nc != 0x28 && is_constant_name(w)) {
+    return Tok::Option
+  }
+  if !arrow && !scoped && s.pc != 0x5C {
+    match known_word(Lang::Php, w) {
+      Some(t) => {
+        match w {
+          "namespace" => s.head = Head::Class
+          "use" => s.head = Head::Import
+          "class" | "interface" | "trait" | "enum" => s.head = Head::Class
+          _ => ()
+        }
+        return t
+      }
+      None => ()
+    }
+    if w == "php" && s.pw == "" && s.pc == 0x3F {
+      return Tok::Option
+    }
+  }
+  if s.head == Head::Class {
+    return if s.pw == "extends" || s.pw == "implements" || s.pc == 0x2C { Tok::FunctionName } else { Tok::TypeName }
+  }
+  if arrow {
+    return if nc == 0x28 { Tok::FunctionName } else { Tok::Variable }
+  }
+  if nc == 0x28 {
+    return if php_function(w) || s.pw == "new" || (s.pc == 0x5C) { Tok::Property } else { Tok::FunctionName }
+  }
+  if is_constant_name(w) || nc == 0x3D || nc == 0x3A && self.at(a + 1) != 0x3A {
+    return Tok::Option
+  }
+  Tok::Property
+}
+
+fn Lexer::rust_name(self : Lexer, f : LexFrame, w : String, e : Int, a : Int, nc : Int) -> Tok {
+  let s = self.s
+  let member = s.pc == 0x2E
+  if f.role == Role::EnumBody {
+    // (an attribute: `#[derive(Debug)]`)
+    return if starts_upper(w) { Tok::TypeName } else { Tok::Plain }
+  }
+  if !member {
+    match known_word(Lang::Rust, w) {
+      Some(t) => {
+        if w == "use" {
+          s.head = Head::Import
+        }
+        return t
+      }
+      None => ()
+    }
+  } else if w == "await" {
+    return Tok::Keyword
+  }
+  let path = nc == 0x3A && self.at(a + 1) == 0x3A
+  if path && !starts_upper(w) {
+    return Tok::FunctionName
+  }
+  if s.head == Head::Import {
+    return if starts_upper(w) { Tok::TypeName } else { Tok::Plain }
+  }
+  if path && !is_upper(self.at(a + 2)) && ((s.pc == 0x28 && s.pt == Tok::FunctionName) || (s.pc == 0x3A && s.pt == Tok::Operator) && f.kind == LexKind::Curly || (f.kind == LexKind::Round && f.flags == 1 && s.pc == 0x2C)) {
+    // (a call within a call's own brackets)
+    return Tok::FunctionName
+  }
+  if self.at(e) == 0x21 && self.at(e + 1) != 0x3D {
+    return Tok::FunctionName
+  }
+  if starts_upper(w) {
+    return if is_constant_name(w) { Tok::Option } else { Tok::TypeName }
+  }
+  if nc == 0x28 || (nc == 0x3C && s.pw == "fn") || (nc == 0x3A && self.says(a, "::<")) {
+    return Tok::FunctionName
+  }
+  if s.pw == "mod" {
+    return Tok::FunctionName
+  }
+  if member { Tok::Plain } else { Tok::Variable }
+}
+
+fn Lexer::python_name(self : Lexer, f : LexFrame, w : String, a : Int, nc : Int) -> Tok {
+  let s = self.s
+  let member = s.pc == 0x2E
+  if s.pw == "def" {
+    return Tok::FunctionName
+  }
+  if s.pw == "class" {
+    s.head = Head::Class
+    return Tok::TypeName
+  }
+  if s.pc == 0x40 || (member && s.pt == Tok::FunctionName && s.head == Head::Import) {
+    s.head = Head::Import
+    return Tok::FunctionName
+  }
+  if s.head == Head::Class && f.kind == LexKind::Round && nc != 0x3D {
+    return if w == "object" || w == "Exception" { Tok::Property } else { Tok::FunctionName }
+  }
+  let params = f.kind == LexKind::Round && f.role == Role::Params
+  if f.kind == LexKind::Round && nc == 0x3D && self.at(a + 1) != 0x3D && !params {
+    return Tok::Variable
+  }
+  if !member {
+    if w == "in" {
+      return if s.head == Head::Case { s.head = Head::None; Tok::Keyword } else { Tok::Storage }
+    }
+    if params && f.ty == 0 {
+      return Tok::Plain
+    }
+    if (w == "match" || w == "case") && s.pc == 0 && nc != 0x3D && nc != 0x2E && nc != 0x28 && nc != 0x3A {
+      return Tok::Keyword
+    }
+    match known_word(Lang::Python, w) {
+      Some(t) => {
+        if w == "for" {
+          s.head = Head::Case
+        }
+        return t
+      }
+      None => ()
+    }
+    if w.starts_with("__") && w.ends_with("__") {
+      return Tok::Property
+    }
+  }
+  if is_constant_name(w) && nc != 0x28 {
+    return Tok::Option
+  }
+  Tok::Plain
+}
+
+fn Lexer::ruby_name(self : Lexer, f : LexFrame, w : String, e : Int, a : Int, nc : Int) -> Tok {
+  let s = self.s
+  let member = s.pc == 0x2E
+  if s.pc == 0x40 {
+    return Tok::Variable
+  }
+  if s.pc == 0x3A && s.pt == Tok::Punct {
+    // (a symbol)
+    return Tok::Keyword
+  }
+  if s.pw == "def" || (member && s.head == Head::Func) {
+    s.head = if self.at(e) == 0x2E { Head::Func } else { Head::Alias }
+    return Tok::FunctionName
+  }
+  let params = s.head == Head::Alias
+  if self.at(e) == 0x3A && self.at(e + 1) != 0x3A && !f.tint {
+    return if params { Tok::Option } else { Tok::Keyword }
+  }
+  if !member {
+    match known_word(Lang::Ruby, w) {
+      Some(t) => {
+        if w == "class" || w == "module" {
+          s.head = Head::Class
+        }
+        return t
+      }
+      None => ()
+    }
+  }
+  if s.head == Head::Class {
+    return if s.pw == "class" || s.pw == "module" || (s.pc == 0x3A && s.pt == Tok::TypeName) { Tok::TypeName } else { Tok::FunctionName }
+  }
+  if member {
+    return if w == "new" { Tok::Keyword } else { Tok::FunctionName }
+  }
+  if starts_upper(w) {
+    let owner = nc == 0x2E || nc == 0x5B || (nc == 0x3A && self.at(a + 1) == 0x3A)
+    return if owner { Tok::Property } else { Tok::Variable }
+  }
+  if w == "__dir__" {
+    return Tok::Variable
+  }
+  if nc == 0x28 {
+    return Tok::FunctionName
+  }
+  if (nc == 0x3D && self.at(a + 1) != 0x3D && self.at(a + 1) != 0x7E && !params && s.pc != 0x2C && s.pc != 0x28) || f.role == Role::Params {
+    return Tok::Variable
+  }
+  Tok::Plain
+}
+
+fn Lexer::lua_name(self : Lexer, w : String, nc : Int) -> Tok {
+  let s = self.s
+  let member = s.pc == 0x2E || (s.pc == 0x3A)
+  if !member {
+    if s.pw == "goto" {
+      return Tok::Str
+    }
+    match known_word(Lang::Lua, w) {
+      Some(t) => {
+        if w == "function" {
+          s.head = Head::Func
+        }
+        return t
+      }
+      None => ()
+    }
+  }
+  if s.head == Head::Func {
+    if nc == 0x28 {
+      s.head = Head::None
+    }
+    return Tok::FunctionName
+  }
+  if nc == 0x28 {
+    return Tok::Property
+  }
+  if w == "_G" || w == "_VERSION" {
+    return Tok::Keyword
+  }
+  if member {
+    return if s.pt == Tok::Property { Tok::Property } else { Tok::FunctionName }
+  }
+  if nc == 0x3A {
+    return Tok::FunctionName
+  }
+  let f = self.top()
+  if nc == 0x3D && f.kind == LexKind::Curly && self.says(self.skip(self.word_end(self.i) + 0), "=") && self.says(self.skip(self.skip(self.word_end(self.i)) + 1), "function") {
+    return Tok::FunctionName
+  }
+  if f.kind == LexKind::Round && f.role == Role::Params { Tok::Plain } else { Tok::Variable }
+}
+
+fn Lexer::elixir_name(self : Lexer, w : String, e : Int, nc : Int) -> Tok {
+  let s = self.s
+  if s.pc == 0x3A && s.pt == Tok::Constant || s.pc == 0x40 {
+    return Tok::Constant
+  }
+  if s.pc != 0x2E {
+    if self.at(e) == 0x3A && self.at(e + 1) != 0x3A {
+      return Tok::Property
+    }
+    match known_word(Lang::Elixir, w) {
+      Some(t) => return t
+      None => ()
+    }
+  }
+  if nc == 0x28 || (s.pw == "def" || s.pw == "defp" || s.pw == "defmacro") {
+    return Tok::FunctionName
+  }
+  if starts_upper(w) {
+    return Tok::TypeName
+  }
+  if s.pc == 0x2E { Tok::Property } else { Tok::Variable }
+}
+
+fn Lexer::pion_name(self : Lexer, w : String, a : Int, nc : Int) -> Tok {
+  let s = self.s
+  if s.pc != 0x2E {
+    match known_word(Lang::Pion, w) {
+      Some(t) => return t
+      None => ()
+    }
+  }
+  if nc == 0x28 || (nc == 0x5B && s.pw == "fn") {
+    return Tok::FunctionName
+  }
+  if starts_upper(w) {
+    return Tok::TypeName
+  }
+  if s.pc == 0x2E {
+    return Tok::Property
+  }
+  let _ = a
+  Tok::Variable
+}
+
+// A mark: a bracket, an operator, a comma.
+fn Lexer::mark(self : Lexer, f : LexFrame, c : Int) -> Unit {
+  let i = self.i
+  let c1 = self.at(i + 1)
+  let lang = f.lang
+  let script = lang == Lang::Ts || lang == Lang::Tsx || lang == Lang::Js
+  match c {
+    0x28 => {
+      let role = self.round_role(f)
+      let types = script && (f.ty > 0 || f.kind == LexKind::Angle)
+      let receiver = self.s.pw == "func"
+      let of_type = self.s.pw == "typeof" || self.s.pw == "default" || self.s.pw == "sizeof"
+      self.to(i + 1, if lang == Lang::Lua && role == Role::Params { Tok::Punct } else { bracket_tok(lang, true, self.s.pt) })
+      self.open(LexKind::Round, role=if types { Role::Params } else { role })
+      if types {
+        self.top().flags = 1
+      }
+      if lang == Lang::Lua {
+        self.s.head = Head::None
+      }
+      if lang == Lang::Go && receiver {
+        self.top().flags = 2
+      }
+      if lang == Lang::CSharp && of_type {
+        self.top().flags = 1
+      }
+      let calls = lang == Lang::Rust && self.s.pt == Tok::FunctionName && self.at(i - 1) != 0x21
+      if calls {
+        self.top().flags = 1
+      }
+      self.was(c, if calls { Tok::FunctionName } else { Tok::Punct })
+    }
+    0x5B => {
+      let attr = lang == Lang::CSharp && !self.after_value() || (lang == Lang::Rust && self.s.pc == 0x23)
+      // (Go's `[]T` and `map[K]V`: what follows its end is a type)
+      let types = lang == Lang::Go && (!self.after_value() || c1 == 0x5D) || (lang == Lang::Go && self.s.pw == "map") || (script && f.ty > 0)
+      self.to(i + 1, if script || lang == Lang::Php { Tok::Punct } else { bracket_tok(lang, false, self.s.pt) })
+      let part = lang == Lang::Swift && self.after_value() && !is_blank(self.at(i - 1))
+      let swift = part || (lang == Lang::Swift && (self.s.pc == 0x2 || self.s.pc == 0x3C || (self.s.pc == 0x3A && !(f.kind == LexKind::Round && f.role != Role::Params))))
+      if lang == Lang::Swift && !swift {
+        self.tok_last(i, Tok::Plain)
+      }
+      self.open(LexKind::Square, role=if attr && lang == Lang::Rust { Role::EnumBody } else { Role::Other })
+      if swift {
+        self.top().flags = if part { 2 } else { 1 }
+      }
+      if attr || types {
+        self.top().flags = 1
+      }
+      if script && f.ty > 0 {
+        self.top().ty = 1
+      }
+      self.was(c, Tok::Punct)
+    }
+    0x7B => {
+      let role = self.curly_role(f)
+      self.to(i + 1, bracket_tok(lang, false, self.s.pt))
+      self.open(LexKind::Curly, role~)
+      if !(self.s.head == Head::Import && (lang == Lang::Rust || (script && role == Role::Pattern))) {
+        self.s.head = Head::None
+      }
+      self.was(c, Tok::Punct)
+    }
+    0x29 | 0x5D | 0x7D => {
+      let types = self.top().flags == 1
+      let pattern = script && c == 0x7D && self.top().role == Role::Pattern && self.s.head != Head::Import
+      let plain = lang == Lang::Swift && c == 0x5D && self.top().flags == 0 || (lang == Lang::Lua && self.top().role == Role::Params && c == 0x29)
+      self.to(i + 1, if plain { if lang == Lang::Lua { Tok::Punct } else { Tok::Plain } } else { bracket_tok(lang, c == 0x29, self.s.pt) })
+      self.close(if c == 0x29 { LexKind::Round } else if c == 0x5D { LexKind::Square } else { LexKind::Curly })
+      self.was(c, if types { Tok::TypeName } else { Tok::Punct })
+      if c == 0x7D && lang != Lang::Go && lang != Lang::Rust {
+        self.s.head = if pattern { Head::Decl } else { Head::None }
+      }
+    }
+    0x3B => {
+      self.to(i + 1, if lang == Lang::Rust || lang == Lang::Go || bracket_tok(lang, false, Tok::Plain) == Tok::Punct { Tok::Punct } else { Tok::Plain })
+      f.ty = 0
+      f.asks = 0
+      self.begin()
+    }
+    0x2C => {
+      let listed = f.kind == LexKind::Square && f.flags == 1 && script
+      self.to(i + 1, if lang == Lang::Kotlin || (lang == Lang::Lua && f.role != Role::Params) || (lang == Lang::Swift && f.kind != LexKind::Angle && (f.kind != LexKind::Curly || f.role == Role::EnumBody)) { Tok::Plain } else { Tok::Punct })
+      if !listed {
+        f.ty = 0
+      }
+      self.was(c, Tok::Punct)
+    }
+    0x3C => {
+      if script && self.jsx_begins(f, i, c1) {
+        return
+      }
+      let types = match lang {
+        Lang::Ts | Lang::Tsx | Lang::Js => f.ty > 0 || f.kind == LexKind::Angle || self.s.head == Head::Class || self.s.head == Head::Interface || self.s.head == Head::Alias || self.generic_call(i)
+        Lang::Rust => self.s.pt == Tok::TypeName || self.s.pw == "impl" || self.s.pc == 0x3A || (self.s.pt == Tok::FunctionName && self.angle_type(i))
+        Lang::Java | Lang::CSharp | Lang::Kotlin | Lang::Swift => c1 != 0x3C && c1 != 0x3D && self.angle_type(i)
+        Lang::Cpp => self.s.pw == "template" || (c1 != 0x3C && c1 != 0x3D && !is_blank(c1) && self.angle_type(i))
+        _ => false
+      }
+      if types {
+        let named = (lang == Lang::Swift && self.s.pt == Tok::FunctionName) || (lang == Lang::Cpp && self.s.pw == "template")
+        self.to(i + 1, if lang == Lang::Cpp && !named { Tok::Storage } else if (lang == Lang::Kotlin || lang == Lang::Swift) && !named { Tok::Plain } else { Tok::Punct })
+        self.open(LexKind::Angle)
+        if named {
+          self.top().flags = 4
+        }
+        self.was(c, Tok::Punct)
+        return
+      }
+      self.operator(f, c, c1)
+    }
+    0x3E => {
+      if f.kind == LexKind::Angle {
+        let named = f.flags == 4
+        self.to(i + 1, if lang == Lang::Cpp && !named { Tok::Storage } else if (lang == Lang::Kotlin || lang == Lang::Swift) && !named { Tok::Plain } else { Tok::Punct })
+        self.close(LexKind::Angle)
+        self.was(if named && lang == Lang::Swift { 0x61 } else { c }, if named && lang == Lang::Swift { Tok::FunctionName } else { Tok::TypeName })
+        return
+      }
+      self.operator(f, c, c1)
+    }
+    _ => self.operator(f, c, c1)
+  }
+}
+
+// (a bracket's colour: Shiki's grammars of Kotlin, Lua and Swift leave some of theirs plain)
+fn bracket_tok(lang : Lang, round : Bool, before : Tok) -> Tok {
+  let _ = before
+  let _ = round
+  match lang {
+    Lang::Kotlin | Lang::Lua => Tok::Plain
+    _ => Tok::Punct
+  }
+}
+
+fn Lexer::round_role(self : Lexer, f : LexFrame) -> Role {
+  let s = self.s
+  match f.lang {
+    Lang::Python => if s.pt == Tok::FunctionName && s.head != Head::Class && s.head != Head::Import { Role::Params } else { Role::Other }
+    Lang::Lua => if s.pw == "function" || s.pt == Tok::FunctionName { Role::Params } else { Role::Other }
+    Lang::Swift => if s.pw == "init" || (s.pt == Tok::FunctionName && s.pc == 0x61) { Role::Params } else { Role::Other }
+    Lang::C | Lang::Cpp => if s.pt == Tok::FunctionName && f.kind != LexKind::Round && (f.kind == LexKind::Base || f.role == Role::ClassBody) { Role::Params } else if s.pc == 0x5D { Role::Params } else { Role::Other }
+    _ => Role::Other
+  }
+}
+
+fn Lexer::curly_role(self : Lexer, f : LexFrame) -> Role {
+  let s = self.s
+  match f.lang {
+    Lang::Ts | Lang::Tsx | Lang::Js => {
+      match s.head {
+        Head::Class if f.ty == 0 => return Role::ClassBody
+        Head::Interface => return Role::TypeBody
+        Head::Enum => return Role::EnumBody
+        _ => ()
+      }
+      if f.kind == LexKind::Angle {
+        return Role::TypeBody
+      }
+      if f.ty > 0 {
+        let begun = s.pc == 0x3A || s.pc == 0x7C || s.pc == 0x26 || s.pc == 0x2C || s.pc == 0x3D || s.pc == 0x28 || s.pc == 2 || s.pc == 0x5B
+        if begun {
+          return Role::TypeBody
+        }
+        f.ty = 0
+        return Role::Other
+      }
+      if s.pc == 0x61 && (s.head == Head::Decl || s.head == Head::Import) && s.pt != Tok::Variable {
+        return Role::Pattern
+      }
+      if f.kind == LexKind::Hole && s.pc == 0 {
+        return Role::Object
+      }
+      match s.pc {
+        0x3D | 0x28 | 0x2C | 0x3A | 0x5B | 0x3F | 0x26 | 0x7C | 1 => if s.head == Head::Case && s.pc == 0x3A { Role::Other } else { Role::Object }
+        0x61 => if s.pw == "return" || s.pw == "default" || s.pw == "in" || s.pw == "of" || s.pw == "yield" || s.pw == "throw" { Role::Object } else { Role::Other }
+        _ => Role::Other
+      }
+    }
+    Lang::Swift | Lang::CSharp | Lang::Java => if s.head == Head::Enum { Role::EnumBody } else { Role::Other }
+    Lang::C | Lang::Cpp => if s.head == Head::Enum { Role::EnumBody } else if s.head == Head::Class || s.pw == "struct" { Role::ClassBody } else if f.kind == LexKind::Base && (s.pt == Tok::FunctionName && s.pc == 0x61 || s.pc == 0x22) { Role::ClassBody } else { Role::Other }
+    _ => Role::Other
+  }
+}
+
+// An operator, or a mark that is no bracket.
+fn Lexer::operator(self : Lexer, f : LexFrame, c : Int, c1 : Int) -> Unit {
+  let i = self.i
+  let lang = f.lang
+  let s = self.s
+  let c2 = self.at(i + 2)
+  if lang == Lang::CSharp && c == 0x3D && c1 == 0x3E {
+    self.to(i + 2, Tok::Operator)
+    self.was(c1, Tok::Operator)
+    return
+  }
+  if lang == Lang::Php && c == 0x3C && is_blank(c1) {
+    self.to(i + 1, Tok::Operator)
+    self.was(c, Tok::Operator)
+    return
+  }
+  match lang {
+    Lang::Ts | Lang::Tsx | Lang::Js => {
+      match c {
+        0x3D if c1 == 0x3E => {
+          self.to(i + 2, Tok::Punct)
+          if f.ty == 2 {
+            f.ty = 0
+          }
+          self.was(2, Tok::Punct)
+          return
+        }
+        0x3D if c1 != 0x3D => {
+          self.to(i + 1, Tok::Punct)
+          f.ty = if s.head == Head::Alias { 1 } else { 0 }
+          if s.head == Head::Alias {
+            s.head = Head::None
+          }
+          self.was(c, Tok::Punct)
+          return
+        }
+        0x2E => {
+          if c1 == 0x2E && c2 == 0x2E {
+            self.to(i + 3, Tok::Punct)
+            self.was(1, Tok::Punct)
+          } else {
+            let t = s.pt
+            self.to(i + 1, Tok::Punct)
+            self.was(c, t)
+          }
+          return
+        }
+        0x3A => {
+          if f.asks > 0 && f.ty == 0 {
+            f.asks -= 1
+            self.to(i + 1, Tok::Operator)
+          } else {
+            self.to(i + 1, Tok::Punct)
+            if s.head == Head::Case {
+              s.head = Head::None
+            } else if f.role == Role::Object {
+              ()
+            } else if s.pc == 0x29 {
+              f.ty = 2
+            } else if f.kind == LexKind::Round || f.role == Role::ClassBody || f.role == Role::TypeBody || s.head == Head::Decl {
+              f.ty = 1
+            }
+          }
+          self.was(c, Tok::Punct)
+          return
+        }
+        0x3F => {
+          if c1 == 0x2E && !is_digit(c2) {
+            self.to(i + 2, Tok::Punct)
+            self.was(0x2E, Tok::Punct)
+          } else if c1 == 0x3F {
+            self.to(i + (if c2 == 0x3D { 3 } else { 2 }), Tok::Operator)
+            self.was(0x3F, Tok::Operator)
+          } else {
+            self.to(i + 1, Tok::Operator)
+            let next = self.at(self.skip(i + 1))
+            if next == 0x3A || next == 0x29 || next == 0x2C || next == 0x3B || (next == 0x28 && (f.role == Role::ClassBody || f.role == Role::TypeBody) && f.ty == 0 && f.kind == LexKind::Curly) {
+              // (an optional one: what comes before is still the name)
+              s.pc = 0x61
+            } else {
+              if f.ty == 0 {
+                f.asks += 1
+              }
+              self.was(c, Tok::Operator)
+            }
+          }
+          return
+        }
+        0x3C | 0x3E if c1 != c => {
+          self.to(i + (if c1 == 0x3D { 2 } else { 1 }), Tok::Punct)
+          self.was(c, Tok::Punct)
+          return
+        }
+        0x7C | 0x26 if f.ty > 0 || f.kind == LexKind::Angle || (s.pc == 0 && c1 != c) => {
+          self.to(i + 1, Tok::Punct)
+          if f.ty == 0 && f.kind != LexKind::Angle {
+            // (a type that goes on on the next line)
+            f.ty = 1
+          }
+          self.was(c, Tok::Punct)
+          return
+        }
+        0x23 if is_ident_start(c1) => {
+          let e = self.word_end(i + 1)
+          let a = self.skip(e)
+          self.to(e, if self.at(a) == 0x28 || self.arrow_value(a, self.at(a)) { Tok::FunctionName } else { Tok::Variable })
+          self.was(0x61, Tok::Variable)
+          return
+        }
+        0x2A if s.pw == "function" || s.pw == "yield" || s.pw == "async" => {
+          self.to(i + 1, Tok::Keyword)
+          return
+        }
+        _ => ()
+      }
+    }
+    Lang::Rust => {
+      if c == 0x2E && c1 == 0x2E {
+        // (a range: what follows is no member)
+        self.to(i + (if c2 == 0x3D { 3 } else { 2 }), Tok::Operator)
+        self.was(0x3D, Tok::Operator)
+        return
+      }
+      if (c == 0x3C || c == 0x3E) && is_blank(c1) && is_blank(self.at(i - 1)) {
+        self.to(i + 1, Tok::Operator)
+        self.was(c, Tok::Operator)
+        return
+      }
+      if c1 == 0x3D && (c == 0x2B || c == 0x2D || c == 0x2A || c == 0x2F || c == 0x25) {
+        self.to(i + 2, Tok::Punct)
+        self.was(c, Tok::Operator)
+        return
+      }
+      if c1 == 0x3D && c != 0x3A || (c1 == c && (c == 0x26 || c == 0x7C || c == 0x3C || c == 0x3E)) {
+        self.to(i + 2, Tok::Operator)
+        self.was(c, Tok::Operator)
+        return
+      }
+      let t = match c {
+        0x3D if c1 != 0x3E => Tok::Punct
+        0x3C | 0x3E => Tok::Punct
+        0x23 => Tok::Punct
+        _ => Tok::Operator
+      }
+      if c == 0x23 && c1 == 0x21 {
+        self.to(i + 2, Tok::Punct)
+        self.was(c, Tok::Punct)
+        return
+      }
+      if c == 0x2D && c1 == 0x3E || c == 0x3D && c1 == 0x3E || c == 0x3A && c1 == 0x3A {
+        self.to(i + 2, Tok::Operator)
+        self.was(c1, Tok::Operator)
+        return
+      }
+      self.to(i + 1, t)
+      self.was(c, t)
+      return
+    }
+    Lang::Go => {
+      if c == 0x2E {
+        let t = s.pt
+        if c1 == 0x2E && c2 == 0x2E {
+          self.to(i + 3, Tok::Operator)
+          self.was(0x2A, Tok::TypeName)
+        } else {
+          self.to(i + 1, Tok::Punct)
+          self.was(c, t)
+        }
+        return
+      }
+      if (c == 0x3D && c1 != 0x3D) || (c == 0x3A) {
+        self.to(i + (if c == 0x3A && c1 == 0x3D { 2 } else { 1 }), Tok::Punct)
+        self.was(0x3D, Tok::Punct)
+        return
+      }
+      if c == 0x2A {
+        // (a pointer: after a name, a bracket or a comma, close to what follows)
+        let types = !is_blank(c1) && (is_blank(self.at(i - 1)) || !self.after_value())
+        self.to(i + 1, Tok::Operator)
+        self.was(c, if types && s.pc != 0x3D && s.pc != 0 { Tok::TypeName } else { Tok::Operator })
+        return
+      }
+    }
+    Lang::Java => {
+      match c {
+        0x2E | 0x40 => {
+          let t = if c == 0x40 { Tok::Storage } else { s.pt }
+          self.to(i + 1, Tok::Punct)
+          self.was(c, t)
+          return
+        }
+        0x3D if c1 != 0x3D => {
+          self.to(i + 1, Tok::Punct)
+          self.was(c, Tok::Punct)
+          return
+        }
+        0x2D if c1 == 0x3E => {
+          self.to(i + 2, Tok::Punct)
+          self.was(2, Tok::Punct)
+          return
+        }
+        0x3A if c1 == 0x3A => {
+          self.to(i + 2, Tok::Keyword)
+          self.was(0x2E, Tok::Punct)
+          return
+        }
+        0x3F | 0x3A => {
+          self.to(i + 1, Tok::Keyword)
+          self.was(c, Tok::Keyword)
+          return
+        }
+        _ => ()
+      }
+    }
+    Lang::C | Lang::Cpp => {
+      match c {
+        0x2E => {
+          let named = s.pc == 0x7B || s.pc == 0x2C || s.pc == 0
+          self.to(i + 1, if named { Tok::Plain } else { Tok::Punct })
+          self.was(c, if named { Tok::Plain } else { Tok::Punct })
+          return
+        }
+        0x23 => {
+          self.to(i + 1, if s.directive { Tok::Variable } else { Tok::Punct })
+          self.was(c, Tok::Punct)
+          return
+        }
+        0x5C if i == self.eol - 1 => {
+          self.to(i + 1, Tok::Option)
+          return
+        }
+        0x2D if c1 == 0x3E => {
+          self.to(i + 2, Tok::Punct)
+          self.was(3, Tok::Punct)
+          return
+        }
+        0x3D if c1 != 0x3D => {
+          self.to(i + 1, Tok::Punct)
+          self.was(c, Tok::Punct)
+          return
+        }
+        0x3A if c1 == 0x3A => {
+          self.to(i + 2, Tok::Punct)
+          self.was(2, Tok::Punct)
+          return
+        }
+        0x3A => {
+          if f.asks > 0 {
+            f.asks -= 1
+            self.to(i + 1, Tok::Operator)
+          } else {
+            self.to(i + 1, Tok::Punct)
+          }
+          self.was(c, Tok::Punct)
+          return
+        }
+        0x3F => {
+          f.asks += 1
+          self.to(i + 1, Tok::Operator)
+          self.was(c, Tok::Operator)
+          return
+        }
+        _ => ()
+      }
+    }
+    Lang::CSharp => {
+      match c {
+        0x2E => {
+          let t = s.pt
+          self.to(i + 1, Tok::Punct)
+          self.was(c, t)
+          return
+        }
+        0x3D if c1 != 0x3D && c1 != 0x3E => {
+          self.to(i + 1, Tok::Punct)
+          self.was(c, Tok::Punct)
+          return
+        }
+        0x3A => {
+          if f.kind == LexKind::Hole {
+            // (what comes after in a string's hole is its format)
+            self.to(i + 1, Tok::Operator)
+            let mut e = i + 1
+            while e < self.eol && self.at(e) != 0x7D && self.at(e) != 0x22 {
+              e += 1
+            }
+            self.to(e, Tok::Str)
+            return
+          }
+          if f.asks > 0 {
+            f.asks -= 1
+            self.to(i + 1, Tok::Operator)
+          } else {
+            self.to(i + 1, Tok::Punct)
+          }
+          if s.head == Head::Case {
+            s.head = Head::None
+          }
+          self.was(c, Tok::Punct)
+          return
+        }
+        0x3F => {
+          let types = !is_blank(self.at(i - 1)) && (self.after_value() || self.after_type()) && c1 != 0x2E && c1 != 0x3F && is_blank(c1)
+          if types {
+            self.to(i + 1, Tok::Punct)
+            self.was(c, Tok::Punct)
+            return
+          }
+          if c1 == 0x2E {
+            self.to(i + 1, Tok::Operator)
+            return
+          }
+          if c1 != 0x3F {
+            f.asks += 1
+          }
+        }
+        _ => ()
+      }
+    }
+    Lang::Swift => {
+      match c {
+        0x2E if c1 != 0x2E => {
+          let t = s.pt
+          self.to(i + 1, Tok::Plain)
+          self.was(c, t)
+          return
+        }
+        0x3A => {
+          let label = f.kind == LexKind::Round && s.pt == Tok::Property && f.role != Role::Params
+          let entry = (f.kind == LexKind::Square && f.flags != 1) || (is_blank(c1) && is_blank(self.at(i - 1)))
+          self.to(i + 1, if entry { Tok::Operator } else if label || f.kind == LexKind::Square || s.head == Head::Class || s.head == Head::Enum || s.head == Head::Case { Tok::Punct } else { Tok::Plain })
+          self.was(c, Tok::Punct)
+          return
+        }
+        0x40 => {
+          self.to(i + 1, Tok::Punct)
+          self.was(c, Tok::Punct)
+          return
+        }
+        0x2D if c1 == 0x3E && f.kind == LexKind::Round => {
+          self.to(i + 2, Tok::Punct)
+          self.was(2, Tok::Punct)
+          return
+        }
+        0x2D if is_digit(c1) && !self.after_value() => {
+          self.to(i + 1, Tok::Number)
+          self.was(c, Tok::Number)
+          return
+        }
+        0x3D if c1 != 0x3D && f.role == Role::Params => {
+          self.to(i + 1, Tok::Punct)
+          self.was(c, Tok::Punct)
+          return
+        }
+        0x3F if c1 != 0x3F && !is_blank(self.at(i - 1)) => {
+          self.to(i + 1, if s.pw == "try" || s.pw == "as" || c1 == 0x28 || c1 == 0x2E { Tok::Operator } else { Tok::Punct })
+          if s.pw == "try" || s.pw == "as" {
+            self.was(c, Tok::Operator)
+            return
+          }
+          self.was(0x61, Tok::Property)
+          return
+        }
+        _ => ()
+      }
+    }
+    Lang::Kotlin => {
+      match c {
+        0x2E if c1 != 0x2E => {
+          let t = if s.head == Head::Import { Tok::FunctionName } else if s.pt == Tok::TypeName && s.pc == 0x61 { Tok::TypeName } else { Tok::Plain }
+          self.to(i + 1, t)
+          self.was(c, t)
+          return
+        }
+        0x2A if s.head == Head::Import => {
+          self.to(i + 1, Tok::Option)
+          self.was(c, Tok::Option)
+          return
+        }
+        0x3A | 0x3F => {
+          self.to(i + 1, Tok::Plain)
+          self.was(c, Tok::Plain)
+          return
+        }
+        0x40 if is_ident_char(self.at(i - 1)) && s.pc == 0x61 => {
+          // (`this@Name`)
+          self.to(self.word_end(i + 1), Tok::Option)
+          self.was(0x61, Tok::Option)
+          return
+        }
+        0x40 => {
+          self.to(i + 1, Tok::TypeName)
+          self.was(c, Tok::TypeName)
+          return
+        }
+        0x3D if c1 != 0x3D => {
+          self.to(i + 1, Tok::Punct)
+          self.was(c, Tok::Punct)
+          return
+        }
+        0x2D if c1 == 0x3E => {
+          self.to(i + 2, Tok::Punct)
+          self.was(2, Tok::Punct)
+          return
+        }
+        _ => ()
+      }
+    }
+    Lang::Php => {
+      match c {
+        0x24 | 0x5C => {
+          self.to(i + 1, Tok::Punct)
+          self.was(c, Tok::Punct)
+          return
+        }
+        0x2D if c1 == 0x3E => {
+          self.to(i + 2, Tok::Operator)
+          self.was(3, Tok::Operator)
+          return
+        }
+        0x3A if c1 == 0x3A => {
+          self.to(i + 2, Tok::Operator)
+          self.was(c, Tok::Operator)
+          return
+        }
+        0x3C if self.says(i, "<?") => {
+          self.to(i + 2, Tok::Storage)
+          self.was(0x3F, Tok::Storage)
+          return
+        }
+        0x3A => {
+          self.to(i + 1, if s.pc == 0x29 && !is_blank(self.at(i - 1)) { Tok::Operator } else { Tok::Punct })
+          self.was(0x3F, Tok::Punct)
+          return
+        }
+        0x3D if c1 == 0x3E => {
+          self.to(i + 2, if s.pc == 0x29 { Tok::Punct } else { Tok::Operator })
+          self.was(2, Tok::Punct)
+          return
+        }
+        0x3D if c1 != 0x3D => {
+          self.to(i + 1, Tok::Punct)
+          self.was(c, Tok::Punct)
+          return
+        }
+        0x3C | 0x3E if c1 != c && c1 != 0x3D => {
+          self.to(i + 1, Tok::Punct)
+          self.was(c, Tok::Punct)
+          return
+        }
+        _ => ()
+      }
+    }
+    Lang::Python => {
+      match c {
+        0x2E | 0x40 => {
+          let t = s.pt
+          self.to(i + 1, Tok::Punct)
+          self.was(c, t)
+          return
+        }
+        0x3A => {
+          self.to(i + 1, Tok::Punct)
+          if c1 == 0x3D {
+            self.to(i + 2, Tok::Punct)
+          }
+          if f.role == Role::Params {
+            f.ty = 1
+          }
+          self.was(c, Tok::Punct)
+          return
+        }
+        0x3D if c1 != 0x3D => {
+          self.to(i + 1, Tok::Punct)
+          if f.role == Role::Params {
+            f.ty = 1
+          }
+          self.was(c, Tok::Punct)
+          return
+        }
+        0x2D if c1 == 0x3E => {
+          self.to(i + 2, Tok::Punct)
+          self.was(2, Tok::Punct)
+          return
+        }
+        0x21 if f.kind == LexKind::Hole && is_ident_start(c1) && c1 != 0x3D => {
+          self.to(self.word_end(i + 1), Tok::Storage)
+          return
+        }
+        _ => ()
+      }
+    }
+    Lang::Ruby => {
+      match c {
+        0x2E => {
+          if c1 == 0x2E {
+            self.to(i + (if c2 == 0x2E { 3 } else { 2 }), Tok::Punct)
+            self.was(0x3D, Tok::Punct)
+            return
+          }
+          self.to(i + 1, Tok::Punct)
+          self.was(c, Tok::Punct)
+          return
+        }
+        0x26 if c1 == 0x2E => {
+          self.to(i + 2, Tok::Punct)
+          self.was(0x2E, Tok::Punct)
+          return
+        }
+        0x3A if c1 == 0x3A => {
+          let t = if s.head == Head::Class && s.pt == Tok::TypeName { Tok::TypeName } else { Tok::Plain }
+          self.to(i + 2, Tok::Punct)
+          self.was(c, t)
+          return
+        }
+        0x3A => {
+          // (a symbol's colon, or the one after a key)
+          self.to(i + 1, Tok::Punct)
+          self.was(if is_ident_start(c1) || c1 == 0x22 { c } else { 0x2C }, Tok::Punct)
+          return
+        }
+        0x40 => {
+          self.to(i + (if c1 == 0x40 { 2 } else { 1 }), Tok::Punct)
+          self.was(c, Tok::Punct)
+          return
+        }
+        0x24 => {
+          self.to(i + 1, Tok::Punct)
+          self.to(self.word_end(i + 1), Tok::Variable)
+          self.was(0x61, Tok::Variable)
+          return
+        }
+        0x7C if c1 != 0x7C && (s.pc == 0x7B || s.pw == "do" || f.role == Role::Params) => {
+          // (a block's parameters)
+          self.to(i + 1, Tok::Punct)
+          f.role = if f.role == Role::Params { Role::Other } else { Role::Params }
+          self.was(0x2C, Tok::Punct)
+          return
+        }
+        0x3D if c1 == 0x7E => {
+          self.to(i + 2, Tok::Plain)
+          self.was(c, Tok::Plain)
+          return
+        }
+        0x3D if c1 != 0x3D => {
+          self.to(i + (if c1 == 0x3E { 2 } else { 1 }), Tok::Punct)
+          self.was(c, Tok::Punct)
+          return
+        }
+        0x2B | 0x2D | 0x2A | 0x7C if c1 == 0x3D => {
+          self.to(i + 2, Tok::Punct)
+          self.was(0x3D, Tok::Punct)
+          return
+        }
+        0x3C if s.head == Head::Class => {
+          self.to(i + 1, Tok::Punct)
+          self.was(c, Tok::Punct)
+          return
+        }
+        _ => ()
+      }
+    }
+    Lang::Lua => {
+      if c == 0x2E && c1 == 0x2E {
+        let more = c2 == 0x2E
+        self.to(i + (if more { 3 } else { 2 }), if more { if f.role == Role::Params { Tok::Plain } else { Tok::Keyword } } else { Tok::Operator })
+        self.was(if more { 0x30 } else { 0x2B }, Tok::Operator)
+        return
+      }
+      if c == 0x3A && c1 == 0x3A {
+        // (`::label::`)
+        let e = self.word_end(i + 2)
+        self.to(i + 2, Tok::Punct)
+        self.to(e, Tok::Str)
+        self.to(if self.says(e, "::") { e + 2 } else { e }, Tok::Punct)
+        self.begin()
+        return
+      }
+      if c == 0x2E || c == 0x3A {
+        let t = s.pt
+        self.to(i + 1, if t == Tok::Property && c == 0x2E { Tok::Property } else { Tok::Plain })
+        self.was(c, t)
+        return
+      }
+    }
+    Lang::Elixir => {
+      if (c == 0x3A || c == 0x40) && is_ident_start(c1) {
+        self.to(i + 1, Tok::Constant)
+        self.was(c, Tok::Constant)
+        return
+      }
+      if c == 0x2E {
+        self.to(i + 1, Tok::Punct)
+        self.was(c, Tok::Punct)
+        return
+      }
+    }
+    _ => {
+      if c == 0x2E {
+        self.to(i + 1, Tok::Punct)
+        self.was(c, Tok::Punct)
+        return
+      }
+    }
+  }
+  let t = match c {
+    0x3D | 0x2B | 0x2A | 0x25 | 0x21 | 0x26 | 0x7C | 0x3C | 0x3E | 0x2D | 0x2F | 0x3F | 0x5E | 0x7E => Tok::Operator
+    0x23 if lang == Lang::Lua => Tok::Operator
+    0x2E if lang != Lang::Ts && lang != Lang::Tsx && lang != Lang::Js => Tok::Operator
+    _ => Tok::Punct
+  }
+  let mut e = i + 1
+  if t == Tok::Operator {
+    if c1 == 0x3D || (c1 == c && c != 0x7E) {
+      e += 1
+      if self.at(e) == 0x3D || (self.at(e) == c && c != 0x2A && c != 0x21) {
+        e += 1
+      }
+    }
+    // (an assignment that adds is no operator to the grammars of these)
+    let adds = c1 == 0x3D && c2 != 0x3D && c != 0x3D && c != 0x21 && c != 0x3C && c != 0x3E
+    if adds && (lang == Lang::Python || lang == Lang::Kotlin || lang == Lang::Go || lang == Lang::Java || lang == Lang::Php) || (lang == Lang::Ruby && c == 0x3C && c1 == c) || (lang == Lang::CSharp && (c == 0x3C || c == 0x3E) && c1 != c) || (lang == Lang::Rust && adds) {
+      self.to(e, Tok::Punct)
+      self.was(c, Tok::Punct)
+      return
+    }
+  }
+  self.to(e, t)
+  self.was(c, t)
+}

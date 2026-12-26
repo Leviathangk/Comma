@@ -11,6 +11,7 @@ pub let COMMA_CONTEXT_MARKER : String = "[[comma-context]]"
 pub let COMMA_PROTOCOL_MARKER : String = "[[comma-protocol]]"
 pub let ATTACHED_FILES_HEADER : String = "Attached files in your workspace:"
 pub let ATTACHED_LOCAL_FILES_HEADER : String = "Attached local files on the sender's computer:"
+let LOCAL_PATH_MARKER : String = " (local path: "
 pub let ATTACHED_ONLY_TEXT : String = "I've attached some files:"
 pub let QUOTED_TEXT_HEADER : String = "Quoted from this conversation:"
 pub let ATTACHED_TEXT_HEADER : String = "Attached text"
@@ -181,7 +182,7 @@ pub fn is_internal_app_event(event_type : String) -> Bool {
   event_type == "provider.status" ||
   event_type == "provider.message" ||
   event_type == "message.redelivery" ||
-  event_type == "device_setup_offer.updated"
+  event_type == DEVICE_SETUP_OFFER_UPDATED
 }
 
 ///|
@@ -346,9 +347,26 @@ pub fn SalixMessage::is_runtime_hidden(self : SalixMessage) -> Bool {
 }
 
 ///|
-/// Visible text of a message: joins `text` content blocks while skipping `fallback_for: "question"` / `"mac_app_item"`
-/// blocks when the message carries a structured block of that kind, and reading `platform_message.content` when present.
-pub fn SalixMessage::visible_text(self : SalixMessage) -> String {
+/// A piece of what a message says, in its order: its words, or a device setup offer among them.
+pub enum MessagePiece {
+  Words(String)
+  SetupOffer(DeviceSetupOffer)
+}
+
+// (the agent whose blocks they are: a platform message's own, else an agent's message's (`deriveBlockViews`
+// `sourceAgentId`))
+fn blocks_from_agent(m : SalixMessage) -> Bool {
+  if m.from_platform() {
+    return match m.raw.get("platform_message") { Some(pm) => pm.get_str("agent_id").unwrap_or("") != ""; None => false }
+  }
+  m.actor_type == "agent" && m.agent_id.unwrap_or("") != ""
+}
+
+///|
+/// What a message says: its `text` content blocks, without the `fallback_for: "question"` / `"mac_app_item"` ones when
+/// it carries a structured block of that kind, and an agent's device setup offers between them; `platform_message.content`
+/// when present.
+pub fn SalixMessage::visible_pieces(self : SalixMessage) -> Array[MessagePiece] {
   let blocks = match self.raw.get("platform_message") {
     Some(pm) =>
       match pm.get("content") {
@@ -356,13 +374,13 @@ pub fn SalixMessage::visible_text(self : SalixMessage) -> String {
         _ =>
           match self.raw.get("content") {
             Some(json::Json::Array(arr)) => arr
-            _ => return self.text()
+            _ => return [MessagePiece::Words(self.text())]
           }
       }
     None =>
       match self.raw.get("content") {
         Some(json::Json::Array(arr)) => arr
-        _ => return self.text()
+        _ => return [MessagePiece::Words(self.text())]
       }
   }
   let mut has_question = false
@@ -375,17 +393,37 @@ pub fn SalixMessage::visible_text(self : SalixMessage) -> String {
       has_mac_app = true
     }
   }
-  let sb = StringBuilder::new()
+  let out : Array[MessagePiece] = []
   for b in blocks {
-    if b.get_str("type").unwrap_or("") == "text" {
+    let ty = b.get_str("type").unwrap_or("")
+    if ty == "text" {
       let fb = b.get_str("fallback_for").unwrap_or("")
       if (fb == "question" && has_question) || (fb == "mac_app_item" && has_mac_app) {
         continue
       }
       match b.get_str("text") {
-        Some(t) => sb.write_string(t)
+        Some(t) => out.push(MessagePiece::Words(t))
         None => ()
       }
+    } else if ty == DEVICE_SETUP_OFFER && blocks_from_agent(self) {
+      // (only an agent's message offers a setup)
+      match decode_device_setup_offer(b) {
+        Some(offer) => out.push(MessagePiece::SetupOffer(offer))
+        None => ()
+      }
+    }
+  }
+  out
+}
+
+///|
+/// Visible text of a message: the words among its `visible_pieces`.
+pub fn SalixMessage::visible_text(self : SalixMessage) -> String {
+  let sb = StringBuilder::new()
+  for p in self.visible_pieces() {
+    match p {
+      MessagePiece::Words(t) => sb.write_string(t)
+      MessagePiece::SetupOffer(_) => ()
     }
   }
   sb.to_string()
@@ -460,17 +498,19 @@ fn parse_local_file_line(line : String) -> Option[AttachedWorkspaceFile] {
   if !line.starts_with("- ") || !line.ends_with(")") {
     return None
   }
-  let marker = " (local path: "
-  let idx = rfind_substr(line, marker)
-  if idx <= 2 {
-    return None
+  // (the first marker an absolute path follows ends the name, as the pattern's `(.+?)` does: a path may hold the marker
+  // itself, a name never does (`local_file_display_name`))
+  let marker = LOCAL_PATH_MARKER
+  let end = line.length() - 1
+  for idx in 3..=(end - marker.length()) {
+    if line.slice(idx, idx + marker.length()) == marker {
+      let path = line.slice(idx + marker.length(), end).to_string()
+      if is_local_abs_path(path) {
+        return Some(AttachedWorkspaceFile::{ name: line.slice(2, idx).to_string(), path, local: true })
+      }
+    }
   }
-  let name = line.slice(2, idx).to_string()
-  let path = line.slice(idx + marker.length(), line.length() - 1).to_string()
-  if name == "" || !is_local_abs_path(path) {
-    return None
-  }
-  Some(AttachedWorkspaceFile::{ name, path, local: true })
+  None
 }
 
 fn parse_trailing_file_list(
@@ -997,6 +1037,35 @@ pub fn compose_message_with_attachments(text : String, files : Array[(String, St
   out.write_string("\n\n" + ATTACHED_FILES_HEADER)
   for f in files {
     out.write_string("\n- " + f.0 + " (workspace file: " + f.1 + ")")
+  }
+  out.to_string()
+}
+
+// (a local file's name as its line shows it (protocol.ts `localFileDisplayName`): one line, with nothing that reads as
+// where its path starts)
+fn local_file_display_name(name : String) -> String {
+  let lines : Array[String] = []
+  for part in name.replace("\r", "\n").split("\n") {
+    if part != "" { lines.push(part) }
+  }
+  let line = trim_ws(lines.join(" "))
+  if line == "" { "file" } else { line.replace(LOCAL_PATH_MARKER, " (local: ") }
+}
+
+///|
+/// `text` with files on the sender's computer (name, absolute path) listed after it for the agent to read where they
+/// are (protocol.ts `composeMessageWithAttachments`, its local files): before any workspace files, which
+/// `compose_message_with_attachments` lists after.
+pub fn compose_message_with_local_files(text : String, files : Array[(String, String)]) -> String {
+  if files.length() == 0 {
+    return text
+  }
+  let t = trim_ws(text)
+  let out = StringBuilder::new()
+  out.write_string(if t == "" { ATTACHED_ONLY_TEXT } else { t })
+  out.write_string("\n\n" + ATTACHED_LOCAL_FILES_HEADER)
+  for f in files {
+    out.write_string("\n- " + local_file_display_name(f.0) + LOCAL_PATH_MARKER + f.1 + ")")
   }
   out.to_string()
 }

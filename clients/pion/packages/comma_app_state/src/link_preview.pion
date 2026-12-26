@@ -1,0 +1,336 @@
+// What a link previews as under the pointer (useLinkPreview.ts, linkPreviewCards.tsx): which links the server is asked
+// about, who a preview names, and the times and excerpts its card says.
+
+import "comma_protocol"
+import "ecma_string"
+import "url"
+
+fn link_word(c : Int) -> Bool {
+  (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || c == 0x5F
+}
+
+fn link_digit(c : Int) -> Bool {
+  c >= 0x30 && c <= 0x39
+}
+
+// (`[\w-]`)
+fn link_id_unit(c : Int) -> Bool {
+  link_word(c) || c == 0x2D
+}
+
+// (where the units `ok` takes end, from `at` on)
+fn link_run(s : String, at : Int, ok : (Int) -> Bool) -> Int {
+  let mut i = at
+  while i < s.length() && ok(s.code_unit_at(i)) {
+    i += 1
+  }
+  i
+}
+
+// (`(?:[/?#].*)?$`)
+fn link_ends(s : String, at : Int) -> Bool {
+  at == s.length() || (at < s.length() && [0x2F, 0x3F, 0x23].contains(s.code_unit_at(at)))
+}
+
+fn link_has(s : String, at : Int, words : String) -> Bool {
+  at >= 0 && at + words.length() <= s.length() && s.slice(at, at + words.length()).to_string() == words
+}
+
+fn link_after(s : String, base : String) -> Option[String] {
+  if s.starts_with(base) { Some(s.slice(base.length(), s.length()).to_string()) } else { None }
+}
+
+// (`name` in a query from `at` up to its fragment, with at least `least` units `ok` takes: `(?:[^#]*&)?name=…`)
+fn link_query_has(s : String, at : Int, name : String, least : Int, ok : (Int) -> Bool) -> Bool {
+  let mut i = at
+  let mut first = true
+  while i < s.length() && s.code_unit_at(i) != 0x23 {
+    if (first || s.code_unit_at(i - 1) == 0x26) && link_has(s, i, name + "=") {
+      let from = i + name.length() + 1
+      if link_run(s, from, ok) - from >= least {
+        return true
+      }
+    }
+    first = false
+    i += 1
+  }
+  false
+}
+
+// (a still.fail chat's: `/o/<a>/<b>/<c>`)
+fn link_is_stillfail(h : String) -> Bool {
+  for base in ["https://app.youdid.wtf/o/", "https://still.fail/o/"] {
+    match link_after(h, base) {
+      Some(rest) => {
+        let part = fn(c : Int) { c != 0x2F }
+        let a = link_run(rest, 0, part)
+        let b = link_run(rest, a + 1, part)
+        return a > 0 && b > a + 1 && b + 1 < rest.length() && !link_ends(rest, b + 1)
+      }
+      None => ()
+    }
+  }
+  false
+}
+
+fn link_is_pull(h : String) -> Bool {
+  let s = match link_after(h, "https://github.com/") { Some(s) => s; None => return false }
+  let part = fn(c : Int) { link_id_unit(c) || c == 0x2E }
+  let a = link_run(s, 0, part)
+  let b = link_run(s, a + 1, part)
+  let n = b + "/pull/".length()
+  let end = link_run(s, n, link_digit)
+  a > 0 && link_has(s, a, "/") && b > a + 1 && link_has(s, b, "/pull/") && end > n && link_ends(s, end)
+}
+
+fn link_is_issue(h : String) -> Bool {
+  let s = match link_after(h, "https://linear.app/") { Some(s) => s; None => return false }
+  let a = link_run(s, 0, link_id_unit)
+  if a == 0 || !link_has(s, a, "/issue/") {
+    return false
+  }
+  let k = a + "/issue/".length()
+  let end = link_run(s, k, fn(c : Int) { link_word(c) && c != 0x5F })
+  let n = link_run(s, end + 1, link_digit)
+  end > k && !link_digit(s.code_unit_at(k)) && link_has(s, end, "-") && n > end + 1 && link_ends(s, n)
+}
+
+// (a page's id at the end of a path's part: 32 hex digits, alone or after a `-`)
+fn link_is_notion(h : String) -> Bool {
+  let s = match link_after(h, "https://notion.so/") {
+    Some(s) => s
+    None => match link_after(h, "https://www.notion.so/") { Some(s) => s; None => return false }
+  }
+  let named = fn(from : Int) -> Int { link_run(s, from, fn(c : Int) { ![0x2F, 0x3F, 0x23].contains(c) }) }
+  let id = fn(from : Int, end : Int) -> Bool {
+    let at = end - 32
+    at >= from && link_run(s, at, fn(c : Int) { link_digit(c) || (c >= 0x41 && c <= 0x46) || (c >= 0x61 && c <= 0x66) }) >= end && (at == from || s.code_unit_at(at - 1) == 0x2D)
+  }
+  let first = named(0)
+  id(0, first) || (first > 0 && link_has(s, first, "/") && id(first + 1, named(first + 1)))
+}
+
+fn link_is_calendar(h : String) -> Bool {
+  let s = match link_after(h, "https://calendar.google.com/calendar/") {
+    Some(s) => s
+    None => match link_after(h, "https://www.google.com/calendar/") { Some(s) => s; None => return false }
+  }
+  let mut at = 0
+  if s.starts_with("u/") {
+    let n = link_run(s, 2, link_digit)
+    if n > 2 && link_has(s, n, "/") {
+      at = n + 1
+    }
+  }
+  if link_has(s, at, "r/") {
+    at += 2
+  }
+  let id = fn(c : Int) { link_id_unit(c) || c == 0x3D }
+  let edit = at + "eventedit/".length()
+  if link_has(s, at, "event?") { link_query_has(s, at + "event?".length(), "eid", 1, id) } else { link_has(s, at, "eventedit/") && link_run(s, edit, id) > edit }
+}
+
+fn link_is_slack(h : String) -> Bool {
+  let s = match link_after(h, "https://") { Some(s) => s; None => return false }
+  let a = link_run(s, 0, link_id_unit)
+  if a == 0 || !link_has(s, a, ".slack.com/archives/") {
+    return false
+  }
+  let c = a + ".slack.com/archives/".length()
+  let end = link_run(s, c, fn(u : Int) { link_digit(u) || (u >= 0x41 && u <= 0x5A) })
+  let p = end + "/p".length()
+  let n = link_run(s, p, link_digit)
+  end > c && link_has(s, end, "/p") && n - p >= 10 && link_ends(s, n)
+}
+
+// (ids of 10 units at least, so a published form's `/d/e/` is none)
+fn link_is_drive(h : String) -> Bool {
+  for base in ["https://docs.google.com/document/d/", "https://docs.google.com/spreadsheets/d/", "https://docs.google.com/presentation/d/", "https://docs.google.com/forms/d/", "https://drive.google.com/file/d/"] {
+    match link_after(h, base) {
+      Some(s) => {
+        let n = link_run(s, 0, link_id_unit)
+        return n >= 10 && link_ends(s, n)
+      }
+      None => ()
+    }
+  }
+  match link_after(h, "https://drive.google.com/open?") {
+    Some(s) => link_query_has(s, 0, "id", 10, link_id_unit)
+    None => false
+  }
+}
+
+///|
+/// Whether link `href` has a preview to ask for (useLinkPreview.ts `hasRecommendationLinkPreview`): what a service the
+/// server reads is linked by, or any other public web page; a private service's other pages have none.
+pub fn link_previews(href : String) -> Bool {
+  let h = ecma_string::trim(href)
+  for base in ["https://outlook.office.com/", "https://outlook.office365.com/", "https://outlook.live.com/", "https://mail.google.com/"] {
+    if h.starts_with(base) {
+      return true
+    }
+  }
+  if link_is_stillfail(h) || link_is_pull(h) || link_is_issue(h) || link_is_notion(h) || link_is_calendar(h) || link_is_slack(h) || link_is_drive(h) {
+    return true
+  }
+  let u = match url::Url::parse(h) { Ok(u) => u; Err(_) => return false }
+  if (u.protocol() != "http:" && u.protocol() != "https:") || u.username() != "" || u.password_str() != "" {
+    return false
+  }
+  if comma_protocol::utf16_length(h) > 2048 || !["", "80", "443"].contains(u.port_str()) {
+    return false
+  }
+  let host = u.hostname()
+  for d in ["slack.com", "notion.so", "notion.site", "linear.app", "still.fail", "app.youdid.wtf"] {
+    if host == d || host.ends_with("." + d) {
+      return false
+    }
+  }
+  !["mail.google.com", "calendar.google.com", "docs.google.com", "drive.google.com"].contains(host) && !(host == "www.google.com" && u.pathname().starts_with("/calendar"))
+}
+
+///|
+/// Who a preview shows with their picture: a pull request's author, an issue's assignee, a message's author, a file's
+/// owner.
+pub fn link_preview_person(p : comma_protocol::LinkTabPreview) -> Option[comma_protocol::LinkPerson] {
+  match p {
+    comma_protocol::LinkTabPreview::PullTab(x) => x.author
+    comma_protocol::LinkTabPreview::IssueTab(x) => x.assignee
+    comma_protocol::LinkTabPreview::SlackTab(x) => x.author
+    comma_protocol::LinkTabPreview::DriveTab(x) => x.owner
+    _ => None
+  }
+}
+
+///|
+/// The media key of a previewed person's picture (`link-preview-avatar`), "" for one with none.
+pub fn link_avatar_key(p : comma_protocol::LinkPerson) -> String {
+  if p.avatar_ref == "" { "" } else { "link-avatar:" + p.avatar_ref }
+}
+
+let link_weekdays_en : Array[String] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+
+let link_weekdays_zh : Array[String] = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"]
+
+// (`formatDate(…, { day: "numeric", month: "short", weekday: "short" })` of a wall clock's moment: "Mon, Aug 24", or
+// "8月24日周一")
+fn link_day(local : Int64, zh : Bool) -> String {
+  let days = day_of(local)
+  let (_, m, d) = civil(days)
+  let w = (((days + 4L) % 7L + 7L) % 7L).to_int()
+  if zh { "\{m}月\{d}日" + link_weekdays_zh[w] } else { link_weekdays_en[w] + ", " + short_date(local) }
+}
+
+// (`{ hour: "numeric", minute: "2-digit" }`: "9:00 AM", in Chinese "9:00")
+fn link_time(local : Int64, zh : Bool) -> String {
+  let t = time_of_day(local, zh)
+  if zh && t.starts_with("0") { t.slice(1, t.length()).to_string() } else { t }
+}
+
+///|
+/// When an Outlook event starts, on this machine's clock: "Mon, Aug 24, 9:00 AM", or "8月24日周一 9:00".
+pub fn link_day_time(ms : Int64, zh : Bool) -> String {
+  let at = local_ms(ms)
+  link_day(at, zh) + (if zh { " " } else { ", " }) + link_time(at, zh)
+}
+
+///|
+/// When an event is (linkPreviewCards.tsx `describeEventTime`, `Intl`'s `formatRange`): "Mon, Aug 24 · 9:00 – 9:45 AM",
+/// or the day (its date alone, in no zone) and `all_day_words`; "" for one that does not say when it starts.
+pub fn link_event_time(e : comma_protocol::CalendarEventPreview, zh : Bool, all_day_words : String) -> String {
+  let starts = match e.starts_ms { Some(t) => t; None => return "" }
+  if e.all_day {
+    return link_day(starts, zh) + " · " + all_day_words
+  }
+  let a = local_ms(starts)
+  let day = link_day(a, zh) + " · "
+  let b = match e.ends_ms { Some(t) => local_ms(t); None => return day + link_time(a, zh) }
+  let minute = fn(t : Int64) { (t - day_of(t) * 86400000L) / 60000L }
+  if day_of(a) == day_of(b) {
+    if minute(a) == minute(b) {
+      return day + link_time(a, zh)
+    }
+    if zh {
+      return day + time_of_day(a, zh) + "–" + time_of_day(b, zh)
+    }
+    let clock = fn(t : Int64) { let s = time_of_day(t, false); s.slice(0, s.length() - 3).to_string() }
+    let half = fn(t : Int64) { " " + (if minute(t) < 720L { "AM" } else { "PM" }) }
+    let same = (minute(a) < 720L) == (minute(b) < 720L)
+    return day + clock(a) + (if same { "" } else { half(a) }) + " – " + clock(b) + half(b)
+  }
+  let full = fn(t : Int64) {
+    let (y, m, d) = civil(day_of(t))
+    if zh { "\{y}/\{m}/\{d} " + time_of_day(t, true) } else { "\{m}/\{d}/\{y}, " + time_of_day(t, false) }
+  }
+  day + full(a) + " – " + full(b)
+}
+
+// (Markdown's links, or its pictures (`![…](…)`), as their words)
+fn link_words_of(s : String, picture : Bool) -> String {
+  let b = StringBuilder::new()
+  let open = if picture { "![" } else { "[" }
+  let mut i = 0
+  while i < s.length() {
+    if link_has(s, i, open) {
+      let from = i + open.length()
+      let end = link_run(s, from, fn(c : Int) { c != 0x5D })
+      let to = link_run(s, end + 2, fn(c : Int) { c != 0x29 })
+      if link_has(s, end, "](") && to < s.length() && (picture || end > from) {
+        b.write_string(s.slice(from, end).to_string())
+        i = to + 1
+        continue
+      }
+    }
+    b.write_byte(s.code_unit_at(i).to_byte())
+    i += 1
+  }
+  b.to_string()
+}
+
+///|
+/// Markdown as a card's excerpt says it (linkPreviewCards.tsx `stripMarkdownForExcerpt`): links and pictures as their
+/// words, no marks, no heading's `#`, one line.
+pub fn link_excerpt(words : String) -> String {
+  let s = link_words_of(link_words_of(words, true), false)
+  let bare = StringBuilder::new()
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if ![0x60, 0x2A, 0x5F, 0x7E].contains(c) {
+      bare.write_byte(c.to_byte())
+    }
+  }
+  let lines = split_on_newlines(bare.to_string())
+  let out = StringBuilder::new()
+  for i, line in lines {
+    let l = ecma_string::trim_start(line)
+    let n = link_run(l, 0, fn(c : Int) { c == 0x23 })
+    let rest = l.slice(n, l.length()).to_string()
+    let after = ecma_string::trim_start(rest)
+    // (a heading's: one to six, then white space, the line's own end too)
+    out.write_string(if n >= 1 && n <= 6 && (after != rest || (rest == "" && i + 1 < lines.length())) { after } else { l })
+    out.write_string(" ")
+  }
+  link_one_line(out.to_string())
+}
+
+///|
+/// `words` with every run of white space as one space, none at either end.
+pub fn link_one_line(words : String) -> String {
+  let b = StringBuilder::new()
+  let mut gap = false
+  let mut i = 0
+  while i < words.length() {
+    let (cp, w) = scalar_at(words, i)
+    if ecma_string::is_white_space(cp) {
+      gap = b.length() > 0
+    } else {
+      if gap {
+        b.write_string(" ")
+        gap = false
+      }
+      b.write_substring(words, i, i + w)
+    }
+    i += w
+  }
+  b.to_string()
+}

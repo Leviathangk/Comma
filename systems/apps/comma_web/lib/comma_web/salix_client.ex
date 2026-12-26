@@ -3721,6 +3721,54 @@ defmodule CommaWeb.SalixClient do
   end
 
   @impl true
+  def write_agent_file_conditional(workspace, path, body, opts)
+      when is_map(workspace) and is_binary(path) and is_binary(body) and is_list(opts) do
+    if_match = Keyword.get(opts, :if_match)
+    entrypoint = Keyword.get(opts, :entrypoint, "whiteboard")
+    actor_type = Keyword.get(opts, :actor_type, "user")
+    unique_key = Base.url_encode64(SystemsRuntime.Proc.random_bytes(16), padding: false)
+    write_opts = [idempotency_key: unique_key, entrypoint: entrypoint, actor_type: actor_type]
+
+    with {:ok, %{"router_agent_id" => agent_id}} when is_binary(agent_id) and agent_id != "" <-
+           resolve_workspace_scope(workspace) do
+      case if_match do
+        "none" ->
+          case SalixAgent.Workspace.write(
+                 agent_id,
+                 path,
+                 body,
+                 Keyword.put(write_opts, :if_none_match, true)
+               ) do
+            {:error, :destination_exists} -> {:error, :conflict}
+            other -> other
+          end
+
+        "*" ->
+          SalixAgent.Workspace.write(agent_id, path, body, write_opts)
+
+        expected_hash when is_binary(expected_hash) and expected_hash != "" ->
+          case SalixAgent.Workspace.replace_if_hash(
+                 agent_id,
+                 path,
+                 body,
+                 expected_hash,
+                 write_opts
+               ) do
+            {:error, :hash_mismatch} -> {:error, :conflict}
+            {:error, :not_found} -> {:error, :conflict}
+            other -> other
+          end
+
+        _other ->
+          {:error, :precondition_required}
+      end
+    else
+      {:ok, _scope_without_router} -> {:error, :router_not_configured}
+      {:error, _reason} = error -> error
+    end
+  end
+
+  @impl true
   def write_agent_file_stream(workspace, path, stream)
       when is_map(workspace) and is_binary(path) do
     with {:ok, workspace} <- resolve_workspace_scope(workspace) do

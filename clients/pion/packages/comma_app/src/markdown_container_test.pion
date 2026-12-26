@@ -1,0 +1,161 @@
+// A message's containers, rules and rows as they are drawn: as the Electron client's reply in bubbles draws them
+// (MarkdownStream.tsx, blockPresentation.ts, chat-messages.css), read at once and streamed in alike.
+
+import "comma_app_state"
+import "comma_protocol"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn mdc_message(src : String) -> comma_app_state::Message {
+  comma_app_state::Message::{ id: "a1", from: "Comma", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::Markdown(src)] }
+}
+
+// (`src` drawn whole; `step` bytes at a time where that is over 0, a line at a time where under)
+fn mdc_tree(src : String, step~ : Int = 0) -> ui::Tester {
+  let words = signals::signal(if step == 0 { src } else { "" })
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.box(fn(col : view::View) -> Unit {
+      if step == 0 {
+        let _ = message_node(col, mdc_message(src), [])
+      } else {
+        let _ = message_node(col, mdc_message(""), [], words=fn() { words.get() })
+      }
+    })
+  }, w=600.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
+  if step != 0 {
+    let mut at = 0
+    while at < src.length() {
+      if step > 0 {
+        at = if at + step < src.length() { at + step } else { src.length() }
+      } else {
+        at += 1
+        while at < src.length() && src.code_unit_at(at - 1) != 0x0A { at += 1 }
+      }
+      words.set(src.slice(0, at))
+      t.run_shown(20.0)
+    }
+  }
+  t.run_shown(400.0)
+  t
+}
+
+// (the boxes a hairline goes round, outermost first: x, y, w, h, ground, corner)
+fn mdc_boxes(t : ui::Tester) -> Array[(Double, Double, Double, Double, Int64, Double)] {
+  let out : Array[(Double, Double, Double, Double, Int64, Double)] = []
+  for d in t.drawn() {
+    if d.edge.0 == comma_tokens::border_width_0_5 && d.edge.1 == comma_ui::colors().markdown_border_table {
+      out.push((d.x, d.y, d.w, d.h, d.ground, d.radius))
+    }
+  }
+  out
+}
+
+// (the bubbles: x, y, w, h)
+fn mdc_bubbles(t : ui::Tester) -> Array[(Double, Double, Double, Double)] {
+  let out : Array[(Double, Double, Double, Double)] = []
+  for d in t.drawn() {
+    if d.radius == 20.0 && d.edge.0 == 0.0 && d.ground == comma_ui::colors().markdown_bg_message {
+      out.push((d.x, d.y, d.w, d.h))
+    }
+  }
+  out
+}
+
+fn mdc_near(a : Double, b : Double) -> Bool {
+  (a - b).abs() < 0.6
+}
+
+test "P-690 a container stands in a bubble of its own, its title over what it holds" {
+  for dark in [false, true] {
+    comma_ui::set_dark(Some(dark))
+    for step in [0, 3] {
+      for kind in [("warning", true), ("info", true), ("note", true), ("tip", true), ("danger", true), ("caution", true), ("details", false)] {
+        let title = capitalized(kind.0)
+        let t = mdc_tree("Before it\n\n:::\{kind.0}\nHeld words\n:::\n\nAfter it", step~)
+        let c = comma_ui::colors()
+        let bubbles = mdc_bubbles(t)
+        let boxes = mdc_boxes(t)
+        debug_assert(bubbles.length() == 3 && boxes.length() == 1, "\{kind.0} by \{step}: \{bubbles.length()} bubbles, \{boxes.length()} boxes")
+        let (bx, by, bw, bh) = bubbles[1]
+        let (x, y, w, h, ground, corner) = boxes[0]
+        // (the bubble's `10px 13px` round the box, `rounded 20px`)
+        debug_assert(mdc_near(x - bx, 13.0) && mdc_near(y - by, 10.0) && mdc_near(bw - w, 26.0) && mdc_near(bh - h, 20.0), "\{kind.0}: in its bubble")
+        debug_assert(corner == 20.0, "\{kind.0}: \{corner}")
+        debug_assert(ground == (if kind.1 { c.markdown_bg_message } else { c.markdown_bg_tool }), "\{kind.0}: its ground")
+        let head = rt_line(t, title)
+        let held = rt_line(t, "Held words")
+        debug_assert(mdc_near(head.x0 - x, comma_tokens::space_xl) && mdc_near(held.x0, head.x0), "\{kind.0}: `p-xl` from its side")
+        debug_assert(mdc_near(held.top - head.top, comma_tokens::type_small.line + comma_tokens::space_lg), "\{kind.0}: \{held.top - head.top} from its title")
+        let inside = 2.0 * (comma_tokens::space_xl + comma_tokens::border_width_0_5) + comma_tokens::type_small.line + comma_tokens::space_lg + md_role().line
+        debug_assert((h - inside).abs() < 0.01, "\{kind.0}: \{h} high, not \{inside}")
+        // (`.node-slot + .node-slot`: lg between bubbles)
+        debug_assert(mdc_near(by - bubbles[0].1 - bubbles[0].3, comma_tokens::space_lg) && mdc_near(bubbles[2].1 - by - bh, comma_tokens::space_lg), "\{kind.0}: apart from what is round it")
+        t.dispose()
+      }
+    }
+  }
+  comma_ui::set_dark(Some(false))
+}
+
+test "P-690 a container in a container, and code, a table and a list in one" {
+  for step in [0, -1] {
+    let t = mdc_tree("::: warning My title\nFirst\n\n:::other\nInner\n:::\n\n- point\n\n| a | b |\n| --- | --- |\n| cell | d |\n\n```\nlet x = 1\n```\n\nLast\n:::", step~)
+    let boxes = mdc_boxes(t)
+    debug_assert(mdc_bubbles(t).length() == 1, "one bubble")
+    let c = comma_ui::colors()
+    let mut inner = false
+    for b in boxes { inner = inner || (b.4 == c.markdown_bg_tool && b.5 == comma_tokens::radius_xl) }
+    debug_assert(boxes[0].5 == 20.0 && inner, "the inner one's corners `radius-xl`")
+    let mut top = 0.0
+    for w in ["My Title", "First", "Other", "Inner", "point", "cell", "let x = 1", "Last"] {
+      let l = rt_line(t, w)
+      debug_assert(l.top > top, "\{w} in its order")
+      top = l.top
+    }
+    t.dispose()
+  }
+}
+
+test "P-690 a reply that ends in a container has its tail" {
+  let boxed = static_md_info(static_md_blocks("x\n\n:::note\ny\n:::"))
+  debug_assert(boxed.last_is_prose && !static_md_info(static_md_blocks("x\n\n```\ny\n```")).last_is_prose, "a container's bubble has one, a code block none")
+}
+
+test "P-692 a rule ends its bubble and is not drawn; the address over it is no title" {
+  for step in [0, 4] {
+    let t = mdc_tree("https://example.com/first\n---\nhttps://example.com/second\n---\nThe end", step~)
+    debug_assert(mdc_bubbles(t).length() == 3, "\{mdc_bubbles(t).length()} bubbles")
+    let a = rt_line(t, "https://example.com/first")
+    let b = rt_line(t, "https://example.com/second")
+    // (`10px` over and under each bubble's words, lg between them)
+    debug_assert(mdc_near(b.top - a.top, md_role().line + 20.0 + comma_tokens::space_lg), "\{b.top - a.top} apart")
+    for d in t.drawn() {
+      debug_assert(!(d.ground == comma_ui::colors().markdown_border_table && d.h <= 1.0 && d.w > 20.0), "no line")
+    }
+    t.dispose()
+  }
+  let end = static_md_info(static_md_blocks("---\n\nx\n\n---"))
+  debug_assert(end.first_kind == 0 && end.last_is_prose, "the first and the last drawn")
+  debug_assert(!static_md_info(static_md_blocks("---")).non_empty, "a rule alone draws nothing")
+}
+
+test "P-691 rows without their --- row are drawn as the table with it is" {
+  for step in [0, 3] {
+    let left_out = mdc_tree("Rows:\n\n| Name | State |\n| Build | done |\n| Notes | open |", step~)
+    let whole = mdc_tree("Rows:\n\n| Name | State |\n| --- | --- |\n| Build | done |\n| Notes | open |", step~)
+    debug_assert(mst_shown(left_out) == mst_shown(whole), mst_shown(left_out).join(" ; "))
+    left_out.dispose()
+    whole.dispose()
+  }
+}
+
+test "P-690 a container's words are copied and shared with its title, and its pictures compared" {
+  let said = message_plain_words(mdc_message("Before\n\n:::tip Read me\nHeld\n\n:::other\nInner\n:::\n:::"))
+  debug_assert(said == "Before\n\nRead Me\n\nHeld\n\nOther\n\nInner", said)
+  let a = attachment_fixture(1, "old.png")
+  let files = [a, comma_app_state::ChatFile::{ ..a, index: 2, name: "new.png", kind: "image" }]
+  debug_assert(before_after_pairs([":::note\n![before](old.png) ![after](new.png)\n:::"], files) == [(0, 1)], "its two pictures")
+}

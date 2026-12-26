@@ -1,0 +1,204 @@
+// "Show in Drive" lights the row it brought the list to (useDriveFileReveal.ts `data-reveal-highlight`): two pulses over
+// the row's ground and under its words, once for each time it was asked, none left once they are over or Drive is left.
+
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "ui"
+import "view"
+
+fn drf_files() -> Array[comma_app_state::DriveFile] {
+  let files : Array[comma_app_state::DriveFile] = []
+  for i in 0..<120 {
+    files.push(dg_file("f-\{i}", "file-\{1000 + i}.bin", path=["logs"]))
+  }
+  files
+}
+
+fn drf_ask(m : comma_app_state::AppModel, id : String) -> Unit {
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DriveRevealed("s-smoke", ["logs"], id)))
+}
+
+// (the wash as it is drawn now: how opaque, where, and whether it lies under the words `name`)
+fn drf_wash(t : ui::Tester, name : String) -> Option[(Double, view::Drawn, Bool)] {
+  let drawn = t.drawn()
+  let mut wash : Option[(Double, view::Drawn, Bool)] = None
+  for d in drawn {
+    if d.ground == comma_ui::colors().utility_brand_50 && d.alpha > 0.005 {
+      wash = Some((d.alpha, d, false))
+    }
+    match wash {
+      Some((a, w, _)) if d.words == name => wash = Some((a, w, true))
+      _ => ()
+    }
+  }
+  wash
+}
+
+fn drf_alpha(t : ui::Tester, name : String) -> Double {
+  match drf_wash(t, name) { Some((a, _, _)) => a; None => 0.0 }
+}
+
+// (its strongest in each half of the next `ms`, and how opaque it is between them)
+fn drf_pulses(t : ui::Tester, name : String) -> (Double, Double, Double) {
+  let mut first = 0.0
+  let mut between = 1.0
+  let mut second = 0.0
+  let mut at = 0.0
+  while at < 1300.0 {
+    t.run_for(10.0)
+    at += 10.0
+    let a = drf_alpha(t, name)
+    if at < 400.0 {
+      first = if a > first { a } else { first }
+    } else if at < 620.0 {
+      between = if a < between { a } else { between }
+      second = if a > second { a } else { second }
+    } else {
+      second = if a > second { a } else { second }
+    }
+  }
+  (first, between, second)
+}
+
+test "P-565 flash: the file shown is lit twice, over its row alone and under its words, light and dark, and then no more; asked again, again" {
+  for dark in [false, true] {
+    let (m, _, t) = dg_drive(drf_files())
+    comma_ui::set_dark(Some(dark))
+    t.run_for(100.0)
+    drf_ask(m, "f-80")
+    t.run_for(150.0)
+    let row = t.get(view::Role::Button, label="file-1080.bin").rect
+    match drf_wash(t, "file-1080.bin") {
+      Some((a, d, under)) => {
+        debug_assert(a > 0.3 && under, "seen under its words: \{a}")
+        debug_assert((d.x - row.0).abs() < 0.6 && (d.y - row.1).abs() < 0.6 && (d.w - row.2).abs() < 0.6 && (d.h - row.3).abs() < 0.6, "over its row: \{d.x} \{d.y} \{d.w} \{d.h} of \{row.0} \{row.1} \{row.2} \{row.3}")
+        debug_assert(d.radius == comma_tokens::radius_lg, "with the row's corners: \{d.radius}")
+      }
+      None => debug_assert(false, "lit")
+    }
+    t.run_for(1300.0)
+    debug_assert(drf_alpha(t, "file-1080.bin") == 0.0, "over")
+    drf_ask(m, "f-80")
+    let (first, between, second) = drf_pulses(t, "file-1080.bin")
+    debug_assert(first > 0.5 && first < 0.65 && between < 0.05 && second > 0.38 && second < 0.5, "again, twice, the second softer: \{first} \{between} \{second}")
+    debug_assert(drf_alpha(t, "file-1080.bin") == 0.0, "and over")
+    t.dispose()
+  }
+  comma_ui::set_dark(Some(false))
+}
+
+test "P-565 flash: another file asked for is lit in its turn; one scrolled away and back is not lit for the same time" {
+  let (m, _, t) = dg_drive(drf_files())
+  drf_ask(m, "f-80")
+  t.run_for(1500.0)
+  drf_ask(m, "f-3")
+  t.run_for(150.0)
+  debug_assert(drf_alpha(t, "file-1003.bin") > 0.3, "the other lit")
+  t.run_for(1300.0)
+  let area = t.get(view::Role::ScrollArea, label=msg("drive_files")).rect
+  t.wheel(area.0 + area.2 / 2.0, area.1 + area.3 / 2.0, 2600.0)
+  t.run_for(500.0)
+  debug_assert(t.query(view::Role::Button, label="file-1003.bin") is None, "out of sight")
+  t.wheel(area.0 + area.2 / 2.0, area.1 + area.3 / 2.0, -2600.0)
+  let (first, _, second) = drf_pulses(t, "file-1003.bin")
+  debug_assert(t.query(view::Role::Button, label="file-1003.bin") is Some(_) && first == 0.0 && second == 0.0, "back in sight, not lit")
+  t.dispose()
+}
+
+test "P-565 flash: Drive left with a file lit, or before it was, is not lit as it comes back; asked again, it is" {
+  let (m, _, t) = dg_drive(drf_files())
+  drf_ask(m, "f-80")
+  t.run_for(150.0)
+  debug_assert(drf_alpha(t, "file-1080.bin") > 0.3, "lit")
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  t.run_for(60.0)
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  let (first, _, second) = drf_pulses(t, "file-1080.bin")
+  debug_assert(first == 0.0 && second == 0.0, "not lit as Drive comes back: \{first} \{second}")
+  drf_ask(m, "f-80")
+  let (again, _, softer) = drf_pulses(t, "file-1080.bin")
+  debug_assert(again > 0.5 && softer > 0.38, "asked again, lit again: \{again} \{softer}")
+  // (left in the moment it was asked, before the list came to it)
+  drf_ask(m, "f-3")
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  t.run_for(200.0)
+  match t.focused() {
+    Some(n) => debug_assert(n.label != "file-1003.bin", "the focus is not taken from Home")
+    None => ()
+  }
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  let (one, _, two) = drf_pulses(t, "file-1003.bin")
+  debug_assert(one == 0.0 && two == 0.0 && m.ui.notice.get() is None, "left before it was lit, not lit later: \{one} \{two}")
+  t.dispose()
+}
+
+test "P-565 flash: Drive left in the moment a file is asked for, its row made or not: not said missing, the list as it was, nothing lit or focused" {
+  // (from its own folder; from another one, its folder opened by the asking; from its tiles)
+  for way in ["here", "in sight", "other folder", "tiles"] {
+    for frames in [0.0, 1.0] {
+      let (id, name) = if way == "in sight" { ("f-3", "file-1003.bin") } else { ("f-80", "file-1080.bin") }
+      let what = "\{way}, left after \{frames} ms"
+      let (m, _, t) = dg_drive(drf_files())
+      if way == "other folder" { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DriveRevealed("s-smoke", ["other"], "none"))); t.run_for(300.0); m.ui.notice.set(None) }
+      if way == "tiles" { m.act(comma_app_state::AppAction::SetDriveView(comma_app_state::DriveView::DriveGrid)); t.run_for(400.0) }
+      drf_ask(m, id)
+      if frames > 0.0 { t.run_for(frames) }
+      m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+      t.run_for(200.0)
+      debug_assert(m.ui.notice.get() is None, "\{what}: nothing said")
+      match t.focused() {
+        Some(n) => debug_assert(n.label != name, "\{what}: the focus is Home's")
+        None => ()
+      }
+      m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+      let (first, _, second) = drf_pulses(t, name)
+      debug_assert(first == 0.0 && second == 0.0 && m.ui.notice.get() is None, "\{what}: nor as Drive comes back")
+      if frames == 0.0 {
+        debug_assert(t.query(view::Role::Button, label="file-1000.bin") is Some(_), "\{what}: the list as it was")
+      }
+      drf_ask(m, id)
+      let (again, _, softer) = drf_pulses(t, name)
+      debug_assert(again > 0.5 && softer > 0.38, "\{what}: asked again, lit: \{again} \{softer}")
+      t.dispose()
+    }
+  }
+}
+
+test "P-565 flash: a file the list leaves out is said, and nothing is lit" {
+  let (m, _, t) = dg_drive(drf_files())
+  drf_ask(m, "f-gone")
+  t.run_for(150.0)
+  debug_assert(drf_alpha(t, "") == 0.0, "nothing lit")
+  match m.ui.notice.get() {
+    Some(n) => debug_assert(n.said == "recording_reveal_failed", "said: " + n.said)
+    None => debug_assert(false, "said")
+  }
+  // (told once another page shows: not said over it)
+  m.ui.notice.set(None)
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  t.run_for(200.0)
+  drf_ask(m, "f-gone")
+  t.run_for(200.0)
+  debug_assert(m.ui.notice.get() is None, "left: not said")
+  t.dispose()
+}
+
+test "P-565 flash: with motion reduced it is the same light; as tiles, the tile is lit" {
+  ui::set_reduced_motion(Some(true))
+  let (m, _, t) = dg_drive(drf_files())
+  drf_ask(m, "f-80")
+  let (first, between, second) = drf_pulses(t, "file-1080.bin")
+  debug_assert(first > 0.5 && between < 0.05 && second > 0.38, "the same: \{first} \{between} \{second}")
+  ui::set_reduced_motion(None)
+  m.act(comma_app_state::AppAction::SetDriveView(comma_app_state::DriveView::DriveGrid))
+  t.run_for(400.0)
+  drf_ask(m, "f-3")
+  t.run_for(150.0)
+  let tile = t.get(view::Role::Button, label="file-1003.bin").rect
+  match drf_wash(t, "") {
+    Some((a, d, _)) => debug_assert(a > 0.3 && d.radius == comma_tokens::radius_xl && (d.w - tile.2).abs() < 0.6 && (d.h - tile.3).abs() < 0.6, "the whole tile: \{a} \{d.w} \{d.h}")
+    None => debug_assert(false, "the tile lit")
+  }
+  t.dispose()
+}

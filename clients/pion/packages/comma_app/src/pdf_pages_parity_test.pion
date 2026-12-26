@@ -2,8 +2,11 @@
 // a time, Home and End to the ends, and the page pill says where the view is; the zoom menu's 150% draws a page
 // 1.5 times its 100% width; a thumbnail takes the view to its page; an area of a page is asked about with a request.
 
+import "comma_app_state"
 import "comma_i18n"
+import "comma_tokens"
 import "comma_ui"
+import "signals"
 import "ui"
 import "view"
 
@@ -15,18 +18,62 @@ fn pdfp_doc(n : Int) -> PdfDoc {
   PdfDoc::{ pages: n, sizes, src: fn(i : Int) { "mem:pdf-test/" + i.to_string() } }
 }
 
-fn pdfp_tree(doc : PdfDoc, out : Array[PdfReader], asked : Array[PdfAsk], rail~ : Bool = false, w~ : Double = 1000.0, h~ : Double = 800.0) -> ui::Tester {
+// (the areas read, each with what is to be told of it: a host's reader (`set_pdf_region_reader`) in the test's hands)
+let pdfp_reads : Array[(PdfRegionAsk, (Option[PdfRegionRead]) -> Unit)] = []
+
+fn pdfp_reader(on : Bool) -> Unit {
+  pdfp_reads.clear()
+  set_pdf_region_reader(if on { Some(fn(_owner : view::View, ask : PdfRegionAsk, told : (Option[PdfRegionRead]) -> Unit) { pdfp_reads.push((ask, told)) }) } else { None })
+}
+
+// (the last area read told as holding `text`; "?" as one that could not be read)
+fn pdfp_told(t : ui::Tester, text : String) -> Unit {
+  match pdfp_reads.pop() {
+    Some((_, told)) => told(if text == "?" { None } else { Some(PdfRegionRead::{ text, png: Some("PNG".to_bytes()) }) })
+    None => debug_assert(false, "no area was read")
+  }
+  t.run_for(300.0)
+}
+
+fn pdfp_tree(doc : PdfDoc, out : Array[PdfReader], asked : Array[PdfRegionEdit], rail~ : Bool = false, w~ : Double = 1000.0, h~ : Double = 800.0, failed~ : Array[Int] = [], reads~ : Bool = true, dictates? : comma_app_state::AppModel) -> ui::Tester {
   set_locale(comma_i18n::Locale::En)
   comma_ui::set_dark(Some(false))
   ui::set_pointing(None)
+  pdfp_reader(reads)
   ui::Tester::tree(fn(root : view::View) {
     let layer = comma_ui::Layer::new()
     comma_ui::layer_node(root, layer)
     let _ = root.box(fn(b : view::View) -> Unit {
       let _ = b.fill()
-      out.push(pdf_reader_node(b, doc, ask=fn(a : PdfAsk) { asked.push(a) }, layer~, rail~))
+      out.push(pdf_reader_node(b, doc, edits=PdfEdits::{ bytes: "%PDF-".to_bytes(), send: fn(e : PdfRegionEdit) { asked.push(e) }, failed: fn() { failed.push(1) }, dictates }, layer~, rail~))
     })
   }, w~, h~, theme=comma_ui::ui_theme, platform=0)
+}
+
+fn pdfp_edit_button(t : ui::Tester) -> Option[Bool] {
+  match t.query(view::Role::Button, label=msg("file_preview_pdf_request_edits")) { Some(b) => Some(b.pressed == Some(true)); None => None }
+}
+
+// (Request edits on at 100%, an area drawn on page 1 from `from` to `to` px on it)
+fn pdfp_area(t : ui::Tester, r : PdfReader, from : (Double, Double), to : (Double, Double)) -> Unit {
+  r.zoom_to(PdfZoom::ZoomStep(1.0))
+  t.run_for(200.0)
+  if !r.editing.untracked() {
+    t.click(view::Role::Button, label=msg("file_preview_pdf_request_edits"))
+    t.run_for(200.0)
+  }
+  let p = pdfp_page_rect(t, 1)
+  t.drag(p.0 + from.0, p.1 + from.1, p.0 + to.0, p.1 + to.1, steps=6)
+  t.run_for(300.0)
+}
+
+// (what the area's composer holds)
+fn pdfp_words(t : ui::Tester) -> String {
+  match t.query(view::Role::TextField, label=msg("file_preview_pdf_edit_placeholder")) { Some(f) => f.value; None => "(no composer)" }
+}
+
+fn pdfp_box(t : ui::Tester, label : String) -> Option[(Double, Double, Double, Double)] {
+  match t.query(view::Role::Group, label~) { Some(x) => Some(x.rect); None => None }
 }
 
 fn pdfp_pages_made(t : ui::Tester) -> Int {
@@ -45,7 +92,7 @@ fn pdfp_page_rect(t : ui::Tester, page : Int) -> (Double, Double, Double, Double
 
 test "P2-157 pdf: a 30-page PDF makes only the pages near the view; End goes to page 30 and the pill says 30/30" {
   let out : Array[PdfReader] = []
-  let asked : Array[PdfAsk] = []
+  let asked : Array[PdfRegionEdit] = []
   let t = pdfp_tree(pdfp_doc(30), out, asked)
   t.run_for(400.0)
   let r = out[0]
@@ -73,7 +120,7 @@ test "P2-157 pdf: a 30-page PDF makes only the pages near the view; End goes to 
 
 test "P2-157 pdf: PageDown, Right, PageUp and Left go a page at a time; keys outside the reader's focus do nothing" {
   let out : Array[PdfReader] = []
-  let asked : Array[PdfAsk] = []
+  let asked : Array[PdfRegionEdit] = []
   let t = pdfp_tree(pdfp_doc(30), out, asked)
   t.run_for(400.0)
   let r = out[0]
@@ -102,7 +149,7 @@ test "P2-157 pdf: PageDown, Right, PageUp and Left go a page at a time; keys out
 
 test "P2-157 pdf: the zoom menu's 150% draws a page 1.5 times as wide as 100%, the button says 150%" {
   let out : Array[PdfReader] = []
-  let asked : Array[PdfAsk] = []
+  let asked : Array[PdfRegionEdit] = []
   let t = pdfp_tree(pdfp_doc(30), out, asked, w=1400.0, h=900.0)
   t.run_for(400.0)
   let r = out[0]
@@ -126,7 +173,7 @@ test "P2-157 pdf: the zoom menu's 150% draws a page 1.5 times as wide as 100%, t
 
 test "P2-157 pdf: the rail lists the pages as thumbnails; one pressed takes the view to its page" {
   let out : Array[PdfReader] = []
-  let asked : Array[PdfAsk] = []
+  let asked : Array[PdfRegionEdit] = []
   let t = pdfp_tree(pdfp_doc(30), out, asked, rail=true)
   t.run_for(400.0)
   let r = out[0]
@@ -151,7 +198,7 @@ test "P2-157 pdf: the rail lists the pages as thumbnails; one pressed takes the 
 
 test "P2-157 pdf: an area chosen on a page in Request edits goes with the request: its page and area in points" {
   let out : Array[PdfReader] = []
-  let asked : Array[PdfAsk] = []
+  let asked : Array[PdfRegionEdit] = []
   let t = pdfp_tree(pdfp_doc(3), out, asked)
   t.run_for(400.0)
   let r = out[0]
@@ -167,7 +214,12 @@ test "P2-157 pdf: an area chosen on a page in Request edits goes with the reques
   t.type_text("Make this heading larger")
   t.key(ui::key_code_enter)
   t.run_for(300.0)
+  debug_assert(asked.length() == 0 && pdfp_reads.length() == 1 && r.editing.get(), "the area is read first")
+  let read = pdfp_reads[0].0
+  debug_assert(read.page == 0 && read.bytes == "%PDF-".to_bytes(), "page 1 of the PDF shown")
+  pdfp_told(t, "Q3 Revenue")
   debug_assert(asked.length() == 1, "one request: \{asked.length()}")
+  debug_assert(asked[0].text == "Q3 Revenue" && asked[0].png == Some("PNG".to_bytes()) && asked[0].page_size == (612.0, 792.0), "with what the host read")
   let a = asked[0]
   debug_assert(a.prompt == "Make this heading larger" && a.page == 1 && a.page_count == 3, "the request: \{a.prompt} p\{a.page}/\{a.page_count}")
   let (x, y, w, h) = a.region
@@ -218,7 +270,7 @@ test "P-93 pdf: of equal pages all in the view the first is read, at any float o
 
 test "P-93 pdf: a narrow reader showing several whole pages says page 1; a thumbnail gone to stays while all of it shows" {
   let out : Array[PdfReader] = []
-  let asked : Array[PdfAsk] = []
+  let asked : Array[PdfRegionEdit] = []
   let t = pdfp_tree(pdfp_doc(12), out, asked, w=200.0, h=800.0)
   t.run_for(400.0)
   let r = out[0]
@@ -233,5 +285,265 @@ test "P-93 pdf: a narrow reader showing several whole pages says page 1; a thumb
   (r.go)(0)
   t.run_for(400.0)
   debug_assert(r.current.get() == 0, "back to page 1: \{r.current.get() + 1}")
+  t.dispose()
+}
+
+test "P-627 pdf: an area is chosen only while Request edits is on; Escape lets go of the area, then of the mode" {
+  let out : Array[PdfReader] = []
+  let asked : Array[PdfRegionEdit] = []
+  let t = pdfp_tree(pdfp_doc(2), out, asked)
+  t.run_for(400.0)
+  let r = out[0]
+  let p = pdfp_page_rect(t, 1)
+  t.drag(p.0 + 40.0, p.1 + 40.0, p.0 + 160.0, p.1 + 120.0, steps=6)
+  t.run_for(200.0)
+  debug_assert(pdfp_box(t, "pdf-area:1") is None && pdfp_edit_button(t) == Some(false), "off: a drag chooses nothing")
+  t.click(view::Role::Button, label=msg("file_preview_pdf_request_edits"))
+  t.run_for(200.0)
+  debug_assert(pdfp_edit_button(t) == Some(true) && shows(t, msg("file_preview_pdf_edit_hint")), "on: how to choose an area is said")
+  pdfp_area(t, r, (40.0, 40.0), (160.0, 120.0))
+  debug_assert(pdfp_box(t, "pdf-edit-composer") is Some(_) && ui::field_has_focus() && !shows(t, msg("file_preview_pdf_edit_hint")), "an area: its composer has the keys")
+  t.key(ui::key_escape)
+  t.run_for(300.0)
+  debug_assert(pdfp_box(t, "pdf-edit-composer") is None && pdfp_box(t, "pdf-area:1") is None && pdfp_edit_button(t) == Some(true), "Escape: the area alone goes")
+  t.key(ui::key_escape)
+  t.run_for(300.0)
+  debug_assert(pdfp_edit_button(t) == Some(false) && asked.length() == 0, "Escape again: the mode is left, nothing sent")
+  // (from the button itself too)
+  t.click(view::Role::Button, label=msg("file_preview_pdf_request_edits"))
+  t.run_for(200.0)
+  let _ = r.view.ask_focus()
+  t.key(ui::key_escape)
+  t.run_for(200.0)
+  debug_assert(pdfp_edit_button(t) == Some(false), "Escape in the reader with no area: the mode is left")
+  t.click(view::Role::Button, label=msg("file_preview_pdf_request_edits"))
+  pdfp_area(t, r, (40.0, 40.0), (160.0, 120.0))
+  let _ = r.view.ask_focus()
+  t.key(ui::key_escape)
+  t.run_for(300.0)
+  debug_assert(pdfp_box(t, "pdf-area:1") is None && pdfp_edit_button(t) == Some(true), "Escape in the reader with an area: the area alone goes")
+  t.key(ui::key_escape)
+  t.run_for(200.0)
+  // (as it is being drawn)
+  t.click(view::Role::Button, label=msg("file_preview_pdf_request_edits"))
+  t.run_for(200.0)
+  let p = pdfp_page_rect(t, 1)
+  debug_assert(pdfp_edit_button(t) == Some(true), "on again")
+  t.press_at(p.0 + 40.0, p.1 + 40.0)
+  t.frame(ms=16.0)
+  t.move_to(p.0 + 100.0, p.1 + 80.0)
+  t.move_to(p.0 + 160.0, p.1 + 120.0)
+  t.frame(ms=16.0)
+  debug_assert(pdfp_box(t, "pdf-area:1") is Some(_), "it shows as it is drawn")
+  t.key(ui::key_escape)
+  t.run_for(100.0)
+  t.move_to(p.0 + 200.0, p.1 + 160.0)
+  t.release(p.0 + 200.0, p.1 + 160.0)
+  t.run_for(300.0)
+  debug_assert(pdfp_box(t, "pdf-area:1") is None && pdfp_edit_button(t) == Some(true), "Escape while it is drawn: the area alone goes")
+  t.key(ui::key_escape)
+  t.run_for(200.0)
+  // (a click is no area)
+  t.click(view::Role::Button, label=msg("file_preview_pdf_request_edits"))
+  pdfp_area(t, r, (40.0, 40.0), (43.0, 43.0))
+  debug_assert(pdfp_box(t, "pdf-area:1") is None && pdfp_edit_button(t) == Some(true), "3 px is a click")
+  t.dispose()
+}
+
+test "P-627 pdf: an area that could not be read is said and keeps its words for another try; sent twice, it goes once" {
+  let out : Array[PdfReader] = []
+  let asked : Array[PdfRegionEdit] = []
+  let failed : Array[Int] = []
+  let t = pdfp_tree(pdfp_doc(2), out, asked, failed~)
+  t.run_for(400.0)
+  let r = out[0]
+  pdfp_area(t, r, (40.0, 40.0), (160.0, 120.0))
+  t.type_text("Make it bold")
+  t.key(ui::key_code_enter)
+  t.run_for(100.0)
+  t.key(ui::key_code_enter)
+  t.run_for(100.0)
+  debug_assert(pdfp_reads.length() == 1, "one read, however often Enter is pressed: \{pdfp_reads.length()}")
+  pdfp_told(t, "?")
+  debug_assert(failed.length() == 1 && asked.length() == 0, "said, nothing sent")
+  debug_assert(r.editing.get() && pdfp_box(t, "pdf-area:1") is Some(_) && pdfp_words(t) == "Make it bold", "the area and the words stay: \{pdfp_words(t)}")
+  t.key(ui::key_code_enter)
+  t.run_for(100.0)
+  t.type_text(" now")
+  t.key(ui::key_code_enter)
+  t.run_for(100.0)
+  debug_assert(pdfp_reads.length() == 1, "nor with other words while it is read: \{pdfp_reads.length()}")
+  pdfp_told(t, "")
+  debug_assert(asked.length() == 1 && asked[0].prompt == "Make it bold", "sent on the next try")
+  debug_assert(!r.editing.get() && pdfp_box(t, "pdf-area:1") is None, "the mode is left")
+  debug_assert(r.view.has_focus_within(), "the reader has the keys again")
+  t.dispose()
+}
+
+test "P-627 pdf: another area drawn starts another composer; its words are its own" {
+  let out : Array[PdfReader] = []
+  let asked : Array[PdfRegionEdit] = []
+  let t = pdfp_tree(pdfp_doc(2), out, asked)
+  t.run_for(400.0)
+  pdfp_area(t, out[0], (40.0, 40.0), (160.0, 120.0))
+  t.type_text("First words")
+  t.run_for(100.0)
+  debug_assert(pdfp_words(t) == "First words", "typed in it")
+  pdfp_area(t, out[0], (300.0, 420.0), (420.0, 500.0))
+  debug_assert(pdfp_words(t) == "", "a composer with no words: \{pdfp_words(t)}")
+  // (the whole drag told between two frames)
+  t.type_text("Second words")
+  t.run_for(100.0)
+  let p = pdfp_page_rect(t, 1)
+  t.touch(0, p.0 + 60.0, p.1 + 60.0)
+  t.touch(1, p.0 + 120.0, p.1 + 100.0)
+  t.touch(1, p.0 + 180.0, p.1 + 140.0)
+  t.touch(2, p.0 + 180.0, p.1 + 140.0)
+  t.run_for(300.0)
+  match pdfp_box(t, "pdf-area:1") {
+    Some(a) => debug_assert((a.0 - p.0 - 60.0).abs() <= 1.0 && pdfp_words(t) == "", "as soon as it is drawn: \{a.0 - p.0}, \{pdfp_words(t)}")
+    None => debug_assert(false, "an area drawn at once")
+  }
+  t.dispose()
+}
+
+test "P-627 pdf: the composer stands over an area with room above it on the page, else under it, and never past the page's side" {
+  let out : Array[PdfReader] = []
+  let asked : Array[PdfRegionEdit] = []
+  let t = pdfp_tree(pdfp_doc(2), out, asked, w=1200.0)
+  t.run_for(400.0)
+  pdfp_area(t, out[0], (40.0, 40.0), (160.0, 120.0))
+  let p = pdfp_page_rect(t, 1)
+  let near = fn(a : Double, b : Double) { (a - b).abs() <= 1.0 }
+  match (pdfp_box(t, "pdf-area:1"), pdfp_box(t, "pdf-edit-composer")) {
+    (Some(a), Some(c)) => {
+      debug_assert(near(c.1, a.1 + a.3 + comma_tokens::space_md), "under it: \{c.1} under \{a.1 + a.3}")
+      debug_assert(near(c.0, a.0) && near(c.2, comma_tokens::width_xxs + comma_tokens::space_4xl), "from its left, width-xxs + spacing-4xl: \{c.0}, \{c.2}")
+    }
+    _ => debug_assert(false, "an area and its composer")
+  }
+  pdfp_area(t, out[0], (700.0, 300.0), (800.0, 380.0))
+  match (pdfp_box(t, "pdf-area:1"), pdfp_box(t, "pdf-edit-composer")) {
+    (Some(a), Some(c)) => {
+      debug_assert(near(c.1 + c.3, a.1 - comma_tokens::space_md), "over it: \{c.1 + c.3} over \{a.1}")
+      debug_assert(near(c.0 + c.2, p.0 + p.2), "its right at the page's: \{c.0 + c.2} of \{p.0 + p.2}")
+    }
+    _ => debug_assert(false, "an area and its composer")
+  }
+  // (on another page: it lies there, where it was drawn)
+  (out[0].go)(1)
+  t.run_for(300.0)
+  let q = pdfp_page_rect(t, 2)
+  t.drag(q.0 + 60.0, q.1 + 200.0, q.0 + 200.0, q.1 + 300.0, steps=6)
+  t.run_for(300.0)
+  match (pdfp_box(t, "pdf-area:1"), pdfp_box(t, "pdf-area:2")) {
+    (None, Some(a)) => debug_assert(near(a.0, q.0 + 60.0) && near(a.1, q.1 + 200.0) && near(a.2, 140.0) && near(a.3, 100.0), "on page 2: \{a.0 - q.0}, \{a.1 - q.1}, \{a.2} x \{a.3}")
+    _ => debug_assert(false, "an area on page 2 alone")
+  }
+  t.dispose()
+}
+
+test "P-627 pdf: an area being drawn is not lost as the pages near the view change under it" {
+  let out : Array[PdfReader] = []
+  let asked : Array[PdfRegionEdit] = []
+  let t = pdfp_tree(pdfp_doc(30), out, asked)
+  t.run_for(400.0)
+  let r = out[0]
+  pdfp_area(t, r, (40.0, 40.0), (160.0, 120.0))
+  t.type_text("Keep me")
+  (r.go)(20)
+  t.run_for(300.0)
+  debug_assert(r.mounted.get().contains(0) && !r.mounted.get().contains(10), "the area's page stays made: \{r.mounted.get().length()}")
+  (r.go)(0)
+  t.run_for(300.0)
+  debug_assert(pdfp_box(t, "pdf-area:1") is Some(_) && pdfp_words(t) == "Keep me", "the area and its words are still there")
+  // (far from it, Escape in the reader lets go of it all the same, and of it alone)
+  (r.go)(20)
+  t.run_for(300.0)
+  let _ = r.view.ask_focus()
+  t.key(ui::key_escape)
+  t.run_for(300.0)
+  debug_assert(r.editing.get() && !r.mounted.get().contains(0), "Escape far from it: the area alone goes")
+  t.dispose()
+}
+
+test "P-627 pdf: where the host reads no area, a PDF is read only" {
+  let out : Array[PdfReader] = []
+  let asked : Array[PdfRegionEdit] = []
+  let t = pdfp_tree(pdfp_doc(2), out, asked, reads=false)
+  t.run_for(400.0)
+  debug_assert(pdfp_edit_button(t) is None, "no Request edits")
+  t.dispose()
+}
+
+test "P-627 pdf: a request is dictated by the app's dictation, which only that composer shows" {
+  let m = comma_app_state::AppModel::new()
+  let out : Array[PdfReader] = []
+  let asked : Array[PdfRegionEdit] = []
+  let fx = effects_of(m)
+  let t = pdfp_tree(pdfp_doc(2), out, asked, dictates=m)
+  t.run_for(400.0)
+  pdfp_area(t, out[0], (40.0, 200.0), (160.0, 260.0))
+  t.click(view::Role::Button, label=msg("ui_ai_voice_input"))
+  t.run_for(200.0)
+  debug_assert(signals::untracked(fn() { dictation_face(m) }) == 1 && vh_starts(fx) == 1, "dictation starts")
+  debug_assert(m.draft_for("home") == "", "no thread's draft is touched")
+  t.dispose()
+}
+
+test "P-627 pdf: a reader that answers at once is heard: read, the request goes; not read, it is said, the words kept" {
+  let out : Array[PdfReader] = []
+  let asked : Array[PdfRegionEdit] = []
+  let failed : Array[Int] = []
+  let t = pdfp_tree(pdfp_doc(2), out, asked, failed~, reads=true)
+  t.dispose()
+  let can = [false]
+  set_pdf_region_reader(Some(fn(_owner : view::View, _ask : PdfRegionAsk, told : (Option[PdfRegionRead]) -> Unit) {
+    told(if can[0] { Some(PdfRegionRead::{ text: "Now", png: None }) } else { None })
+  }))
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let layer = comma_ui::Layer::new()
+    comma_ui::layer_node(root, layer)
+    let _ = root.box(fn(b : view::View) -> Unit {
+      let _ = b.fill()
+      out.push(pdf_reader_node(b, pdfp_doc(2), edits=PdfEdits::{ bytes: "%PDF-".to_bytes(), send: fn(e : PdfRegionEdit) { asked.push(e) }, failed: fn() { failed.push(1) }, dictates: None }, layer~))
+    })
+  }, w=1000.0, h=800.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(400.0)
+  let r = out[1]
+  pdfp_area(t, r, (40.0, 200.0), (160.0, 260.0))
+  t.type_text("At once")
+  t.key(ui::key_code_enter)
+  t.run_for(300.0)
+  debug_assert(failed.length() == 1 && asked.length() == 0 && r.editing.get() && pdfp_words(t) == "At once", "said, the words kept")
+  can[0] = true
+  t.key(ui::key_code_enter)
+  t.run_for(300.0)
+  debug_assert(asked.length() == 1 && asked[0].text == "Now" && asked[0].png is None && !r.editing.get(), "sent: \{asked.length()}")
+  t.dispose()
+}
+
+test "P-627 pdf: a panel's toolbar has the reader's controls while it stands, and none once it goes" {
+  let on = signals::signal(true)
+  set_locale(comma_i18n::Locale::En)
+  pdfp_reader(true)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let layer = comma_ui::Layer::new()
+    comma_ui::layer_node(root, layer)
+    let tools = PdfTools::new()
+    let _ = root.box(fn(bar : view::View) -> Unit {
+      let _ = bar.row(view::Live::Is(true)).height(view::Live::Is(Some(comma_ui::tw(11.0))))
+      pdf_tools_node(bar, tools, layer)
+    })
+    root.show(fn() { on.get() }, fn(b : view::View) -> Unit {
+      let _ = b.fill()
+      let _ = pdf_reader_node(b, pdfp_doc(2), edits=PdfEdits::{ bytes: "%PDF-".to_bytes(), send: fn(_e : PdfRegionEdit) { () }, failed: fn() { () }, dictates: None }, tools~, layer~)
+    })
+  }, w=1000.0, h=800.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(300.0)
+  debug_assert(pdfp_edit_button(t) == Some(false) && t.all(view::Role::Button, has="Zoom").length() == 1, "its zoom and Request edits")
+  on.set(false)
+  t.run_for(300.0)
+  debug_assert(pdfp_edit_button(t) is None && t.all(view::Role::Button, has="Zoom").length() == 0, "gone with it")
   t.dispose()
 }

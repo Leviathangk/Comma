@@ -387,11 +387,11 @@ test "P1-301 R6: global 128 MiB budget reservation rejects over-budget held hand
     follow_picks(b, waits)
   })
   t.frame(ms=16.0)
-  // Pre-fill 8 x 15 MiB = 120 MiB in Bridge buffered bytes (leaving 8 MiB of the 128 MiB global budget)
-  let fifteen_m = Bytes::new(15728640)
+  // Pre-fill 6 x 20 MiB = 120 MiB in Bridge buffered bytes (leaving 8 MiB of the 128 MiB global budget)
+  let twenty_m = Bytes::new(20971520)
   let prefill : Array[(String, Bytes)] = []
-  for i in 0..<8 {
-    prefill.push(("fill-" + i.to_string() + ".bin", fifteen_m))
+  for i in 0..<6 {
+    prefill.push(("fill-" + i.to_string() + ".bin", twenty_m))
   }
   b.picked_for("home", comma_app_state::PickFor::PickAttach, prefill)
   debug_assert(b.more.buffered_bytes() >= 125829120L, "prefilled 120 MiB")
@@ -413,7 +413,7 @@ test "P1-301 R6: global 128 MiB budget reservation rejects over-budget held hand
   t.dispose()
   debug_assert(!read_over_budget, "over-budget held handle was read before rejection")
   debug_assert(released.contains(1) && released.contains(2), "both handles released")
-  debug_assert(signals::untracked(fn() { b.model.attachments_for("home").length() }) == 9, "only the 4 KiB file attached (8 + 1)")
+  debug_assert(signals::untracked(fn() { b.model.attachments_for("home").length() }) == 7, "only the 4 KiB file attached (6 + 1)")
 }
 
 test "P1-301 R6: held source ending early on known non-zero size rejects partial file and releases handle" {
@@ -515,4 +515,75 @@ test "P-513: files of a Task together's message sent while they were still being
   debug_assert(paths.length() == 2 && paths[0].starts_with("/v1/comma/collaborations/g_demo/t-together/files?name=wide") && paths[1] == "/v1/comma/collaborations/g_demo/t-together/files?name=a.zip", "both into the Task's folder: " + paths.join(" "))
   h.close()
   t.dispose()
+}
+
+// (what the files worker finds at `path` in the empty files' tests: an empty file, unless it cannot be opened)
+fn empty_disk(path : String, size : Int64) -> Result[Bytes, String] {
+  if path.contains("locked") || size != 0L { Err("missing") } else { Ok(Bytes::new(0)) }
+}
+
+test "files worker: a file dropped as empty is opened first; an empty one goes on the message, one that cannot be read is refused" {
+  let b = signed_in()
+  let field = ui::Field::new()
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    let _ = comma_app::compact_composer(root, field, fn(_s : String) { () }, model=b.model, thread="c-empty")
+  }, w=720.0, h=360.0)
+  let tile = fn(name : String) { t.query(view::Role::Button, label=comma_app::msg("ui_ai_remove_attachment", args=[("name", name)])) is Some(_) }
+  let w = held_worker()
+  let h = install_files(b, w.worker)
+  let said : Array[(Bool, Array[Refusal])] = []
+  let drop = fn(name : String) { ui::DroppedPath::{ path: "/fixture/" + name, dir: false, size: 0.0 } }
+  take_dropped_paths(b, "c-empty", [drop("notes.txt"), drop("locked.txt"), drop("blank.png")], fn(any : Bool, refused : Array[Refusal]) { said.push((any, refused)) })
+  frames(t, 2)
+  debug_assert(on_message(b, "c-empty").length() == 0 && tile("notes.txt") && tile("locked.txt") && tile("blank.png"), "on their way, none taken unseen")
+  for i in 0..<3 {
+    debug_assert(w.held.length() == i + 1, "opened one at a time")
+    let (c, emit) = w.held[i]
+    files_step_with(empty_disk, c, emit)
+    frames(t, 2)
+  }
+  frames(t, 4)
+  let items = b.attachments().of("c-empty").items
+  let taken : Array[String] = []
+  for a in items {
+    if !(a.status is comma_app_state::AttachmentStatus::AttachFailed(_)) { taken.push(a.name) }
+  }
+  debug_assert(taken == ["notes.txt", "blank.png"] && items.length() == 3, "the empty ones taken, the other kept as refused: " + taken.join(" "))
+  debug_assert(said.length() == 1 && said[0].0 && said[0].1 == [Refusal::Incomplete("locked.txt")], "and said")
+  h.close()
+  t.dispose()
+}
+
+test "files worker: a lost attachment is replaced by an empty file, picked by its path, its bytes or held by the host" {
+  for way in ["path", "bytes", "held", "locked"] {
+    let (app, b, conv, id, att) = r5_image_target()
+    let t = blank()
+    let w = held_worker()
+    let h = install_files(b, w.worker)
+    if way == "held" {
+      t.picks_held([("empty.txt", Bytes::new(0), "")])
+    }
+    app.host.files.set("/fixture/path.txt", 0L)
+    let src = if way == "path" || way == "locked" { "/fixture/" + way + ".txt" } else { "" }
+    take_rebind_attachment(b, conv, id, att, [hostapi::Picked::{ name: "empty.txt", bytes: Bytes::new(0), held: if way == "held" { 1 } else { 0 }, size: 0.0, src }])
+    frames(t, 2)
+    if way == "bytes" {
+      debug_assert(w.held.length() == 0, "nothing to look at")
+    } else {
+      debug_assert(w.held.length() == 1, way + ": looked at off the render thread")
+      let (c, emit) = w.held[0]
+      files_step_with(empty_disk, c, emit)
+      frames(t, 4)
+    }
+    let missing = app.host.core.missing_send_attachments(conv, id).length()
+    let notice = signals::untracked(fn() { b.model.ui.notice.get() })
+    if way == "locked" {
+      debug_assert(missing == 1 && notice is Some(_), "still missing, and said")
+    } else {
+      debug_assert(missing == 0, way + ": on its message")
+    }
+    h.close()
+    t.dispose()
+  }
 }

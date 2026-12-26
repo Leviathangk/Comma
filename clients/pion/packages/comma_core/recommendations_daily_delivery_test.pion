@@ -3,23 +3,6 @@
 
 import "comma_protocol"
 
-fn dr_tz_mock(tz : String, instant_ms : Int64) -> Option[Int] {
-  match tz {
-    "UTC" | "Etc/UTC" => Some(0)
-    "Asia/Shanghai" => Some(28800)
-    // America/New_York DST boundaries for 2026:
-    // Spring forward: 2026-03-08 02:00 EST -> 03:00 EDT (07:00:00 UTC = 1772953200000L)
-    // Fall back:      2026-11-01 02:00 EDT -> 01:00 EST (06:00:00 UTC = 1793512800000L)
-    "America/New_York" =>
-      if instant_ms >= 1772953200000L && instant_ms < 1793512800000L {
-        Some(-14400)
-      } else {
-        Some(-18000)
-      }
-    _ => None
-  }
-}
-
 fn dr_settings(schedule_on : Bool, hour : Int, minute : Int, tz : String) -> String {
   "\"settings\":{\"sourceRevision\":1,\"sourcesCheckedAt\":\"2026-06-15T00:00:00Z\",\"relevanceMode\":\"member\",\"autoEnableNewSources\":true,\"schedule\":{\"enabled\":" +
   (if schedule_on { "true" } else { "false" }) +
@@ -49,53 +32,98 @@ fn dr_host_at(now_ms : Int64) -> FakeHost {
   let h = fu_host()
   h.now = now_ms
   h.core.now = now_ms
-  h.core.set_tz_offset_sec(dr_tz_mock)
   h
+}
+
+test "iana_tz_offset_sec resolves UTC, fixed, half-hour, DST transitions, case-insensitive names, and rejects invalid/Factory" {
+  // UTC & aliases
+  debug_assert(iana_tz_offset_sec("UTC", 1781481600000L) == Some(0), "UTC")
+  debug_assert(iana_tz_offset_sec("Etc/UTC", 1781481600000L) == Some(0), "Etc/UTC")
+  debug_assert(iana_tz_offset_sec("Etc/GMT", 1781481600000L) == Some(0), "Etc/GMT")
+  debug_assert(iana_tz_offset_sec("utc", 1781481600000L) == Some(0), "utc lowercase")
+  debug_assert(iana_tz_offset_sec("etc/utc", 1781481600000L) == Some(0), "etc/utc lowercase")
+
+  // Fixed offset (Asia/Shanghai = UTC+8 = +28800s; POSIX Etc/GMT sign inversion)
+  debug_assert(iana_tz_offset_sec("Asia/Shanghai", 1768496400000L) == Some(28800), "Shanghai winter")
+  debug_assert(iana_tz_offset_sec("Asia/Shanghai", 1784131200000L) == Some(28800), "Shanghai summer")
+  debug_assert(iana_tz_offset_sec("asia/shanghai", 1784131200000L) == Some(28800), "Shanghai lowercase")
+  debug_assert(iana_tz_offset_sec("Etc/GMT+5", 1781481600000L) == Some(-18000), "Etc/GMT+5 is UTC-5")
+  debug_assert(iana_tz_offset_sec("Etc/GMT-8", 1781481600000L) == Some(28800), "Etc/GMT-8 is UTC+8")
+
+  // Half-hour and 30-min DST zones
+  debug_assert(iana_tz_offset_sec("Asia/Kolkata", 1768496400000L) == Some(19800), "Kolkata winter +05:30")
+  debug_assert(iana_tz_offset_sec("Asia/Kolkata", 1784131200000L) == Some(19800), "Kolkata summer +05:30")
+  // Australia/Lord_Howe: Jan is summer DST (+11:00 = +39600s), Jul is winter standard (+10:30 = +37800s)
+  debug_assert(iana_tz_offset_sec("Australia/Lord_Howe", 1768496400000L) == Some(39600), "Lord Howe Jan DST +11:00")
+  debug_assert(iana_tz_offset_sec("Australia/Lord_Howe", 1784131200000L) == Some(37800), "Lord Howe Jul std +10:30")
+  debug_assert(iana_tz_offset_sec("australia/lord_howe", 1784131200000L) == Some(37800), "Lord Howe lowercase")
+
+  // America/New_York winter/summer and 2026 DST boundaries
+  debug_assert(iana_tz_offset_sec("America/New_York", 1768496400000L) == Some(-18000), "NY Jan 2026 EST")
+  debug_assert(iana_tz_offset_sec("America/New_York", 1784131200000L) == Some(-14400), "NY Jul 2026 EDT")
+  debug_assert(iana_tz_offset_sec("america/new_york", 1784131200000L) == Some(-14400), "NY lowercase EDT")
+  debug_assert(iana_tz_offset_sec("America/New_York", 1772953140000L) == Some(-18000), "NY spring before 07:00 UTC")
+  debug_assert(iana_tz_offset_sec("America/New_York", 1772953200000L) == Some(-14400), "NY spring at 07:00 UTC")
+  debug_assert(iana_tz_offset_sec("America/New_York", 1793511000000L) == Some(-14400), "NY fall first 01:30 EDT")
+  debug_assert(iana_tz_offset_sec("America/New_York", 1793514600000L) == Some(-18000), "NY fall second 01:30 EST")
+
+  // Invalid / Factory / path-traversal / NUL names must return None
+  debug_assert(iana_tz_offset_sec("", 1781481600000L) is None, "empty")
+  debug_assert(iana_tz_offset_sec("Factory", 1781481600000L) is None, "Factory")
+  debug_assert(iana_tz_offset_sec("factory", 1781481600000L) is None, "factory lowercase")
+  debug_assert(iana_tz_offset_sec("Invalid/Zone", 1781481600000L) is None, "unknown zone")
+  debug_assert(iana_tz_offset_sec("../etc/passwd", 1781481600000L) is None, "path traversal")
+  debug_assert(iana_tz_offset_sec("UTC\u{0}bad", 1781481600000L) is None, "embedded NUL")
 }
 
 test "daily delivery math: fixed offset before, exactly at, and after target" {
   // 2026-06-15 07:59:00 Asia/Shanghai (UTC+8) -> target 08:00 same day = 60_000 ms
   let before = 1781481540000L
-  debug_assert(ms_until_daily_delivery(8, 0, "Asia/Shanghai", before, dr_tz_mock) == Some(60000L), "1 min before")
+  debug_assert(ms_until_daily_delivery(8, 0, "Asia/Shanghai", before) == Some(60000L), "1 min before")
+  debug_assert(ms_until_daily_delivery(8, 0, "asia/shanghai", before) == Some(60000L), "1 min before lowercase")
 
   // 2026-06-15 08:00:00 Asia/Shanghai -> cand == now must jump to next day (86_400_000 ms)
   let exact = 1781481600000L
-  debug_assert(ms_until_daily_delivery(8, 0, "Asia/Shanghai", exact, dr_tz_mock) == Some(86400000L), "exact target jumps to next day")
+  debug_assert(ms_until_daily_delivery(8, 0, "Asia/Shanghai", exact) == Some(86400000L), "exact target jumps to next day")
 
   // 2026-06-15 08:01:00 Asia/Shanghai -> next day 08:00 (86_340_000 ms)
   let after = 1781481660000L
-  debug_assert(ms_until_daily_delivery(8, 0, "Asia/Shanghai", after, dr_tz_mock) == Some(86340000L), "1 min after jumps to next day")
+  debug_assert(ms_until_daily_delivery(8, 0, "Asia/Shanghai", after) == Some(86340000L), "1 min after jumps to next day")
+
+  // 2026-06-15 00:00:00 UTC = 05:30:00 Asia/Kolkata -> target 06:00 same day = 30 min = 1_800_000 ms
+  debug_assert(ms_until_daily_delivery(6, 0, "Asia/Kolkata", 1781481600000L) == Some(1800000L), "Kolkata half-hour offset")
 }
 
 test "daily delivery math: DST spring-forward missing time is skipped" {
   // 2026-03-08 06:59:00 UTC (01:59 EST). 02:30 does not exist on 2026-03-08 -> next valid is 2026-03-09 02:30 EDT (1773037800000L).
   let now = 1772953140000L
   let expected = 1773037800000L - now
-  debug_assert(ms_until_daily_delivery(2, 30, "America/New_York", now, dr_tz_mock) == Some(expected), "spring-forward skips missing 02:30 to next day")
+  debug_assert(ms_until_daily_delivery(2, 30, "America/New_York", now) == Some(expected), "spring-forward skips missing 02:30 to next day")
 }
 
 test "daily delivery math: DST fall-back repeated time picks next future occurrence" {
   // 2026-11-01 01:30 occurs twice: 05:30 UTC (EDT, 1793511000000L) and 06:30 UTC (EST, 1793514600000L).
   let before_first = 1793509200000L // 05:00 UTC (01:00 EDT)
-  debug_assert(ms_until_daily_delivery(1, 30, "America/New_York", before_first, dr_tz_mock) == Some(1800000L), "before first 01:30 takes EDT")
+  debug_assert(ms_until_daily_delivery(1, 30, "America/New_York", before_first) == Some(1800000L), "before first 01:30 takes EDT")
 
   let between = 1793511900000L // 05:45 UTC (01:45 EDT)
-  debug_assert(ms_until_daily_delivery(1, 30, "America/New_York", between, dr_tz_mock) == Some(2700000L), "between repeated 01:30s takes EST")
+  debug_assert(ms_until_daily_delivery(1, 30, "America/New_York", between) == Some(2700000L), "between repeated 01:30s takes EST")
 
   let after_second = 1793516400000L // 07:00 UTC (02:00 EST) -> next day 2026-11-02 01:30 EST (1793601000000L)
-  debug_assert(ms_until_daily_delivery(1, 30, "America/New_York", after_second, dr_tz_mock) == Some(1793601000000L - after_second), "after both 01:30s takes next day")
+  debug_assert(ms_until_daily_delivery(1, 30, "America/New_York", after_second) == Some(1793601000000L - after_second), "after both 01:30s takes next day")
 }
 
 test "daily delivery math: unknown timezone and invalid hour/minute return None" {
   let now = 1781481540000L
-  debug_assert(ms_until_daily_delivery(8, 0, "Invalid/Zone", now, dr_tz_mock) is None, "unknown tz")
-  debug_assert(ms_until_daily_delivery(8, 0, "", now, dr_tz_mock) is None, "empty tz")
-  debug_assert(ms_until_daily_delivery(-1, 0, "UTC", now, dr_tz_mock) is None, "negative hour")
-  debug_assert(ms_until_daily_delivery(24, 0, "UTC", now, dr_tz_mock) is None, "hour 24")
-  debug_assert(ms_until_daily_delivery(8, -1, "UTC", now, dr_tz_mock) is None, "negative minute")
-  debug_assert(ms_until_daily_delivery(8, 60, "UTC", now, dr_tz_mock) is None, "minute 60")
-  debug_assert(ms_until_daily_delivery(8, 0, "UTC", 8640000000000001L, dr_tz_mock) is None, "now above JS Date max")
-  debug_assert(ms_until_daily_delivery(8, 0, "UTC", -8640000000000001L, dr_tz_mock) is None, "now below JS Date min")
+  debug_assert(ms_until_daily_delivery(8, 0, "Invalid/Zone", now) is None, "unknown tz")
+  debug_assert(ms_until_daily_delivery(8, 0, "Factory", now) is None, "Factory tz")
+  debug_assert(ms_until_daily_delivery(8, 0, "", now) is None, "empty tz")
+  debug_assert(ms_until_daily_delivery(-1, 0, "UTC", now) is None, "negative hour")
+  debug_assert(ms_until_daily_delivery(24, 0, "UTC", now) is None, "hour 24")
+  debug_assert(ms_until_daily_delivery(8, -1, "UTC", now) is None, "negative minute")
+  debug_assert(ms_until_daily_delivery(8, 60, "UTC", now) is None, "minute 60")
+  debug_assert(ms_until_daily_delivery(8, 0, "UTC", 8640000000000001L) is None, "now above JS Date max")
+  debug_assert(ms_until_daily_delivery(8, 0, "UTC", -8640000000000001L) is None, "now below JS Date min")
 }
 
 test "daily delivery timer fires at delay + grace and reschedules for next day" {
@@ -179,7 +207,6 @@ test "close, workspace switch, and stale epoch fences prevent stray daily delive
   let h = fu_host_two_ws()
   h.now = now
   h.core.now = now
-  h.core.set_tz_offset_sec(dr_tz_mock)
 
   h.cmd(CoreCmd::OpenRecommendations("ws_1", "Asia/Shanghai"))
   let ws1_path = "/v1/comma/workspaces/ws_1/recommendations"
@@ -195,7 +222,6 @@ test "close, workspace switch, and stale epoch fences prevent stray daily delive
   let h2 = fu_host_two_ws()
   h2.now = now
   h2.core.now = now
-  h2.core.set_tz_offset_sec(dr_tz_mock)
   h2.cmd(CoreCmd::OpenRecommendations("ws_1", "Asia/Shanghai"))
   debug_assert(h2.respond("GET", ws1_path, 200, dr_envelope("fresh", 2, true, 8, 0, "Asia/Shanghai")), "ws1 reopened")
   h2.cmd(CoreCmd::OpenRecommendations("ws_2", "Asia/Shanghai"))
@@ -532,10 +558,10 @@ test "v5 bounds: ms_until_daily_delivery enforces exact +/- 3 day JS Date margin
   let day_ms = 86400000L
   let min_ok = -8640000000000000L + 3L * day_ms
   let max_ok = 8640000000000000L - 3L * day_ms
-  debug_assert(ms_until_daily_delivery(8, 0, "UTC", min_ok - 1L, dr_tz_mock) is None, "min_ok - 1ms rejected")
-  debug_assert(ms_until_daily_delivery(8, 0, "UTC", min_ok, dr_tz_mock) is Some(_), "min_ok accepted")
-  debug_assert(ms_until_daily_delivery(8, 0, "UTC", max_ok, dr_tz_mock) is Some(_), "max_ok accepted")
-  debug_assert(ms_until_daily_delivery(8, 0, "UTC", max_ok + 1L, dr_tz_mock) is None, "max_ok + 1ms rejected")
+  debug_assert(ms_until_daily_delivery(8, 0, "UTC", min_ok - 1L) is None, "min_ok - 1ms rejected")
+  debug_assert(ms_until_daily_delivery(8, 0, "UTC", min_ok) is Some(_), "min_ok accepted")
+  debug_assert(ms_until_daily_delivery(8, 0, "UTC", max_ok) is Some(_), "max_ok accepted")
+  debug_assert(ms_until_daily_delivery(8, 0, "UTC", max_ok + 1L) is None, "max_ok + 1ms rejected")
 }
 
 test "v5 P1: in-flight Visit GET at 08:02:00 keeps daily_due_at until stale GET settles then fires catch-up GET" {

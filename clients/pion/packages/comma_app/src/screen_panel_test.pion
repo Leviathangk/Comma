@@ -4,6 +4,7 @@
 
 import "comma_app_state"
 import "comma_i18n"
+import "comma_tokens"
 import "hostapi"
 import "pixels"
 import "signals"
@@ -35,6 +36,7 @@ struct ScriptedScreen {
   control : signals::Signal[Bool]
   refused : signals::Signal[String]
   chosen : Array[Bool]
+  carried : Array[Bool]
   shutdowns : Array[(String, (Bool) -> Unit)]
   presses : Array[String]
   mut fit : Bool
@@ -48,15 +50,24 @@ struct ScriptedScreen {
   facts : signals::Signal[ScreenFacts]
   // How it asks the computer's station about its devices (screen_models_test.pion's).
   mut asks : Option[ScreenAsks]
+  // The previews its cards asked for (device, screen, boot), how many are on now, and whether they have a picture.
+  peeks : Array[(String, String, String)]
+  mut peeking : Int
+  drawn : signals::Signal[Bool]
+  // What each view mounted showed (its screen and apps), and how many were let go.
+  mounts : Array[(String, Array[String])]
+  mut unmounts : Int
 }
 
 fn scripted_screen() -> ScriptedScreen {
-  ScriptedScreen::{ now: signals::signal(ScreenNow::ScreenConnecting), control: signals::signal(false), refused: signals::signal(""), chosen: [], shutdowns: [], presses: [], fit: false, retries: 0, stats: signals::signal(None), copied: signals::signal((0, false)), pic: signals::ref_new(None), shows: signals::ref_new(false), debug: None, facts: signals::signal(screen_facts_none()), asks: None }
+  ScriptedScreen::{ now: signals::signal(ScreenNow::ScreenConnecting), control: signals::signal(false), refused: signals::signal(""), chosen: [], carried: [], shutdowns: [], presses: [], fit: false, retries: 0, stats: signals::signal(None), copied: signals::signal((0, false)), pic: signals::ref_new(None), shows: signals::ref_new(false), debug: None, facts: signals::signal(screen_facts_none()), asks: None, peeks: [], peeking: 0, drawn: signals::signal(false), mounts: [], unmounts: 0 }
 }
 
 fn ScriptedScreen::port(self : ScriptedScreen) -> ScreenPort {
   ScreenPort::{
-    mount: fn(slot : view::View, _device : String, _task : String, _screen : String, _apps : Array[String]) {
+    mount: fn(slot : view::View, _device : String, _task : String, screen : String, apps : Array[String]) {
+      self.mounts.push((screen, apps))
+      let _ = slot.owns(fn() { self.unmounts += 1 })
       let _ = slot.box(fn(b : view::View) {
         if self.fit {
           let _ = b.fill()
@@ -82,13 +93,30 @@ fn ScriptedScreen::port(self : ScriptedScreen) -> ScreenPort {
     press: fn(_d : String, _s : String, action : String) { self.presses.push(action) },
     shutdown: fn(_d : String, _s : String, i : String, done : (Bool) -> Unit) { self.shutdowns.push((i, done)) },
     facts: fn(_d : String) { self.facts.get() },
+    carry: fn(_d : String, takeover : Bool) { self.carried.push(takeover) },
     debug: self.debug,
     asks: self.asks,
-    look: fn(_s : view::View, _d : String, _x : String, _a : Array[String]) { None },
+    peek: fn(slot : view::View, device : String, screen : comma_app_state::ListedDevice) {
+      self.peeks.push((device, screen.id, screen.instance))
+      let shows = signals::ref_new(false)
+      let show = fn(now : Bool) {
+        if now != shows.v {
+          shows.v = now
+          self.peeking += if now { 1 } else { -1 }
+        }
+      }
+      let _ = slot.owns(fn() { show(false) })
+      ScreenPeeked::{ drawn: fn() { self.drawn.get() }, show }
+    },
+    look: fn(_s : view::View, _d : String, _t : String, _x : String, _a : Array[String], _opt : ScreenLookOpt) { None },
   }
 }
 
-fn screen_rig(sc : ScriptedScreen, task : String, sound~ : Option[ScreenSound] = None, quality~ : Option[ScreenQuality] = None, screen~ : String = "display", m~ : comma_app_state::AppModel = comma_app_state::AppModel::new(tasks=[]), w~ : Double = 480.0, h~ : Double = 360.0) -> ui::Tester {
+fn no_apps() -> Array[String] {
+  []
+}
+
+fn screen_rig(sc : ScriptedScreen, task : String, sound~ : Option[ScreenSound] = None, quality~ : Option[ScreenQuality] = None, screen~ : String = "display", host~ : String = "", apps~ : Array[String] = no_apps(), m~ : comma_app_state::AppModel = comma_app_state::AppModel::new(tasks=[]), w~ : Double = 480.0, h~ : Double = 360.0) -> ui::Tester {
   set_locale(comma_i18n::Locale::En)
   let port = sc.port()
   set_screen_view(Some(port), quality~)
@@ -97,7 +125,7 @@ fn screen_rig(sc : ScriptedScreen, task : String, sound~ : Option[ScreenSound] =
     let _ = root.fill()
     follow_device_prefs(root, m)
     let layer = own_layer(root, None)
-    side_screen_panel(root, Frame::{ layer, model: m }, comma_app_state::ScreenTab::{ device: "dev_1", task, screen, apps: [] })
+    side_screen_panel(root, Frame::{ layer, model: m }, comma_app_state::ScreenTab::{ host, device: "dev_1", task, screen, apps })
   }, w~, h~)
 }
 
@@ -109,7 +137,7 @@ test "screen panel: connecting, then live with Watch and Control; Control chosen
   debug_assert(t.find(msg("remote_screen_retry")).is_none(), "nothing to try again")
   sc.now.set(ScreenNow::ScreenLive)
   t.draw()
-  debug_assert(t.find(msg("remote_screen_live")).is_some() && t.find(msg("remote_screen_connecting")).is_none(), "live: the stage is the host's picture")
+  debug_assert(t.find(msg("remote_screen_live")).is_none() && t.find(msg("remote_screen_connecting")).is_none(), "live: the stage is the host's picture, and no line says so")
   t.tap_text(msg("remote_screen_control"))
   debug_assert(sc.chosen == [true], "Control said to the host: \{sc.chosen.length()}")
   sc.refused.set("Only members who may drive this computer can control it")
@@ -135,7 +163,7 @@ test "screen panel: failed says why and offers Try again; a Task's sandbox has n
     let _ = root.fill()
     let m = comma_app_state::AppModel::new(tasks=[])
     let layer = own_layer(root, None)
-    side_screen_panel(root, Frame::{ layer, model: m }, comma_app_state::ScreenTab::{ device: "dev_1", task: "", screen: "display", apps: [] })
+    side_screen_panel(root, Frame::{ layer, model: m }, comma_app_state::ScreenTab::{ host: "", device: "dev_1", task: "", screen: "display", apps: [] })
   }, w=480.0, h=360.0)
   debug_assert(t2.find(msg("remote_screen_unsupported_build")).is_some() && t2.find(msg("remote_screen_retry")).is_none(), "no stream here: said, nothing to try")
   t2.dispose()
@@ -149,7 +177,7 @@ test "screen links: comma:screen/<device>/<screen> parses as screenLinks.ts does
   let m = comma_app_state::AppModel::new(tasks=[])
   open_link_url(Some(m), "comma:screen/dev_1/display")
   let tabs = m.sidebar.tabs.get()
-  debug_assert(tabs.length() == 1 && tabs[0] == comma_app_state::SideTab::Screen(comma_app_state::ScreenTab::{ device: "dev_1", task: "", screen: "display", apps: [] }), "a computer's own screen: Watch or Control")
+  debug_assert(tabs.length() == 1 && tabs[0] == comma_app_state::SideTab::Screen(comma_app_state::ScreenTab::{ host: m.sidebar.host.untracked(), device: "dev_1", task: "", screen: "display", apps: [] }), "a computer's own screen: Watch or Control")
   open_link_url(Some(m), "comma:screen/dev_1/display")
   debug_assert(m.sidebar.tabs.get().length() == 1, "one tab for it")
 }
@@ -416,7 +444,8 @@ test "screen shot: a screenshot taken lands in the stage's corner, goes after it
   let fx : Array[comma_app_state::Effect] = []
   m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
   m.sidebar.host.set("c-7")
-  let t = screen_rig(sc, "", m~, w=400.0, h=380.0)
+  let dy = sp_two_rows(true)
+  let t = screen_rig(sc, "", m~, w=400.0, h=380.0 + dy)
   t.run_for(100.0)
   (d.ends[0])(sd_answer())
   let png = sp_quarters_png()
@@ -435,16 +464,16 @@ test "screen shot: a screenshot taken lands in the stage's corner, goes after it
   t.tap_by_name(name)
   t.draw()
   debug_assert(t.drawn_by_name(name) is None && t.find(msg("remote_screen_inspect_hint")).is_some(), "pressed: held to ask about")
-  t.tap(200.0, 190.0)
+  t.tap(200.0, 190.0 + dy)
   t.draw()
   t.key(ui::key_enter)
   match pixels::decode_png(sp_attached(fx)[0].2) {
     Some((w, h, out)) => debug_assert(w == 40 && h == 20 && out[0].to_int() == 220, "the whole screenshot, as it was")
     None => abort("a PNG")
   }
-  // (fitted 400 × 200 from y 50 under the 40 high toolbar: 10 points a pixel; from 250, 100 to 390, 180 is x 25..39,
-  // y 1..9, all in its green upper right)
-  t.drag(250.0, 100.0, 390.0, 180.0, steps=6)
+  // (fitted 400 × 200 from y 50 under the 40 high toolbar, `dy` more of it in two rows: 10 points a pixel; from 250,
+  // 100 to 390, 180 is x 25..39, y 1..9, all in its green upper right)
+  t.drag(250.0, 100.0 + dy, 390.0, 180.0 + dy, steps=6)
   t.draw()
   t.key(ui::key_enter)
   match pixels::decode_png(sp_attached(fx)[1].2) {
@@ -548,6 +577,81 @@ test "screen mark: a live frame held, the panel made wider: shown, hit and cut o
   undo()
 }
 
+// (a picture drawn with its box there, to half a point)
+fn sp_pictured(t : ui::Tester, x : Double, y : Double, w : Double, h : Double) -> Bool {
+  for d in t.drawn_images() {
+    if (d[0] - x).abs() < 0.5 && (d[1] - y).abs() < 0.5 && (d[2] - w).abs() < 0.5 && (d[3] - h).abs() < 0.5 { return true }
+  }
+  false
+}
+
+fn sp_pictures(t : ui::Tester) -> String {
+  let out : Array[String] = []
+  for d in t.drawn_images() { out.push("\{d[0]}, \{d[1]} \{d[2]} x \{d[3]}") }
+  out.join("; ")
+}
+
+test "P-639 screen mark: a device's frame is held in from its stage's edges as its picture stands, hit and cut there" {
+  let sc = scripted_screen()
+  sc.now.set(ScreenNow::ScreenLive)
+  sc.shows.v = true
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let fx : Array[comma_app_state::Effect] = []
+  m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
+  m.sidebar.host.set("c-7")
+  let t = screen_rig(sc, "", m~, screen="android:emu", w=400.0, h=388.0 + sp_two_rows(false))
+  let dy = sp_two_rows(false)
+  let undo = sp_offscreen(1600, 100, 1000)
+  sp_quarters_hook(100, 1000)
+  t.tap_by_name(msg("remote_screen_ask_comma"))
+  t.draw()
+  // (`dy` more of the toolbar in two rows; 1600 × 1000 in 400 × 300 but for 16 each side, between the 40 high toolbar and the 48 high row of the device's
+  // buttons: 368 × 230 from 16, 75; its snapshot is 276 high, the letterbox over the picture 23 of it)
+  debug_assert(comma_tokens::space_xl == 16.0 && sp_pictured(t, 16.0, 52.0 + dy, 368.0, 276.0), "the frame where the picture stands: " + sp_pictures(t))
+  t.tap(8.0, 190.0 + dy)
+  t.draw()
+  debug_assert(t.find(msg("remote_screen_inspect_hint")).is_some(), "a press in the room round it: nothing selected")
+  // (92 × 46 points, a quarter across and a fifth down, in its red upper left)
+  t.drag(36.0, 95.0 + dy, 128.0, 141.0 + dy, steps=6)
+  t.draw()
+  t.key(ui::key_enter)
+  let got = sp_attached(fx)
+  debug_assert(got.length() == 1, "one area sent: \{got.length()}")
+  match pixels::decode_png(got[0].2) {
+    Some((w, h, out)) => {
+      debug_assert((w - 400).abs() <= 1 && (h - 200).abs() <= 1, "the area at the frame's pixels: \{w}×\{h}")
+      for i in 0..<(w * h) {
+        debug_assert(out[i * 4].to_int() == 220 && out[i * 4 + 1].to_int() == 0 && out[i * 4 + 3].to_int() == 255, "all of it the upper left's")
+      }
+    }
+    None => abort("a PNG")
+  }
+  t.dispose()
+  set_screen_view(None)
+  undo()
+}
+
+test "P-639 screen shot: a device's screenshot lands from where its picture stands, in from its stage's edges; a computer's from the whole stage" {
+  // (40 × 20 fitted in what the bars leave of 400 × 380 from y 40 (`dy` more of the toolbar in two rows): a device's 252 high, but for 16 each side, a
+  // computer's 300; the Tester's host makes every picture 4 by 3, whole in the middle of that)
+  for c in [("android:emu", 74.0, 184.0), ("display", 90.0, 200.0)] {
+    let sc = scripted_screen()
+    let d = scripted_debug(sc)
+    sc.now.set(ScreenNow::ScreenLive)
+    sc.control.set(true)
+    let dy = sp_two_rows(c.0 == "display")
+    let t = screen_rig(sc, "", screen=c.0, w=400.0, h=380.0 + dy)
+    t.run_for(100.0)
+    (d.ends[0])(sd_answer())
+    t.tap_by_name(msg("remote_screen_debug_screenshot"))
+    (d.ends[d.ends.length() - 1])(sd_answer(body=sp_quarters_png()))
+    t.draw()
+    debug_assert(sp_pictured(t, 200.0 - c.2 * 2.0 / 3.0, c.1 + dy, c.2 * 4.0 / 3.0, c.2), c.0 + ": from the picture's place: " + sp_pictures(t))
+    t.dispose()
+    set_screen_view(None)
+  }
+}
+
 test "screen shot: Ask Comma on its notice holds it to mark: put away, nothing staged; a selection sent, one" {
   let sc = scripted_screen()
   let d = scripted_debug(sc)
@@ -577,6 +681,14 @@ test "screen shot: Ask Comma on its notice holds it to mark: put away, nothing s
   m.act(ask)
   t.draw()
   debug_assert(t.find(msg("remote_screen_inspect_hint")).is_some(), "asked again: held again")
+  // (over the stage, under the toolbar and the strip that says who drives)
+  t.set_a11y(true)
+  let top = fn() { t.run_for(100.0); t.get(view::Role::Dialog, label=msg("remote_screen_ask_comma")).rect.1 }
+  debug_assert(top() == 40.0 + sp_two_rows(true), "under the toolbar")
+  sc.facts.set(ScreenFacts::{ ..screen_facts_none(), agent: Some(true), takeover: true })
+  debug_assert(top() == 80.0 + sp_two_rows(false), "an Agent's screen: under the strip too")
+  sc.facts.set(screen_facts_none())
+  t.run_for(100.0)
   t.tap(200.0, 190.0)
   t.draw()
   debug_assert(t.find(msg("remote_screen_inspect_hint")).is_none(), "a press: the whole screen")
@@ -817,8 +929,8 @@ test "screen device: the screen menu marks an agent lease" {
   sc.now.set(ScreenNow::ScreenLive)
   sc.facts.set(ScreenFacts::{ ..screen_facts_none(), agent: Some(true) })
   let t = screen_rig(sc, "", screen="simulator:A")
-  debug_assert(sd_button(t, msg("remote_screen_devices")), "screen picker")
-  t.tap_by_name(msg("remote_screen_devices"))
+  debug_assert(screen_switcher_name(t) != "", "screen picker")
+  t.tap_by_name(screen_switcher_name(t))
   t.advance(400.0)
   t.draw()
   debug_assert(t.find(msg("remote_screen_agent_using")).is_some(), "lease precedes Running")
@@ -843,7 +955,7 @@ test "screen device: declared buttons only while controlling, confirm shutdown b
   t.tap_by_name(msg("remote_screen_unfold"))
   debug_assert(sc.presses == ["volume_down", "unfold"], "the current pose is not a request")
   let ask = fn() {
-    t.tap_by_name(msg("remote_screen_devices"))
+    t.tap_by_name(screen_switcher_name(t))
     t.run_for(400.0)
     debug_assert(t.find(msg("remote_screen_agent_using")).is_some(), "listed agent")
     t.tap_text(msg("remote_screen_shut_down_device", args=[("device", "Phone")]))
@@ -869,6 +981,21 @@ test "screen device: declared buttons only while controlling, confirm shutdown b
   }
   t.dispose()
   set_screen_view(None)
+}
+
+// (how much more than 40 the toolbar of a panel up to 560 wide takes, in two rows: `chooses`, Watch and Control are in it)
+fn sp_two_rows(chooses : Bool) -> Double {
+  let button = comma_tokens::space_3xl + comma_tokens::space_xs
+  let first = if chooses { button } else { comma_tokens::type_mini.line }
+  first + button + comma_tokens::space_xxs * 2.0 + comma_tokens::space_sm + comma_tokens::border_width_0_5 - comma_tokens::space_5xl
+}
+
+// (the name of what shows as a menu of what else could; "" where it is no button)
+fn screen_switcher_name(t : ui::Tester) -> String {
+  for b in t.all(view::Role::Button) {
+    if b.label.ends_with(", " + msg("remote_screen_devices")) { return b.label }
+  }
+  ""
 }
 
 fn sp_phone(id : String) -> comma_app_state::ScreenChoice {
@@ -913,7 +1040,7 @@ test "screen device: the local menu skips app and display and replaces its tab" 
   sc.facts.set(ScreenFacts::{ ..screen_facts_none(), choices: [row, next, sp_phone("app"), sp_phone("display")] })
   sc.now.set(ScreenNow::ScreenLive)
   let t = screen_rig(sc, "", screen=row.id, m~)
-  t.tap_by_name(msg("remote_screen_devices"))
+  t.tap_by_name(screen_switcher_name(t))
   t.run_for(400.0)
   debug_assert(t.find(msg("remote_screen_app")).is_none() && t.find(msg("remote_screen_desktop")).is_none(), "no empty app or local display")
   t.tap_text("Second")
@@ -1018,9 +1145,10 @@ test "screen: live subtitle tooltip includes the transport" {
     let sc = scripted_screen()
     sc.now.set(ScreenNow::ScreenLive)
     sc.stats.set(Some(ScreenStats::{ ..sp_stats(), via }))
-    let t = screen_rig(sc, "", w=720.0, h=660.0)
-    let live = msg("remote_screen_live")
-    let (x, y) = match t.find(live) { Some(at) => at; None => abort("subtitle") }
+    sc.facts.set(ScreenFacts::{ ..screen_facts_none(), choices: [comma_app_state::ScreenChoice::{ ..sp_phone("simulator:A"), title: "Phone · iOS 27.1" }] })
+    let t = screen_rig(sc, "", screen="simulator:A", w=720.0, h=660.0)
+    let live = "iOS 27.1 · " + msg("remote_screen_live")
+    let (x, y) = match t.find("iOS 27.1") { Some(at) => at; None => abort("subtitle") }
     t.move_to(x, y)
     t.run_for(1200.0)
     debug_assert(t.find(live + " · " + msg("remote_screen_via_" + via)).is_some(), t.semantics_dump())
@@ -1092,7 +1220,7 @@ test "screen panel: app notices precede Live and Control stays disabled until re
   debug_assert(t.find(msg("remote_screen_locked")).is_some() && t.find("loginwindow").is_none(), "lock comes first")
   sc.facts.set(ScreenFacts::{ ..screen_facts_none(), showing: Some(ScreenTarget::{ apps: ["Notes"], windows: 1 }) })
   t.draw()
-  debug_assert(t.find(msg("remote_screen_live")).is_some() && t.find(msg("remote_screen_locked")).is_none(), "notice cleared")
+  debug_assert(t.find(msg("remote_screen_locked")).is_none() && t.find(msg("remote_screen_live")).is_none(), "notice cleared")
   t.dispose()
   set_screen_view(None)
 }

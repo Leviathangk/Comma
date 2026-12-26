@@ -117,7 +117,7 @@ test "local files strict: a time is a safe whole number however written (Number.
   }
 }
 
-test "local files strict: a record that is a link is not one, and nothing is done through it" {
+test "local files strict: a record that is a link is not one, and nothing is done through it" (w : World) {
   let dir = lfc_dir()
   let s = LocalFileSnapshotStore::new(dir)
   let e = lfc_snap(s, dir, "linked", 1000L)
@@ -125,7 +125,7 @@ test "local files strict: a record that is a link is not one, and nothing is don
   let elsewhere = dir + "/elsewhere.json"
   let _ = fs_write_atomic(elsewhere, encode_snapshot_entry(LocalFileSnapshotEntry::{ ..e, state: "registered" }), mode_0600=true)
   let _ = ls_fs_remove(p)
-  debug_assert(symlink(elsewhere.as_cstr(), p.as_cstr()) == 0, "symlink")
+  debug_assert(px_link(w, elsewhere, p), "symlink")
   debug_assert(s.cleanup_expired(1000L + 1000L * LOCAL_FILE_REGISTERED_TTL_MS) == 0, "a linked record aged out")
   debug_assert(s.mark_state(e.local_file_ref, "bound", now_ms=5000L).is_err(), "a linked record rewritten")
   debug_assert(ls_fs_exists(s.root + "/objects/" + e.object_id) && ls_fs_kind(p) == "other", "the object or the link went")
@@ -135,6 +135,8 @@ test "local files strict: a registration the server took is one only once its re
   // (the object gone, the record not a valid draft, or the write failing: the send ends ambiguous, nothing sent, the
   // snapshot as it was; registration.ts:166-172)
   for kind in ["object gone", "record invalid", "write fails"] {
+    // (the write is made to fail by the directory's mode, which Windows has not; the other two run there)
+    if kind == "write fails" && desktop_os() == DesktopOs::Windows { continue }
     let dir = lfc_dir()
     let (st, events) = lfs_ready_worker(dir)
     let src = dir + "/a.txt"
@@ -148,12 +150,12 @@ test "local files strict: a registration the server took is one only once its re
     match kind {
       "object gone" => { let _ = ls_fs_remove(st.snapshots.root + "/objects/" + oid) }
       "record invalid" => { let _ = fs_write_atomic(rec, ls_fs_read_text(rec).unwrap_or("").replace("{", "{\"extra\":true,"), mode_0600=true) }
-      _ => { let _ = chmod(entries.as_cstr(), 365) }
+      _ => { let _ = unsafe { comma_browser_chmod_path(entries.as_cstr(), 365) } }
     }
     let before = ls_fs_read_text(rec)
     events.clear()
     station_step_at(1100L, "", st, StationCmd::LocalFileRefResult(7, r, 0, ""), emit)
-    let _ = chmod(entries.as_cstr(), 448)
+    let _ = unsafe { comma_browser_chmod_path(entries.as_cstr(), 448) }
     let failed = match lfs_last(events) {
       Some(StationEv::LocalFilesFailed(7, "conv_1", "local_file_ambiguous")) => events.length() == 1
       _ => false
@@ -164,9 +166,10 @@ test "local files strict: a registration the server took is one only once its re
 }
 
 test "local files strict: a send's snapshots end each by its own registration, none revoked (picker.ts:411-430)" {
-  // (A registered; B's registration twice unanswered or returned 400 invalid_params: A stays registered,
-  // dispatched B stays draft (ambiguous), and undispatched C is released)
-  for b_code in ["request_timeout", "invalid_params"] {
+  // (A registered; B's twice unanswered, unread or a server failure, or lost with its session: it may be registered,
+  // so B stays a draft; B's refused: no route points at it, so it is released; undispatched C is released either way)
+  for case in [(0, "timeout", 2, true), (200, "bad_response", 2, true), (503, "http_503", 2, true), (401, "session_changed", 1, true), (400, "invalid_params", 1, false), (403, "forbidden", 1, false), (429, "rate_limited", 1, false)] {
+    let (status, b_code, asks, kept) = case
     let dir = lfc_dir()
     let (st, events) = lfs_ready_worker(dir)
     let emit = fn(ev : StationEv) { events.push(ev) }
@@ -185,11 +188,14 @@ test "local files strict: a send's snapshots end each by its own registration, n
     station_step_at(1100L, "", st, StationCmd::LocalFileRefResult(7, a, 0, ""), emit)
     let b = lfs_asked(events)
     debug_assert(a != "" && b != "" && a != b && c != a && c != b, "A and B asked, C pending")
-    let status = if b_code == "invalid_params" { 400 } else { 0 }
-    station_step_at(1200L, "", st, StationCmd::LocalFileRefResult(7, b, status, b_code), emit)
-    station_step_at(1300L, "", st, StationCmd::LocalFileRefResult(7, b, status, b_code), emit)
+    let mut n = 0
+    while lfs_asked(events) == b && n < 5 {
+      n = n + 1
+      station_step_at(1100L + n.to_int64(), "", st, StationCmd::LocalFileRefResult(7, b, status, b_code), emit)
+    }
+    debug_assert(n == asks, b_code + " asked \{n} times")
     let failed = match lfs_last(events) {
-      Some(StationEv::LocalFilesFailed(7, _, _)) => true
+      Some(StationEv::LocalFilesFailed(7, _, why)) => why == b_code
       _ => false
     }
     debug_assert(failed, "the send did not end failed")
@@ -203,9 +209,45 @@ test "local files strict: a send's snapshots end each by its own registration, n
     let b_obj = ls_fs_exists(st.snapshots.root + "/objects/" + b.slice(5, b.length()).to_string())
     let c_obj = ls_fs_exists(st.snapshots.root + "/objects/" + c.slice(5, c.length()).to_string())
     debug_assert(state_of(a) == "registered", "A became " + state_of(a))
-    debug_assert(state_of(b) == "draft" && b_obj, "dispatched B (" + b_code + ") not kept draft: " + state_of(b))
+    debug_assert(state_of(b) == (if kept { "draft" } else { "missing" }) && b_obj == kept, "B (" + b_code + ") became " + state_of(b))
     debug_assert(state_of(c) == "missing" && !c_obj, "undispatched C (" + b_code + ") not released: " + state_of(c))
   }
+}
+
+// local-files.ts `#attempt`: a refusal after an answer that left the route open rules nothing out.
+test "local files strict: a refusal after an unanswered registration ends the send and keeps the file" {
+  let dir = lfc_dir()
+  let (st, events) = lfs_ready_worker(dir)
+  let emit = fn(ev : StationEv) { events.push(ev) }
+  let src = dir + "/a.txt"
+  let _ = native_write_private(src, "bytes of a".to_bytes())
+  station_step_at(1000L, "", st, StationCmd::SnapshotLocalFiles(7, "ws_1", "conv_1", "hi", "u_1", [(src, "a.txt", "text/plain")].to_imm()), emit)
+  let a = lfs_asked(events)
+  station_step_at(1100L, "", st, StationCmd::LocalFileRefResult(7, a, 0, "network"), emit)
+  debug_assert(events.length() == 2 && lfs_asked(events) == a, "asked once more")
+  station_step_at(1200L, "", st, StationCmd::LocalFileRefResult(7, a, 403, "forbidden"), emit)
+  let failed = match lfs_last(events) { Some(StationEv::LocalFilesFailed(7, _, "forbidden")) => true; _ => false }
+  let kept = match st.snapshots.read_record_strict(a) { LfsRead::Valid(e, _) => e.state == "draft"; _ => false }
+  debug_assert(failed && kept, "ended, the file kept")
+}
+
+test "local files strict: one file's unanswered registration says nothing of the next file's" {
+  let dir = lfc_dir()
+  let (st, events) = lfs_ready_worker(dir)
+  let emit = fn(ev : StationEv) { events.push(ev) }
+  let a_src = dir + "/a.txt"
+  let b_src = dir + "/b.txt"
+  let _ = native_write_private(a_src, "bytes of a".to_bytes())
+  let _ = native_write_private(b_src, "bytes of b".to_bytes())
+  station_step_at(1000L, "", st, StationCmd::SnapshotLocalFiles(7, "ws_1", "conv_1", "hi", "u_1", [(a_src, "a.txt", "text/plain"), (b_src, "b.txt", "text/plain")].to_imm()), emit)
+  let a = lfs_asked(events)
+  station_step_at(1100L, "", st, StationCmd::LocalFileRefResult(7, a, 0, "network"), emit)
+  station_step_at(1200L, "", st, StationCmd::LocalFileRefResult(7, a, 0, ""), emit)
+  let b = lfs_asked(events)
+  station_step_at(1300L, "", st, StationCmd::LocalFileRefResult(7, b, 403, "forbidden"), emit)
+  let a_state = match st.snapshots.read_record_strict(a) { LfsRead::Valid(e, _) => e.state; _ => "missing" }
+  let b_gone = match st.snapshots.read_record_strict(b) { LfsRead::Missing => true; _ => false }
+  debug_assert(a != b && a_state == "registered" && b_gone, "A registered at its second ask, B refused and released: " + a_state)
 }
 
 test "local files strict: a binding that fails loses nothing: registered, kept to eight days from its registering" {
@@ -215,10 +257,13 @@ test "local files strict: a binding that fails loses nothing: registered, kept t
   let e = lfc_snap(s, dir, "unbound", r - 1000L)
   debug_assert(s.mark_state(e.local_file_ref, "registered", now_ms=r).is_ok(), "registered")
   let entries = s.root + "/entries"
-  let _ = chmod(entries.as_cstr(), 365)
-  let bound = s.mark_state(e.local_file_ref, "bound", now_ms=r + LOCAL_FILE_DRAFT_TTL_MS + 1000L)
-  let _ = chmod(entries.as_cstr(), 448)
-  debug_assert(bound.is_err() && lfc_state(s, e) == "registered", "the binding wrote")
+  // (the binding is made to fail by the directory's mode, which Windows has not; what the record is kept to runs there)
+  if desktop_os() != DesktopOs::Windows {
+    let _ = unsafe { comma_browser_chmod_path(entries.as_cstr(), 365) }
+    let bound = s.mark_state(e.local_file_ref, "bound", now_ms=r + LOCAL_FILE_DRAFT_TTL_MS + 1000L)
+    let _ = unsafe { comma_browser_chmod_path(entries.as_cstr(), 448) }
+    debug_assert(bound.is_err() && lfc_state(s, e) == "registered", "the binding wrote")
+  }
   // (the Electron app's bound record goes at min(commit, R + 24 h) + 7 days <= R + 8 days at the latest)
   debug_assert(s.cleanup_expired(r + 8L * LOCAL_FILE_DRAFT_TTL_MS - 1L) == 0 && lfc_there(s, e), "gone before R + 8 days")
   debug_assert(s.cleanup_expired(r + 8L * LOCAL_FILE_DRAFT_TTL_MS) == 1 && lfc_gone(s, e), "kept past R + 8 days")
@@ -241,9 +286,13 @@ test "local files strict: an object left by a removed record is taken by a later
   let (_, done0) = s.cleanup_startup(now, fn(_ : String) { t0 }, limit=1)
   debug_assert(!done0, "the objects' pass ended in one batch of one")
   // (the record goes, its object does not)
-  let _ = chmod(objects.as_cstr(), 365)
+  let _ = unsafe { comma_browser_chmod_path(objects.as_cstr(), 365) }
   let n = s.cleanup_expired(now)
-  let _ = chmod(objects.as_cstr(), 448)
+  let _ = unsafe { comma_browser_chmod_path(objects.as_cstr(), 448) }
+  // (no mode keeps the object on Windows: put back, the same orphan for the passes below)
+  if desktop_os() == DesktopOs::Windows {
+    let _ = native_write_private(objects + "/" + gone.object_id, "left".to_bytes())
+  }
   debug_assert(n == 1 && !ls_fs_exists(s.root + "/entries/" + gone.object_id + ".json") && ls_fs_exists(objects + "/" + gone.object_id), "record gone, object left")
   // (this launch's pass goes on past it to its end: the orphan behind its cursor is not taken)
   let mut done = false
@@ -305,7 +354,7 @@ test "local files strict: the startup repair's next batch goes on at once, a pas
   debug_assert(n5 == 0 && d5 && ls_fs_exists(objects + "/" + ids[0]), "a finished pass walked again")
 }
 
-test "local files strict: a managed directory that is a link is not walked into" {
+test "local files strict: a managed directory that is a link is not walked into" (w : World) {
   let dir = lfc_dir()
   let s = LocalFileSnapshotStore::new(dir)
   let _ = fs_mkdir_private(s.root)
@@ -314,12 +363,16 @@ test "local files strict: a managed directory that is a link is not walked into"
   let _ = fs_mkdir_private(elsewhere)
   let victim = elsewhere + "/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA1"
   let _ = native_write_private(victim, "not ours".to_bytes())
-  debug_assert(symlink(elsewhere.as_cstr(), (s.root + "/objects").as_cstr()) == 0, "symlink")
+  debug_assert(px_link(w, elsewhere, s.root + "/objects"), "symlink")
   let (n, done) = s.cleanup_startup(10000000L, fn(_ : String) { 1L })
   debug_assert(n == 0 && done && ls_fs_exists(victim), "removed " + n.to_string() + " through a link")
 }
 
 test "local files r4: T1 handle check rejects unreadable chmod 000 object and keeps draft bytes unchanged" {
+  // (POSIX: Windows has no mode bits that shut a directory or a file to its owner)
+  if desktop_os() == DesktopOs::Windows {
+    return
+  }
   let dir = lfc_dir()
   let (st, events) = lfs_ready_worker(dir)
   let emit = fn(ev : StationEv) { events.push(ev) }
@@ -332,9 +385,9 @@ test "local files r4: T1 handle check rejects unreadable chmod 000 object and ke
   let entry_path = st.snapshots.root + "/entries/" + obj_id + ".json"
   let obj_path = st.snapshots.root + "/objects/" + obj_id
   let before = ls_fs_read_text(entry_path).unwrap_or("")
-  debug_assert(chmod(obj_path.as_cstr(), 0) == 0, "chmod 000")
+  debug_assert(unsafe { comma_browser_chmod_path(obj_path.as_cstr(), 0) } == 0, "chmod 000")
   station_step_at(1100L, "", st, StationCmd::LocalFileRefResult(11, ref_id, 0, ""), emit)
-  let _ = chmod(obj_path.as_cstr(), 384)
+  let _ = unsafe { comma_browser_chmod_path(obj_path.as_cstr(), 384) }
   let failed_ambiguous = match lfs_last(events) {
     Some(StationEv::LocalFilesFailed(11, _, "local_file_ambiguous")) => true
     _ => false
@@ -343,7 +396,7 @@ test "local files r4: T1 handle check rejects unreadable chmod 000 object and ke
   debug_assert(ls_fs_read_text(entry_path).unwrap_or("") == before, "draft record bytes must stay unchanged")
 }
 
-test "local files r4: cached startup cursor second batch skips when objects/ is swapped to a symlink" {
+test "local files r4: cached startup cursor second batch skips when objects/ is swapped to a symlink" (w : World) {
   let dir = lfc_dir()
   let s = LocalFileSnapshotStore::new(dir)
   let objects = s.root + "/objects"
@@ -364,12 +417,12 @@ test "local files r4: cached startup cursor second batch skips when objects/ is 
   let victim = elsewhere + "/" + remaining
   let _ = native_write_private(victim, "victim".to_bytes())
   debug_assert(ls_fs_rename_dir(objects, dir + "/objects-old") == 0, "move original objects dir")
-  debug_assert(symlink(elsewhere.as_cstr(), objects.as_cstr()) == 0, "swap objects to symlink")
+  debug_assert(px_link(w, elsewhere, objects), "swap objects to symlink")
   let (n2, _) = s.cleanup_startup(10002000L, fn(_ : String) { 1L }, limit=1)
   debug_assert(n2 == 0 && ls_fs_exists(victim), "second cached batch must not delete through swapped symlink")
 }
 
-test "local files r4: E8 remove_snapshot does not delete object when objects/ is a symlink" {
+test "local files r4: E8 remove_snapshot does not delete object when objects/ is a symlink" (w : World) {
   let dir = lfc_dir()
   let s = LocalFileSnapshotStore::new(dir)
   let t0 = 1000000L
@@ -380,7 +433,7 @@ test "local files r4: E8 remove_snapshot does not delete object when objects/ is
   let victim = elsewhere + "/" + e.object_id
   let _ = native_write_private(victim, "victim".to_bytes())
   debug_assert(ls_fs_rename_dir(objects, dir + "/objects-orig") == 0, "move original objects dir")
-  debug_assert(symlink(elsewhere.as_cstr(), objects.as_cstr()) == 0, "replace objects with symlink")
+  debug_assert(px_link(w, elsewhere, objects), "replace objects with symlink")
   let n = s.cleanup_expired(t0 + LOCAL_FILE_DRAFT_TTL_MS)
   debug_assert(n == 1 && !ls_fs_exists(s.root + "/entries/" + e.object_id + ".json") && ls_fs_exists(victim), "E8 must remove expired entry without deleting object through symlink")
 }
@@ -406,7 +459,7 @@ test "local files r4: S2 lfs_object_tmp_name enforces strict canonical Int64 ran
   debug_assert(ls_fs_exists(tmp + "/" + overflow) && ls_fs_exists(tmp + "/" + neg_zero) && ls_fs_exists(tmp + "/" + leading_zero), "overflow, -0, and leading-zero tmp names preserved")
 }
 
-test "local files r4: T1 handle check opens non-blocking and rejects writerless FIFO without hanging" {
+test "local files r4: T1 handle check opens non-blocking and rejects writerless FIFO without hanging" (w : World) {
   let dir = lfc_dir()
   let plain = dir + "/plain"
   let _ = native_write_private(plain, "hello".to_bytes())
@@ -414,8 +467,12 @@ test "local files r4: T1 handle check opens non-blocking and rejects writerless 
   debug_assert(pk == 1 && ps == 5L, "plain file: kind=" + pk.to_string() + " size=" + ps.to_string())
   let (dk, ds) = ls_fs_open_check(dir)
   debug_assert(dk == 2 && ds == -1L, "dir: kind=" + dk.to_string() + " size=" + ds.to_string())
+  // (POSIX from here: no file of a Windows directory is a pipe)
+  if desktop_os() == DesktopOs::Windows {
+    return
+  }
   let fifo = dir + "/pipe"
-  debug_assert(mkfifo(fifo.as_cstr(), 384) == 0, "mkfifo")
+  debug_assert(px_fifo(w, fifo), "mkfifo")
   let (fk, fs) = ls_fs_open_check(fifo)
   debug_assert(fk == 2 && fs == -1L, "writerless FIFO must return kind=2 size=-1 non-blocking: kind=" + fk.to_string() + " size=" + fs.to_string())
   // End-to-end T1: replacing snapshot object with a writerless FIFO must fail as local_file_ambiguous without blocking.
@@ -431,7 +488,7 @@ test "local files r4: T1 handle check opens non-blocking and rejects writerless 
   let obj_path = st.snapshots.root + "/objects/" + obj_id
   let before = ls_fs_read_text(entry_path).unwrap_or("")
   debug_assert(ls_fs_remove(obj_path), "remove original object")
-  debug_assert(mkfifo(obj_path.as_cstr(), 384) == 0, "replace object with writerless FIFO")
+  debug_assert(px_fifo(w, obj_path), "replace object with writerless FIFO")
   station_step_at(1100L, "", st, StationCmd::LocalFileRefResult(12, ref_id, 0, ""), emit)
   let failed_ambiguous = match lfs_last(events) {
     Some(StationEv::LocalFilesFailed(12, _, "local_file_ambiguous")) => true

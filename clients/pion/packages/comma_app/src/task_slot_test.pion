@@ -1,0 +1,310 @@
+// A Task's status line as the React client's (ActivityLine.tsx `taskPresentations`): everyone at work by name with a face
+// each, whose step it says, each stop with whose it is, what it says under the pointer, its Worker starting, and never a
+// send without a reply.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_tokens"
+import "comma_ui"
+import "ui"
+import "view"
+
+fn tsl_person(key : String, name : String, role : String, state~ : String = "active", issue~ : String = "", goal~ : String = "", tool~ : String = "", wait~ : String = "", started~ : Int64 = 0L) -> comma_app_state::TaskLinePerson {
+  comma_app_state::TaskLinePerson::{ name, status: comma_app_state::ParticipantStatusFeed::{ ..cas_status("t-line", state, issue~, actor_role=role, tool_goal=goal, tool_name=tool, wait_tool=wait, started~), participant_id: key } }
+}
+
+fn tsl_newest() -> comma_app_state::TaskNewest {
+  comma_app_state::TaskNewest::{ from_person: false, failed: false, from_router: false, continues_turn: false, asks: false, brief: false, router_request: false }
+}
+
+fn tsl_fed(m : comma_app_state::AppModel, people : Option[Array[comma_app_state::TaskLinePerson]], newest~ : Option[comma_app_state::TaskNewest] = None, in_progress~ : Bool = true) -> Unit {
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskLines([comma_app_state::TaskLine::{ thread: "t-line", people, newest, in_progress }]))))
+}
+
+fn tsl_run(m : comma_app_state::AppModel, vendor : String, place~ : String = "salix", sandbox~ : String = "", milestone~ : String = "") -> Unit {
+  let run = comma_app_state::TaskRunView::{ place, device_id: "", place_name: "", sandbox_state: sandbox, repo: "", model_kind: "platform", model_name: "", model_provider: "", vendor, task_models: [] }
+  tfd_fed(m, comma_app_state::TaskDetail::{ ..tfd_detail("t-line"), run: Some(run), live_milestone: milestone })
+}
+
+fn tsl_model() -> comma_app_state::AppModel {
+  set_locale(comma_i18n::Locale::En)
+  let m = cas_task_model("t-line", cas_messages(3))
+  tsl_run(m, "anthropic")
+  m
+}
+
+// (what the line says: its words, its faces, what it says under the pointer; a stop's words and its own)
+fn tsl_line(m : comma_app_state::AppModel) -> (String, Array[LineFace], String) {
+  match slot_line(m, "t-line", cas_messages(3)) {
+    SlotLine::SlotTask(words, _, faces, told) => {
+      let kinds : Array[LineFace] = []
+      for f in faces { kinds.push(f.1) }
+      (words, kinds, told)
+    }
+    SlotLine::SlotTaskStop(words, _, _, told) => ("stop: " + words, [], told)
+    SlotLine::SlotNone => ("", [], "")
+    _ => ("not a Task's line", [], "")
+  }
+}
+
+test "task line: who works by name, the Router first, a face each" {
+  let m = tsl_model()
+  let claude = tsl_person("p-w", "Claude", "worker")
+  let router = tsl_person("p-z", "Default workspace Router", "router")
+  tsl_fed(m, Some([claude]))
+  debug_assert(tsl_line(m) == ("Claude is thinking", [LineFace::WorkerOf("anthropic")], "Claude · Working"), "one Worker: \{tsl_line(m).0}")
+  tsl_fed(m, Some([claude, router]))
+  debug_assert(tsl_line(m) == ("Comma and Claude are thinking", [LineFace::RouterStill, LineFace::WorkerOf("anthropic")], "Comma · Working\nClaude · Working"), "both, the Router first: \{tsl_line(m).0}")
+  tsl_fed(m, Some([router]))
+  debug_assert(tsl_line(m) == ("Comma is thinking", [LineFace::RouterMoving], "Comma · Working"), "the Router alone")
+  let codex = tsl_person("p-a", "Codex", "worker")
+  tsl_fed(m, Some([claude, codex]))
+  debug_assert(tsl_line(m).0 == "Codex and Claude are thinking", "two Workers by their keys: \{tsl_line(m).0}")
+  tsl_fed(m, Some([claude, codex, router]))
+  debug_assert(tsl_line(m).0 == "Comma and 2 workers are thinking" && tsl_line(m).1.length() == 3, "the Router and two: \{tsl_line(m).0}")
+  tsl_fed(m, Some([claude, codex, tsl_person("p-b", "Router", "worker")]))
+  debug_assert(tsl_line(m).0 == "3 workers are thinking" && tsl_line(m).2 == "Codex · Working\nAgent · Working\nClaude · Working", "three Workers, one with no name of its own: \{tsl_line(m).2}")
+  tsl_fed(m, Some([claude, tsl_person("p-z", "Router", "router", state="stopped")]))
+  debug_assert(tsl_line(m).0 == "Claude is thinking" && tsl_line(m).1.length() == 1, "one who stopped shows nothing")
+}
+
+test "task line: a Worker on Comma's own model, or whose maker is not known, shows Comma's mark, once" {
+  let m = tsl_model()
+  let both = [tsl_person("p-w", "Worker", "worker"), tsl_person("p-z", "Router", "router")]
+  for vendor in ["", "comma"] {
+    tsl_run(m, vendor)
+    tsl_fed(m, Some(both))
+    debug_assert(tsl_line(m).0 == "Comma and Worker are thinking" && tsl_line(m).1 == [LineFace::RouterMoving], "the Router's mark alone")
+    tsl_fed(m, Some([both[0]]))
+    debug_assert(tsl_line(m).1 == [LineFace::WorkerOf(vendor)], "the Worker's alone")
+  }
+}
+
+test "task line: a Chinese name sits flush in the copy, a Latin one keeps its spaces" {
+  let m = tsl_model()
+  set_locale(comma_i18n::Locale::ZhCn)
+  tsl_fed(m, Some([tsl_person("p-w", "小逗", "worker"), tsl_person("p-x", "Claude", "worker")]))
+  debug_assert(tsl_line(m).0 == "小逗和 Claude 正在思考", tsl_line(m).0)
+  tsl_fed(m, Some([tsl_person("p-w", "小逗", "worker")]))
+  debug_assert(tsl_line(m).0 == "小逗正在思考", tsl_line(m).0)
+  set_locale(comma_i18n::Locale::En)
+}
+
+test "task line: a Worker's step before the Router's, with how long it waits; else the round's milestone, a Worker at work" {
+  let m = tsl_model()
+  let now = comma_app_state::fixture_now_ms
+  m.clock.set(now)
+  let router = tsl_person("p-r", "Router", "router", goal="Checking the plan")
+  let worker = tsl_person("p-w", "Claude", "worker", goal="Reading notes", wait="web.read_pages", started=now - 12000L)
+  tsl_run(m, "anthropic", milestone="Comparing staging and prod")
+  tsl_fed(m, Some([router, worker]))
+  debug_assert(tsl_line(m).0 == "Reading notes · 12s" && tsl_line(m).2 == "Reading notes · 12s", "the Worker's step: \{tsl_line(m).0}")
+  debug_assert(tsl_line(m).1.length() == 2, "both faces still")
+  tsl_fed(m, Some([router, tsl_person("p-w", "Claude", "worker")]))
+  debug_assert(tsl_line(m).0 == "Checking the plan", "the Router's where the Worker says none")
+  tsl_fed(m, Some([tsl_person("p-r", "Router", "router"), tsl_person("p-w", "Claude", "worker")]))
+  debug_assert(tsl_line(m).0 == "Comparing staging and prod" && tsl_line(m).2 == "Comparing staging and prod", "the milestone")
+  tsl_fed(m, Some([tsl_person("p-r", "Router", "router")]))
+  debug_assert(tsl_line(m).0 == "Comma is thinking", "the Router alone is on no milestone")
+  tsl_fed(m, Some([tsl_person("p-w", "Claude", "worker", tool="compute.exec")]))
+  debug_assert(tsl_line(m).0 == msg("chat_tool_command"), "a tool in the reader's words")
+}
+
+test "task line: several stops stand side by side with whose each is; the ones at work are under the pointer" {
+  let m = tsl_model()
+  let a = tsl_person("p-a", "Router", "router", state="error", issue="runtime_failed")
+  let b = tsl_person("p-b", "Claude", "worker", state="error", issue="rate_limited")
+  tsl_fed(m, Some([b, a]))
+  let first = "Comma · " + msg("chat_issue_failed")
+  let second = "Claude · " + msg("chat_issue_rate_limited")
+  debug_assert(tsl_line(m) == ("stop: " + first + "; " + second, [], first + "\n" + second), "both stops: \{tsl_line(m).0}")
+  let (t, _) = cas_tester(m)
+  debug_assert(t.query(view::Role::Alert, label=first + "; " + second) is Some(_), "in one card")
+  tsl_fed(m, Some([b, tsl_person("p-a", "Router", "router")]))
+  t.run_for(400.0)
+  let card = t.get(view::Role::Alert, label=second).rect
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  t.move_to(card.0 + card.2 * 0.5, card.1 + card.3 * 0.5)
+  t.run_for(700.0)
+  debug_assert(t.query(view::Role::Tooltip, label="Comma · Working\n" + second) is Some(_), "everyone under the pointer: \{tsl_tips(t)}")
+  // (one the member mends themselves: its card says whose it is)
+  tsl_fed(m, Some([tsl_person("p-b", "Claude", "worker", state="error", issue="model_unavailable")]))
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::Alert, label="Claude · " + msg("chat_model_unavailable_title")) is Some(_), "the notice says whose")
+  ui::set_pointing(None)
+  cas_done(t)
+}
+
+fn tsl_tips(t : ui::Tester) -> String {
+  let out : Array[String] = []
+  for n in t.all(view::Role::Tooltip) { out.push(n.label) }
+  out.join(" | ")
+}
+
+fn tsl_says(t : ui::Tester) -> String {
+  let out : Array[String] = []
+  for n in t.all(view::Role::Status) { out.push(n.label) }
+  out.join(" | ")
+}
+
+// (the line's discs, 24 across, left to right, by their place)
+fn tsl_discs(t : ui::Tester, line : (Double, Double, Double, Double)) -> Array[Double] {
+  let out : Array[Double] = []
+  for d in t.drawn() {
+    if d.w == comma_tokens::space_3xl && d.h == comma_tokens::space_3xl && d.y >= line.1 && d.y + d.h <= line.1 + line.3 && d.x < line.0 && d.alpha > 0.5 && !out.contains(d.x) {
+      out.push(d.x)
+    }
+  }
+  out
+}
+
+test "task line: faces 16 apart from the avatar gutter, the bubble after them; one more moves the others there; hover says each of them" {
+  let m = tsl_model()
+  let claude = tsl_person("p-w", "Claude", "worker")
+  tsl_fed(m, Some([claude]))
+  let (t, _) = cas_tester(m)
+  let one = t.get(view::Role::Status, label="Claude is thinking").rect
+  let at = tsl_discs(t, one)
+  debug_assert(at.length() == 1 && (one.0 - at[0] - 24.0 - comma_tokens::space_md).abs() < 0.6, "one disc, the bubble `md` after it: \{at.length()}")
+  tsl_fed(m, Some([claude, tsl_person("p-r", "Router", "router")]))
+  t.run_shown(60.0)
+  let words = "Comma and Claude are thinking"
+  let mid = t.get(view::Role::Status, label=words).rect
+  debug_assert(mid.0 > one.0 + 0.5 && mid.0 < one.0 + 15.5, "the bubble on its way: \{mid.0 - one.0}")
+  t.run_shown(500.0)
+  let two = t.get(view::Role::Status, label=words).rect
+  let both = tsl_discs(t, two)
+  debug_assert((two.0 - one.0 - 16.0).abs() < 0.6 && both.length() == 2, "16 further on: \{two.0 - one.0}, \{both.length()} discs")
+  debug_assert(((both[1] - both[0]).abs() - 16.0).abs() < 0.6 && (both[0] == at[0] || both[1] == at[0]), "the discs 16 apart from the gutter")
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  t.move_to(two.0 + 30.0, two.1 + two.3 * 0.5)
+  t.run_for(700.0)
+  debug_assert(t.query(view::Role::Tooltip, label="Comma · Working\nClaude · Working") is Some(_), "a line for each under the pointer")
+  let tip = t.get(view::Role::Tooltip, label="Comma · Working\nClaude · Working").rect
+  debug_assert(tip.3 >= 2.0 * comma_tokens::type_mini.line, "on two lines: \{tip.3}")
+  ui::set_pointing(None)
+  tsl_fed(m, Some([]))
+  t.run_for(600.0)
+  debug_assert(t.query(view::Role::Status, label=words) is None && tsl_discs(t, two).length() == 0, "nobody at work: nothing on the line")
+  cas_done(t)
+}
+
+test "task line: a step's seconds go on by themselves for whichever Worker it is" {
+  let m = tsl_model()
+  let now = comma_app_state::fixture_now_ms
+  m.clock.set(now)
+  tsl_fed(m, Some([tsl_person("p-a", "Router", "router"), tsl_person("p-w", "Claude", "worker", goal="Reading notes", wait="web.read_pages", started=now)]))
+  let (t, _) = cas_tester(m)
+  t.run_for(5200.0)
+  debug_assert(t.query(view::Role::Status, label="Reading notes · 5s") is Some(_), "nothing told since: \{tsl_says(t)}")
+  t.run_for(1000.0)
+  debug_assert(t.query(view::Role::Status, label="Reading notes · 6s") is Some(_), "a second on: \{tsl_says(t)}")
+  cas_done(t)
+}
+
+test "task line: working while its Worker starts; every way out takes it at once and leaves nothing" {
+  let m = tsl_model()
+  let sent = Some(comma_app_state::TaskNewest::{ ..tsl_newest(), from_person: true })
+  let start = fn() {
+    tsl_run(m, "anthropic", place="sandbox", sandbox="ready")
+    tsl_fed(m, Some([]), newest=sent)
+    debug_assert(tsl_line(m) == ("Working", [LineFace::WorkerOf("anthropic")], "Working"), "at work: \{tsl_line(m).0}")
+  }
+  let gone = fn(why : String) { debug_assert(tsl_line(m).0 == "", "\{why}: \{tsl_line(m).0}") }
+  start()
+  tsl_fed(m, Some([]), newest=Some(tsl_newest()))
+  gone("its Worker's last word")
+  start()
+  tsl_fed(m, Some([]), newest=Some(comma_app_state::TaskNewest::{ ..tsl_newest(), continues_turn: true, asks: true }))
+  gone("its Worker asks")
+  start()
+  tsl_fed(m, Some([]), newest=Some(comma_app_state::TaskNewest::{ ..tsl_newest(), from_person: true, failed: true }))
+  gone("the send did not go")
+  start()
+  tsl_fed(m, Some([]), newest=sent, in_progress=false)
+  gone("no more in progress")
+  start()
+  tsl_run(m, "anthropic", place="sandbox", sandbox="lost")
+  gone("its sandbox lost")
+  start()
+  tsl_fed(m, None, in_progress=false)
+  gone("its read refused")
+  start()
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Together(["t-line"]))))
+  gone("a Task together")
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Together([]))))
+  // (a status set by hand counts before the server's word of it)
+  start()
+  let held = m.tasks.get()
+  m.tasks.set([comma_app_state::TaskItem::{ ..held[0], state: comma_app_state::TaskState::Cancelled }])
+  gone("cancelled by hand")
+  m.tasks.set(held)
+  // (someone told of takes the word from it)
+  start()
+  tsl_fed(m, Some([tsl_person("p-w", "Claude", "worker")]), newest=sent)
+  debug_assert(tsl_line(m).0 == "Claude is thinking", "its Worker's own word")
+}
+
+test "task line: a send in a Task never says Thinking for this client nor that no reply came, however long" {
+  let m = tsl_model()
+  let line = fn(reply : comma_app_state::ReplyWait) {
+    cas_live(m, [comma_app_state::ChatLive::{ thread: "t-line", status: None, activity: Some(cas_activity("messaging", "")), older: false, older_cursor: "", reply }])
+    tsl_line(m).0
+  }
+  tsl_fed(m, Some([]), newest=Some(comma_app_state::TaskNewest::{ ..tsl_newest(), from_person: true }))
+  for reply in [comma_app_state::ReplyWait::AwaitedHere, comma_app_state::ReplyWait::Awaited, comma_app_state::ReplyWait::AwaitTimedOut] {
+    debug_assert(line(reply) == "", "its participants told, none at work")
+  }
+  tsl_fed(m, None)
+  cas_live(m, [comma_app_state::ChatLive::{ thread: "t-line", status: None, activity: None, older: false, older_cursor: "", reply: comma_app_state::ReplyWait::AwaitTimedOut }])
+  debug_assert(tsl_line(m).0 == "", "none told yet: no notice either")
+}
+
+test "task line: a step waits by the clock only where it says what it waits for" {
+  let m = tsl_model()
+  let now = comma_app_state::fixture_now_ms
+  m.clock.set(now)
+  tsl_fed(m, Some([tsl_person("p-w", "Claude", "worker", goal="Reading notes", started=now - 12000L)]))
+  debug_assert(tsl_line(m).0 == "Reading notes" && line_step_started(m, "t-line") == 0L, "no seconds: \{tsl_line(m).0}")
+}
+
+test "task line: beside a stop no step counts, and of several stops none is the one to mend" {
+  let m = tsl_model()
+  let now = comma_app_state::fixture_now_ms
+  m.clock.set(now)
+  let stop = fn(key : String, name : String) { tsl_person(key, name, "worker", state="error", issue="model_unavailable") }
+  tsl_fed(m, Some([stop("p-a", "Claude"), tsl_person("p-b", "Codex", "worker", goal="Reading notes", wait="web.read_pages", started=now - 12000L)]))
+  debug_assert(line_step_started(m, "t-line") == 0L, "nothing ticks beside a stop")
+  debug_assert(slot_line(m, "t-line", cas_messages(3)) is SlotLine::SlotTaskStop(_, Some(_), "Claude", _), "alone: whose, and what to do")
+  tsl_fed(m, Some([stop("p-a", "Claude"), stop("p-b", "Codex")]))
+  debug_assert(slot_line(m, "t-line", cas_messages(3)) is SlotLine::SlotTaskStop(_, None, _, _), "two: side by side alone")
+}
+
+test "task line: a turn that failed as the last word leaves no line of who works" {
+  let m = tsl_model()
+  tsl_fed(m, Some([tsl_person("p-w", "Claude", "worker")]))
+  let failed = comma_app_state::Message::{ id: "f-1", from: "Worker", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::TurnFailed(comma_app_state::TurnFailure::{ reason: "oom", error: "", code: "" })] }
+  debug_assert(tsl_line(m).0 == "Claude is thinking", "at work")
+  let msgs = cas_messages(3)
+  msgs.push(failed)
+  debug_assert(slot_line(m, "t-line", msgs) is SlotLine::SlotNone, "its turn failed")
+}
+
+test "task line: a gap of under 180ms between two reports does not take the line away" {
+  let m = tsl_model()
+  let worker = Some([tsl_person("p-w", "Claude", "worker")])
+  tsl_fed(m, worker)
+  let (t, _) = cas_tester(m)
+  let there = fn() { t.query(view::Role::Status, label="Claude is thinking") is Some(_) }
+  debug_assert(there(), "at work: \{tsl_says(t)}")
+  tsl_fed(m, Some([]), newest=Some(tsl_newest()))
+  t.run_for(100.0)
+  debug_assert(there(), "held: \{tsl_says(t)}")
+  tsl_fed(m, worker)
+  t.run_for(300.0)
+  debug_assert(there(), "reported again: never gone")
+  tsl_fed(m, Some([]), newest=Some(tsl_newest()))
+  t.run_for(600.0)
+  debug_assert(!there(), "over: gone")
+  cas_done(t)
+}

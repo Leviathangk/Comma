@@ -77,6 +77,7 @@ defmodule SalixIM.ConversationActor do
   defstruct group_id: nil,
             conversation_id: nil,
             conversation_kind: nil,
+            preset_reflection?: false,
             store_pid: nil,
             store_ref: nil,
             worker_watch_pid: nil,
@@ -163,6 +164,20 @@ defmodule SalixIM.ConversationActor do
   @doc false
   def quick_cua_worker_stopped(pid, tail_seq) when is_integer(tail_seq),
     do: call(pid, {:quick_cua_worker_stopped, tail_seq})
+
+  @doc false
+  # `SalixIM.TaskWorkerWatch`: a proactive reflection Task's Worker finished
+  # after consuming the delegation without posting a message. Transitions the
+  # Task to `"completed"` (quiet exit) or `"failed"` (blocking failure) only
+  # while it is still `"active"` at `tail_seq`, leaving the Router undisturbed.
+  def proactive_reflection_worker_stopped(pid, tail_seq, status)
+      when is_integer(tail_seq) and status in ~w(completed failed),
+      do: call(pid, {:proactive_reflection_worker_stopped, tail_seq, status})
+
+  @doc false
+  def preset_reflection_quiet(pid, participant_id, seq)
+      when is_binary(participant_id) and is_integer(seq) and seq > 0,
+      do: call(pid, {:preset_reflection_quiet, participant_id, seq})
 
   @doc false
   # `SalixIM.StationTaskWatch`: the station Session of a Task made from another
@@ -1170,7 +1185,8 @@ defmodule SalixIM.ConversationActor do
 
   defp handle_command({:task_loop_wake, loop, payload, source_id}, _from, state) do
     with {:ok, state} <- ensure_participants_loaded(state),
-         {:ok, participant_id} <- task_loop_participant(state, loop) do
+         {:ok, participant_id} <- task_loop_participant(state, loop),
+         {:ok, payload} <- reflection_payload(state, participant_id, payload, source_id) do
       loop_id = loop["id"] || loop["loop_id"]
 
       metadata =
@@ -1207,6 +1223,7 @@ defmodule SalixIM.ConversationActor do
 
       {:reply, result, state}
     else
+      :skip -> {:reply, {:ok, :skipped}, state}
       {:error, reason, state} -> {:reply, {:error, reason}, state}
       {:error, _reason} = error -> {:reply, error, state}
     end
@@ -1369,6 +1386,50 @@ defmodule SalixIM.ConversationActor do
             record
             |> SalixIM.TaskManualStatus.clear_on_status_change(%{"status" => "failed"})
             |> Map.put("status", "failed")
+            |> Map.put("updated_at", next_updated_at(record))
+          else
+            record
+          end
+
+        record ->
+          record
+      end)
+
+    {:reply, reply, state}
+  end
+
+  defp handle_command(
+         {:conversation_api, {:preset_reflection_quiet, participant_id, seq}},
+         _from,
+         state
+       ) do
+    reply =
+      with {:ok, _} <-
+             ConversationStore.update(state.store_pid, fn record ->
+               if SalixIM.Conversations.preset_reflection_task?(record),
+                 do: put_task_loop_quiet(record, participant_id, seq),
+                 else: {:error, :not_preset_reflection}
+             end),
+           do: :ok
+
+    {:reply, reply, state}
+  end
+
+  defp handle_command(
+         {:conversation_api, {:proactive_reflection_worker_stopped, tail_seq, status}},
+         _from,
+         state
+       )
+       when status in ~w(completed failed) do
+    {reply, state} =
+      enter_review(state, fn
+        %{"kind" => "agent_task", "status" => "active"} = record ->
+          if record["message_tail_seq"] == tail_seq and
+               SalixIM.Conversations.proactive_reflection_task?(record) and
+               SalixIM.TaskWorkerWatch.router_decides_status?(record) do
+            record
+            |> SalixIM.TaskManualStatus.clear_on_status_change(%{"status" => status})
+            |> Map.put("status", status)
             |> Map.put("updated_at", next_updated_at(record))
           else
             record
@@ -2532,6 +2593,16 @@ defmodule SalixIM.ConversationActor do
 
   defp handle_command({:create_task, spec}, _from, state) do
     {reply, state} = create_task(state, spec)
+
+    state =
+      case reply do
+        {:ok, %{"conversation" => task}} ->
+          %{state | preset_reflection?: SalixIM.Conversations.preset_reflection_task?(task)}
+
+        _ ->
+          state
+      end
+
     # Learn the created Conversation's kind before announcing anything: the
     # initial Task Message is announced inside reply_and_wake_participants, and
     # a mutation without a kind cannot be attributed to a list.
@@ -7912,6 +7983,57 @@ defmodule SalixIM.ConversationActor do
 
   defp send_runtime_notice(state, _agent_id, _key, _content, _metadata), do: state
 
+  # The preset marker is fixed at creation and restored with the Task.
+  defp reflection_payload(%{preset_reflection?: false}, _, payload, _), do: {:ok, payload}
+
+  defp reflection_payload(%{preset_reflection?: true} = state, worker, payload, source) do
+    with false <- String.contains?(source, ":lifecycle:"),
+         {:ok, %{"status" => "active"} = record} <- ConversationStore.load_raw(state.store_pid),
+         {:ok, messages} <- ConversationStore.recent_hot_messages(state.store_pid, 64),
+         :ok <- check_pending_wake(record, messages, worker),
+         cadence = get_in(record, ["metadata", "proactive_reflection", "cadence"]),
+         {:deliver, content} <- SalixIM.Ports.ReflectionLoopWake.wake(state.group_id, cadence) do
+      {:ok, Map.put(payload, :content, content)}
+    else
+      true -> skip_reflection(state, :lifecycle)
+      {:ok, %{}} -> skip_reflection(state, :inactive)
+      {:skip, reason} -> skip_reflection(state, reason)
+      _ -> skip_reflection(state, :gate_error)
+    end
+  rescue
+    exception ->
+      Logger.warning(
+        "preset reflection skipped group=#{state.group_id} conversation=#{state.conversation_id} reason=gate_error exception=#{inspect(exception.__struct__)}"
+      )
+
+      :skip
+  catch
+    :exit, reason ->
+      Logger.warning(
+        "preset reflection skipped group=#{state.group_id} conversation=#{state.conversation_id} reason=gate_error exit=#{inspect(reason, limit: 4, printable_limit: 80)}"
+      )
+
+      :skip
+  end
+
+  defp check_pending_wake(record, messages, worker) do
+    if SalixIM.TaskWorkerWatch.pending_loop_wake?(record, messages, worker),
+      do: {:skip, :pending_wake},
+      else: :ok
+  end
+
+  defp skip_reflection(state, reason) do
+    if reason in [:gate_missing, :gate_error, :lifecycle] do
+      Logger.warning(
+        "preset reflection skipped group=#{state.group_id} conversation=#{state.conversation_id} reason=#{reason}"
+      )
+    else
+      Logger.debug("preset reflection skipped reason=#{reason}")
+    end
+
+    :skip
+  end
+
   defp task_loop_input(state, loop, participant_id, source_id, payload) do
     # Accepted input outlives the Loop's run. Preserve Task scope for the
     # final Worker round even when a run limit ends that Loop before delivery.
@@ -10011,7 +10133,11 @@ defmodule SalixIM.ConversationActor do
         |> recover_deleted_conversation(tombstone)
 
       {:ok, conversation} ->
-        state = Map.put(state, :conversation_kind, conversation["kind"])
+        state = %{
+          state
+          | conversation_kind: conversation["kind"],
+            preset_reflection?: SalixIM.Conversations.preset_reflection_task?(conversation)
+        }
 
         state = complete_conversation_recovery(state)
 

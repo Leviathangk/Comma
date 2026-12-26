@@ -349,13 +349,14 @@ pub fn inbox_position(rows : Array[TaskItem], id : String) -> (Int, Int) {
 ///|
 /// What a palette row opens: a task, an app command, an application menu command, or a file in Drive; what the
 /// server found for the words typed: a Task (its conversation) or a file a Task's Agents attached (its Task, Message
-/// and index in it).
+/// and index in it); Invite meeting bot, which opens the bot's join dialog (`personal-meeting:join`).
 #derive(Eq)
 pub enum PaletteEntry {
   PaletteTask(String, String)
   PaletteAction(Shortcut)
   PaletteFile(String)
   PaletteMenu(MenuCommand)
+  PaletteMeetingBot
   PaletteHit(String, String, String)
   PaletteTaskFile(String, String, String, Int)
 }
@@ -390,6 +391,12 @@ pub enum MenuCommand {
   GoRoutines
   GoShortcuts
   GoRecordingSettings
+}
+
+///|
+/// The words Invite meeting bot is also found by (AppCommandPalette `personalMeetingItems`), whatever the locale.
+pub fn meeting_bot_keywords() -> Array[String] {
+  ["meet", "google meet", "meeting", "bot", "cloud", "会议", "云端", "录制", "邀请"]
 }
 
 ///|
@@ -797,7 +804,8 @@ pub fn title_matches(query : String, titles : Array[String]) -> Bool {
 ///|
 /// The palette's groups for `query` (AppCommandPalette): with nothing typed, Tasks (the latest 20, newest first) then
 /// Actions; with words typed, the Actions they name, then the Tasks and the files the server found for them (`found`,
-/// none while it is still searching those words). Actions are the app's commands, then the application menu's
+/// none while it is still searching those words). Actions are the app's commands, then Invite meeting bot where the
+/// workspace has it (`meeting_bot`: its title in the locale shown and in English), then the application menu's
 /// enabled ones (`menus`: each with its title in the locale shown and in English, both matching, and its keywords).
 /// `title` gives a command's title in the locale shown (`english` its English name, which also matches). Where no
 /// search is known at all (`found` None: a host that searches nothing), the Tasks and Drive's files whose titles hold
@@ -820,6 +828,7 @@ pub fn palette_groups(
   title : (Shortcut) -> String,
   english~ : (Shortcut) -> String = fn(_s : Shortcut) { "" },
   menus~ : Array[(MenuCommand, String, String)] = [],
+  meeting_bot~ : Option[(String, String)] = None,
   found~ : Option[PaletteFound] = None,
   task_groups~ : Array[(String, String)] = [],
   current_group~ : String = "",
@@ -831,6 +840,18 @@ pub fn palette_groups(
     if on(a) && (q == "" || title_matches(q, [title(a), english(a)])) {
       actions.push(PaletteEntry::PaletteAction(a))
     }
+  }
+  match meeting_bot {
+    Some((t, en)) => {
+      let names = [t, en]
+      for k in meeting_bot_keywords() {
+        names.push(k)
+      }
+      if q == "" || title_matches(q, names) {
+        actions.push(PaletteEntry::PaletteMeetingBot)
+      }
+    }
+    None => ()
   }
   for mc in menus {
     let (c, t, en) = mc
@@ -1557,7 +1578,7 @@ pub fn kind_of_name(name : String) -> FileKind {
     FileKind::KindImage
   } else if l.ends_with(".pdf") {
     FileKind::KindPdf
-  } else if l.ends_with(".docx") || l.ends_with(".xlsx") || l.ends_with(".pptx") || l.ends_with(".doc") || l.ends_with(".xls") || l.ends_with(".ppt") {
+  } else if l.ends_with(".docx") || l.ends_with(".xlsx") || l.ends_with(".xlsm") || l.ends_with(".pptx") || l.ends_with(".doc") || l.ends_with(".xls") || l.ends_with(".ppt") {
     FileKind::KindOffice
   } else if l.ends_with(".ts") || l.ends_with(".tsx") || l.ends_with(".js") || l.ends_with(".py") || l.ends_with(".rs") || l.ends_with(".sh") || l.ends_with(".json") || l.ends_with(".pion") || l.ends_with(".ex") {
     FileKind::KindCode
@@ -2077,10 +2098,6 @@ pub fn drive_file_writable(spaces : Array[DriveSpace], f : DriveFile) -> Bool {
 pub let attachment_max_bytes : Int64 = 10000000L
 
 ///|
-/// The most attachments a message takes (`MAX_ATTACHMENTS_PER_MESSAGE`).
-pub let attachments_max : Int = 8
-
-///|
 /// The file types a message's attachment takes (protocol.ts `ATTACHMENT_EXTENSIONS`).
 let attachment_extensions : ImmArray[String] = ImmArray::from_array([
   ".png", ".jpg", ".jpeg", ".gif", ".webp",
@@ -2289,12 +2306,13 @@ pub enum PluginsLoad {
 
 ///|
 /// What a plugin is at (PluginActivity): its install or its uninstall asked of the server, or its install waiting on the
-/// person in the browser.
+/// person in the browser, a check of that sign-in in flight or not.
 #derive(Eq)
 pub enum PluginActivity {
   PluginInstalling
   PluginUninstalling
   PluginAuthorizing
+  PluginVerifying
 }
 
 ///|
@@ -2318,10 +2336,19 @@ pub fn PluginsFeed::activity(self : PluginsFeed, id : String) -> Option[PluginAc
 
 ///|
 /// Whether a request of plugin `id` is in flight (PluginsRoute `pendingIds`): its button waits. A sign-in in the browser
-/// is not one.
+/// is not one, but while it is checked.
 pub fn PluginsFeed::pending(self : PluginsFeed, id : String) -> Bool {
   match self.activity(id) {
-    Some(PluginActivity::PluginInstalling) | Some(PluginActivity::PluginUninstalling) => true
+    Some(PluginActivity::PluginInstalling) | Some(PluginActivity::PluginUninstalling) | Some(PluginActivity::PluginVerifying) => true
+    _ => false
+  }
+}
+
+///|
+/// Whether plugin `id`'s install waits on the person in the browser, checked just now or not: it is not added yet.
+pub fn PluginsFeed::waits(self : PluginsFeed, id : String) -> Bool {
+  match self.activity(id) {
+    Some(PluginActivity::PluginAuthorizing) | Some(PluginActivity::PluginVerifying) => true
     _ => false
   }
 }
@@ -2333,7 +2360,7 @@ pub fn parted_plugins(ps : Array[Plugin], feed : PluginsFeed) -> (Array[Plugin],
   let added : Array[Plugin] = []
   let rest : Array[Plugin] = []
   for p in ps {
-    if p.status == PluginStatus::Available || feed.activity(p.id) == Some(PluginActivity::PluginAuthorizing) {
+    if p.status == PluginStatus::Available || feed.waits(p.id) {
       rest.push(p)
     } else {
       added.push(p)

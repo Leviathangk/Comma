@@ -37,6 +37,12 @@ defmodule SalixAgent.PersonalIMSendTest do
     end
 
     @impl true
+    def join_chat(_tenant_id, _group_id, _actor_principal, params) do
+      put_state(Map.update(get_state(), :joined, [params], &[params | &1]))
+      {:ok, %{"chat_id" => params["chat_id"]}}
+    end
+
+    @impl true
     def disclosed?(_tenant_id, _group_id), do: get_state()[:disclosed] != false
 
     @impl true
@@ -218,6 +224,46 @@ defmodule SalixAgent.PersonalIMSendTest do
       assert [executed] = FakePort.get_state()[:executed]
       assert executed["approval_mode"] == "direct"
       assert executed["idempotency_key"] == "#{group_id}:#{session_id}:#{ctx.tool_call_id}"
+    end
+  end
+
+  test "a message needs text or an image", %{ctx: ctx} do
+    args = %{"provider" => "lark", "target_type" => "chat_id", "target_id" => "oc_1"}
+
+    for text <- [%{}, %{"text" => "  "}] do
+      assert {:tool_failure, _, "invalid_arguments", "user_reportable", _, []} =
+               PersonalIMSend.send_message(Map.merge(args, text), ctx)
+    end
+
+    refute FakePort.get_state()[:executed]
+
+    assert %{"status" => "sent"} =
+             args
+             |> Map.put("image_path", "/chart.png")
+             |> PersonalIMSend.send_message(ctx)
+             |> Jason.decode!()
+
+    assert [%{"agent_id" => agent_id}] = FakePort.get_state()[:executed]
+    assert agent_id == ctx.agent_id
+  end
+
+  test "join_chat runs only on the owner's own turn", %{ctx: ctx, home_conv_id: home_conv_id} do
+    args = %{"provider" => "lark", "chat_id" => "oc_public"}
+
+    for mode <- [:team, :personal] do
+      FakePort.put_state(%{policy_mode: mode})
+      stranger = direct_owner_origin("usr_other", home_conv_id)
+      foreign = %{ctx | acting: {:person, stranger, nil}, trusted_origins: [stranger]}
+
+      assert {:tool_failure, _, "not_sole_owner", "user_reportable", _, []} =
+               PersonalIMSend.join_chat(args, foreign)
+
+      refute FakePort.get_state()[:joined]
+
+      assert %{"status" => "joined", "chat_id" => "oc_public"} =
+               args |> PersonalIMSend.join_chat(ctx) |> Jason.decode!()
+
+      assert [^args] = FakePort.get_state()[:joined]
     end
   end
 

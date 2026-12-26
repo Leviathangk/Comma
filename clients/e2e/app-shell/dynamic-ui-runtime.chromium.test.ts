@@ -1,14 +1,16 @@
 /* eslint-disable unicorn/require-post-message-target-origin -- Messages target a MessagePort, not a Window. */
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { IconCircleInfo } from "@central-icons-react/round-outlined-radius-2-stroke-2/IconCircleInfo";
-import { IconSun } from "@central-icons-react/round-outlined-radius-2-stroke-2/IconSun";
-import { IconMoon } from "@central-icons-react/round-outlined-radius-2-stroke-2/IconMoon";
-import { IconCloud } from "@central-icons-react/round-outlined-radius-2-stroke-2/IconCloud";
-import { IconCloudySun } from "@central-icons-react/round-outlined-radius-2-stroke-2/IconCloudySun";
-import { IconRainy } from "@central-icons-react/round-outlined-radius-2-stroke-2/IconRainy";
-import { IconSnowFlakes } from "@central-icons-react/round-outlined-radius-2-stroke-2/IconSnowFlakes";
-import { IconTrainFrontView } from "@central-icons-react/round-outlined-radius-2-stroke-2/IconTrainFrontView";
+import {
+  CircleInfoIcon,
+  CloudIcon,
+  CloudySunIcon,
+  MoonIcon,
+  RainIcon,
+  SnowIcon,
+  SunIcon,
+  TrainIcon,
+} from "../../packages/ui/src/components/icons";
 import { commands } from "vitest/browser";
 import { dynamicUiLevel } from "../../packages/chat-contract/src/dynamic-ui/level";
 import journeysDesigned from "./fixtures/dynamic-ui/journeys-designed-output.json";
@@ -72,14 +74,14 @@ const fixtures: Record<
 };
 
 const widgetIcons = {
-  info: renderToStaticMarkup(createElement(IconCircleInfo)),
-  sun: renderToStaticMarkup(createElement(IconSun)),
-  moon: renderToStaticMarkup(createElement(IconMoon)),
-  cloud: renderToStaticMarkup(createElement(IconCloud)),
-  "partly-cloudy": renderToStaticMarkup(createElement(IconCloudySun)),
-  rain: renderToStaticMarkup(createElement(IconRainy)),
-  snow: renderToStaticMarkup(createElement(IconSnowFlakes)),
-  train: renderToStaticMarkup(createElement(IconTrainFrontView)),
+  info: renderToStaticMarkup(createElement(CircleInfoIcon)),
+  sun: renderToStaticMarkup(createElement(SunIcon)),
+  moon: renderToStaticMarkup(createElement(MoonIcon)),
+  cloud: renderToStaticMarkup(createElement(CloudIcon)),
+  "partly-cloudy": renderToStaticMarkup(createElement(CloudySunIcon)),
+  rain: renderToStaticMarkup(createElement(RainIcon)),
+  snow: renderToStaticMarkup(createElement(SnowIcon)),
+  train: renderToStaticMarkup(createElement(TrainIcon)),
 };
 
 type Host = {

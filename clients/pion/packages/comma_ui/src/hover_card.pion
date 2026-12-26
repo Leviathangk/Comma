@@ -50,6 +50,78 @@ let open_card : signals::Ref[Option[(Int, () -> Unit)]] = signals::ref_new(None)
 let card_ids : signals::Ref[Int] = signals::ref_new(0)
 
 ///|
+/// The one card open in the window, whatever makes it (HoverCard.tsx `activeHoverCard`): a card that is not a
+/// `hover_card_node` (a link's, over a run of words) takes its turn through this too.
+pub struct HoverTurn {
+  id : Int
+}
+
+///|
+pub fn HoverTurn::new() -> HoverTurn {
+  card_ids.v = card_ids.v + 1
+  HoverTurn::{ id: card_ids.v }
+}
+
+///|
+/// This card opens, `close` what shuts it at once: another open one shut. Whether one was.
+pub fn HoverTurn::take(self : HoverTurn, close : () -> Unit) -> Bool {
+  let took = match open_card.v {
+    Some((other, shut)) if other != self.id => { shut(); true }
+    _ => false
+  }
+  open_card.v = Some((self.id, close))
+  took
+}
+
+///|
+/// This card is open no more.
+pub fn HoverTurn::leave(self : HoverTurn) -> Unit {
+  match open_card.v {
+    Some((other, _)) if other == self.id => open_card.v = None
+    _ => ()
+  }
+}
+
+///|
+/// Whether another card is open now.
+pub fn HoverTurn::other_open(self : HoverTurn) -> Bool {
+  match open_card.v { Some((other, _)) => other != self.id; None => false }
+}
+
+// (the menu opened last over what has hover cards, on which view, and where it was asked for)
+let waiting_menu : signals::Ref[Option[(view::View, ContextMenu, Double, Double)]] = signals::ref_new(None)
+
+///|
+/// The card open now shut, and none opened while `menu`, about to open on `v` at (`x`, `y`) of the window, is open
+/// (HoverCard.tsx `suspendHoverCards`).
+pub fn hover_cards_wait(v : view::View, menu : ContextMenu, x : Double, y : Double) -> Unit {
+  waiting_menu.v = Some((v, menu, x, y))
+  match open_card.v {
+    Some((_, close)) => close()
+    None => ()
+  }
+}
+
+///|
+/// Whether no card opens now over `v`: such a menu is open, or one closed and left the pointer where it was asked for (the
+/// keyboard's focus coming to `v`, as the menu gives it back too, opens its card wherever the pointer is).
+pub fn hover_cards_waiting(v : view::View) -> Bool {
+  match waiting_menu.v {
+    Some((on, menu, x, y)) if on.alive() => signals::untracked(fn() { menu.is_open() || (!v.focus_shown() && v.tree.pointer_said() == (x, y)) })
+    _ => false
+  }
+}
+
+///|
+/// The pointer left what has a hover card: a menu closed before no longer keeps cards from where it was asked for.
+pub fn hover_cards_left() -> Unit {
+  match waiting_menu.v {
+    Some((_, menu, _, _)) if !signals::untracked(fn() { menu.is_open() }) => waiting_menu.v = None
+    _ => ()
+  }
+}
+
+///|
 /// Comma's hover card of `anchor` in `layer` (HoverCard.tsx: `w-[320px] rounded-xl border-[0.5px] border-primary
 /// bg-popup-primary p-sm shadow-lg`, `offset spacing.md`, `bottom start` unless `side`/`end` say otherwise), holding
 /// what `body` makes: opening `delay` ms after the pointer came onto the anchor (or at once as the keyboard's focus
@@ -57,7 +129,7 @@ let card_ids : signals::Ref[Int] = signals::ref_new(0)
 /// outside. It enters over hover-card-enter on surface-smooth-out from `--motion-scale-menu-enter`, and fades out over
 /// hover-card-exit on sharp-in; a card taking over from another open one comes and the other goes at once. Inside
 /// `boundary` where one is given (`hover_card_x`, `hover_card_width`). `open` is told and may say whether it is open.
-/// Read out a group named `label`.
+/// Read out a group named `label`. `hugs`: as wide as what it holds, up to `width` (`w-max max-w-…`).
 pub fn hover_card_node(
   layer : Layer,
   anchor : view::View,
@@ -68,6 +140,7 @@ pub fn hover_card_node(
   delay~ : Double = 250.0,
   close_delay~ : Double = 100.0,
   width~ : Double = tw(80.0),
+  hugs~ : Bool = false,
   boundary? : view::View,
   open? : signals::Signal[Bool],
 ) -> Unit {
@@ -75,16 +148,10 @@ pub fn hover_card_node(
     Some(s) => s
     None => signals::signal(false)
   }
-  card_ids.v = card_ids.v + 1
-  let id = card_ids.v
+  let turn = HoverTurn::new()
   let instant : signals::Signal[Bool] = signals::signal(false)
   // (let go of as the one open: what hands over to the next card no longer reaches this one)
-  let forget = fn() {
-    match open_card.v {
-      Some((other, _)) if other == id => open_card.v = None
-      _ => ()
-    }
-  }
+  let forget = fn() { turn.leave() }
   let shut = fn() {
     forget()
     instant.set(true)
@@ -92,20 +159,17 @@ pub fn hover_card_node(
   }
   let hc = headless::HoverCard::new(fn() { is_open.get() }, fn(on : Bool) {
     if on {
-      match open_card.v {
-        Some((other, close)) if other != id => {
-          close()
-          instant.set(true)
-        }
-        _ => instant.set(false)
+      if hover_cards_waiting(anchor) {
+        return
       }
-      open_card.v = Some((id, shut))
+      instant.set(turn.take(shut))
     } else {
       forget()
     }
     cause(fn() { is_open.set(on) })
   }, open_delay_ms=delay, close_delay_ms=close_delay)
   hc.trigger(anchor)
+  anchor.reacts(fn() { anchor.pointed_in() }, fn(on : Bool) { if !on { hover_cards_left() } }, at_start=false)
   let _ = anchor.owns(fn() {
     forget()
     if signals::untracked(fn() { is_open.get() }) {
@@ -153,7 +217,8 @@ pub fn hover_card_node(
           let along = if end && boundary is None { view::Along::End } else { view::Along::Start }
           let _ = c.beside(anchor.id(), side=side, along=along, offset=comma_tokens::space_md, padding=hover_card_boundary_padding, piece?=piece)
           let _ = c
-          .width(view::Live::By(fn() { Some(room()) }))
+          .width(view::Live::By(fn() { if hugs { None } else { Some(room()) } }))
+          .max_width(view::Live::By(fn() { if hugs { Some(room()) } else { None } }))
           .padding(view::Live::Is((comma_tokens::space_sm, comma_tokens::space_sm, comma_tokens::space_sm, comma_tokens::space_sm)))
           // (taking the pointer only while open: from the cause that closes it, what is under it is pressed again)
           .points(view::Live::By(fn() { is_open.get() }))

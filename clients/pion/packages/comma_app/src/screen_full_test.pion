@@ -1,0 +1,337 @@
+// A computer's screen over all of the display (screen_full.pion), in the sidebar of the app's window and in a window of
+// its own, over a display scripted here: what fills it and what steps aside, the one stream kept, Escape by who has the
+// screen, the system's own way out, a display slow to answer or that refuses, and the window put back as it was.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_ui"
+import "hostapi"
+import "signals"
+import "ui"
+import "view"
+
+// The window's display: full or not, what was asked of it, how many asks out it does not hear (a Mac's, its way in still
+// going), whether it refuses to come in.
+struct SfDisplay {
+  mut full : Bool
+  asked : Array[Bool]
+  mut deaf : Int
+  mut refuses : Bool
+}
+
+fn sf_display(full~ : Bool = false) -> SfDisplay {
+  let d = SfDisplay::{ full, asked: [], deaf: 0, refuses: false }
+  hostapi::host().full_screen = fn() { d.full }
+  hostapi::host().set_full_screen = fn(on : Bool) {
+    d.asked.push(on)
+    if on {
+      if !d.refuses { d.full = true }
+    } else if d.deaf > 0 {
+      d.deaf -= 1
+    } else {
+      d.full = false
+    }
+  }
+  d
+}
+
+struct SfRig {
+  t : ui::Tester
+  m : comma_app_state::AppModel
+  sc : ScriptedScreen
+  mounts : signals::Ref[Int]
+}
+
+// What the host's window can do.
+fn sf_can(m : comma_app_state::AppModel, fills : Bool) -> Unit {
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(if fills { [comma_app_state::full_screen] } else { [] }))))
+}
+
+// The app on Home, a computer's screen live in its sidebar, on a host whose window fills the display (`fills`).
+fn sf_app(fills~ : Bool = true) -> SfRig {
+  set_locale(comma_i18n::Locale::En)
+  set_screen_windows(None)
+  let sc = scripted_screen()
+  sc.now.set(ScreenNow::ScreenLive)
+  sc.shows.v = true
+  sc.stats.set(Some(ScreenStats::{ ..screen_stats_none(), codec: "h264", width: 1600, height: 1000 }))
+  let mounts = signals::ref_new(0)
+  let port = sc.port()
+  set_screen_view(Some(ScreenPort::{ ..port, mount: fn(slot, device, task, screen, apps) {
+    mounts.v += 1
+    (port.mount)(slot, device, task, screen, apps)
+  } }))
+  let m = comma_app_state::AppModel::new(tasks=[], w=1440.0, h=900.0)
+  m.ui.workspace_id.set("ws-one")
+  sf_can(m, fills)
+  let t = ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
+  t.set_a11y(true)
+  open_link_url(Some(m), "comma:screen/dev_1/display")
+  t.run_for(600.0)
+  SfRig::{ t, m, sc, mounts }
+}
+
+fn SfRig::end(self : SfRig) -> Unit {
+  self.t.dispose()
+  set_screen_view(None)
+  set_screen_windows(None)
+}
+
+fn sf_there(t : ui::Tester, label : String) -> Bool {
+  t.query(view::Role::Button, label~) is Some(_)
+}
+
+// (as a person does: the pointer comes to the button first, its tooltip up as it is pressed)
+fn sf_enter(t : ui::Tester) -> Unit {
+  match t.query(view::Role::Button, label=msg("remote_screen_fullscreen")) {
+    Some(b) => {
+      let (x, y, w, h) = b.rect
+      t.move_to(x + w / 2.0, y + h / 2.0)
+      t.run_for(900.0)
+      t.press_at(x + w / 2.0, y + h / 2.0)
+      t.run_for(80.0)
+      t.release(x + w / 2.0, y + h / 2.0)
+    }
+    None => debug_assert(false, "no Full screen button")
+  }
+  t.run_for(300.0)
+}
+
+fn sf_is_full(t : ui::Tester) -> Bool {
+  sf_there(t, msg("remote_screen_exit_fullscreen")) && !sf_there(t, msg("remote_screen_fullscreen"))
+}
+
+// Where the panel is.
+fn sf_panel(t : ui::Tester) -> (Double, Double, Double, Double) {
+  match t.query(view::Role::Group, label=msg("remote_screen_tab")) {
+    Some(n) => n.rect
+    None => (0.0, 0.0, 0.0, 0.0)
+  }
+}
+
+test "screen full: the sidebar's panel fills the window and the window the display, nothing else shown, its stream the same one; out, all is as it was" {
+  let r = sf_app()
+  let t = r.t
+  let d = sf_display()
+  let before = sf_panel(t)
+  let bar = msg("settings_toggle_right_sidebar")
+  debug_assert(before.2 > 300.0 && before.2 < 900.0 && before.0 > 400.0, "beside the page")
+  debug_assert(sf_there(t, bar) && t.query(view::Role::Separator) is Some(_), "the window's bar, the sidebar's divider")
+  let rail = fn() { sf_there(t, msg("nav_tasks")) }
+  let page = fn() { t.find("Good morning, Lin.") is Some(_) }
+  debug_assert(rail() && page(), "the rail and Home")
+  sf_enter(t)
+  debug_assert(d.full && d.asked == [true], "the window asked to fill the display, once")
+  debug_assert(sf_panel(t) == (0.0, 0.0, 1440.0, 900.0), "the panel over all of the window")
+  debug_assert(sf_is_full(t), "its button now leaves")
+  debug_assert(!sf_there(t, bar) && t.query(view::Role::Separator) is None && !rail() && !page(), "nothing around it")
+  t.resize(1920.0, 1080.0)
+  r.m.act(comma_app_state::AppAction::Resized(1920.0, 1080.0, 1000.0))
+  t.run_for(300.0)
+  debug_assert(sf_panel(t) == (0.0, 0.0, 1920.0, 1080.0), "as large as the display once the window is")
+  t.resize(1440.0, 900.0)
+  r.m.act(comma_app_state::AppAction::Resized(1440.0, 900.0, 2000.0))
+  t.click(view::Role::Button, label=msg("remote_screen_exit_fullscreen"))
+  t.run_for(300.0)
+  debug_assert(!d.full && d.asked == [true, false], "the window put back")
+  debug_assert(sf_panel(t) == before && !sf_is_full(t), "the panel in its place")
+  debug_assert(sf_there(t, bar) && t.query(view::Role::Separator) is Some(_) && rail() && page(), "and what is around it")
+  debug_assert(r.mounts.v == 1, "never opened anew: \{r.mounts.v}")
+  r.end()
+}
+
+test "screen full: watched, Escape leaves before what is open in the panel closes; with no full screen it closes that" {
+  let r = sf_app()
+  let t = r.t
+  let d = sf_display()
+  sf_enter(t)
+  t.click(view::Role::Button, label=msg("remote_screen_stats"))
+  t.run_for(300.0)
+  let open = fn() { t.query(view::Role::Dialog, label=msg("remote_screen_stats")) is Some(_) }
+  debug_assert(open(), "its figures open over it")
+  t.key(ui::key_escape)
+  t.run_for(300.0)
+  debug_assert(!d.full && !sf_is_full(t) && open(), "out, the figures still open")
+  t.key(ui::key_escape)
+  t.run_for(300.0)
+  debug_assert(!open() && d.asked == [true, false], "then Escape is theirs")
+  // (a frame held to ask about as well)
+  let held = fn() { t.find(msg("remote_screen_inspect_hint")) is Some(_) }
+  sf_enter(t)
+  t.click(view::Role::Button, label=msg("remote_screen_ask_comma"))
+  t.run_for(300.0)
+  debug_assert(d.full && held(), "a frame held")
+  t.key(ui::key_escape)
+  t.run_for(300.0)
+  debug_assert(!d.full && !sf_is_full(t) && held(), "out, the frame still held")
+  t.key(ui::key_escape)
+  t.run_for(300.0)
+  debug_assert(!held(), "then put away")
+  r.end()
+}
+
+test "screen full: driven with the keyboard elsewhere, Escape closes what is open first, and then leaves" {
+  let r = sf_app()
+  let t = r.t
+  let d = sf_display()
+  r.sc.control.set(true)
+  sf_enter(t)
+  t.click(view::Role::Button, label=msg("remote_screen_stats"))
+  t.run_for(300.0)
+  t.key(ui::key_escape)
+  t.run_for(300.0)
+  debug_assert(d.full && sf_is_full(t) && t.query(view::Role::Dialog, label=msg("remote_screen_stats")) is None, "the figures closed")
+  // (off the button, whose tooltip Escape would close)
+  t.move_to(700.0, 600.0)
+  t.run_for(300.0)
+  t.key(ui::key_escape)
+  t.run_for(300.0)
+  debug_assert(!d.full && !sf_is_full(t), "never held in it")
+  r.end()
+}
+
+test "screen full: a window the person had made full stays so; left the system's own way, the panel goes back too" {
+  let r = sf_app()
+  let t = r.t
+  let d = sf_display(full=true)
+  sf_enter(t)
+  debug_assert(sf_is_full(t) && d.asked.length() == 0, "full already")
+  t.key(ui::key_escape)
+  t.run_for(600.0)
+  debug_assert(!sf_is_full(t) && d.full && d.asked.length() == 0, "the person's own full screen kept")
+  d.full = false
+  sf_enter(t)
+  debug_assert(d.full && sf_is_full(t), "in again")
+  d.full = false
+  t.run_for(300.0)
+  debug_assert(!sf_is_full(t) && d.asked == [true], "out by the window's own button: the panel follows, nothing more asked")
+  r.end()
+}
+
+test "screen full: asked out until the window is out; a display that never fills does not keep the panel over it" {
+  let r = sf_app()
+  let t = r.t
+  let d = sf_display()
+  sf_enter(t)
+  d.deaf = 4
+  t.key(ui::key_escape)
+  debug_assert(d.full && !sf_is_full(t), "not heard yet")
+  t.run_for(1000.0)
+  debug_assert(!d.full && d.asked == [true, false, false, false, false, false], "asked again until it was, and no more: \{d.asked.length()}")
+  d.refuses = true
+  sf_enter(t)
+  debug_assert(sf_is_full(t), "on its way in")
+  t.run_for(5000.0)
+  debug_assert(!sf_is_full(t) && !d.full && d.asked.length() == 7, "refused: back in its place")
+  r.end()
+}
+
+test "screen full: its tab closed, the sidebar closed or the screen moved to a window: the window put back" {
+  for how in 0..<3 {
+    let host = sw_host()
+    let r = sf_app()
+    let t = r.t
+    let d = sf_display()
+    if how == 2 {
+      // (the tab made where windows open)
+      r.m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::CloseTab(r.m.sidebar_view().active())))
+      t.run_for(300.0)
+      set_screen_windows(Some(host.windows()))
+      open_link_url(Some(r.m), "comma:screen/dev_1/display")
+      t.run_for(600.0)
+    }
+    sf_enter(t)
+    debug_assert(d.full, "in: \{how}")
+    match how {
+      0 => r.m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::CloseTab(r.m.sidebar_view().active())))
+      1 => r.m.act(comma_app_state::AppAction::ToggleRightSidebar)
+      _ => t.click(view::Role::Button, label=msg("remote_screen_open_window"))
+    }
+    if how == 1 {
+      t.run_for(50.0)
+      debug_assert(sf_there(t, msg("settings_toggle_right_sidebar")), "back as it closes, not once it has")
+    }
+    t.run_for(600.0)
+    debug_assert(!d.full && sf_there(t, msg("settings_toggle_right_sidebar")), "out, the window's own things back: \{how}")
+    r.end()
+  }
+}
+
+test "screen full: what floats over the pages steps aside" {
+  let r = sf_app()
+  let t = r.t
+  let _ = sf_display()
+  r.m.more.desktop_call.set(comma_app_state::DesktopCallState::{ ..r.m.more.desktop_call.untracked(), phase: comma_app_state::DesktopCallPhase::CallCalling })
+  t.run_for(400.0)
+  let floats = fn() { sf_there(t, msg("voice_call_end")) }
+  debug_assert(floats(), "a call's card over the app")
+  // (the card stands over the screen's own buttons, and takes what is pressed there: moved off them first, as a person does)
+  let card = fn() { match t.query(view::Role::Region, label=msg("voice_call_show")) { Some(n) => n.rect, None => (0.0, 0.0, 0.0, 0.0) } }
+  let (x, y, _, h) = card()
+  t.drag(x + 6.0, y + h / 2.0, x - 594.0, y + h / 2.0)
+  t.run_for(200.0)
+  debug_assert((card().0 - (x - 600.0)).abs() < 1.0, "the card goes where it is dragged: \{x} \{card().0}")
+  sf_enter(t)
+  debug_assert(!floats(), "not over the screen")
+  t.key(ui::key_escape)
+  t.run_for(400.0)
+  debug_assert(floats(), "back with the app")
+  r.end()
+}
+
+test "screen full: a screen's own window fills the display and comes back; the button is there with no stream too" {
+  set_locale(comma_i18n::Locale::En)
+  let m = comma_app_state::AppModel::new(tasks=[])
+  sf_can(m, true)
+  let sc = scripted_screen()
+  let tab = comma_app_state::ScreenTab::{ host: "", device: "dev_1", task: "", screen: "display", apps: [] }
+  for stream in [true, false] {
+    set_screen_view(if stream { Some(sc.port()) } else { None })
+    let t = ui::Tester::tree(fn(root : view::View) {
+      let _ = root.fill()
+      follow_device_prefs(root, m)
+      desktop_screen_page(root, m, tab, fn() { () })
+    }, w=960.0, h=640.0)
+    t.set_a11y(true)
+    let d = sf_display()
+    t.run_for(200.0)
+    sf_enter(t)
+    debug_assert(d.full && sf_is_full(t) && sf_panel(t) == (0.0, 0.0, 960.0, 640.0), "full: \{stream}")
+    t.key(ui::key_escape)
+    t.run_for(300.0)
+    debug_assert(!d.full && !sf_is_full(t), "Escape leaves: \{stream}")
+    t.dispose()
+  }
+  set_screen_view(None)
+}
+
+test "P-708 screen full: where the host's window cannot fill the display there is no Full screen, with a stream or without; the panel's other tools stay" {
+  let r = sf_app(fills=false)
+  let t = r.t
+  let d = sf_display()
+  let full = fn() { sf_there(t, msg("remote_screen_fullscreen")) || sf_there(t, msg("remote_screen_exit_fullscreen")) }
+  debug_assert(!full(), "a phone's app, an iPhone's browser: not offered")
+  debug_assert(sf_there(t, msg("remote_screen_ask_comma")) && sf_there(t, msg("remote_screen_stats")), "its other tools there")
+  // (the same panel once the host says it can)
+  sf_can(r.m, true)
+  t.run_for(300.0)
+  debug_assert(full(), "offered as the host tells of it")
+  sf_enter(t)
+  debug_assert(d.full && sf_is_full(t), "and fills the display")
+  // (what is full can always be left)
+  sf_can(r.m, false)
+  t.run_for(300.0)
+  debug_assert(sf_is_full(t), "the way out stays")
+  t.click(view::Role::Button, label=msg("remote_screen_exit_fullscreen"))
+  t.run_for(300.0)
+  debug_assert(!d.full && !full(), "out, and not offered again")
+  r.end()
+  // (no stream on this host: its bar has none either)
+  let none = sf_app(fills=false)
+  set_screen_view(None)
+  open_link_url(Some(none.m), "comma:screen/dev_2/display")
+  none.t.run_for(600.0)
+  debug_assert(none.t.query(view::Role::Group, label=msg("remote_screen_tab")) is Some(_), "the panel there")
+  debug_assert(!sf_there(none.t, msg("remote_screen_fullscreen")), "no stream: not offered")
+  none.end()
+}

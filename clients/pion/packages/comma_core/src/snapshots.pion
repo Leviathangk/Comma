@@ -104,6 +104,15 @@ fn Core::save_snapshot(self : Core, key : String, value : Option[json::Json]) ->
   }
 }
 
+// A snapshot still kept written anew where it is: read in the background, it is no more lately used.
+fn Core::rewrite_snapshot(self : Core, key : String, v : json::Json) -> Unit {
+  for s in self.snapshot_slots() {
+    if s.0 == key {
+      self.put_kept(snapshot_slot(s.1), comma_protocol::jobj([("key", comma_protocol::jstr(key)), ("value", v)]))
+    }
+  }
+}
+
 fn Core::task_key(self : Core, group : String, id : String) -> String {
   snapshot_key(self.current_workspace.unwrap_or(""), "task:" + group, id)
 }
@@ -112,20 +121,31 @@ fn Core::keep_task_snapshot(self : Core, c : ChatState, rows : Array[json::Json]
   if c.conv_status == "archived" || self.current_workspace != Some(self.chat_workspace(c)) || comma_protocol::is_station_hosted_task_id(c.conversation_id) { return }
   if self.listed_task(c.conversation_id) is Some(t) && (comma_protocol::normalize_task_status(t.status) == "archived" ||
     comma_protocol::inbox_item_deleted(self.live.deleted, comma_protocol::inbox_item_id(t.group_id, t.id), t.updated_at.unwrap_or(0.0))) { return }
-  let v = comma_protocol::jobj([
+  self.save_snapshot(self.task_key(c.group_id, c.conversation_id), Some(task_snapshot(c, rows, ranges)))
+  self.drop_kept_rows(c.conversation_id)
+}
+
+// (what is kept of a chat that is no Task, each under its conversation)
+let kept_row_prefixes : FixedArray[String] = ["chat:", "chat_ranges:", "chat_scope:", "chat_qd:", "chat_uqd:"]
+
+fn task_snapshot(c : ChatState, rows : Array[json::Json], ranges : Array[json::Json]) -> json::Json {
+  let fields : Array[(String, json::Json)] = [
     ("messages", json::Json::Array(rows)), ("ranges", json::Json::Array(ranges)),
     ("title", comma_protocol::jstr(c.title)), ("status", comma_protocol::jstr(c.conv_status)),
     ("activity", comma_protocol::jstr(c.activity_status)), ("updated", json::Json::Float(c.conv_updated)),
     ("review", json::Json::Int(c.review_version)), ("etag", comma_protocol::jstr(c.etag)),
     ("run", c.saved_run.unwrap_or(json::Json::Null)),
-  ])
-  self.save_snapshot(self.task_key(c.group_id, c.conversation_id), Some(v))
-  for prefix in ["chat:", "chat_ranges:", "chat_scope:", "chat_qd:", "chat_uqd:"] {
-    self.kept_drop(prefix + c.conversation_id)
-  }
+  ]
+  if c.origin_said { fields.push(("origin", kept_origin(c))) }
+  comma_protocol::jobj(fields)
 }
 
 fn Core::restore_task_metadata(self : Core, c : ChatState, v : json::Json) -> Unit {
+  task_metadata(c, v)
+  if comma_protocol::conversation_run(v) is Some(run) { self.remember_run(c, run) }
+}
+
+fn task_metadata(c : ChatState, v : json::Json) -> Unit {
   c.kind = "agent_task"
   c.title = jfield(v, "title")
   c.conv_status = jfield(v, "status")
@@ -137,7 +157,7 @@ fn Core::restore_task_metadata(self : Core, c : ChatState, v : json::Json) -> Un
   }
   if v.get("review") is Some(json::Json::Int(n)) { c.review_version = n }
   c.saved_run = v.get("run")
-  if comma_protocol::conversation_run(v) is Some(run) { self.remember_run(c, run) }
+  restore_origin(c, v)
   c.etag = jfield(v, "etag")
   c.history_known = true
 }
@@ -282,6 +302,7 @@ fn Core::forget_task_snapshot(self : Core, group : String, conv : String) -> Uni
       self.cancel_request(req)
     }
   }
+  self.kept_sync()
 }
 
 fn Core::reset_navigation_reads(self : Core) -> Unit {

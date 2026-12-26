@@ -600,6 +600,7 @@ fn Core::quick_chat_send_after_uploads(
     self.live.held_files.set(crid, file_list.copy())
   }
   self.live.qc_sends.set(crid, QuickChatSendStatus::QuickChatSending(ws.id, words))
+  self.quick_chat_in_order(crid)
   if words != "" {
     self.hold_in_home(ws.id, crid, words)
   }
@@ -662,16 +663,21 @@ fn Core::insert_held_in_send_order(self : Core, c : ChatState, item : HeldSend) 
 
 // True when conversation `c` has a strictly earlier unfinished row ahead of `crid` (`Sending`, `Failed(RESTARTED)`, or
 // an unrepaired failed attachment row), so `crid` must stay queued in strict FIFO order until every earlier row settles.
+// A Task Feed's reply waits only for what ends by itself: past a failed row, which only the person can repair in the
+// conversation, and the rows queued behind that one (Electron's `awaitUploads`: a failed message holds none after it).
 fn Core::has_earlier_pending_send(self : Core, c : ChatState, crid : String) -> Bool {
+  let passes = self.is_open_feed_reply(crid)
+  let mut stuck = false
   for s in c.sends {
     if crid != "" && s.client_request_id == crid {
       return false
     }
     match s.status {
-      SendStatus::Sending => return true
+      SendStatus::Sending => if !stuck { return true }
       SendStatus::Failed(why) =>
         if why == RESTARTED || self.live.held_files.get(s.client_request_id).is_some() {
-          return true
+          if !passes { return true }
+          stuck = true
         }
       SendStatus::Accepted(_) => ()
     }
@@ -894,16 +900,16 @@ fn Core::snapshot_qc_held_files(
 
 // Settle every held message's PendingSend before dropping the queue (workspace switch or sign-out), so no message stays
 // permanently `Sending`; attachment requirements remain in `held_files` so retries never send bare text without files.
-fn Core::fail_all_held(self : Core, reason : String, keep_plain~ : Bool = false) -> Unit {
+fn Core::fail_all_held(self : Core, reason : String, keep_plain~ : Bool = false, keep_quick~ : Bool = keep_plain) -> Unit {
   if self.live.held.length() == 0 {
     return
   }
   let items = self.live.held.copy()
   self.live.held.clear()
   for h in items {
-    if keep_plain && h.files.length() == 0 && (
-      (h.quick_chat_ws == "" && (h.conv != "" || h.thread == "home")) ||
-      (h.quick_chat_ws != "" && !is_point_request(h.crid))
+    if h.files.length() == 0 && (
+      (keep_plain && h.quick_chat_ws == "" && (h.conv != "" || h.thread == "home")) ||
+      (keep_quick && h.quick_chat_ws != "" && !is_point_request(h.crid))
     ) {
       self.live.held.push(h)
       continue
@@ -1005,9 +1011,9 @@ fn Core::settle_sends_on_lease_close(self : Core, same_account : Bool) -> Unit {
     }
   }
   for pair in feed_fails {
-    if self.feed.group == pair.0 && self.feed.replies.get(pair.1) == Some("sending") {
-      self.feed.replies.set(pair.1, reason)
-      self.bump_feed()
+    // (another account's feed is told nothing of it)
+    if if self.feed.group == pair.0 { self.feed.replies.get(pair.1) == Some("sending") } else { same_account } {
+      self.feed_reply_failed(pair.0, pair.1, reason)
     }
   }
   self.fail_all_held(reason, keep_plain=same_account)

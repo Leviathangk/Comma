@@ -548,6 +548,13 @@ pub fn app_frame(root : view::View, m : comma_app_state::AppModel, page : (view:
   let layer = own_layer(root, layer)
   let frame = Frame::{ layer, model: m }
   task_preview_layer.provide(root, view::Live::Is(Some(layer)))
+  // (a screen in the sidebar over all of the window: what stands around it is laid out nowhere meanwhile)
+  let whole = ScreenFull::new(layer.node())
+  screen_full.provide_is(root, Some(whole))
+  screen_full.provide_is(layer.node(), Some(whole))
+  let filled = fn() { whole.on.get() }
+  // (the sidebar closed under it, by its keys or as the route goes: out)
+  root.reacts(fn() { m.right_sidebar_open.get() }, fn(open : Bool) { if !open && whole.on.untracked() { whole.leave() } }, at_start=false)
   // (the rail's order, this device's preference; a drag along the rail moves a place, the drop's slot shown meanwhile)
   let order = fn() { rail_order(m.pref(rail_order_pref, ""), people=m.people_enabled()) }
   let dragging : signals::Signal[Option[(Int, Int)]] = signals::signal(None)
@@ -590,7 +597,7 @@ pub fn app_frame(root : view::View, m : comma_app_state::AppModel, page : (view:
         comma_app_state::binding_caps(comma_app_state::binding_in(signals::untracked(fn() { m.shortcut_table() }), s), m.platform)
       }
     }
-    let _ = comma_ui::window_bar_node(
+    let bar = comma_ui::window_bar_node(
       win,
       fn() { search_hint(m) },
       fn() { m.act(comma_app_state::AppAction::Back) },
@@ -612,9 +619,11 @@ pub fn app_frame(root : view::View, m : comma_app_state::AppModel, page : (view:
         comma_ui::tooltip_node(frame.layer, toggle_btn, toggle_label, side=view::Side::Bottom, shortcut_by=binding_caps(comma_app_state::Shortcut::ToggleRightSidebar))
       },
     )
+    let _ = bar.laid_nowhere(view::Live::By(filled))
     // (GuestSignUpBanner.tsx: persistent sign-up prompt visible on every surface a guest can reach)
     win.show(fn() { m.more.guest_session.get() }, at_once=true, fn(slot : view::View) -> Unit {
       let _ = slot
+      .laid_nowhere(view::Live::By(filled))
       .row(view::Live::Is(true))
       .lines_up(view::Live::Is(Some(view::Along::Middle)))
       .lies_along(view::Live::Is(view::Lies::Middle))
@@ -649,9 +658,9 @@ pub fn app_frame(root : view::View, m : comma_app_state::AppModel, page : (view:
     let _ = win.box(fn(body : view::View) -> Unit {
       // (AppLayout `.comma-content`: the window's `--comma-window-inset` (space-xs) on its right and foot;
       // the left rail is fixed at 44px on the left)
-      let _ = body.fill().row(view::Live::Is(true)).padding(view::Live::Is((0.0, 0.0, comma_tokens::space_xs, comma_tokens::space_xs)))
+      let _ = body.fill().row(view::Live::Is(true)).padding(view::Live::By(fn() { if filled() { (0.0, 0.0, 0.0, 0.0) } else { (0.0, 0.0, comma_tokens::space_xs, comma_tokens::space_xs) } }))
       let _ = body.box(fn(slot : view::View) -> Unit {
-        let _ = slot.row(view::Live::Is(true)).shrink(view::Live::Is(0.0)).width(view::Live::Is(Some(comma_app_state::left_rail_width)))
+        let _ = slot.row(view::Live::Is(true)).shrink(view::Live::Is(0.0)).width(view::Live::Is(Some(comma_app_state::left_rail_width))).laid_nowhere(view::Live::By(filled))
         // (made again only as the places move; a new unread or another language redraws just the pip or the names, so
         // the account menu open at its foot stays open)
         slot.switch_by(order, fn(rail : view::View, places : Array[comma_app_state::Nav]) -> Unit {
@@ -704,7 +713,7 @@ pub fn app_frame(root : view::View, m : comma_app_state::AppModel, page : (view:
         let _ = panel.box(fn(card : view::View) -> Unit {
           // (`.comma-route-outlet`: `flex-1 overflow-clip bg-main-panel-bg`; its width steps at once as the sidebar
           // takes its room or gives it back, the gap with it, all it holds laid out anew in that frame)
-          let _ = card.fill().lays_anew(view::Live::By(fn() {
+          let _ = card.fill().laid_nowhere(view::Live::By(filled)).lays_anew(view::Live::By(fn() {
             let (w, _) = m.window.get()
             let side = if m.right_sidebar_open.get() { m.clamped_sidebar_width() + comma_app_state::split_panel_gap } else { 0.0 }
             w - comma_app_state::left_rail_width - comma_tokens::space_xs - side
@@ -724,15 +733,19 @@ pub fn app_frame(root : view::View, m : comma_app_state::AppModel, page : (view:
           panel,
           fn() { m.right_sidebar_open.get() },
           fn() {
+            if filled() && m.right_sidebar_open.get() {
+              return m.window.get().0
+            }
             if m.right_sidebar_open.get() {
               side_drawn.v = m.clamped_sidebar_width()
             }
             side_drawn.v
           },
-          fn(side : view::View) { panel_card(side, fn(inner : view::View) { chat_sidebar_node(inner, frame) }) },
+          fn(side : view::View) { panel_card(side, fn(inner : view::View) { chat_sidebar_node(inner, frame) }, whole=filled) },
           resize=fn(w : Double) { m.act(comma_app_state::AppAction::ResizeSidebar(w)) },
           tip=(layer, fn() { msg("shell_sidebar_drag_to_resize") }),
           split=true,
+          whole=filled,
         )
       })
     })
@@ -745,11 +758,15 @@ pub fn app_frame(root : view::View, m : comma_app_state::AppModel, page : (view:
   })
   floating_agent_browser_overlay(frame)
   settings_modal(frame)
+  recorder_host(root, frame)
   palette_node(root, frame)
   new_task_dialog(frame)
   status_bars(frame)
   desktop_call_surface(frame)
+  // (what a Mini App in this window asks for, over all of it: MiniAppFrame's sheets)
+  app_prompt_node(root, layer, fn(p : AppPrompt) { p.place == AppPromptPlace::InMainWindow })
   app_reset_dialog(frame)
+  meeting_resume_dialog(frame)
   lost_workspace_dialog(frame)
   onboarding_node(frame)
   window_install_dialogs(frame)
@@ -760,20 +777,21 @@ pub fn app_frame(root : view::View, m : comma_app_state::AppModel, page : (view:
 /// One of the content panel's cards in `card` (shell-layout.css `.comma-content-split > .comma-route-outlet` and
 /// `> .comma-chat-sidebar > .comma-chat-sidebar-surface`): `--comma-window-inner-corner-radius` (radius-xl less the
 /// window inset 0), main-panel-bg, `shadow-xs` and its 0.5px border-primary hairline, what `body` makes in it clipped
-/// to its corner.
-fn panel_card(card : view::View, body : (view::View) -> Unit) -> Unit {
-  let corner = comma_tokens::radius_xl
-  comma_ui::face(card, fn() { corner }, fn() { comma_ui::colors().main_panel_bg }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
+/// to its corner. `whole`: it is all of the window, with no corner nor hairline.
+fn panel_card(card : view::View, body : (view::View) -> Unit, whole~ : () -> Bool = fn() { false }) -> Unit {
+  let corner = fn() { if whole() { 0.0 } else { comma_tokens::radius_xl } }
+  comma_ui::face(card, corner, fn() { comma_ui::colors().main_panel_bg }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
   let _ = card.box(fn(inner : view::View) -> Unit {
-    let _ = inner.fill().radius(view::Live::Is(corner)).clips(view::Live::Is(true))
+    let _ = inner.fill().radius(view::Live::By(corner)).clips(view::Live::Is(true))
     body(inner)
   })
   let _ = card.box(fn(ring : view::View) -> Unit {
+    // (none of the pointer's: a press, or files let go there, are what is under it)
     let _ = ring
     .over(view::Live::Is(true))
-    .points(view::Live::Is(false))
-    .radius(view::Live::Is(corner))
-    .edge(view::Live::By(fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }))
+    .presses(view::Live::Is(false))
+    .radius(view::Live::By(corner))
+    .edge(view::Live::By(fn() { (if whole() { 0.0 } else { comma_tokens::border_width_0_5 }, comma_ui::colors().border_primary) }))
   })
 }
 

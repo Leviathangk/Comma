@@ -62,22 +62,22 @@ fn attached(b : comma_bridge::Bridge) -> Array[String] {
   out
 }
 
-test "attachments: a message takes up to 50 files up to 512 MiB, a folder's entry and an empty file left out" {
+test "attachments: a message takes eight uploads and fifty files from this computer, each up to 512 MiB, an empty one too, a folder's entry left out" {
   let files : Array[(String, Bytes)] = [("a.txt", bytes_of(3)), ("big.dmg", Bytes::new(ATTACH_FILE_MAX + 1)), ("dir/", Bytes::new(0)), ("empty.txt", Bytes::new(0))]
-  for i in 0..<12 {
+  for i in 0..<5 {
     files.push(("f" + i.to_string() + ".zip", bytes_of(2)))
   }
   let a = admit_files(1, files)
-  debug_assert(a.taken.length() == 14, "all 14 valid files (including >10 MB .dmg and 12 .zip) taken: " + a.taken.length().to_string())
-  debug_assert(a.refused.contains(Refusal::Folder("dir/")) && a.refused.contains(Refusal::Empty("empty.txt")), "folder and empty refused")
-  let (_, loc_refused) = admit_local_paths(49, [
+  debug_assert(a.taken.length() == 7, "up to the eighth: " + a.taken.length().to_string())
+  debug_assert(a.refused == [Refusal::Folder("dir/"), Refusal::TooMany("f4.zip")] && a.taken[2].0 == "empty.txt" && a.taken[2].1.length() == 0, "the folder, and the ninth")
+  let (_, loc_refused) = admit_local_paths(0, [
     LocalDroppedFile::{ name: "last.dmg", path: "/tmp/last.dmg", size: ATTACH_STREAM_MAX, dir: false },
     LocalDroppedFile::{ name: "past50.zip", path: "/tmp/past50.zip", size: 1024L, dir: false },
     LocalDroppedFile::{ name: "huge.iso", path: "/tmp/huge.iso", size: ATTACH_STREAM_MAX + 1L, dir: false },
-  ])
-  debug_assert(loc_refused.contains(Refusal::TooMany("past50.zip")) && loc_refused.contains(Refusal::TooLarge("huge.iso", ATTACH_STREAM_MAX + 1L)), "50-file and 512 MiB caps enforced")
+  ], local=(49, 0L))
+  debug_assert(loc_refused.contains(Refusal::TooManyLocal("past50.zip")) && loc_refused.contains(Refusal::TooLarge("huge.iso", ATTACH_STREAM_MAX + 1L)), "50-file and 512 MiB caps enforced")
   let words = refusal_words(loc_refused)
-  debug_assert(words.contains("over 512 MB") && words.contains("50 files") && refusal_words([]) == "", "the notice says 512 MB and 50 files: " + words)
+  debug_assert(words.contains("over 512 MB") && words.contains("50 files from this computer") && refusal_words([]) == "", "the notice says 512 MB and 50 files: " + words)
 }
 
 test "clipboard: a pasted picture or files attach; words alone do not; no picture is not claimed copied (clipboard-image)" {
@@ -132,7 +132,7 @@ test "drops: >10 MB binaries and 12 local paths attach cleanly; >512 MiB refuses
   for _i in 0..<4 {
     t.frame(ms=40.0)
   }
-  let streamed = thread_attach_count(b.model, "home") - names.length()
+  let streamed = signals::untracked(fn() { b.model.pasted_for("home") }).local_files().0
   let mut zero_cached = true
   let mut kept_found = 0
   for it in signals::untracked(fn() { b.model.pasted_for("home").items }) {
@@ -537,28 +537,28 @@ test "P1-301 review: nested file drop receives path over its own surface instead
   debug_assert(on_home == 0 && on_new_task == 1, "inner on_paths routed directly to new_task_thread without leaking to Home")
 }
 
-test "P1-301 review: picked and page-dropped files share a unified 50-item quota" {
+test "P1-301 review: picked and page-dropped files share one quota of eight" {
   let b = signed_in()
   take_files_for(b, "home", [("picked.txt", bytes_of(1))], fn(_yes : Bool, _r : Array[Refusal]) { () })
   let fs : Array[(String, String, Bytes)] = []
-  for i in 0..<50 {
+  for i in 0..<8 {
     fs.push(("drop-" + i.to_string(), "file-" + i.to_string() + ".txt", bytes_of(1)))
   }
   b.attach("home", fs, false)
   let total1 = signals::untracked(fn() { b.model.attachments_for("home").length() + b.model.pasted_for("home").items.length() })
-  debug_assert(total1 == 51 && thread_attach_count(b.model, "home") == 50, "50 admitted plus a refusal: " + total1.to_string())
+  debug_assert(total1 == 9 && thread_attach_count(b.model, "home") == 8, "eight admitted plus a refusal: " + total1.to_string())
 
-  // Reverse direction: 1 dropped + 50 picked -> still capped at 50 total
+  // Reverse direction: 1 dropped + 8 picked -> still capped at 8 total
   let b2 = signed_in()
   b2.attach("home", [("drop-0", "drop-0.txt", bytes_of(1))], false)
-  let picked50 : Array[(String, Bytes)] = []
-  for i in 0..<50 {
-    picked50.push(("pick-" + i.to_string() + ".txt", bytes_of(1)))
+  let picked8 : Array[(String, Bytes)] = []
+  for i in 0..<8 {
+    picked8.push(("pick-" + i.to_string() + ".txt", bytes_of(1)))
   }
-  b2.picked_for("home", comma_app_state::PickFor::PickAttach, picked50)
+  b2.picked_for("home", comma_app_state::PickFor::PickAttach, picked8)
   let total2 = thread_attach_count(b2.model, "home")
   debug_assert(b2.model.pasted_for("home").items.length() == 2, "original drop plus one rejected pick")
-  debug_assert(total2 == 50, "reverse combined draft exceeded 50: " + total2.to_string())
+  debug_assert(total2 == 8, "reverse combined draft exceeded 8: " + total2.to_string())
 }
 
 test "P1-301 review: stale pickers across 35 workspace switches drain native slots without delivering content and allow new picks" {
@@ -610,7 +610,7 @@ test "P1-301 R2: desktop zero-copy by_path picker streams >10 MiB files without 
     hostapi::Picked::{ name: "huge.iso", bytes: Bytes::new(0), held: 0, size: (ATTACH_STREAM_MAX + 1L).to_double(), src: "/Users/lin/huge.iso" },
   ])
   let after_huge = signals::untracked(fn() { b.model.pasted_for("home").items.length() })
-  debug_assert(after_huge == 2 && thread_attach_count(b.model, "home") == 1 && b.more.buffered_bytes() == 0L, "over-512 MiB by_path pick refused without buffering")
+  debug_assert(after_huge == 2 && signals::untracked(fn() { b.model.pasted_for("home") }).local_files().0 == 1 && b.more.buffered_bytes() == 0L, "over-512 MiB by_path pick refused without buffering")
 
   // Verify New Task picker routes to new_task_thread with zero-copy path
   take_picked_attachments(b, comma_app_state::new_task_thread, [
@@ -745,17 +745,17 @@ test "P1-301 R4: host-held mobile picks enforce 16 MiB, quota, unknown-size boun
   debug_assert(signals::untracked(fn() { b.model.attachments_for("home").length() }) == 1, "unknown-size over-16MiB rejected")
   debug_assert(hostapi::picked_read(1, 0L, 1L) is None, "unknown-size over-16MiB handle released")
 
-  // 4. Remaining quota check: fill to 50 files, then pick another held file -> released with 0 bytes read.
+  // 4. Remaining quota check: fill to 8 files, then pick another held file -> released with 0 bytes read.
   let fill : Array[(String, Bytes)] = []
-  for i in 0..<49 {
+  for i in 0..<7 {
     fill.push(("f" + i.to_string() + ".txt", bytes_of(2)))
   }
   b.picked_for("home", comma_app_state::PickFor::PickAttach, fill)
-  debug_assert(signals::untracked(fn() { b.model.attachments_for("home").length() }) == 50, "filled to 50")
-  t.picks_held([("51st.txt", bytes_of(64), "")])
+  debug_assert(signals::untracked(fn() { b.model.attachments_for("home").length() }) == 8, "filled to 8")
+  t.picks_held([("ninth.txt", bytes_of(64), "")])
   pick_effect(b, waits, comma_app_state::SurfaceFx::PickFilesFor("home", comma_app_state::PickFor::PickAttach))
   for _i in 0..<4 { t.frame(ms=40.0) }
-  debug_assert(signals::untracked(fn() { b.model.attachments_for("home").length() }) == 50, "51st held file refused by quota")
+  debug_assert(signals::untracked(fn() { b.model.attachments_for("home").length() }) == 8, "ninth held file refused by quota")
   debug_assert(hostapi::picked_read(1, 0L, 1L) is None, "over-quota held handle released")
 
   // 5. Stale held pick (after sign-out) releases held handle without delivering.
@@ -772,7 +772,7 @@ test "P1-301 R4: host-held mobile picks enforce 16 MiB, quota, unknown-size boun
   t.dispose()
 }
 
-test "P1-301 R5: multi-select >50 held batch with mixed >16 MiB, empty, and unknown-size handles releases every rejected handle" {
+test "P1-301 R5: multi-select >8 held batch with mixed >16 MiB, empty, and unknown-size handles releases every rejected handle" {
   let b = signed_in()
   let waits : Array[PickWait] = []
   let t = ui::Tester::tree(fn(root : view::View) {
@@ -780,25 +780,26 @@ test "P1-301 R5: multi-select >50 held batch with mixed >16 MiB, empty, and unkn
     follow_picks(b, waits)
   })
   t.frame(ms=16.0)
-  // Build one multi-select batch of 54 held items: 1 known >16 MiB, 1 empty (0 bytes), 50 valid, and 2 past the 50-file cap.
+  // Build one multi-select batch of 12 held items: 1 known >16 MiB, 1 empty (0 bytes, taken), 7 more, and 3 past the 8-file cap.
   let over_16m = Bytes::new(MOBILE_ATTACH_FILE_MAX.to_int() + 1)
   let batch : Array[(String, Bytes, String)] = [
     ("known-huge.bin", over_16m, ""),
     ("zero.txt", Bytes::new(0), ""),
   ]
-  for i in 0..<52 {
+  for i in 0..<10 {
     batch.push(("item-" + i.to_string() + ".txt", bytes_of(16), ""))
   }
   t.picks_held(batch)
   pick_effect(b, waits, comma_app_state::SurfaceFx::PickFilesFor("home", comma_app_state::PickFor::PickAttach))
   for _i in 0..<4 { t.frame(ms=40.0) }
-  debug_assert(signals::untracked(fn() { b.model.attachments_for("home").length() }) == 50, "exact 50 valid held items admitted from 54-item batch")
-  // Every single held handle (1..54) — including known >16 MiB, empty, valid 1..50, and over-quota 51..52 — MUST be released!
-  for hid in 1..<55 {
+  debug_assert(signals::untracked(fn() { b.model.attachments_for("home").length() }) == 8, "exact 8 valid held items admitted from 12-item batch")
+  debug_assert(signals::untracked(fn() { b.model.attachments_for("home")[0].name }) == "zero.txt", "the empty one among them")
+  // Every single held handle (1..12) — including known >16 MiB, empty, valid 1..7, and over-quota 8..10 — MUST be released!
+  for hid in 1..<13 {
     debug_assert(hostapi::picked_read(hid, 0L, 1L) is None, "held handle not released: " + hid.to_string())
   }
   let notice = signals::untracked(fn() { b.model.ui.notice.get() })
-  debug_assert(match notice { Some(n) => n.title.contains("16 MB") && n.title.contains("50 files"); None => false }, "combined refusal notice reports 16 MB and 50-file cap")
+  debug_assert(match notice { Some(n) => n.title.contains("16 MB") && n.title.contains("up to 8 attachments"); None => false }, "combined refusal notice reports 16 MB and 8-file cap")
   t.dispose()
 }
 
@@ -1406,10 +1407,10 @@ fn r13_attachment_quota(n : Int) -> (Int, String) {
   t.type_text("batch to send")
   take_files_for(b, "r_1", fs, fn(_any : Bool, _refused : Array[Refusal]) { () })
   let offered = thread_attach_count(b.model, "r_1") + files_host_pending_count("r_1")
-  debug_assert(offered <= 50, "admitted " + offered.to_string() + " files for one message")
-  if n == 50 {
+  debug_assert(offered <= 8, "admitted " + offered.to_string() + " files for one message")
+  if n == 8 {
     let rejected = b.attachments().of("r_1").items
-    debug_assert(rejected.length() == 1 && rejected[0].name == "ordinary-49.txt", "last file rejected")
+    debug_assert(rejected.length() == 1 && rejected[0].name == "ordinary-7.txt", "last file rejected")
     b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::RemoveAttachment(rejected[0].key))))
   }
   t.key(ui::key_enter)
@@ -1549,11 +1550,11 @@ test "P1-301 R13: rebind worker stays isolated from composer so plain followup p
   debug_assert(r1.contains("next plain message") && !r1.contains("/uploads/"), "pending rebind followup=[" + r1 + "] disk=[" + r1_disk + "]")
 }
 
-test "P1-301 R13: 50-file attachment quota counts ready + uploading + preparing across drop and pick" {
-  let (q49, b49) = r13_attachment_quota(49)
-  debug_assert(q49 == 50 && b49.contains("ordinary-48.txt") && b49.contains("report.txt"), "49+1 quota uploads=" + q49.to_string())
-  let (q50, b50) = r13_attachment_quota(50)
-  debug_assert(q50 == 50 && !b50.contains("ordinary-49.txt") && b50.contains("report.txt"), "50+1 quota capped at 50: uploads=" + q50.to_string())
+test "P1-301 R13: the eight-upload quota counts ready + uploading + preparing across drop and pick" {
+  let (q7, b7) = r13_attachment_quota(7)
+  debug_assert(q7 == 8 && b7.contains("ordinary-6.txt") && b7.contains("report.txt"), "7+1 quota uploads=" + q7.to_string())
+  let (q8, b8) = r13_attachment_quota(8)
+  debug_assert(q8 == 8 && !b8.contains("ordinary-7.txt") && b8.contains("report.txt"), "8+1 quota capped at 8: uploads=" + q8.to_string())
 }
 
 test "P1-301 R13: transcoded image filename updates HeldAttachment so early Enter POST matches upload name" {
@@ -1833,11 +1834,42 @@ test "P-491 last slot, repeated names and isolation" {
   take_picked_attachments(b, "home", files)
   let rows = b.attachments().of("home").items
   debug_assert(rows.length() == 51 && rows[49].name == "doc49.pdf" && rows[50].status is comma_app_state::AttachmentStatus::AttachFailed(_), "last slot admits one, retains one refusal")
-  take_files_for(b, "other", [("empty", Bytes::new(0)), ("empty", Bytes::new(0))], fn(_, _) { () })
+  b.refuse_attachments("other", [("same", "why"), ("same", "why")])
   let bad = b.attachments().of("other").items
   debug_assert(bad.length() == 2 && bad[0].key != bad[1].key, "each refused item owns its row")
   b.remove_attachment(bad[0].key)
   debug_assert(b.attachments().of("other").items == [bad[1]] && b.attachments().of("home").items == rows, "remove only one in its own draft")
   b.sign_out()
   debug_assert(b.attachments().by.length() == 0, "logout clears all drafts")
+}
+
+test "P-650: an archived Task's message takes no file or path let go on the window; restored it does" {
+  let b = signed_in()
+  let host : Array[DropHost] = []
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    host.push(install_drops(root, b))
+  })
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-smoke"))))
+  let said = signals::untracked(fn() { b.model.task_detail_of("t-smoke") })
+  let count = fn() { signals::untracked(fn() { b.model.pasted_for("t-smoke").items.length() + b.model.attachments_for("t-smoke").length() }) }
+  let say = fn(archived : Bool) {
+    match said {
+      Some(d) => b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskDetail(Some(comma_app_state::TaskDetail::{ ..d, archived })))))
+      None => abort("its details")
+    }
+  }
+  let let_go = fn() {
+    host[0].take_for("t-smoke", [("notes.md", bytes_of(4))])
+    host[0].take_paths_for("t-smoke", [])
+    t.drop_files(40.0, 40.0, [("installer.dmg", bytes_of(32))], paths=["/fixture/installer.dmg"])
+    for _i in 0..<4 { t.frame(ms=40.0) }
+  }
+  say(true)
+  let_go()
+  debug_assert(count() == 0, "archived: none taken, \{count()}")
+  say(false)
+  let_go()
+  debug_assert(count() == 2, "restored: both, \{count()}")
+  t.dispose()
 }

@@ -1,0 +1,192 @@
+// A message's pictures at their own sizes (ChatPanelImageGroup.tsx, useImagePreviews.ts, ChatPanelImageFilmstrip.tsx):
+// the lone card at its picture's ratio within 320, the preview by the bytes it shows, the header read as they come and
+// not as frames are drawn; so too the composer's waiting pictures and the Feed's.
+
+import "comma_app_state"
+import "comma_ui"
+import "ui"
+import "view"
+
+fn cps_png(w : Int, h : Int) -> Bytes {
+  png_of(w, h, fn(_x : Int, _y : Int) { 0x3366CC })
+}
+
+// A message with a picture of each size attached, all here.
+fn cps_model(sizes : Array[(Int, Int)]) -> comma_app_state::AppModel {
+  let m = cic_model(sizes.length())
+  for i, s in sizes {
+    ctc_fed(m, comma_app_state::MoreFeed::Media("att:u-1:\{i}", comma_app_state::MediaState::MediaHere(cps_png(s.0, s.1), "image/png")))
+  }
+  m
+}
+
+// The picture whose key ends in `key` as the preview (not a card or a tile: contained, on its strip) draws it.
+fn cps_slide(t : ui::Tester, key : String) -> (Double, Double) {
+  let mut out = (0.0, 0.0)
+  let mut most = 0.0
+  for d in t.drawn() {
+    if d.image is Some((src, _, _)) && src.ends_with(key) && d.alpha > 0.5 && d.image_contain && d.h > most {
+      most = d.h
+      out = (d.w, d.h)
+    }
+  }
+  out
+}
+
+// The size a lone picture `w` by `h` has in the preview of a window `ww` by `wh`.
+fn cps_fit(w : Double, h : Double, ww~ : Double = 1440.0, wh~ : Double = 900.0) -> (Double, Double) {
+  let (_, _, sw, sh, most) = comma_ui::filmstrip_stage(ww, wh)
+  let f = comma_ui::filmstrip_fits([(w, h)], sw, sh, most)[0]
+  (f.w, f.h)
+}
+
+fn cps_same(a : (Double, Double), b : (Double, Double), what : String) -> Unit {
+  debug_assert((a.0 - b.0).abs() < 0.6 && (a.1 - b.1).abs() < 0.6, "\{what}: \{a.0}×\{a.1}, wanted \{b.0}×\{b.1}")
+}
+
+test "Chat picture sizes: a lone picture's card has its ratio within 320, and the preview its whole height or width" {
+  for c in [(100, 800, 40.0, 320.0), (800, 100, 320.0, 40.0), (50, 30, 50.0, 30.0)] {
+    // (from the first, its picture not decoded yet)
+    let t = page(cps_model([(c.0, c.1)]))
+    t.decode_bytes_after(cps_png(c.0, c.1), 60000.0)
+    t.run_shown(600.0)
+    let (_, _, w, h) = rect_of_button(t, "shot-0.png")
+    cps_same((w, h), (c.2, c.3), "card of \{c.0}×\{c.1}")
+    t.click(view::Role::Button, label="shot-0.png")
+    t.run_shown(800.0)
+    cps_same(cps_slide(t, "att:u-1:0"), cps_fit(c.0.to_double(), c.1.to_double()), "preview of \{c.0}×\{c.1}")
+    t.dispose()
+  }
+}
+
+test "Chat picture sizes: two pictures keep their 3:4 cards; each has its own size in the preview" {
+  let t = page(cps_model([(100, 400), (400, 100)]))
+  t.run_shown(600.0)
+  for n in ["shot-0.png", "shot-1.png"] {
+    let (_, _, w, h) = rect_of_button(t, n)
+    cps_same((w, h), (comma_ui::image_card_width, comma_ui::image_card_width * 4.0 / 3.0), n)
+  }
+  t.click(view::Role::Button, label="shot-0.png")
+  t.run_shown(800.0)
+  cps_same(cps_slide(t, "att:u-1:0"), cps_fit(100.0, 400.0), "the tall one")
+  t.key(ui::key_code_right)
+  t.run_shown(800.0)
+  cps_same(cps_slide(t, "att:u-1:1"), cps_fit(400.0, 100.0), "the wide one")
+  t.dispose()
+}
+
+test "Chat picture sizes: a header is read as its bytes come, not as the preview opens, moves or closes" {
+  let m = cps_model([(100, 400), (400, 100)])
+  let reads = ui::ref_new(0)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let layer = comma_ui::Layer::new()
+    comma_ui::layer_node(root, layer)
+    set_chat_layer(layer)
+    let _ = chat_pictures_node(root, [(Some("att:u-1:0"), "One"), (Some("att:u-1:1"), "Two")], model=m, natural=fn(b : Bytes) { reads.v = reads.v + 1; picture_natural(b) })
+  }, w=900.0, h=700.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_shown(400.0)
+  let first = reads.v
+  debug_assert(first == 2, "each once: \{first}")
+  t.click(view::Role::Button, label="One")
+  t.run_shown(600.0)
+  t.key(ui::key_code_right)
+  t.run_shown(600.0)
+  cps_same(cps_slide(t, "att:u-1:1"), cps_fit(400.0, 100.0, ww=900.0, wh=700.0), "moved to the wide one")
+  t.key(ui::key_escape)
+  t.run_shown(600.0)
+  debug_assert(reads.v == first, "none read again: \{reads.v}")
+  // (new bytes under the same key: read, and the card by them)
+  ctc_fed(m, comma_app_state::MoreFeed::Media("att:u-1:0", comma_app_state::MediaState::MediaHere(cps_png(300, 300), "image/png")))
+  t.run_shown(400.0)
+  debug_assert(reads.v == first + 1, "that one read, the other not: \{reads.v}")
+  t.click(view::Role::Button, label="One")
+  t.run_shown(600.0)
+  cps_same(cps_slide(t, "att:u-1:0"), cps_fit(300.0, 300.0, ww=900.0, wh=700.0), "the new one's size")
+  t.dispose()
+}
+
+test "Chat picture sizes: a thumbnail's header and its original's are each read once, however long the preview is open" {
+  let f = comma_app_state::ChatFile::{ message: "station:lab:7:1", index: 0, name: "plot.png", mime: "image/png", kind: "image", path: "", size: 2048L, local: false, hosted: true }
+  let m = comma_app_state::AppModel::new(chat=[], tasks=[])
+  let thumb = comma_app_state::picture_key(f)
+  let reads = ui::ref_new(0)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let layer = comma_ui::Layer::new()
+    comma_ui::layer_node(root, layer)
+    set_chat_layer(layer)
+    let _ = chat_pictures_node(root, [(Some(thumb), "One")], model=m, natural=fn(b : Bytes) { reads.v = reads.v + 1; picture_natural(b) })
+  }, w=900.0, h=700.0, theme=comma_ui::ui_theme, platform=0)
+  ctc_fed(m, comma_app_state::MoreFeed::Media(thumb, comma_app_state::MediaState::MediaHere(cps_png(60, 80), "image/png")))
+  t.run_shown(400.0)
+  debug_assert(reads.v == 1, "the thumbnail's: \{reads.v}")
+  t.click(view::Role::Button, label="One")
+  t.run_shown(600.0)
+  ctc_fed(m, comma_app_state::MoreFeed::Media(comma_app_state::chat_file_key(f), comma_app_state::MediaState::MediaHere(cps_png(300, 400), "image/png")))
+  t.run_shown(300.0)
+  debug_assert(reads.v == 2, "the original's: \{reads.v}")
+  // (another message's picture come: not its concern)
+  ctc_fed(m, comma_app_state::MoreFeed::Media("att:u-9:0", comma_app_state::MediaState::MediaHere(cps_png(5, 5), "image/png")))
+  t.run_shown(900.0)
+  t.key(ui::key_escape)
+  t.run_shown(600.0)
+  debug_assert(reads.v == 2, "no more as frames go by: \{reads.v}")
+  t.dispose()
+}
+
+test "Chat picture sizes: the preview goes by the original once it is here, the card by its thumbnail" {
+  let (m, _fx, t) = task_with([agent_msg("station:lab:7:1", "Chart")])
+  let f = comma_app_state::ChatFile::{ message: "station:lab:7:1", index: 0, name: "plot.png", mime: "image/png", kind: "image", path: "", size: 2048L, local: false, hosted: true }
+  let key = comma_app_state::chat_file_key(f)
+  let thumb = comma_app_state::picture_key(f)
+  more_fed(m, comma_app_state::MoreFeed::ChatFiles([f]))
+  more_fed(m, comma_app_state::MoreFeed::Media(thumb, comma_app_state::MediaState::MediaHere(cps_png(60, 80), "image/png")))
+  t.run_shown(500.0)
+  let (_, _, w, h) = rect_of_button(t, "plot.png")
+  cps_same((w, h), (60.0, 80.0), "the thumbnail's card")
+  t.click(view::Role::Button, label="plot.png")
+  t.run_shown(600.0)
+  cps_same(cps_slide(t, thumb), cps_fit(60.0, 80.0), "the thumbnail meanwhile")
+  // (a pixel off the thumbnail's ratio, as a scaled one is)
+  more_fed(m, comma_app_state::MoreFeed::Media(key, comma_app_state::MediaState::MediaHere(cps_png(300, 500), "image/png")))
+  t.run_shown(600.0)
+  cps_same(cps_slide(t, key), cps_fit(300.0, 500.0), "the original")
+  t.dispose()
+}
+
+test "Chat picture sizes: a picture waiting in the composer opens at its own size" {
+  let (m, _fx, t) = cg_home()
+  t.decode_bytes_after(cps_png(100, 400), 60000.0)
+  cg_pasted(m, ["shot.png"])
+  more_fed(m, comma_app_state::MoreFeed::AttachPictures([("k-shot.png", cps_png(100, 400))]))
+  t.run_shown(500.0)
+  t.click(view::Role::Button, label=msg("ui_ai_preview_attachment", args=[("name", "shot.png")]))
+  t.run_shown(800.0)
+  cps_same(cps_slide(t, "k-shot.png"), cps_fit(100.0, 400.0), "the tile's picture")
+  t.dispose()
+}
+
+test "Chat picture sizes: a Feed picture opens at its bytes' size, at the feed's word where they say none" {
+  let media = [comma_app_state::FeedMedia::{ attachment_id: "m1:0", mime_type: "image/png", width: 800, height: 300, filename: "first.png" }]
+  for c in [(cps_png(100, 400), 100.0, 400.0), ("no header".to_bytes(), 800.0, 300.0)] {
+    let (m, _fx, t) = tlf_feed_page([tlf_entry("d", comma_app_state::TaskState::Done, 1L, media~)])
+    let k = feed_media_source_key("g-1", "d", "m1", 0)
+    fmh_feed_media(m, k, comma_app_state::MediaState::MediaHere(c.0, "image/png"))
+    t.run_shown(300.0)
+    t.click(view::Role::Button, label="first.png")
+    t.run_shown(800.0)
+    cps_same(cps_slide(t, k), cps_fit(c.1, c.2), "from the Feed")
+    t.dispose()
+  }
+}
+
+test "Chat picture sizes: a header's sides, or none for what says none" {
+  debug_assert(picture_natural(cps_png(7, 5)) == (7.0, 5.0), "a PNG")
+  debug_assert(picture_natural("<svg/>".to_bytes()) == (0.0, 0.0) && picture_natural(Bytes::new(0)) == (0.0, 0.0), "none")
+  // (a GIF saying it is 0 wide)
+  let gif = "GIF89a".to_bytes()
+  let none_wide : Array[Int] = []
+  for i in 0..<30 {
+    none_wide.push(if i < gif.length() { gif[i].to_int() } else if i == 8 { 5 } else { 0 })
+  }
+  debug_assert(picture_natural(test_bytes_of(none_wide)) == (0.0, 0.0), "0 wide is none")
+}

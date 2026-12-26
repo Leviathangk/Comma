@@ -1,0 +1,381 @@
+// Figma-grade constant 5px smart alignment, equal-spacing gap detection (`133`),
+// `×` contact markers, and `Alt`-hover distance measurement with dashed projection lines.
+
+///|
+pub let snap_threshold_screen_px : Double = 5.0
+
+///|
+#derive(Eq)
+pub struct SnapLine {
+  pub vertical : Bool
+  pub pos : Double
+  pub start : Double
+  pub end : Double
+}
+
+///|
+#derive(Eq)
+pub struct SnapCross {
+  pub x : Double
+  pub y : Double
+}
+
+///|
+#derive(Eq)
+pub struct GapPill {
+  pub horizontal : Bool
+  pub x0 : Double
+  pub y0 : Double
+  pub x1 : Double
+  pub y1 : Double
+  pub dist : Int
+}
+
+///|
+#derive(Eq)
+pub struct DistanceSegment {
+  pub x0 : Double
+  pub y0 : Double
+  pub x1 : Double
+  pub y1 : Double
+  pub dashed : Bool
+  pub label : Option[Int]
+  pub label_x : Double
+  pub label_y : Double
+}
+
+///|
+#derive(Eq)
+pub struct SnapResult {
+  pub dx : Double
+  pub dy : Double
+  pub lines : Array[SnapLine]
+  pub crosses : Array[SnapCross]
+  pub gaps : Array[GapPill]
+}
+
+///|
+pub fn SnapResult::empty() -> SnapResult {
+  SnapResult::{ dx: 0.0, dy: 0.0, lines: [], crosses: [], gaps: [] }
+}
+
+///|
+/// Computes Figma 5px smart alignment + equal-spacing snapping for `moving` against `others`.
+/// When `bypass` is true (`Cmd`/`Ctrl` held), returns zero snap offset and empty guides.
+pub fn compute_snap(moving : WorldRect, others : Array[WorldRect], zoom : Double, bypass : Bool) -> SnapResult {
+  if bypass || others.length() == 0 {
+    return SnapResult::empty()
+  }
+  let thresh = snap_threshold_screen_px / max_d(zoom, board_min_zoom)
+  let m_xs = [moving.x, moving.x + moving.w * 0.5, moving.x + moving.w]
+  let m_ys = [moving.y, moving.y + moving.h * 0.5, moving.y + moving.h]
+
+  let mut best_dx = 0.0
+  let mut best_dx_abs = thresh + 1.0
+  let mut snapped_x = false
+  let mut best_dy = 0.0
+  let mut best_dy_abs = thresh + 1.0
+  let mut snapped_y = false
+
+  for o in others {
+    let o_xs = [o.x, o.x + o.w * 0.5, o.x + o.w]
+    let o_ys = [o.y, o.y + o.h * 0.5, o.y + o.h]
+    for mx in m_xs {
+      for ox in o_xs {
+        let d = ox - mx
+        let ad = abs_d(d)
+        if ad <= thresh && ad < best_dx_abs {
+          best_dx_abs = ad
+          best_dx = d
+          snapped_x = true
+        }
+      }
+    }
+    for my in m_ys {
+      for oy in o_ys {
+        let d = oy - my
+        let ad = abs_d(d)
+        if ad <= thresh && ad < best_dy_abs {
+          best_dy_abs = ad
+          best_dy = d
+          snapped_y = true
+        }
+      }
+    }
+  }
+
+  // Equal-spacing horizontal & vertical gap snapping (if not already closer on edge/center snap).
+  let gaps : Array[GapPill] = []
+  let h_neighbors : Array[WorldRect] = []
+  let v_neighbors : Array[WorldRect] = []
+  for o in others {
+    // Vertically overlapping -> candidate for horizontal equal spacing
+    if o.y < moving.y + moving.h && o.y + o.h > moving.y {
+      h_neighbors.push(o)
+    }
+    // Horizontally overlapping -> candidate for vertical equal spacing
+    if o.x < moving.x + moving.w && o.x + o.w > moving.x {
+      v_neighbors.push(o)
+    }
+  }
+
+  // Check horizontal equal spacing: (left_neighbor, moving, right_neighbor) OR (a, b, moving) OR (moving, a, b)
+  if h_neighbors.length() >= 2 {
+    // Sort by x
+    for i in 1..<h_neighbors.length() {
+      let cur = h_neighbors[i]
+      let mut j = i - 1
+      while j >= 0 && h_neighbors[j].x > cur.x {
+        h_neighbors[j + 1] = h_neighbors[j]
+        j -= 1
+      }
+      h_neighbors[j + 1] = cur
+    }
+    for i in 0..<(h_neighbors.length() - 1) {
+      let a = h_neighbors[i]
+      let b = h_neighbors[i + 1]
+      // Case 1: moving is between a and b
+      if moving.x + best_dx > a.x + a.w && moving.x + best_dx + moving.w < b.x {
+        let gap_l = (moving.x - (a.x + a.w))
+        let gap_r = (b.x - (moving.x + moving.w))
+        let target_dx = (gap_r - gap_l) * 0.5
+        if abs_d(target_dx) <= thresh && (!snapped_x || abs_d(target_dx) < best_dx_abs) {
+          best_dx = target_dx
+          best_dx_abs = abs_d(target_dx)
+          snapped_x = true
+        }
+      }
+      // Case 2: a, b, then moving on the right
+      let gap_ab = b.x - (a.x + a.w)
+      if gap_ab > 0.0 && moving.x > b.x + b.w - thresh {
+        let want_x = b.x + b.w + gap_ab
+        let d = want_x - moving.x
+        if abs_d(d) <= thresh && (!snapped_x || abs_d(d) < best_dx_abs) {
+          best_dx = d
+          best_dx_abs = abs_d(d)
+          snapped_x = true
+        }
+      }
+      // Case 3: moving on the left, then a, b
+      if gap_ab > 0.0 && moving.x + moving.w < a.x + thresh {
+        let want_x = a.x - gap_ab - moving.w
+        let d = want_x - moving.x
+        if abs_d(d) <= thresh && (!snapped_x || abs_d(d) < best_dx_abs) {
+          best_dx = d
+          best_dx_abs = abs_d(d)
+          snapped_x = true
+        }
+      }
+    }
+  }
+
+  // Check vertical equal spacing
+  if v_neighbors.length() >= 2 {
+    for i in 1..<v_neighbors.length() {
+      let cur = v_neighbors[i]
+      let mut j = i - 1
+      while j >= 0 && v_neighbors[j].y > cur.y {
+        v_neighbors[j + 1] = v_neighbors[j]
+        j -= 1
+      }
+      v_neighbors[j + 1] = cur
+    }
+    for i in 0..<(v_neighbors.length() - 1) {
+      let a = v_neighbors[i]
+      let b = v_neighbors[i + 1]
+      if moving.y + best_dy > a.y + a.h && moving.y + best_dy + moving.h < b.y {
+        let gap_t = moving.y - (a.y + a.h)
+        let gap_b = b.y - (moving.y + moving.h)
+        let target_dy = (gap_b - gap_t) * 0.5
+        if abs_d(target_dy) <= thresh && (!snapped_y || abs_d(target_dy) < best_dy_abs) {
+          best_dy = target_dy
+          best_dy_abs = abs_d(target_dy)
+          snapped_y = true
+        }
+      }
+      let gap_ab = b.y - (a.y + a.h)
+      if gap_ab > 0.0 && moving.y > b.y + b.h - thresh {
+        let want_y = b.y + b.h + gap_ab
+        let d = want_y - moving.y
+        if abs_d(d) <= thresh && (!snapped_y || abs_d(d) < best_dy_abs) {
+          best_dy = d
+          best_dy_abs = abs_d(d)
+          snapped_y = true
+        }
+      }
+      if gap_ab > 0.0 && moving.y + moving.h < a.y + thresh {
+        let want_y = a.y - gap_ab - moving.h
+        let d = want_y - moving.y
+        if abs_d(d) <= thresh && (!snapped_y || abs_d(d) < best_dy_abs) {
+          best_dy = d
+          best_dy_abs = abs_d(d)
+          snapped_y = true
+        }
+      }
+    }
+  }
+
+  let placed = WorldRect::{ x: moving.x + best_dx, y: moving.y + best_dy, w: moving.w, h: moving.h }
+  let lines : Array[SnapLine] = []
+  let crosses : Array[SnapCross] = []
+  let eps = 0.01
+
+  // Collect all aligned lines & contact crosses at the snapped position.
+  let p_xs = [placed.x, placed.x + placed.w * 0.5, placed.x + placed.w]
+  let p_ys = [placed.y, placed.y + placed.h * 0.5, placed.y + placed.h]
+
+  for o in others {
+    let o_xs = [o.x, o.x + o.w * 0.5, o.x + o.w]
+    let o_ys = [o.y, o.y + o.h * 0.5, o.y + o.h]
+    if snapped_x {
+      for px in p_xs {
+        for ox in o_xs {
+          if abs_d(px - ox) <= eps {
+            let y_min = min_d(placed.y, o.y)
+            let y_max = max_d(placed.y + placed.h, o.y + o.h)
+            lines.push(SnapLine::{ vertical: true, pos: ox, start: y_min, end: y_max })
+            crosses.push(SnapCross::{ x: ox, y: placed.y })
+            crosses.push(SnapCross::{ x: ox, y: placed.y + placed.h })
+            crosses.push(SnapCross::{ x: ox, y: o.y })
+            crosses.push(SnapCross::{ x: ox, y: o.y + o.h })
+          }
+        }
+      }
+    }
+    if snapped_y {
+      for py in p_ys {
+        for oy in o_ys {
+          if abs_d(py - oy) <= eps {
+            let x_min = min_d(placed.x, o.x)
+            let x_max = max_d(placed.x + placed.w, o.x + o.w)
+            lines.push(SnapLine::{ vertical: false, pos: oy, start: x_min, end: x_max })
+            crosses.push(SnapCross::{ x: placed.x, y: oy })
+            crosses.push(SnapCross::{ x: placed.x + placed.w, y: oy })
+            crosses.push(SnapCross::{ x: o.x, y: oy })
+            crosses.push(SnapCross::{ x: o.x + o.w, y: oy })
+          }
+        }
+      }
+    }
+  }
+
+  // Emit equal-spacing gap pills for horizontal neighbors at snapped position.
+  if h_neighbors.length() >= 2 {
+    let all_h : Array[WorldRect] = []
+    for o in h_neighbors { all_h.push(o) }
+    all_h.push(placed)
+    for i in 1..<all_h.length() {
+      let cur = all_h[i]
+      let mut j = i - 1
+      while j >= 0 && all_h[j].x > cur.x {
+        all_h[j + 1] = all_h[j]
+        j -= 1
+      }
+      all_h[j + 1] = cur
+    }
+    for i in 0..<(all_h.length() - 2) {
+      let a = all_h[i]
+      let b = all_h[i + 1]
+      let c = all_h[i + 2]
+      let g1 = b.x - (a.x + a.w)
+      let g2 = c.x - (b.x + b.w)
+      if g1 > 0.5 && g2 > 0.5 && abs_d(g1 - g2) <= 1.0 {
+        let mid_y1 = (max_d(a.y, b.y) + min_d(a.y + a.h, b.y + b.h)) * 0.5
+        let mid_y2 = (max_d(b.y, c.y) + min_d(b.y + b.h, c.y + c.h)) * 0.5
+        let d_px = round_i(g1)
+        gaps.push(GapPill::{ horizontal: true, x0: a.x + a.w, y0: mid_y1, x1: b.x, y1: mid_y1, dist: d_px })
+        gaps.push(GapPill::{ horizontal: true, x0: b.x + b.w, y0: mid_y2, x1: c.x, y1: mid_y2, dist: d_px })
+      }
+    }
+  }
+
+  // Emit equal-spacing gap pills for vertical neighbors at snapped position.
+  if v_neighbors.length() >= 2 {
+    let all_v : Array[WorldRect] = []
+    for o in v_neighbors { all_v.push(o) }
+    all_v.push(placed)
+    for i in 1..<all_v.length() {
+      let cur = all_v[i]
+      let mut j = i - 1
+      while j >= 0 && all_v[j].y > cur.y {
+        all_v[j + 1] = all_v[j]
+        j -= 1
+      }
+      all_v[j + 1] = cur
+    }
+    for i in 0..<(all_v.length() - 2) {
+      let a = all_v[i]
+      let b = all_v[i + 1]
+      let c = all_v[i + 2]
+      let g1 = b.y - (a.y + a.h)
+      let g2 = c.y - (b.y + b.h)
+      if g1 > 0.5 && g2 > 0.5 && abs_d(g1 - g2) <= 1.0 {
+        let mid_x1 = (max_d(a.x, b.x) + min_d(a.x + a.w, b.x + b.w)) * 0.5
+        let mid_x2 = (max_d(b.x, c.x) + min_d(b.x + b.w, c.x + c.w)) * 0.5
+        let d_px = round_i(g1)
+        gaps.push(GapPill::{ horizontal: false, x0: mid_x1, y0: a.y + a.h, x1: mid_x1, y1: b.y, dist: d_px })
+        gaps.push(GapPill::{ horizontal: false, x0: mid_x2, y0: b.y + b.h, x1: mid_x2, y1: c.y, dist: d_px })
+      }
+    }
+  }
+
+  SnapResult::{ dx: best_dx, dy: best_dy, lines, crosses, gaps }
+}
+
+///|
+/// Computes Figma `Alt`-hover distance measurement segments between `selected` and `hovered`
+/// (including dashed projection lines when edges do not overlap).
+pub fn measure_hover_distance(selected : WorldRect, hovered : WorldRect) -> Array[DistanceSegment] {
+  let out : Array[DistanceSegment] = []
+  let sx0 = selected.x
+  let sy0 = selected.y
+  let sx1 = selected.x + selected.w
+  let sy1 = selected.y + selected.h
+  let hx0 = hovered.x
+  let hy0 = hovered.y
+  let hx1 = hovered.x + hovered.w
+  let hy1 = hovered.y + hovered.h
+
+  let smx = sx0 + selected.w * 0.5
+  let smy = sy0 + selected.h * 0.5
+
+  // Horizontal distance
+  if sx1 < hx0 {
+    let dist = round_i(hx0 - sx1)
+    let y = clamp_d(smy, hy0, hy1)
+    out.push(DistanceSegment::{ x0: sx1, y0: y, x1: hx0, y1: y, dashed: false, label: Some(dist), label_x: (sx1 + hx0) * 0.5, label_y: y })
+    if y < sy0 || y > sy1 {
+      let edge_y = if y < sy0 { sy0 } else { sy1 }
+      out.push(DistanceSegment::{ x0: sx1, y0: edge_y, x1: sx1, y1: y, dashed: true, label: None, label_x: 0.0, label_y: 0.0 })
+    }
+  } else if hx1 < sx0 {
+    let dist = round_i(sx0 - hx1)
+    let y = clamp_d(smy, hy0, hy1)
+    out.push(DistanceSegment::{ x0: hx1, y0: y, x1: sx0, y1: y, dashed: false, label: Some(dist), label_x: (hx1 + sx0) * 0.5, label_y: y })
+    if y < sy0 || y > sy1 {
+      let edge_y = if y < sy0 { sy0 } else { sy1 }
+      out.push(DistanceSegment::{ x0: sx0, y0: edge_y, x1: sx0, y1: y, dashed: true, label: None, label_x: 0.0, label_y: 0.0 })
+    }
+  }
+
+  // Vertical distance
+  if sy1 < hy0 {
+    let dist = round_i(hy0 - sy1)
+    let x = clamp_d(smx, hx0, hx1)
+    out.push(DistanceSegment::{ x0: x, y0: sy1, x1: x, y1: hy0, dashed: false, label: Some(dist), label_x: x, label_y: (sy1 + hy0) * 0.5 })
+    if x < sx0 || x > sx1 {
+      let edge_x = if x < sx0 { sx0 } else { sx1 }
+      out.push(DistanceSegment::{ x0: edge_x, y0: sy1, x1: x, y1: sy1, dashed: true, label: None, label_x: 0.0, label_y: 0.0 })
+    }
+  } else if hy1 < sy0 {
+    let dist = round_i(sy0 - hy1)
+    let x = clamp_d(smx, hx0, hx1)
+    out.push(DistanceSegment::{ x0: x, y0: hy1, x1: x, y1: sy0, dashed: false, label: Some(dist), label_x: x, label_y: (hy1 + sy0) * 0.5 })
+    if x < sx0 || x > sx1 {
+      let edge_x = if x < sx0 { sx0 } else { sx1 }
+      out.push(DistanceSegment::{ x0: edge_x, y0: sy0, x1: x, y1: sy0, dashed: true, label: None, label_x: 0.0, label_y: 0.0 })
+    }
+  }
+
+  out
+}

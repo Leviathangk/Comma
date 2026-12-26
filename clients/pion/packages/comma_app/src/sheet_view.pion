@@ -1,0 +1,600 @@
+// A workbook's preview (SheetFilePreview.tsx, `.comma-sheet` and `.comma-sheet-tabs` of documentPreview.css): one sheet
+// at a time as a grid that fills the panel and scrolls both ways, its column letters and row numbers held at the edges,
+// and the visible sheets as tabs along the bottom. What comes after the sheet (a Drive file's facts) is in the same
+// scroll.
+//
+// A sheet's 25 000 cells are never all made: only the rows and columns in view (and a few round them) are, as it
+// scrolls. Every row is as tall as the next, and the columns' widths are worked out first.
+
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "headless"
+import "signals"
+import "text"
+import "ui"
+import "view"
+
+///|
+/// Whether the file named `name` is a workbook the preview reads.
+pub fn is_sheet_name(name : String) -> Bool {
+  let l = lower_ascii(name)
+  l.ends_with(".xlsx") || l.ends_with(".xlsm") || l.ends_with(".xls")
+}
+
+///|
+/// The workbook `name` filling `parent` once it is read: the loading glyph meanwhile, or why it is not read. `open`: a
+/// cell's web link pressed; `after`: what comes after the sheet in the same scroll; `scroll`: how far down it is, kept by
+/// what holds it.
+pub fn sheet_file_node(parent : view::View, name : String, data : Bytes, open : (String) -> Unit, after~ : (view::View) -> Unit = fn(_s : view::View) { () }, scroll? : view::Scroll) -> Unit {
+  office_read_node(parent, name, data, fn(slot : view::View, doc : Option[OfficeDoc]) {
+    let _ = slot.fill()
+    match doc {
+      Some(OfficeDoc::SheetDoc(sheets)) => sheet_book_node(slot, sheets, open, after~, scroll?=scroll)
+      Some(OfficeDoc::OfficeUnread(why)) => sheet_state_node(slot, fn(mid : view::View) { let _ = preview_message_node(mid, why, alert=true) }, after~)
+      Some(d) => sheet_state_node(slot, fn(mid : view::View) { office_node(mid, d) }, after~)
+      None => sheet_state_node(slot, preview_loading, after~)
+    }
+  })
+}
+
+///|
+/// A workbook's preview with no sheet to show (`draw`: loading, or why not) over what comes after it, filling `parent`.
+pub fn sheet_state_node(parent : view::View, draw : (view::View) -> Unit, after~ : (view::View) -> Unit = fn(_s : view::View) { () }) -> Unit {
+  let _ = parent.box(fn(b : view::View) -> Unit {
+    let _ = b.fill().says(view::Live::Is(Some(view::said(view::Role::Group, label="office-preview"))))
+    let _ = b.by_room(fn(held : view::View, room : view::Room) {
+      let _ = held.fill()
+      let _ = held.scrolls(view::Scroll::new(), fn(s : view::View) {
+        let _ = s.min_height(view::Live::By(fn() { room.height() }))
+        let _ = s.box(fn(mid : view::View) -> Unit {
+          let _ = mid.grow(view::Live::Is(1.0)).lies_along(view::Live::Is(view::Lies::Middle))
+          draw(mid)
+        })
+        after(s)
+      }, slop=ui::touch_slop(), bar=comma_ui::scroll_bar(), fades=false)
+    }).fill()
+  })
+}
+
+///|
+/// A workbook's visible sheets filling `parent`: the one chosen in the tabs, what was left out of it said over it.
+pub fn sheet_book_node(parent : view::View, sheets : Array[SheetGrid], open : (String) -> Unit, after~ : (view::View) -> Unit = fn(_s : view::View) { () }, scroll? : view::Scroll) -> Unit {
+  let _ = parent.box(fn(b : view::View) -> Unit {
+    let _ = b.fill().says(view::Live::Is(Some(view::said(view::Role::Group, label="office-preview"))))
+    let shown : signals::Signal[Int] = signals::signal(0)
+    let down = match scroll { Some(s) => s; None => view::Scroll::new() }
+    // (another sheet opens at its A1, not at the last sheet's offset)
+    b.reacts(fn() { shown.get() }, fn(_at : Int) -> Unit { down.put(0.0) }, at_start=false)
+    let _ = b.box(fn(top : view::View) -> Unit {
+      let _ = top.shrink(view::Live::Is(0.0))
+      top.switch_by(fn() { shown.get() }, fn(slot : view::View, at : Int) -> Unit {
+        let s = sheets[at]
+        if s.cut {
+          let least = fn(n : Int, most : Int) -> Int { if n < most { n } else { most } }
+          let rows = least(s.full.0, sheet_rows_max)
+          let columns = least(s.full.1, sheet_cols_max)
+          let _ = preview_notice_node(slot, fn() { msg("file_preview_sheet_cut", args=[("rows", "\{rows}"), ("columns", "\{columns}")]) })
+        }
+      })
+    })
+    let _ = b.box(fn(area : view::View) -> Unit {
+      let _ = area.fill().clips(view::Live::Is(true)).says(view::Live::Is(Some(view::said(view::Role::ScrollArea, label="office-sheet-grid"))))
+      let _ = area.by_room(fn(held : view::View, room : view::Room) {
+        let _ = held.fill()
+        // (`edgeEffect="none"`: its ends do not fade)
+        let _ = held.scrolls(down, fn(s : view::View) {
+          let _ = s.min_height(view::Live::By(fn() { room.height() }))
+          s.switch_by(fn() { shown.get() }, fn(slot : view::View, at : Int) -> Unit {
+            let s = sheets[at]
+            let _ = slot.says(view::Live::Is(Some(view::said(view::Role::TabPanel, label="office-sheet:" + s.name))))
+            if s.used.0 == 0 {
+              let _ = slot.grow(view::Live::Is(1.0))
+              let _ = preview_message_node(slot, msg(if s.unread { "file_preview_sheet_unread" } else { "file_preview_sheet_empty" }))
+            } else {
+              sheet_grid_node(slot, s, room, down, open)
+            }
+          })
+          after(s)
+        }, slop=ui::touch_slop(), bar=comma_ui::scroll_bar(), fades=false)
+      }).fill()
+    })
+    let names : Array[String] = []
+    for s in sheets {
+      names.push(s.name)
+    }
+    sheet_tabs_node(b, names, shown)
+  })
+}
+
+// ---- What is where
+
+// (a sheet as it is laid out: its rows and columns that are not hidden, where each column starts (one more: where the last
+// ends) from the row numbers' left, and which merged cell each cell is in (-1 none, by key))
+struct SheetPlace {
+  rows : Array[Int]
+  cols : Array[Int]
+  starts : Array[Double]
+  number_w : Double
+  merged : Array[Int]
+  // (each merged cell as drawn: its first and last places among the shown rows and columns, and its cell's key)
+  areas : Array[(Int, Int, Int, Int, Int)]
+}
+
+// (a row's height: a line of `text-xs` within `py-sm`, over its 0.5px foot)
+fn sheet_row_h() -> Double {
+  comma_tokens::type_mini.line + 2.0 * comma_tokens::space_sm + comma_tokens::border_width_0_5
+}
+
+// (a cell's words on their one line (`white-space: nowrap`): a run of spaces and breaks is one space, none at the ends; no
+// more of them than a column at its widest holds)
+fn cell_line(words : String) -> String {
+  let sb = StringBuilder()
+  let mut space = false
+  let mut any = false
+  let mut from = 0
+  let end = if words.length() < sheet_col_most { words.length() } else { sheet_col_most }
+  let mut i = 0
+  let put = fn(to : Int) {
+    if to > from {
+      if space && any {
+        sb.write_string(" ")
+      }
+      sb.write_string(words.slice(from, to))
+      any = true
+      space = false
+    }
+  }
+  while i < end {
+    let c = words.code_unit_at(i)
+    if c == 0x20 || c == 0x09 || c == 0x0A || c == 0x0D {
+      put(i)
+      space = true
+      from = i + 1
+    }
+    i = i + 1
+  }
+  // (never cut within a letter)
+  let mut last = end
+  while last < words.length() && last > from && (words.code_unit_at(last) & 0xC0) == 0x80 {
+    last = last - 1
+  }
+  put(last)
+  sb.to_string()
+}
+
+// (how wide each letter below U+0080 is among others, measured once each: words', then numbers'; -1 not yet)
+struct LetterWidths {
+  words : Array[Double]
+  numbers : Array[Double]
+}
+
+fn LetterWidths::new() -> LetterWidths {
+  LetterWidths::{ words: Array::make(0x80, -1.0), numbers: Array::make(0x80, -1.0) }
+}
+
+fn sheet_line_wide(words : String, right : Bool) -> Double {
+  ui::host_words_measure(words, comma_ui::words_in(comma_tokens::type_mini, max_lines=1, tabular=right), -1.0, 1.0).0
+}
+
+// (about how wide words are, to find the ones worth measuring: their letters' widths, a letter past U+007F taken to be as
+// wide as the size is, or six tenths of it below U+0800)
+fn LetterWidths::about(self : LetterWidths, words : String, right : Bool) -> Double {
+  let known = if right { self.numbers } else { self.words }
+  let mut w = 0.0
+  for i in 0..<words.length() {
+    let c = words.code_unit_at(i)
+    if c >= 0xE0 {
+      w += comma_tokens::type_mini.size
+    } else if c >= 0xC0 {
+      w += comma_tokens::type_mini.size * 0.6
+    } else if c < 0x80 {
+      if known[c] < 0.0 {
+        known[c] = sheet_line_wide("0" + words.slice(i, i + 1).to_string() + "0", right) - sheet_line_wide("00", right)
+      }
+      w += known[c]
+    }
+  }
+  w
+}
+
+// (whether words about that wide could be wider than a column is: no letter is half as wide again as it is taken to be)
+fn may_be_wider(about : Double, width : Double) -> Bool {
+  about * 1.5 + 2.0 * comma_tokens::space_md > width
+}
+
+// (a cell as wide as its words: `px-md` round them and its 0.5px right rule)
+fn cell_wide(words : String, right : Bool) -> Double {
+  let w = sheet_line_wide(words, right) + 2.0 * comma_tokens::space_md + comma_tokens::border_width_0_5
+  let most = sheet_col_most.to_double()
+  if w < most { w } else { most }
+}
+
+fn sheet_words(s : SheetGrid, r : Int, c : Int) -> String {
+  if r < s.rows.length() && c < s.rows[r].length() { cell_line(s.rows[r][c]) } else { "" }
+}
+
+// (the table is laid out by its words as well as by the file's widths, as the browser lays it out (`width: max-content`):
+// a column is as wide as the file says, or as its widest cell where that is wider; a merged cell wider than the columns it
+// spans widens each by its share. How many of a column's cells are measured at most: those that look the widest)
+let measured_most : Int = 12
+
+fn sheet_place(s : SheetGrid, right : Array[Bool]) -> SheetPlace {
+  let gone : Array[Bool] = Array::make(sheet_rows_max, false)
+  for r in s.hidden_rows {
+    gone[r] = true
+  }
+  let rows : Array[Int] = []
+  // (each row's place among the shown; one hidden, the next shown's)
+  let row_at : Array[Int] = []
+  for r in 0..<s.used.0 {
+    row_at.push(rows.length())
+    if !gone[r] {
+      rows.push(r)
+    }
+  }
+  let cols : Array[Int] = []
+  let col_at : Array[Int] = []
+  let widths : Array[Double] = []
+  for c in 0..<s.used.1 {
+    col_at.push(cols.length())
+    let w = if c < s.widths.length() { s.widths[c] } else { sheet_col_default }
+    if w >= 0 {
+      cols.push(c)
+      widths.push(w.to_double())
+    }
+  }
+  let merged : Array[Int] = Array::make(sheet_rows_max * sheet_cols_max, -1)
+  let areas : Array[(Int, Int, Int, Int, Int)] = []
+  // (one that overlaps another is no merged cell: each cell is in one at most)
+  for m in s.merges {
+    let r1 = if m.2 < s.used.0 { m.2 } else { s.used.0 - 1 }
+    let c1 = if m.3 < s.used.1 { m.3 } else { s.used.1 - 1 }
+    let mut free = m.0 <= r1 && m.1 <= c1
+    for r in m.0..<(r1 + 1) {
+      if !free {
+        break
+      }
+      for c in m.1..<(c1 + 1) {
+        if merged[r * sheet_cols_max + c] >= 0 {
+          free = false
+          break
+        }
+      }
+    }
+    if !free {
+      continue
+    }
+    for r in m.0..<(r1 + 1) {
+      for c in m.1..<(c1 + 1) {
+        merged[r * sheet_cols_max + c] = areas.length()
+      }
+    }
+    // (its shown rows and columns: none, it is not drawn)
+    let r_end = (if r1 + 1 < s.used.0 { row_at[r1 + 1] } else { rows.length() }) - 1
+    let c_end = (if c1 + 1 < s.used.1 { col_at[c1 + 1] } else { cols.length() }) - 1
+    areas.push((row_at[m.0], col_at[m.1], r_end, c_end, m.0 * sheet_cols_max + m.1))
+  }
+  let letters = LetterWidths::new()
+  for i, c in cols {
+    let widest : Array[(Double, Int)] = []
+    for r in rows {
+      if merged[r * sheet_cols_max + c] >= 0 || r >= s.rows.length() || c >= s.rows[r].length() || s.rows[r][c] == "" {
+        continue
+      }
+      let about = letters.about(sheet_words(s, r, c), right[r * sheet_cols_max + c])
+      if !may_be_wider(about, widths[i]) {
+        continue
+      }
+      if widest.length() < measured_most {
+        widest.push((about, r))
+      } else {
+        let mut least = 0
+        for k in 1..<widest.length() {
+          if widest[k].0 < widest[least].0 {
+            least = k
+          }
+        }
+        if about > widest[least].0 {
+          widest[least] = (about, r)
+        }
+      }
+    }
+    for x in widest {
+      let w = cell_wide(sheet_words(s, x.1, c), right[x.1 * sheet_cols_max + c])
+      if w > widths[i] {
+        widths[i] = w
+      }
+    }
+  }
+  // (the narrower ones first, each from the left: those of each width and first column)
+  let by_span : Array[Array[Int]] = []
+  for _i in 0..<(sheet_cols_max * sheet_cols_max) {
+    by_span.push([])
+  }
+  for i, a in areas {
+    if a.2 >= a.0 && a.3 >= a.1 {
+      by_span[(a.3 - a.1) * sheet_cols_max + a.1].push(i)
+    }
+  }
+  for some in by_span {
+    for i in some {
+      let a = areas[i]
+      let cols = a.3 - a.1 + 1
+      let words = sheet_words(s, a.4 / sheet_cols_max, a.4 % sheet_cols_max)
+      let mut have = 0.0
+      for k in a.1..<(a.3 + 1) {
+        have += widths[k]
+      }
+      if !may_be_wider(letters.about(words, right[a.4]), have) {
+        continue
+      }
+      let want = cell_wide(words, right[a.4])
+      if want > have {
+        for k in a.1..<(a.3 + 1) {
+          // (columns of no width share it alike)
+          widths[k] = if have > 0.0 { widths[k] * want / have } else { want / cols.to_double() }
+        }
+      }
+    }
+  }
+  // (`.comma-sheet-row-number`, or as wide as its last number)
+  let number = cell_wide("\{if rows.length() > 0 { rows[rows.length() - 1] + 1 } else { 1 }}", true)
+  let number_w = if number > comma_tokens::space_5xl { number } else { comma_tokens::space_5xl }
+  let starts : Array[Double] = [number_w]
+  for w in widths {
+    starts.push(starts[starts.length() - 1] + w)
+  }
+  SheetPlace::{ rows, cols, starts, number_w, merged, areas }
+}
+
+// ---- The grid
+
+// (a rule along an edge of `v`, 0.5px)
+fn sheet_rule(v : view::View, foot : Bool, ink : () -> Int64) -> Unit {
+  let _ = v.box(fn(rule : view::View) -> Unit {
+    let thin = view::Live::Is(Some(comma_tokens::border_width_0_5))
+    let _ = if foot {
+      rule.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0))).height(thin)
+    } else {
+      rule.over(view::Live::Is(true), edges=(None, Some(0.0), Some(0.0), Some(0.0))).width(thin)
+    }
+    let _ = rule.points(view::Live::Is(false)).ground(view::Live::By(ink))
+  })
+}
+
+// (a box of the grid at `x`, `y`)
+fn sheet_box(parent : view::View, x : Double, y : Double, w : Double, h : Double, make : (view::View) -> Unit) -> Unit {
+  let _ = parent.box(fn(b : view::View) -> Unit {
+    let _ = b.over(view::Live::Is(true), edges=(Some(x), Some(y), None, None)).width(view::Live::Is(Some(w))).height(view::Live::Is(Some(h)))
+    make(b)
+  })
+}
+
+// (a cell's words at the foot of its box (`vertical-align: bottom`, `px-md py-sm`), set right where it holds a number)
+fn sheet_cell_words(cell : view::View, words : String, right : Bool, url : String, open : (String) -> Unit) -> Unit {
+  let _ = cell.says(view::Live::Is(Some(view::said(view::Role::Cell, label=words)))).lies_along(view::Live::Is(view::Lies::End)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_md + comma_tokens::border_width_0_5, comma_tokens::space_sm + comma_tokens::border_width_0_5)))
+  let _ = cell.box(fn(line : view::View) -> Unit {
+    let _ = line.row(view::Live::Is(true)).lies_along(view::Live::Is(if right { view::Lies::End } else { view::Lies::Start }))
+    if url == "" {
+      let _ = words_node(line, fn() { words }, comma_tokens::type_mini, fn() { comma_ui::colors().text_primary }, max_lines=1, tabular=right).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+      return
+    }
+    let _ = headless::link(line, fn() { words }, fn(_v : view::View) { open(url) }, fn(b : view::View, _h : headless::Link) -> Unit {
+      let _ = b.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).cursor(view::Live::Is(Some(view::Cursor::Hand)))
+      // (`.comma-sheet a`: no line under it but under the pointer)
+      let _ = b.box(fn(w : view::View) -> Unit {
+        let _ = w.words_runs(view::Live::By(fn() { [text::Run::{ ..text::plain(words), underline: comma_ui::lit(b, fn() { true }) }] }), look=comma_ui::words_in(comma_tokens::type_mini, max_lines=1, tabular=right)).ink(view::Live::By(fn() { comma_ui::colors().markdown_text_link }))
+      })
+      comma_ui::ring_node(b, ink=comma_ui::focus_ink_gray())
+    }, href=fn() { url })
+  })
+}
+
+// (a held edge's shadow (`--comma-csv-stuck-shadow`): none at rest, all of it once `space-md` has scrolled under it)
+fn stuck_shadow(scrolled : Double, x : Double, y : Double) -> Array[comma_tokens::ShadowLayer] {
+  if scrolled <= 0.0 {
+    return []
+  }
+  let ink = if comma_ui::is_dark() { comma_tokens::palette_alpha_black60 } else { comma_tokens::palette_alpha_black10 }
+  [comma_tokens::ShadowLayer::{ x, y, blur: comma_tokens::space_xs, spread: 0.0, color: comma_ui::alpha(ink, scrolled / comma_tokens::space_md) }]
+}
+
+// (how many rows are made at a time, and how far past the view's sides columns are)
+let sheet_rows_step : Int = 8
+
+let sheet_cols_past : Double = 160.0
+
+// (the sheet `s` in `parent`, which `down` scrolls in `room`)
+fn sheet_grid_node(parent : view::View, s : SheetGrid, room : view::Room, down : view::Scroll, open : (String) -> Unit) -> Unit {
+  let right : Array[Bool] = Array::make(sheet_rows_max * sheet_cols_max, false)
+  for k in s.right {
+    right[k] = true
+  }
+  let links : Map[Int, String] = Map::new()
+  for l in s.links {
+    links.set(l.0, l.1)
+  }
+  let p = sheet_place(s, right)
+  let row_h = sheet_row_h()
+  let rows = p.rows.length()
+  let cols = p.cols.length()
+  let tall = row_h * (rows + 1).to_double()
+  // (`.comma-sheet-filler`: no less than its own padding, the rest of a wider panel)
+  let ends = p.starts[cols]
+  let least = ends + 2.0 * comma_tokens::space_md
+  let wide = fn() { let w = room.width(); if w > least { w } else { least } }
+  // (the grid's window: as tall as the room, held at its top while the sheet goes by under it)
+  let window_h = fn() { let h = room.height().unwrap_or(0.0); if h < tall { h } else { tall } }
+  let across = view::Scroll::across()
+  let _ = parent.box(fn(sheet : view::View) -> Unit {
+    let _ = sheet.height(view::Live::Is(Some(tall))).shrink(view::Live::Is(0.0)).says(view::Live::Is(Some(view::said(view::Role::Table, label=s.name))))
+    let tree = sheet.tree
+    let held_in = fn(v : Double, most : Double) -> Double { if v < 0.0 || most <= 0.0 { 0.0 } else if v > most { most } else { v } }
+    let y = fn() { held_in(down.drawn(tree), tall - window_h()) }
+    let x = fn() { held_in(across.drawn(tree), across.reach()) }
+    let _ = sheet.box(fn(pane : view::View) -> Unit {
+      let _ = pane.height(view::Live::By(fn() { Some(window_h()) })).sticky(view::Live::Is(Some(0.0))).clips(view::Live::Is(true))
+      // (which rows and columns are made: from, and up to)
+      let row_span : signals::Signal[(Int, Int)] = signals::signal((0, 0))
+      pane.reacts(fn() {
+        let first = ((y() / row_h).to_int() / sheet_rows_step - 1) * sheet_rows_step
+        let last = (((y() + window_h()) / row_h).to_int() / sheet_rows_step + 2) * sheet_rows_step
+        (if first < 0 { 0 } else { first }, if last < rows { last } else { rows })
+      }, fn(v : (Int, Int)) -> Unit { row_span.set(v) })
+      let col_span : signals::Signal[(Int, Int)] = signals::signal((0, 0))
+      pane.reacts(fn() {
+        let from = x() - sheet_cols_past
+        let to = x() + room.width() + sheet_cols_past
+        let mut a = 0
+        while a < cols && p.starts[a + 1] < from {
+          a = a + 1
+        }
+        let mut b = a
+        while b < cols && p.starts[b] < to {
+          b = b + 1
+        }
+        (a, b)
+      }, fn(v : (Int, Int)) -> Unit { col_span.set(v) })
+      // (the row under the pointer (`tr:hover`), -1 none: over a merged cell, the row it starts in)
+      let hovered : signals::Signal[Int] = signals::signal(-1)
+      pane.reacts(fn() {
+        pane.pointer_piece(fn(px : Double, py : Double) -> Int {
+          if px < 0.0 || px >= room.width() || py < row_h || py >= window_h() {
+            return -1
+          }
+          let r = ((py - row_h + y()) / row_h).to_int()
+          if r >= rows {
+            return -1
+          }
+          let gx = px + x()
+          if px >= p.number_w && gx < ends {
+            let mut c = 0
+            while c + 1 < cols && p.starts[c + 1] <= gx {
+              c = c + 1
+            }
+            let m = p.merged[p.rows[r] * sheet_cols_max + p.cols[c]]
+            if m >= 0 {
+              return p.areas[m].0
+            }
+          }
+          r
+        })
+      }, fn(v : Int) -> Unit { hovered.set(v) })
+      let row_keys = fn() -> Array[Int] {
+        let (a, b) = row_span.get()
+        let out : Array[Int] = []
+        for i in a..<b {
+          out.push(i)
+        }
+        out
+      }
+      let col_keys = fn() -> Array[Int] {
+        let (a, b) = col_span.get()
+        let out : Array[Int] = []
+        for i in a..<b {
+          out.push(i)
+        }
+        out
+      }
+      let _ = pane.scrolls(across, fn(all : view::View) {
+        let _ = all.width(view::Live::By(fn() { Some(wide()) })).height(view::Live::By(fn() { Some(window_h()) }))
+        let _ = all.box(fn(body : view::View) -> Unit {
+          let _ = body.over(view::Live::Is(true), edges=(Some(0.0), Some(row_h), Some(0.0), None)).height(view::Live::Is(Some(tall - row_h))).offset(view::Live::By(fn() { (0.0, -y()) }))
+          // (the rows: each its ground and foot, the filler never lit, and the words of its cells in view, those of a merged
+          // cell apart)
+          body.each(row_keys, fn(i : Int) { i }, fn(band : view::View, key : signals::Signal[Int]) -> Unit {
+            let i = signals::untracked(fn() { key.get() })
+            let _ = band.over(view::Live::Is(true), edges=(Some(0.0), Some(i.to_double() * row_h), Some(0.0), None)).height(view::Live::Is(Some(row_h))).ground(view::Live::By(fn() { comma_ui::colors().bg_primary })).says(view::Live::Is(Some(view::said(view::Role::Row, label="\{p.rows[i] + 1}"))))
+            let lit = row_copy(band, fn() { hovered.get() == i })
+            sheet_box(band, p.number_w, 0.0, ends - p.number_w, row_h, fn(g : view::View) {
+              let _ = g.ground(view::Live::By(fn() { if lit() { comma_ui::colors().bg_secondary_hover } else { 0L } }))
+            })
+            sheet_rule(band, true, fn() { comma_ui::colors().border_secondary })
+            let r = p.rows[i]
+            band.each(fn() {
+              let out : Array[Int] = []
+              let (c0, c1) = col_span.get()
+              for j in c0..<c1 {
+                let c = p.cols[j]
+                if p.merged[r * sheet_cols_max + c] < 0 && r < s.rows.length() && c < s.rows[r].length() && s.rows[r][c] != "" {
+                  out.push(j)
+                }
+              }
+              out
+            }, fn(j : Int) { j }, fn(cell : view::View, key : signals::Signal[Int]) -> Unit {
+              let j = signals::untracked(fn() { key.get() })
+              let at = r * sheet_cols_max + p.cols[j]
+              let _ = cell.over(view::Live::Is(true), edges=(Some(p.starts[j]), Some(0.0), None, None)).width(view::Live::Is(Some(p.starts[j + 1] - p.starts[j]))).height(view::Live::Is(Some(row_h)))
+              sheet_cell_words(cell, sheet_words(s, r, p.cols[j]), right[at], links.get(at).unwrap_or(""), open)
+            }, at_once=true)
+          }, at_once=true)
+          // (the columns' right rules)
+          body.each(col_keys, fn(c : Int) { c }, fn(line : view::View, key : signals::Signal[Int]) -> Unit {
+            let c = signals::untracked(fn() { key.get() })
+            let _ = line.over(view::Live::Is(true), edges=(Some(p.starts[c + 1] - comma_tokens::border_width_0_5), Some(0.0), None, Some(0.0))).width(view::Live::Is(Some(comma_tokens::border_width_0_5))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_secondary }))
+          }, at_once=true)
+          // (the merged cells in view, each over the rules it spans)
+          body.each(fn() {
+            let out : Array[Int] = []
+            let (r0, r1) = row_span.get()
+            let (c0, c1) = col_span.get()
+            for i, a in p.areas {
+              if a.2 >= a.0 && a.3 >= a.1 && a.0 < r1 && a.2 >= r0 && a.1 < c1 && a.3 >= c0 {
+                out.push(i)
+              }
+            }
+            out
+          }, fn(k : Int) { k }, fn(cell : view::View, key : signals::Signal[Int]) -> Unit {
+            let a = p.areas[signals::untracked(fn() { key.get() })]
+            let _ = cell.over(view::Live::Is(true), edges=(Some(p.starts[a.1]), Some(a.0.to_double() * row_h), None, None)).width(view::Live::Is(Some(p.starts[a.3 + 1] - p.starts[a.1]))).height(view::Live::Is(Some((a.2 - a.0 + 1).to_double() * row_h)))
+            let lit = row_copy(cell, fn() { hovered.get() == a.0 })
+            let _ = cell.ground(view::Live::By(fn() { if lit() { comma_ui::colors().bg_secondary_hover } else { comma_ui::colors().bg_primary } }))
+            sheet_cell_words(cell, sheet_words(s, a.4 / sheet_cols_max, a.4 % sheet_cols_max), right[a.4], links.get(a.4).unwrap_or(""), open)
+            sheet_rule(cell, true, fn() { comma_ui::colors().border_secondary })
+            sheet_rule(cell, false, fn() { comma_ui::colors().border_secondary })
+          }, at_once=true)
+        })
+        // (the row numbers, held at the left)
+        let _ = all.box(fn(side : view::View) -> Unit {
+          let _ = side.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, Some(0.0))).width(view::Live::Is(Some(p.number_w))).offset(view::Live::By(fn() { (x(), 0.0) }))
+          comma_ui::face(side, fn() { 0.0 }, fn() { comma_ui::colors().bg_secondary }, shadow=fn() { stuck_shadow(x(), comma_tokens::space_xxs, 0.0) })
+          let _ = side.box(fn(cut : view::View) -> Unit {
+            let _ = cut.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).clips(view::Live::Is(true))
+            let _ = cut.box(fn(numbers : view::View) -> Unit {
+              let _ = numbers.over(view::Live::Is(true), edges=(Some(0.0), Some(row_h), Some(0.0), None)).height(view::Live::Is(Some(tall - row_h))).offset(view::Live::By(fn() { (0.0, -y()) }))
+              numbers.each(row_keys, fn(i : Int) { i }, fn(n : view::View, key : signals::Signal[Int]) -> Unit {
+                let i = signals::untracked(fn() { key.get() })
+                let lit = row_copy(n, fn() { hovered.get() == i })
+                let _ = n.row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::End)).over(view::Live::Is(true), edges=(Some(0.0), Some(i.to_double() * row_h), Some(0.0), None)).height(view::Live::Is(Some(row_h))).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_md + comma_tokens::border_width_0_5, 0.0))).ground(view::Live::By(fn() { if lit() { comma_ui::colors().bg_tertiary } else { 0L } }))
+                let _ = words_node(n, fn() { "\{p.rows[i] + 1}" }, comma_tokens::type_mini, fn() { if lit() { comma_ui::colors().text_secondary } else { comma_ui::colors().text_quaternary } }, max_lines=1, tabular=true)
+                sheet_rule(n, true, fn() { comma_ui::colors().border_secondary })
+              }, at_once=true)
+            })
+          })
+          sheet_rule(side, false, fn() { comma_ui::colors().border_primary })
+        })
+        // (the columns' letters, held at the top)
+        let _ = all.box(fn(head : view::View) -> Unit {
+          let _ = head.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), None)).height(view::Live::Is(Some(row_h)))
+          comma_ui::face(head, fn() { 0.0 }, fn() { comma_ui::colors().bg_secondary }, shadow=fn() { stuck_shadow(y(), 0.0, comma_tokens::space_xxs) })
+          head.each(col_keys, fn(c : Int) { c }, fn(letter : view::View, key : signals::Signal[Int]) -> Unit {
+            let c = signals::untracked(fn() { key.get() })
+            let name = column_name(p.cols[c])
+            let _ = letter.row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::Middle)).over(view::Live::Is(true), edges=(Some(p.starts[c]), Some(0.0), None, Some(0.0))).width(view::Live::Is(Some(p.starts[c + 1] - p.starts[c]))).padding(view::Live::Is((0.0, comma_tokens::space_sm, comma_tokens::border_width_0_5, 0.0))).says(view::Live::Is(Some(view::said(view::Role::ColumnHeader, label=name))))
+            let _ = words_node(letter, fn() { name }, comma_tokens::type_mini, fn() { comma_ui::colors().text_quaternary }, max_lines=1, tabular=true)
+            sheet_rule(letter, false, fn() { comma_ui::colors().border_secondary })
+          }, at_once=true)
+          sheet_rule(head, true, fn() { comma_ui::colors().border_primary })
+        })
+        // (the corner, over both)
+        sheet_box(all, 0.0, 0.0, p.number_w, row_h, fn(corner : view::View) {
+          let _ = corner.offset(view::Live::By(fn() { (x(), 0.0) }))
+          comma_ui::face(corner, fn() { 0.0 }, fn() { comma_ui::colors().bg_secondary }, shadow=fn() { stuck_shadow(x(), comma_tokens::space_xxs, 0.0) })
+          sheet_rule(corner, false, fn() { comma_ui::colors().border_primary })
+          sheet_rule(corner, true, fn() { comma_ui::colors().border_primary })
+        })
+      }, slop=ui::touch_slop(), bar=comma_ui::scroll_bar(), fades=false)
+    })
+  })
+}

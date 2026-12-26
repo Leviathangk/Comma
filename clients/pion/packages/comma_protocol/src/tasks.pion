@@ -205,7 +205,8 @@ pub fn task_matches_facets(t : TaskConversation, f : TaskFacets) -> Bool {
 // device's station (`runs_on {kind: station, device_id, station?}`, #6533: "" is the workspace's own station); or a
 // coding sandbox with a repository checked out (`coding.start`: `{owner, name, base_ref?}`, "" no base: the default
 // branch); or such a sandbox with what runs it (`SandboxPlace`: owner, name, base, the runtime `codex` or `claude`
-// (`model.provider`), its model ("" the runtime's default) and the subscription it runs on (`account_id`, "" none),
+// (`model.provider`), its model ("" the runtime's default), the subscription it runs on (`account_id`, "" none) and the
+// reasoning effort (`model.effort`, "" the model's default),
 // as NewStationTaskDialog's Create sends them).
 #derive(Eq)
 pub enum TaskPlace {
@@ -216,7 +217,7 @@ pub enum TaskPlace {
   // (`model {kind: runtime, provider, model?}`, "" = workspace default).
   StationPlace(String, String, String, String)
   RepoPlace(String, String, String)
-  SandboxPlace(String, String, String, String, String, String)
+  SandboxPlace(String, String, String, String, String, String, String)
   // A Team Workspace's cloud Task on a cloud catalog model (`id`, `effort`, as `CloudModelPlace`) bound to one of the
   // member's own computers (`work_device {device_id}`, #7034).
   WorkDevicePlace(String, String, String)
@@ -274,9 +275,9 @@ pub fn coding_start_body(key : String, text : String, owner : String, name : Str
 }
 
 ///|
-/// `coding.start`'s body with what runs the sandbox (coding.ts `coding.start`): `model {provider, model?}` and
-/// `account_id` where a subscription is chosen.
-pub fn coding_start_body_run(key : String, text : String, owner : String, name : String, base_ref : String, provider : String, model : String, account : String) -> json::Json {
+/// `coding.start`'s body with what runs the sandbox (coding.ts `coding.start`): `model {provider, model?,
+/// effort?}` and `account_id` where a subscription is chosen.
+pub fn coding_start_body_run(key : String, text : String, owner : String, name : String, base_ref : String, provider : String, model : String, account : String, effort : String) -> json::Json {
   let repo : Array[(String, json::Json)] = [("owner", jstr(owner)), ("name", jstr(name))]
   if base_ref != "" {
     repo.push(("base_ref", jstr(base_ref)))
@@ -284,6 +285,9 @@ pub fn coding_start_body_run(key : String, text : String, owner : String, name :
   let run : Array[(String, json::Json)] = [("provider", jstr(provider))]
   if model != "" {
     run.push(("model", jstr(model)))
+  }
+  if effort != "" {
+    run.push(("effort", jstr(effort)))
   }
   let body : Array[(String, json::Json)] = [("client_request_id", jstr(key)), ("text", jstr(text.trim())), ("repo", jobj(repo)), ("model", jobj(run))]
   if account != "" {
@@ -302,8 +306,8 @@ pub fn task_place_problem(place : TaskPlace) -> Option[String] {
     if device == "" || device.length() > 256 || station.length() > 256 || provider.length() > 64 || model.length() > 256 || (model != "" && provider == "") { Some("invalid") } else { None }
     TaskPlace::RepoPlace(owner, name, base) =>
     if owner == "" || owner.length() > 100 || name == "" || name.length() > 100 || base.length() > 256 { Some("invalid") } else { None }
-    TaskPlace::SandboxPlace(owner, name, base, provider, model, account) =>
-    if owner == "" || owner.length() > 100 || name == "" || name.length() > 100 || base.length() > 256 || (provider != "codex" && provider != "claude") || model.length() > 256 || account.length() > 128 { Some("invalid") } else { None }
+    TaskPlace::SandboxPlace(owner, name, base, provider, model, account, effort) =>
+    if owner == "" || owner.length() > 100 || name == "" || name.length() > 100 || base.length() > 256 || (provider != "codex" && provider != "claude") || model.length() > 256 || account.length() > 128 || effort.length() > 32 { Some("invalid") } else { None }
   }
 }
 
@@ -483,7 +487,8 @@ pub fn decode_task_order(v : json::Json, path : String) -> Result[Array[(String,
 // Where a Task runs and its model (`commaTaskRunSchema`, api-schemas.ts:301): its place (`salix`, `cloud_vm`,
 // `station` with its device and name, `sandbox` with its state, why, and repository `owner/name`); its model (`platform`
 // Comma's own, `catalog` by name, `runtime` by provider and name; "" none said); the model's maker (`vendor`, `comma`
-// for Comma's own; "" not said).
+// for Comma's own; "" not said). `task_models`: the models a sandbox's station runs, by runtime (none while it is not
+// connected).
 #derive(Eq)
 pub struct TaskRunInfo {
   pub place : String
@@ -498,6 +503,7 @@ pub struct TaskRunInfo {
   pub vendor : String
   // A sandbox Task's: its repository, branch and where it stands, with what the server kept of its work (task_work.pion).
   pub sandbox : Option[SandboxInfo]
+  pub task_models : Array[(String, Array[String])]
 }
 
 fn str_in(v : json::Json, key : String) -> String {
@@ -545,6 +551,8 @@ pub fn read_task_run(v : json::Json) -> Option[TaskRunInfo] {
     model_provider,
     vendor,
     sandbox: read_sandbox(v),
+    // (one this client cannot read is none: `place.task_models` `.catch(undefined)`)
+    task_models: if kind == "sandbox" { decode_station_task_models(place, "$.place").unwrap_or([]) } else { [] },
   })
 }
 

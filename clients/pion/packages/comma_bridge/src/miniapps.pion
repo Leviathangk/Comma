@@ -16,10 +16,11 @@ import "json"
 import "signals"
 
 ///|
-/// A grant or confirm a running app waits on: its session and call, grant (once) or confirm (each), the capability,
-/// the op and its args, the app's name.
+/// A grant or confirm a running app waits on: its number (each ask its own), its session and call, grant (once) or
+/// confirm (each), the capability, the op and its args, the app's name.
 #derive(Eq)
 pub struct MiniPrompt {
+  pub n : Int
   pub key : String
   pub call : String
   pub kind : String
@@ -58,6 +59,14 @@ struct MiniRuns {
   calls : Map[String, (String, String)]
   // Apps running in a window of their own.
   windowed : signals::Signal[Array[String]]
+  // Apps over all of the window they are in (full screen).
+  covering : signals::Signal[Array[String]]
+  // Session key -> how many of its pages have gone: a call is the page's that made it (`page_call`).
+  pages_gone : Map[String, Int]
+  // The sessions whose Version's card was marked gone, each once.
+  gone_said : Map[String, Bool]
+  // How many prompts have been asked (`MiniPrompt.n`).
+  mut asked : Int
   // App ids whose detail/versions have been requested from the core.
   detail_asked : Map[String, Bool]
   // Changes asked of an app and not answered: the app's settled count as it was asked, and who is told the outcome.
@@ -109,6 +118,10 @@ fn new_mini_runs() -> MiniRuns {
     close_window: None,
     calls: Map::new(),
     windowed: signals::signal([]),
+    covering: signals::signal([]),
+    pages_gone: Map::new(),
+    gone_said: Map::new(),
+    asked: 0,
     detail_asked: Map::new(),
     changes: Map::new(),
     queue: [],
@@ -150,7 +163,10 @@ fn Bridge::forget_mini(self : Bridge) -> Unit {
   r.pinned.clear()
   r.publishing.clear()
   r.probes.clear()
+  r.pages_gone.clear()
+  r.gone_said.clear()
   r.windowed.set([])
+  r.covering.set([])
   r.prompt.set(None)
   r.rev.set(r.rev.untracked() + 1)
 }
@@ -192,8 +208,22 @@ pub fn Bridge::on_app_window_close(self : Bridge, f : Option[(String) -> Unit]) 
 ///|
 /// Whether the app `id` runs in a window of its own now (the page shows where it is instead).
 pub fn Bridge::set_app_windowed(self : Bridge, id : String, on : Bool) -> Unit {
+  app_marked(self.mini.windowed, id, on)
+}
+
+///|
+/// Whether the app `id` is over all of the window it is in now (what it asks for is asked over it there).
+pub fn Bridge::set_app_covering(self : Bridge, id : String, on : Bool) -> Unit {
+  app_marked(self.mini.covering, id, on)
+}
+
+fn app_marked(apps : signals::Signal[Array[String]], id : String, on : Bool) -> Unit {
+  let was = apps.untracked()
+  if was.contains(id) == on {
+    return
+  }
   let next : Array[String] = []
-  for x in self.mini.windowed.untracked() {
+  for x in was {
     if x != id {
       next.push(x)
     }
@@ -201,7 +231,7 @@ pub fn Bridge::set_app_windowed(self : Bridge, id : String, on : Bool) -> Unit {
   if on {
     next.push(id)
   }
-  self.mini.windowed.set(next)
+  apps.set(next)
 }
 
 ///|
@@ -214,11 +244,8 @@ pub fn Bridge::app_windowed(self : Bridge, id : String) -> Bool {
 fn Bridge::install_apps_host(self : Bridge) -> Unit {
   comma_app::set_apps_host(Some(comma_app::AppsHost::{
     status: fn(id : String) { self.mini_status_words(id) },
-    details: fn(id : String) { self.mini_details(id) },
-    versions: fn(id : String) { self.mini_versions(id) },
-    rollback: fn(id : String, version : Int64) { self.mini_app_rollback(id, version) },
-    prompt: fn() { self.mini_prompt_words() },
-    answer: fn(allow : Bool) { self.mini_app_answer_prompt(allow) },
+    prompt: fn() { self.mini_prompt_shown() },
+    answer: fn(n : Int, allow : Bool) { self.mini_app_answer(n, allow) },
     reload: fn(id : String) { self.mini_app_reload(id) },
     windows: fn() { self.mini.open_window.is_some() },
     elsewhere: fn(id : String) { self.mini.windowed.get().contains(id) },
@@ -244,7 +271,6 @@ fn Bridge::install_apps_host(self : Bridge) -> Unit {
     image: fn(id : String, cover : Bool) { self.mini_image(id, cover) },
     want_image: fn(id : String, cover : Bool) { self.mini_want_image(id, cover) },
     run: fn(id : String) { self.mini_run(id) },
-    confirm_detail: fn() { self.mini_confirm_detail() },
     open_settings: fn(id : String) {
       if self.mini.links.get(id).is_none() {
         send_mini(self, comma_core::MiniAppCmd::OpenApp(id))
@@ -270,14 +296,10 @@ fn Bridge::install_apps_host(self : Bridge) -> Unit {
     named: fn(id : String) { self.mini_named(id) },
     close_tab: fn(id : String) { self.mini_close_tab(id) },
     restore: fn(id : String) { self.mini_restore(id) },
-    asks: fn(id : String) {
+    version: fn(id : String) {
       let _ = self.mini.rev.get()
-      match (self.mini.prompt.get(), self.mini.runs.get(id)) {
-        (Some(p), Some(key)) => p.key == key
-        _ => false
-      }
+      self.mini.pinned.get(id)
     },
-    grant: fn() { self.mini_grant_shown() },
     link: fn() { self.mini.link_shown.get() },
     joins: fn(id : String) { self.mini_joins(id) },
     join: fn(id : String, add : Bool) { self.mini_join(id, add) },
@@ -424,8 +446,11 @@ fn Bridge::mini_from_core(self : Bridge) -> Unit {
             match s.app {
               Some(a) if a.status == "disabled" =>
                 match r.pinned.get(id) {
-                  Some(ver) => gone_cards.push((id, ver, "disabled"))
-                  None => ()
+                  Some(ver) if r.gone_said.get(key) is None => {
+                    r.gone_said.set(key, true)
+                    gone_cards.push((id, ver, "disabled"))
+                  }
+                  _ => ()
                 }
               _ =>
                 if s.bundle == comma_core::MiniAppBundleStatus::BundleIdle {
@@ -434,13 +459,15 @@ fn Bridge::mini_from_core(self : Bridge) -> Unit {
             }
           comma_core::MiniAppSessionStatus::SessionFailed(code) =>
             match r.pinned.get(id) {
-              Some(ver) =>
+              Some(ver) if r.gone_said.get(key) is None => {
+                r.gone_said.set(key, true)
                 if code == "not_found" || code == "http_404" {
                   gone_cards.push((id, ver, "unavailable"))
                 } else if code == "disabled" {
                   gone_cards.push((id, ver, "disabled"))
                 }
-              None => ()
+              }
+              _ => ()
             }
           _ => ()
         }
@@ -480,7 +507,6 @@ fn Bridge::mini_from_core(self : Bridge) -> Unit {
     r.probes.remove(k)
   }
   for g in gone_cards {
-    r.pinned.remove(g.0)
     self.model_do(comma_app_state::AppAction::Rich(comma_app_state::RichCardAct::MarkMiniAppGone(g.0, g.1, g.2)))
   }
   r.rev.set(r.rev.untracked() + 1)
@@ -571,6 +597,7 @@ fn Bridge::mini_from_model(self : Bridge) -> Unit {
     for id in open {
       self.mini_close(id)
     }
+    r.pinned.clear()
     r.order.clear()
     r.tabs.set([])
     r.stopped.set([])
@@ -628,6 +655,7 @@ fn Bridge::mini_shown_last(self : Bridge, id : String) -> Unit {
 fn Bridge::mini_close_tab(self : Bridge, id : String) -> Unit {
   let r = self.mini
   self.mini_close(id)
+  r.pinned.remove(id)
   r.collab.remove(id)
   let tabs : Array[String] = []
   for x in r.tabs.untracked() {
@@ -696,6 +724,14 @@ fn Bridge::mini_open_version(self : Bridge, id : String, version : Int64, collab
   }
   r.pinned.set(id, version)
   r.running = id
+  // (one stopped to make room runs again)
+  let st : Array[String] = []
+  for x in r.stopped.untracked() {
+    if x != id {
+      st.push(x)
+    }
+  }
+  r.stopped.set(st)
   if r.runs.get(id).is_none() {
     self.mini_open(id)
   }
@@ -759,41 +795,95 @@ fn Bridge::mini_publish_version(
   send_mini(self, comma_core::MiniAppCmd::Publish(app_id, resolved_group, conversation_id, review_version, version, Some(visibility)))
 }
 
+// The app `id`'s session ended: what it waited on let go of. The Version it was opened at (`pinned`) stays for a run
+// again (a reload, a stopped tab resumed), as the page's `version` does: its tab closed forgets it.
 fn Bridge::mini_close(self : Bridge, id : String) -> Unit {
   let r = self.mini
-  r.pinned.remove(id)
   match r.runs.get(id) {
     Some(key) => {
       send_mini(self, comma_core::MiniAppCmd::CloseSession(key))
       r.runs.remove(id)
-      let prefix = key + "\u{0}"
-      let stale : Array[String] = []
-      for k in r.calls.keys() {
-        if k.starts_with(prefix) {
-          stale.push(k)
-        }
-      }
-      for k in stale {
-        r.calls.remove(k)
-      }
-      let waiting : Array[MiniPrompt] = []
-      for q in r.queue {
-        if q.key != key {
-          waiting.push(q)
-        }
-      }
-      r.queue.clear()
-      for q in waiting {
-        r.queue.push(q)
-      }
-      match r.prompt.untracked() {
-        Some(p) => if p.key == key { self.mini_next_prompt() }
-        None => ()
-      }
+      self.mini_forget_calls(key)
+      r.pages_gone.remove(key)
+      r.gone_said.remove(key)
     }
     None => ()
   }
   r.rev.set(r.rev.untracked() + 1)
+}
+
+// What session `key`'s page waits on let go of: its calls, what it asks or has waiting to ask, answers not taken; the
+// next app's ask takes its turn.
+fn Bridge::mini_forget_calls(self : Bridge, key : String) -> Unit {
+  let r = self.mini
+  let prefix = key + "\u{0}"
+  let stale : Array[String] = []
+  for k in r.calls.keys() {
+    if k.starts_with(prefix) {
+      stale.push(k)
+    }
+  }
+  for k in stale {
+    r.calls.remove(k)
+  }
+  let waiting : Array[MiniPrompt] = []
+  for q in r.queue {
+    if q.key != key {
+      waiting.push(q)
+    }
+  }
+  r.queue.clear()
+  for q in waiting {
+    r.queue.push(q)
+  }
+  let held : Array[(String, String, json::Json)] = []
+  for h in r.held {
+    if h.0 != key {
+      held.push(h)
+    }
+  }
+  r.held.clear()
+  for h in held {
+    r.held.push(h)
+  }
+  match r.prompt.untracked() {
+    Some(p) => if p.key == key { self.mini_next_prompt() }
+    None => ()
+  }
+}
+
+///|
+/// The app `id`'s page is gone while its session runs on (its place let go of, its window closed, moved, failed or
+/// stalled: MiniAppFrame's unmount): nothing it asked waits on, and no answer on its way reaches the page after it.
+pub fn Bridge::mini_app_page_gone(self : Bridge, id : String) -> Unit {
+  let r = self.mini
+  match r.runs.get(id) {
+    Some(key) => {
+      r.pages_gone.set(key, r.pages_gone.get(key).unwrap_or(0) + 1)
+      self.mini_forget_calls(key)
+    }
+    None => ()
+  }
+}
+
+// (a page's call as the core has it: its own id, after a first page the page's number before it, so that the ids each
+// page counts from 1 never meet)
+fn Bridge::page_call(self : Bridge, key : String, call : String) -> String {
+  match self.mini.pages_gone.get(key) {
+    Some(n) => n.to_string() + ":" + call
+    None => call
+  }
+}
+
+// (the page's own id of a call the core has; None: a page's that is gone)
+fn Bridge::call_of_page(self : Bridge, key : String, sent : String) -> Option[String] {
+  match self.mini.pages_gone.get(key) {
+    Some(n) => {
+      let mark = n.to_string() + ":"
+      if sent.starts_with(mark) { Some(sent.slice(mark.length(), sent.length())) } else { None }
+    }
+    None => Some(sent)
+  }
 }
 
 // A Mini App link (comma://apps/link/<token>): resolved, then run.
@@ -973,7 +1063,10 @@ pub fn Bridge::mini_app_take(self : Bridge, key : String) -> Array[(String, json
   let rest : Array[(String, String, json::Json)] = []
   for h in r.held {
     if h.0 == key {
-      out.push((h.1, h.2))
+      match self.call_of_page(key, h.1) {
+        Some(own) => out.push((own, h.2))
+        None => ()
+      }
     } else {
       rest.push(h)
     }
@@ -984,8 +1077,13 @@ pub fn Bridge::mini_app_take(self : Bridge, key : String) -> Array[(String, json
   }
   for a in self.ports.core.take_mini_app_answers(key) {
     let (call, answer) = a
-    if call == "" {
-      continue
+    // (a gone page's: nobody to ask, nobody to answer)
+    let own = match self.call_of_page(key, call) {
+      Some(c) if c != "" => c
+      _ => {
+        r.calls.remove(key + "\u{0}" + call)
+        continue
+      }
     }
     match answer {
       comma_protocol::MiniAppAnswer::NeedsGrant(capability) => self.mini_ask(key, call, "grant", capability, "", "")
@@ -1001,7 +1099,7 @@ pub fn Bridge::mini_app_take(self : Bridge, key : String) -> Array[(String, json
       }
       _ => {
         r.calls.remove(key + "\u{0}" + call)
-        out.push((call, comma_protocol::mini_app_answer_json(answer)))
+        out.push((own, comma_protocol::mini_app_answer_json(answer)))
       }
     }
   }
@@ -1023,7 +1121,8 @@ fn Bridge::mini_app_name(self : Bridge, key : String) -> String {
 // the one before is answered).
 fn Bridge::mini_ask(self : Bridge, key : String, call : String, kind : String, capability : String, op : String, args : String) -> Unit {
   let r = self.mini
-  let p = MiniPrompt::{ key, call, kind, capability, op, args, app: self.mini_app_name(key) }
+  r.asked = r.asked + 1
+  let p = MiniPrompt::{ n: r.asked, key, call, kind, capability, op, args, app: self.mini_app_name(key) }
   match r.prompt.untracked() {
     Some(_) =>
     // (a frame's waiting calls are bounded as its calls are)
@@ -1093,6 +1192,28 @@ pub fn Bridge::mini_app_answer_prompt(self : Bridge, allow : Bool) -> Unit {
 }
 
 ///|
+/// The viewer's answer to prompt `n`: nothing where that one is no longer asked (a second press on a dialog on its way
+/// out never answers the next).
+pub fn Bridge::mini_app_answer(self : Bridge, n : Int, allow : Bool) -> Unit {
+  match self.mini.prompt.untracked() {
+    Some(p) if p.n == n => self.mini_app_answer_prompt(allow)
+    _ => ()
+  }
+}
+
+///|
+/// Escape pressed in the app `id`'s page: what it asks for now is not allowed. Whether it asked for anything.
+pub fn Bridge::mini_app_escape(self : Bridge, id : String) -> Bool {
+  match self.mini.prompt.untracked() {
+    Some(p) if self.mini.runs.get(id) == Some(p.key) => {
+      self.mini_app_answer_prompt(false)
+      true
+    }
+    _ => false
+  }
+}
+
+///|
 /// The prompt the page shows now.
 pub fn Bridge::mini_app_prompt(self : Bridge) -> Option[MiniPrompt] {
   self.mini.prompt.get()
@@ -1108,7 +1229,11 @@ fn Bridge::pending_call(self : Bridge, key : String, call : String) -> Option[(S
 ///|
 /// As `mini_app_call`, keeping the call so a grant can make it again.
 pub fn Bridge::mini_app_invoke(self : Bridge, key : String, call : String, op : String, args : String) -> Unit {
-  if call == "" || call.length() > 64 || args.length() > 2097152 {
+  if call == "" {
+    return
+  }
+  let call = self.page_call(key, call)
+  if call.length() > 64 || args.length() > 2097152 {
     return
   }
   if self.mini.calls.length() > 256 {
@@ -1206,81 +1331,6 @@ fn capability_words(c : String) -> String {
   comma_app::msg("mini_app_capability_" + sb.to_string())
 }
 
-fn joined_words(xs : Array[String]) -> String {
-  let sb = StringBuilder::new()
-  for i, x in xs {
-    if i > 0 {
-      sb.write_string(", ")
-    }
-    sb.write_string(x)
-  }
-  sb.to_string()
-}
-
-// The running app's details: its Version, who can open it, what it may use and has been granted, its storage.
-fn Bridge::mini_details(self : Bridge, id : String) -> Array[(String, String)] {
-  let _ = self.mini.rev.get()
-  let s = match self.mini_app_session(id) {
-    Some(s) => s
-    // (an app not run here: its settings as read (`OpenApp`))
-    None =>
-    match self.ports.core.mini_app_detail(id) {
-      Some(d) =>
-      match d.app {
-        Some(a) => {
-          let rows : Array[(String, String)] = [
-            (comma_app::msg("mini_app_name_label"), a.name),
-            (comma_app::msg("mini_app_visibility"), comma_app::msg("mini_app_visibility_" + a.visibility)),
-            (comma_app::msg("mini_app_made_by"), a.author),
-          ]
-          if a.description != "" {
-            rows.push((comma_app::msg("mini_app_description_label"), a.description))
-          }
-          return rows
-        }
-        None => return []
-      }
-      None => return []
-    }
-  }
-  let a = match s.app {
-    Some(a) => a
-    None => return []
-  }
-  let can : Array[String] = []
-  for c in s.capabilities {
-    can.push(capability_words(c) + (if s.grants.contains(c) { " ✓" } else { "" }))
-  }
-  let rows : Array[(String, String)] = [
-    (comma_app::msg("mini_app_name_label"), a.name),
-    (comma_app::msg("mini_app_versions"), comma_app::msg("mini_app_version", args=[("version", s.version.to_string())])),
-    (comma_app::msg("mini_app_visibility"), comma_app::msg("mini_app_visibility_" + a.visibility)),
-    (comma_app::msg("mini_app_made_by"), if a.author == "" { s.viewer_name } else { a.author }),
-    (comma_app::msg("mini_app_grant_requested"), if can.length() == 0 { "—" } else { joined_words(can) }),
-  ]
-  if a.description != "" {
-    rows.push((comma_app::msg("mini_app_description_label"), a.description))
-  }
-  rows
-}
-
-// The running app's versions as read from core detail: (number, state, live); its owner's Workspace's alone (only it
-// rolls one back).
-fn Bridge::mini_versions(self : Bridge, id : String) -> Array[(Int64, String, Bool)] {
-  let _ = self.mini.rev.get()
-  match self.ports.core.mini_app_detail(id) {
-    None => []
-    Some(d) if !self.mini_owns(d.app) => []
-    Some(d) => {
-      let out : Array[(Int64, String, Bool)] = []
-      for v in d.versions {
-        out.push((v.number, v.state, v.live))
-      }
-      out
-    }
-  }
-}
-
 // Whether the current Workspace owns the app (MiniAppSettingsDialog's `owner`).
 fn Bridge::mini_owns(self : Bridge, a : Option[comma_protocol::MiniApp]) -> Bool {
   match (a, self.ports.core.mini_apps().workspace_id) {
@@ -1325,60 +1375,77 @@ pub fn Bridge::mini_app_change(self : Bridge, id : String, c : comma_app::AppCha
   self.sync()
 }
 
-///|
-/// Rolls the app `id`'s live version back to `version` via `MiniAppCmd::Rollback` (ignored while busy).
-pub fn Bridge::mini_app_rollback(self : Bridge, id : String, version : Int64) -> Unit {
-  if version <= 0L || self.ports.core.mini_apps().busy.contains(id) {
-    return
+// The prompt as the page shows it (MiniAppGrantSheet; MiniAppConfirmSheet with MiniAppFrame's `confirmCopy`): where it
+// is asked, its words, a grant's capabilities and hosts, a confirm's detail (the whole link it opens, the Task's words).
+fn Bridge::mini_prompt_shown(self : Bridge) -> Option[comma_app::AppPrompt] {
+  let p = match self.mini.prompt.get() {
+    Some(p) => p
+    None => return None
   }
-  send_mini(self, comma_core::MiniAppCmd::Rollback(id, version))
-  self.sync()
-}
-
-// The prompt as the page shows it: (title, words, allow).
-fn Bridge::mini_prompt_words(self : Bridge) -> Option[(String, String, String)] {
-  match self.mini.prompt.get() {
-    None => None
-    Some(p) => {
-      let name = [("name", p.app)]
-      if p.kind == "grant" {
-        Some((comma_app::msg("mini_app_grant_title", args=[("name", p.app), ("capability", capability_words(p.capability))]), comma_app::msg("mini_app_grant_description"), comma_app::msg("mini_app_grant_allow")))
-      } else if p.capability == "links.open" {
-        Some((comma_app::msg("mini_app_confirm_link_title", args=name), comma_app::msg("mini_app_confirm_link_description"), comma_app::msg("mini_app_confirm_link_action")))
-      } else if p.capability == "tasks.create" {
-        Some((comma_app::msg("mini_app_confirm_task_title", args=name), "", comma_app::msg("mini_app_confirm_task_action")))
-      } else if p.capability == "files.pick" {
-        Some((comma_app::msg("mini_app_confirm_files_title", args=name), comma_app::msg("mini_app_confirm_files_description"), comma_app::msg("mini_app_confirm_files_action")))
-      } else if p.capability == "clipboard.read" {
-        Some((comma_app::msg("mini_app_confirm_clipboard_title", args=name), comma_app::msg("mini_app_confirm_clipboard_description"), comma_app::msg("mini_app_confirm_clipboard_action")))
-      } else {
-        Some((comma_app::msg("mini_app_grant_requested") + " " + capability_words(p.capability), comma_app::msg("mini_app_grant_description"), comma_app::msg("mini_app_grant_allow")))
-      }
-    }
-  }
-}
-
-// The grant the page asks now as MiniAppGrantSheet lists it: the app's capabilities (each as its words), the one asked
-// for, and where its data may go (`egress`); None for a confirm.
-fn Bridge::mini_grant_shown(self : Bridge) -> Option[(Array[String], String, Array[String])] {
   let _ = self.mini.rev.get()
-  match self.mini.prompt.get() {
-    Some(p) if p.kind == "grant" => {
-      let (caps, egress) = match self.ports.core.mini_app_session(p.key) {
-        Some(s) =>
-        match s.app {
-          Some(a) => (a.capabilities, a.egress)
-          None => ([], [])
-        }
-        None => ([], [])
-      }
-      let words : Array[String] = []
-      for c in caps {
-        words.push(capability_words(c))
-      }
-      Some((words, capability_words(p.capability), egress))
+  let mut app = ""
+  for id in self.mini.runs.keys() {
+    if self.mini.runs.get(id) == Some(p.key) {
+      app = id
     }
-    _ => None
+  }
+  let place = if self.mini.covering.get().contains(app) {
+    comma_app::AppPromptPlace::OverApp
+  } else if self.mini.windowed.get().contains(app) {
+    comma_app::AppPromptPlace::InAppWindow
+  } else {
+    comma_app::AppPromptPlace::InMainWindow
+  }
+  let (title, words, allow) = prompt_words(p)
+  let grant = p.kind == "grant"
+  let caps : Array[String] = []
+  let mut egress : Array[String] = []
+  if grant {
+    match self.ports.core.mini_app_session(p.key) {
+      Some(s) =>
+      match s.app {
+        Some(a) => {
+          for c in a.capabilities {
+            caps.push(capability_words(c))
+          }
+          egress = a.egress
+        }
+        None => ()
+      }
+      None => ()
+    }
+  }
+  let detail = if grant {
+    ""
+  } else {
+    let args = match json::parse(p.args) {
+      Ok(v) => v
+      Err(_) => json::Json::Null
+    }
+    if p.capability == "links.open" {
+      args.get_str("url").unwrap_or("")
+    } else if p.capability == "tasks.create" {
+      args.get_str("text").unwrap_or("")
+    } else {
+      ""
+    }
+  }
+  Some(comma_app::AppPrompt::{ n: p.n, app, place, title, words, allow, grant, detail, capabilities: caps, asked: if grant { capability_words(p.capability) } else { "" }, egress })
+}
+
+// (a prompt's title, words and its allow button's words)
+fn prompt_words(p : MiniPrompt) -> (String, String, String) {
+  let name = [("name", p.app)]
+  if p.kind == "grant" {
+    (comma_app::msg("mini_app_grant_title", args=[("name", p.app), ("capability", capability_words(p.capability))]), comma_app::msg("mini_app_grant_description"), comma_app::msg("mini_app_grant_allow"))
+  } else if p.capability == "links.open" {
+    (comma_app::msg("mini_app_confirm_link_title", args=name), comma_app::msg("mini_app_confirm_link_description"), comma_app::msg("mini_app_confirm_link_action"))
+  } else if p.capability == "tasks.create" {
+    (comma_app::msg("mini_app_confirm_task_title", args=name), "", comma_app::msg("mini_app_confirm_task_action"))
+  } else if p.capability == "clipboard.read" {
+    (comma_app::msg("mini_app_confirm_clipboard_title", args=name), comma_app::msg("mini_app_confirm_clipboard_description"), comma_app::msg("mini_app_confirm_clipboard_action"))
+  } else {
+    (comma_app::msg("mini_app_confirm_files_title", args=name), comma_app::msg("mini_app_confirm_files_description"), comma_app::msg("mini_app_confirm_files_action"))
   }
 }
 
@@ -1392,30 +1459,6 @@ fn declined(op : String) -> json::Json {
     json::Json::Array([])
   } else {
     json::Json::Null
-  }
-}
-
-// The detail of the confirm the page shows (MiniAppFrame `confirmCopy`): the whole link it opens, the Task's words;
-// None for a grant.
-fn Bridge::mini_confirm_detail(self : Bridge) -> Option[String] {
-  match self.mini.prompt.get() {
-    None => None
-    Some(p) =>
-    if p.kind != "confirm" {
-      None
-    } else {
-      let args = match json::parse(p.args) {
-        Ok(v) => v
-        Err(_) => json::Json::Null
-      }
-      if p.capability == "links.open" {
-        Some(args.get_str("url").unwrap_or(""))
-      } else if p.capability == "tasks.create" {
-        Some(args.get_str("text").unwrap_or(""))
-      } else {
-        Some("")
-      }
-    }
   }
 }
 
@@ -1497,18 +1540,20 @@ fn Bridge::mini_author(self : Bridge, id : String) -> String {
 
 // The app `id`'s icon or cover URL and its access path (its link's, else the Workspace's); None: it has none.
 fn Bridge::mini_image_at(self : Bridge, id : String, cover : Bool) -> Option[(String, comma_protocol::MiniAppVia)] {
-  let a = match self.mini_listed_app(id) {
-    Some(a) => a
-    None => return None
+  // (one run beside a chat before Apps was ever shown, or a collaboration's, is known by its session)
+  let known = match self.mini_listed_app(id) {
+    Some(a) => Some(a)
+    None =>
+    match self.mini_app_session(id) {
+      Some(s) => s.app
+      None => None
+    }
   }
-  let url = if cover { a.cover_url } else { a.icon_url }
-  match url {
-    Some(u) => {
-      let via = match self.mini.links.get(id) {
-        Some(token) => comma_protocol::MiniAppVia::ViaLink(token)
-        None => comma_protocol::MiniAppVia::ViaWorkspace(self.workspace_seen)
-      }
-      Some((u, via))
+  match known {
+    Some(a) =>
+    match (if cover { a.cover_url } else { a.icon_url }) {
+      Some(u) => Some((u, self.mini_via(id)))
+      None => None
     }
     None => None
   }

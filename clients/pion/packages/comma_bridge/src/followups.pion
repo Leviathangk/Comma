@@ -101,7 +101,7 @@ struct FollowLink {
   // followed) and the facets' hits and options (the core's `version_tasks`, whether a facet is chosen) were last made
   // under: -1 makes them again.
   mut meta_ver : Int
-  mut asks_key : (Int, Bool)
+  mut asks_key : (Int, Int, Bool, Bool)
   mut asks_made : Array[comma_core::WorkerAsk]
   mut facets_key : (Int, Bool)
   mut load_seen : comma_app_state::TasksLoad
@@ -114,8 +114,10 @@ struct FollowLink {
   // `place_menu`'s Add device).
   mut adding_device : Bool
   mut new_task_draft_key : String
-  // The workspace whose stations the open New task window holds ("" none).
+  // The workspace whose stations the open New task window, or an Inbox request's card, holds ("" none).
   mut new_task_stations_ws : String
+  // The workspace whose models they show, wherever its Tasks run ("" none).
+  mut new_task_models_ws : String
   mut devices_seen : Array[comma_app_state::NewTaskDevice]
   // The computer whose station's runs were asked for (once per choice), and its runs as last told the window.
   mut computer_asked : String
@@ -124,16 +126,17 @@ struct FollowLink {
   // The workspace whose computer was warmed for the window ("" none yet), and the one whose stations the warming holds.
   mut warm_ws : String
   mut warm_held : String
+  // The workspace whose repositories were read ahead of the window ("" none yet).
+  mut ahead_ws : String
   // The account's stations, each reached or not (None while its machines are read), and whether the devices are known,
   // as last told the window.
   mut reached_seen : (Option[Array[(String, Bool)]], Bool)
   // The New task window's reads (comma_app `NewTaskSource`): the core's version of them last seen and a signal the
-  // window's reads follow; the run chosen ("" the first); the repositories asked for while Code is chosen, the
+  // window's reads follow; the repositories asked for while Code is chosen, the
   // repository whose branches were asked for; whether the place kept from before is still to be looked at as the
   // window opened; each coding Task's place as first sent (a retry goes the same).
   mut places_ver : Int
   places_rev : signals::Signal[Int]
-  run_chosen : signals::Signal[String]
   mut repos_asked : Bool
   mut branches_asked : String
   mut default_pending : Bool
@@ -174,7 +177,7 @@ fn FollowLink::new() -> FollowLink {
     focus_scan_key: (false, -1, -1, "", -1, -1),
     focus_scan_cache: [],
     meta_ver: -1,
-    asks_key: (-1, false),
+    asks_key: (-1, -1, false, false),
     asks_made: [],
     facets_key: (-1, false),
     load_seen: comma_app_state::tasks_load_none,
@@ -186,16 +189,17 @@ fn FollowLink::new() -> FollowLink {
     adding_device: false,
     new_task_draft_key: "",
     new_task_stations_ws: "",
+    new_task_models_ws: "",
     devices_seen: [],
     computer_asked: "",
     computer_seen: comma_app_state::new_task_computer_none,
     devices_of_seen: [],
     warm_ws: "",
     warm_held: "",
+    ahead_ws: "",
     reached_seen: (None, false),
     places_ver: -1,
     places_rev: signals::signal(0),
-    run_chosen: signals::signal(""),
     repos_asked: false,
     branches_asked: "",
     default_pending: false,
@@ -234,7 +238,7 @@ fn FollowLink::forget(self : FollowLink) -> Unit {
   self.focus_scan_key = (false, -1, -1, "", -1, -1)
   self.focus_scan_cache = []
   self.meta_ver = -1
-  self.asks_key = (-1, false)
+  self.asks_key = (-1, -1, false, false)
   self.asks_made = []
   self.facets_key = (-1, false)
   self.load_seen = comma_app_state::tasks_load_none
@@ -249,10 +253,10 @@ fn FollowLink::forget(self : FollowLink) -> Unit {
   self.computer_seen = comma_app_state::new_task_computer_none
   self.devices_of_seen = []
   self.warm_ws = ""
+  self.ahead_ws = ""
   self.reached_seen = (None, false)
   self.places_ver = -1
   self.places_rev.set(self.places_rev.untracked() + 1)
-  self.run_chosen.set("")
   self.repos_asked = false
   self.branches_asked = ""
   self.default_pending = false
@@ -325,13 +329,14 @@ pub fn settled_reply(v : comma_core::ChatView, cards : comma_core::ChatCards) ->
 fn Bridge::follow_suggestions(self : Bridge, slot : SugSlot, thread : String, conv : String, view : Option[comma_core::ChatView]) -> Unit {
   let core = self.ports.core
   let send = self.ports.dispatch
+  // (an archived Task's turn asks for none (`useChatSuggestions` `enabled: !isArchived`))
   let (group, turn) = match view {
-    Some(v) =>
+    Some(v) if !core.task_archived(conv) =>
     match settled_reply(v, core.chat_cards(conv)) {
       Some(m) => (v.group_id, m)
       None => (v.group_id, "")
     }
-    None => ("", "")
+    _ => ("", "")
   }
   let locale = suggestions_locale()
   let key = if conv == "" || turn == "" { "" } else { conv + " " + turn + " " + locale }
@@ -617,6 +622,7 @@ fn Bridge::new_task_places_from_core(self : Bridge) -> Unit {
     if runs != request { self.fed(comma_app_state::MoreFeed::RequestRuns(runs)) }
   }
   let preview = self.warm_new_task_computer(machines, mesh)
+  self.prefetch_new_task_repos()
   let devices = new_task_computer_devices(machines)
   let roster : Array[(String, Bool)] = []
   for s in machines.stations {
@@ -627,7 +633,9 @@ fn Bridge::new_task_places_from_core(self : Bridge) -> Unit {
     self.model_do(comma_app_state::AppAction::NewTaskComputerDevices(devices))
   }
   // (only on stations read from the server: a place is never settled on the list kept from before, which may be stale)
-  let known = (if machines.live { Some(roster) } else if !mesh { Some([]) } else { None }, core.task_devices().known)
+  // (a workspace that offers no computer of a person's own has none to wait for)
+  let offered = comma_workspace::workspace_grants(core.workspace_kind(core.current_workspace().unwrap_or(""))).local_computers
+  let known = (if machines.live { Some(roster) } else if !mesh || !offered { Some([]) } else { None }, core.task_devices().known)
   if known != f.reached_seen {
     f.reached_seen = known
     self.model_do(comma_app_state::AppAction::NewTaskPlacesKnown(known.0, known.1))
@@ -781,6 +789,28 @@ fn Bridge::forget_follow(self : Bridge) -> Unit {
   self.follow.forget()
 }
 
+// The runs last chosen on the workspace's computers and in its coding sandbox, put back (none too: another workspace's
+// are not this one's).
+fn Bridge::restore_new_task_runs(self : Bridge) -> Unit {
+  let runs = self.ports.core.new_task_station_runs("")
+  if runs != signals::untracked(fn() { self.model.new_task_station_runs.get() }) {
+    self.model_do(comma_app_state::AppAction::NewTaskStationRunsRestore(runs))
+  }
+  let (run, effort) = self.ports.core.new_task_sandbox_run("")
+  self.model_do(comma_app_state::AppAction::NewTaskSandboxRunRestore(run, effort))
+}
+
+// The app came to a workspace (`NewTaskDialogProvider`): where its last Task was a coding session's, its repositories
+// are read ahead of the window, once each time it is come to; the core says whether they need it.
+fn Bridge::prefetch_new_task_repos(self : Bridge) -> Unit {
+  let ws = self.ports.core.current_workspace().unwrap_or("")
+  if ws == "" || ws == self.follow.ahead_ws {
+    return
+  }
+  self.follow.ahead_ws = ws
+  (self.ports.dispatch)(comma_core::CoreCmd::PrefetchCodingRepos)
+}
+
 // A station's profiles as the window's runs (`runsOf`): each profile that runs something, with each model it offers,
 // else its own default.
 fn computer_runs(station : String, v : Option[comma_core::StationProfilesView]) -> comma_app_state::NewTaskComputerRuns {
@@ -795,7 +825,7 @@ fn computer_runs(station : String, v : Option[comma_core::StationProfilesView]) 
     }
     let models = if p.models.length() > 0 { p.models } else { [p.model.unwrap_or("")] }
     for m in models {
-      runs.push(comma_app_state::NewTaskComputerRun::{ key: p.id + "\t" + m, profile: p.id, profile_name: p.name, runtime: p.runtimes[0], model: m })
+      runs.push(comma_app_state::NewTaskComputerRun::{ key: p.id + "\t" + m, profile: p.id, profile_name: p.name, runtime: p.runtimes[0], model: m, efforts: comma_protocol::station_run_efforts(p.runtimes[0], if m == "" { p.model } else { Some(m) }, p.efforts) })
     }
   }
   comma_app_state::NewTaskComputerRuns::{ station, loading: view.loading, failed: view.failed, runs }
@@ -866,32 +896,61 @@ fn Bridge::install_new_task_source(self : Bridge) -> Unit {
       let v = core.sandbox_runs()
       let out : Array[comma_app::NewTaskRun] = []
       for r in v.runs {
-        out.push(comma_app::NewTaskRun::{ key: comma_protocol::sandbox_run_key(r), runtime: r.runtime, model: r.model, model_name: r.model_name, account: r.account_id, account_name: r.account_name })
+        out.push(comma_app::NewTaskRun::{ key: comma_protocol::sandbox_run_key(r), runtime: r.runtime, model: r.model, model_name: r.model_name, account: r.account_id, account_name: r.account_name, family: r.model_family, efforts: r.efforts })
       }
       (out, v.known)
     },
-    run_chosen: fn() {
-      let from_model = self.model.new_task_sandbox_run.get()
-      if from_model != "" { from_model } else { f.run_chosen.get() }
-    },
-    choose_run: fn(key : String) {
-      f.run_chosen.set(key)
-      self.model.new_task_sandbox_run.set(key)
-    },
+    run_chosen: fn() { self.model.new_task_sandbox_run.get() },
+    choose_run: fn(key : String, effort : String) { self.model.act(comma_app_state::AppAction::NewTaskSandboxRun(key, effort)) },
   }))
 }
 
-// (the run a coding session goes with: the one chosen while offered, else the first)
-fn Bridge::sandbox_run_now(self : Bridge) -> Option[comma_protocol::SandboxRun] {
+// (the run a coding session goes with: the one chosen while offered, else the first; and its effort: the one chosen
+// while that run offers it (`chosenEffort`), else "")
+fn Bridge::sandbox_run_now(self : Bridge) -> Option[(comma_protocol::SandboxRun, String)] {
   let runs = self.ports.core.sandbox_runs().runs
-  let from_model = self.model.new_task_sandbox_run.untracked()
-  let chosen = if from_model != "" { from_model } else { self.follow.run_chosen.untracked() }
+  let (chosen, effort) = self.model.new_task_sandbox_run.untracked()
+  let with_effort = fn(r : comma_protocol::SandboxRun) { Some((r, if r.efforts.contains(effort) { effort } else { "" })) }
   for r in runs {
     if comma_protocol::sandbox_run_key(r) == chosen || r.runtime == chosen {
-      return Some(r)
+      return with_effort(r)
     }
   }
-  if runs.length() > 0 { Some(runs[0]) } else { None }
+  if runs.length() > 0 { with_effort(runs[0]) } else { None }
+}
+
+// (the branch a coding session starts from: the one chosen, else the repository's default, else its first:
+// `chosenBase`; "" none known)
+fn Bridge::sandbox_base(self : Bridge, owner : String, name : String, base : String) -> String {
+  if base != "" {
+    return base
+  }
+  let core = self.ports.core
+  match core.coding_repos().repos {
+    Some(xs) => { for r in xs { if r.owner == owner && r.name == name && r.default_branch != "" { return r.default_branch } } }
+    None => ()
+  }
+  match core.coding_branches(owner, name) {
+    Some(bs) => if bs.length() > 0 { bs[0] } else { "" }
+    None => ""
+  }
+}
+
+// A coding sandbox a Task was just made in, kept for the workspace as it was (`rememberCurrentChoice`): its repository
+// and branch, and the run and effort in effect, picked by the person or not.
+fn Bridge::keep_sandbox_now(self : Bridge, target : comma_app_state::NewTaskTarget) -> Unit {
+  match target {
+    comma_app_state::NewTaskTarget::TargetRepo(o, n, b) => {
+      let place = comma_app_state::new_task_place_code(comma_app_state::NewTaskTarget::TargetRepo(o, n, self.sandbox_base(o, n, b)))
+      let (run, effort) = match self.sandbox_run_now() {
+        Some((r, e)) => (comma_protocol::sandbox_run_key(r), e)
+        None => self.model.new_task_sandbox_run.untracked()
+      }
+      self.model_do(comma_app_state::AppAction::NewTaskSandboxRunRestore(run, effort))
+      (self.ports.dispatch)(comma_core::CoreCmd::KeepNewTaskSandboxRun("", place, run, effort))
+    }
+    _ => ()
+  }
 }
 
 // Where a new Task the model asked for goes, on the wire: a coding session with what runs it and its base branch (the
@@ -910,28 +969,15 @@ fn Bridge::task_place_of(self : Bridge, key : String, t : comma_app_state::NewTa
     }
     comma_app_state::NewTaskTarget::TargetComputer(_) => return None
     comma_app_state::NewTaskTarget::TargetRepo(o, n, b) => {
-      let core = self.ports.core
-      let mut base = b
-      if base == "" {
-        match core.coding_repos().repos {
-          Some(xs) => { for r in xs { if r.owner == o && r.name == n { base = r.default_branch } } }
-          None => ()
-        }
-      }
-      if base == "" {
-        match core.coding_branches(o, n) {
-          Some(bs) => if bs.length() > 0 { base = bs[0] }
-          None => ()
-        }
-      }
+      let base = self.sandbox_base(o, n, b)
       match self.sandbox_run_now() {
-        Some(r) => comma_protocol::TaskPlace::SandboxPlace(o, n, base, r.runtime, r.model, r.account_id)
+        Some((r, effort)) => comma_protocol::TaskPlace::SandboxPlace(o, n, base, r.runtime, r.model, r.account_id, effort)
         None => comma_protocol::TaskPlace::RepoPlace(o, n, base)
       }
     }
   }
   match place {
-    comma_protocol::TaskPlace::SandboxPlace(_, _, _, _, _, _) | comma_protocol::TaskPlace::RepoPlace(_, _, _) | comma_protocol::TaskPlace::StationPlace(_, _, _, _) => self.follow.places_sent.set(key, place)
+    comma_protocol::TaskPlace::SandboxPlace(_, _, _, _, _, _, _) | comma_protocol::TaskPlace::RepoPlace(_, _, _) | comma_protocol::TaskPlace::StationPlace(_, _, _, _) => self.follow.places_sent.set(key, place)
     _ => ()
   }
   Some(place)
@@ -1001,9 +1047,11 @@ fn Bridge::followups_from_model(self : Bridge, route : comma_app_state::Route) -
   let draft = self.model.new_task.get()
   let open = draft.is_some()
   // (the window holds its workspace's stations while it is open and the workspace offers a person's own computers, as
-  // its `stations` topic does: listed, their presence followed; the workspace it held is the one let go)
+  // its `stations` topic does: listed, their presence followed; the workspace it held is the one let go. The card of a
+  // request open in the Inbox is that window too, but in a Team Workspace, whose request runs in the cloud)
   let ws_now = self.ports.core.current_workspace().unwrap_or("")
-  let held_ws = if open && self.ports.core.workspace_local_computers(ws_now) { ws_now } else { "" }
+  let request = match self.model.route.untracked() { comma_app_state::Route::InboxOpen(id) => id.starts_with(comma_app_state::inbox_request_id("")); _ => false }
+  let held_ws = if (open || request && !comma_workspace::is_team(self.ports.core.workspace_kind(ws_now))) && self.ports.core.workspace_local_computers(ws_now) { ws_now } else { "" }
   if held_ws != f.new_task_stations_ws {
     if f.new_task_stations_ws != "" {
       send(comma_core::CoreCmd::HoldStations(f.new_task_stations_ws, "new_task", false))
@@ -1013,10 +1061,15 @@ fn Bridge::followups_from_model(self : Bridge, route : comma_app_state::Route) -
     }
     f.new_task_stations_ws = held_ws
   }
+  // (and its models, wherever it is open: read again while the workspace is being set up, for as long as it is)
+  let models_ws = if open || request || self.model.task_runs_watched.get() > 0 { ws_now } else { "" }
+  if models_ws != f.new_task_models_ws {
+    f.new_task_models_ws = models_ws
+    send(comma_core::CoreCmd::HoldTaskModels(models_ws))
+  }
   if open && !f.new_task_open {
     send(comma_core::CoreCmd::ListTaskDevices(TASK_DEVICES_PLUGIN))
     send(comma_core::CoreCmd::ReadTaskMachines)
-    f.run_chosen.set("")
     f.repos_asked = false
     f.branches_asked = ""
     f.default_pending = true
@@ -1505,9 +1558,10 @@ fn Bridge::task_cards_from_core(self : Bridge, tv : comma_core::TasksView) -> Un
     _ => false
   }
   let follows = watched || core.follows_workers_unwatched()
-  if (self.tasks_ver, follows) != f.asks_key {
-    f.asks_key = (self.tasks_ver, follows)
-    f.asks_made = if follows { worker_asks(self.tasks_seen) } else { [] }
+  let asks_key = (self.tasks_ver, core.version_background_tasks(), follows, watched)
+  if asks_key != f.asks_key {
+    f.asks_key = asks_key
+    f.asks_made = if follows { worker_asks(self.tasks_seen, others=core.background_notch_tasks(), watched~) } else { [] }
   }
   let asks = f.asks_made
   let gen = match core.lease() {
@@ -1575,43 +1629,52 @@ fn Bridge::task_cards_from_core(self : Bridge, tv : comma_core::TasksView) -> Un
   }
 }
 
-// The Tasks whose Workers the cards follow (NotchTaskSync.tsx `notchStepFeedTasks`): the running one-shot Tasks, then
-// the active Tasks together and Loops waiting between runs, each the newest first (each kind the newest
-// MAX_NOTCH_TASKS), the first 2. The core reads each one's participant feed for its bound Worker. A Task Comma's server
-// does not keep has no Worker of Comma's.
-fn worker_asks(tasks : Array[comma_protocol::TaskConversation]) -> Array[comma_core::WorkerAsk] {
-  // (the Task, whether it is a Task together)
-  let running : Array[(comma_protocol::TaskConversation, Bool)] = []
-  let between : Array[(comma_protocol::TaskConversation, Bool)] = []
+// The Tasks whose Workers the cards and the Notch follow (NotchTaskSync.tsx `notchStepFeedTasks`), the first 2, each kind
+// the newest first: the running one-shot Tasks, then the active Tasks together and Loops waiting between runs. The other
+// workspaces' running Tasks (`others`) go among this one's by when they changed, or after all of them while a list of
+// this one's is `watched`. The core reads each one's participant feed for its bound Worker. A Task Comma's server does not
+// keep has no Worker of Comma's.
+fn worker_asks(tasks : Array[comma_protocol::TaskConversation], others~ : Array[comma_core::NotchTaskItem] = [], watched~ : Bool = true) -> Array[comma_core::WorkerAsk] {
+  // (each with when it changed)
+  let running : Array[(comma_core::WorkerAsk, Double)] = []
+  let between : Array[(comma_core::WorkerAsk, Double)] = []
+  let ask = fn(t : comma_protocol::TaskConversation, collaborative : Bool, while_working : Bool) {
+    (comma_core::WorkerAsk::{ task: t.id, group: t.group_id, collaborative, while_working }, t.updated_at.unwrap_or(0.0))
+  }
   for t in tasks {
     if t.station_host.is_some() {
       continue
     }
     match state_of(t) {
       Some(comma_app_state::TaskState::InProgress) =>
-        if t.together.length() == 0 { running.push((t, false)) } else { between.push((t, true)) }
+        if t.together.length() == 0 { running.push(ask(t, false, false)) } else { between.push(ask(t, true, true)) }
       Some(comma_app_state::TaskState::Loops) =>
         match t.task_loop {
-          Some(l) if l.state == "active" => between.push((t, false))
+          Some(l) if l.state == "active" => between.push(ask(t, false, true))
           _ => ()
         }
       _ => ()
     }
   }
-  // (single-pass stable top-K by `updatedAt`, newest first: keeps at most k items without O(N^2) sorting)
-  let top_k = fn(xs : Array[(comma_protocol::TaskConversation, Bool)], k : Int) -> Array[(comma_protocol::TaskConversation, Bool)] {
-    let best : Array[(comma_protocol::TaskConversation, Bool)] = []
-    for item in xs {
-      let ts = ms_of(item.0.updated_at)
+  let elsewhere : Array[(comma_core::WorkerAsk, Double)] = []
+  for x in others {
+    (if watched { elsewhere } else { running }).push((comma_core::WorkerAsk::{ task: x.id, group: x.group_id, collaborative: false, while_working: false }, x.updated_at))
+  }
+  let asks : Array[comma_core::WorkerAsk] = []
+  for kind in [running, between, elsewhere] {
+    let room = comma_core::MAX_WORKER_FOLLOWS - asks.length()
+    // (single-pass stable top `room` by when it changed, newest first: no sort of the whole list)
+    let best : Array[(comma_core::WorkerAsk, Double)] = []
+    for item in kind {
       let mut pos = best.length()
       for i in 0..<best.length() {
-        if ts > ms_of(best[i].0.updated_at) {
+        if item.1 > best[i].1 {
           pos = i
           break
         }
       }
-      if pos < k {
-        if best.length() < k {
+      if pos < room {
+        if best.length() < room {
           best.push(item)
         }
         let mut j = best.length() - 1
@@ -1622,16 +1685,8 @@ fn worker_asks(tasks : Array[comma_protocol::TaskConversation]) -> Array[comma_c
         best[pos] = item
       }
     }
-    best
-  }
-  let asks : Array[comma_core::WorkerAsk] = []
-  for x in top_k(running, comma_core::MAX_WORKER_FOLLOWS) {
-    asks.push(comma_core::WorkerAsk::{ task: x.0.id, group: x.0.group_id, collaborative: x.1, while_working: false })
-  }
-  let rem = comma_core::MAX_WORKER_FOLLOWS - asks.length()
-  if rem > 0 {
-    for x in top_k(between, rem) {
-      asks.push(comma_core::WorkerAsk::{ task: x.0.id, group: x.0.group_id, collaborative: x.1, while_working: true })
+    for x in best {
+      asks.push(x.0)
     }
   }
   asks

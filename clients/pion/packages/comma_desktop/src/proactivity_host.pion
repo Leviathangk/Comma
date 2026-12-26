@@ -13,6 +13,7 @@
 import "comma_app"
 import "comma_app_state"
 import "comma_bridge"
+import "comma_core"
 import "comma_host"
 import "comma_net"
 import "comma_protocol"
@@ -3436,16 +3437,16 @@ extern "C" fn comma_fs_mkdtemp_private(prefix : Ptr, out_buf : Ptr, out_cap : In
 /// bound, or `None` (fail-closed: no socket is listened on).
 pub fn make_sensor_socket_dir() -> Option[(String, String)] {
   let cap = 256
-  let buf = ptr_alloc(cap.to_int64())
+  let buf = unsafe { ptr_alloc(cap.to_int64()) }
   let prefix = "comma-ps-"
-  let n = comma_fs_mkdtemp_private(prefix.as_cstr(), buf, cap.to_int64())
+  let n = unsafe { comma_fs_mkdtemp_private(prefix.as_cstr(), buf, cap.to_int64()) }
   let _ = prefix.length()
   if n <= 0 || n >= cap {
-    ptr_free(buf)
+    unsafe { ptr_free(buf) }
     return None
   }
-  let sock_dir = bytes_from_ptr(buf, n).to_string()
-  ptr_free(buf)
+  let sock_dir = unsafe { bytes_from_ptr(buf, n) }.to_string()
+  unsafe { ptr_free(buf) }
   let sock_path = sock_dir + "/s.sock"
   if sock_path.to_bytes().length() >= 104 {
     let _ = native_rmdir_ok(sock_dir)
@@ -4980,19 +4981,21 @@ fn read_vault_active_bearer(place : comma_host::Place) -> Option[String] {
   match read_vault_active_identity(place) { Some((tok, _, _)) => Some(tok); None => None }
 }
 
-// (the vault's active credential as (bearer, user_id, email), the identity as the vault book writes it)
+// (the active credential's (bearer, user_id, email), read as the vault book writes it; None when signed out)
 fn read_vault_active_identity(place : comma_host::Place) -> Option[(String, String, String)] {
-  let secrets = comma_host::open_secret_store(place)
+  vault_active_identity(comma_host::open_secret_store(place))
+}
+
+///|
+/// `read_vault_active_identity` over the store itself.
+pub fn vault_active_identity(secrets : dyn comma_net::SecretStore) -> Option[(String, String, String)] {
   match secrets.get(comma_net::VAULT_KEY) {
-    Ok(Some(text)) => match json::parse(text) {
-      Ok(doc) => match doc.get("active") {
-        Some(active) => match active.get_str("token") {
-          Some(tok) if tok != "" => Some((tok, active.get_str("user_id").unwrap_or(""), active.get_str("email").unwrap_or("")))
-          _ => None
-        }
-        None => None
+    Ok(Some(text)) => match comma_core::VaultBook::from_document(text) {
+      Some(book) => match book.active {
+        Some(c) if c.bearer != "" => Some((c.bearer, c.user_id, c.email))
+        _ => None
       }
-      Err(_) => None
+      None => None
     }
     _ => None
   }

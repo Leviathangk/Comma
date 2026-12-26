@@ -1,0 +1,261 @@
+// What was asked and answered of one picked target stays as more is asked (point-to-ask.ts `view.messages`): each answer
+// filled back by its own id, and every way a question ends lets go of its waiting and of its request.
+import "comma_app"
+import "comma_app_state"
+import "comma_bridge"
+import "comma_core"
+import "comma_protocol"
+import "json"
+import "signals"
+import "ui"
+
+struct PahRig {
+  app : comma_bridge::DemoApp
+  b : comma_bridge::Bridge
+  t : ui::Tester
+  h : PointAskHost
+  queue : Array[PointCmd]
+  now : signals::Ref[Int64]
+  locked : signals::Ref[Bool]
+  revoked : signals::Ref[Bool]
+}
+
+fn pah_rig() -> PahRig {
+  let app = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 7L), fn(_) { () })
+  let b = comma_bridge::Bridge::new(app.ports(fn(_) { () }, comma_app_state::Platform::MacOS, false))
+  app.on_step(fn() { b.sync() })
+  app.start()
+  b.act(.TypeEmail("lin@example.com"))
+  b.act(.SubmitEmail)
+  b.act(.TypeCode("424242"))
+  let queue : Array[PointCmd] = []
+  let worker : ui::Worker[PointCmd, PointEv] = ui::Worker::inline(fn(cmd, _) { queue.push(cmd) })
+  let hosts : Array[PointAskHost] = []
+  let now = signals::ref_new(10000L)
+  let locked = signals::ref_new(false)
+  let revoked = signals::ref_new(false)
+  let t = ui::Tester::tree(fn(root) {
+    let _ = root.fill()
+    let h = install_point_ask(b, app.host.core, fn(cmd) { app.host.cmd(cmd) }, worker, AtomicInt::new(0), comma_app_state::point_to_ask_default)
+    h.request_permissions = fn() { 0 }
+    h.locked = fn() { locked.v }
+    h.revoked = fn() { revoked.v }
+    h.cursor = fn() { Some((120.0, 80.0)) }
+    h.full = fn() { (0.0, 0.0, 800.0, 600.0) }
+    h.now_ms = fn() { now.v }
+    h.schedule_auto_close = fn(_) { () }
+    h.on_fill_failed_log = fn(_, _) { () }
+    hosts.push(h)
+  })
+  t.set_windows_in_process(true)
+  t.frame(ms=16.0)
+  b.act(.Settings(.Do(.SetDesktopFlag("point_to_ask_enabled", true))))
+  debug_assert(app.host.respond("PUT", "/v1/comma/me/desktop-flags", 200, "{\"ok\":true,\"proactivity_enabled\":false,\"point_to_ask_enabled\":true}"), "enable flag")
+  app.settle()
+  hosts[0].sync_from_core()
+  app.dispatch(.OpenHomeChat)
+  app.settle()
+  PahRig::{ app, b, t, h: hosts[0], queue, now, locked, revoked }
+}
+
+// (a paragraph of an editable note picked, its panel up)
+fn PahRig::pick(self : PahRig) -> Unit {
+  let h = self.h
+  let last = fn() { self.queue[self.queue.length() - 1].gen }
+  h.enter_selection()
+  h.accept(PointEv::{ gen: last(), picking: false, region: false, fill_back: false, fill_msg_id: "", icon_bundle_id: "",
+    raw: "{\"pid\":42,\"window_id\":77,\"bundle_id\":\"com.apple.Notes\",\"app_name\":\"Notes\",\"summary\":\"Draft\",\"protected\":false,\"window_only\":false,\"bounds\":{\"x\":100,\"y\":120,\"w\":320,\"h\":160}}" })
+  h.read(true)
+  h.accept(PointEv::{ gen: last(), picking: true, region: false, fill_back: false, fill_msg_id: "", icon_bundle_id: "",
+    raw: "{\"editable\":true,\"has_selection\":true,\"app\":{\"bundle_id\":\"com.apple.Notes\",\"name\":\"Notes\"},\"window\":{\"title\":\"Draft\"},\"target\":{\"role\":\"AXTextArea\",\"bounds\":{\"x\":100,\"y\":120,\"w\":320,\"h\":160}},\"siblings\":[]}" })
+  h.sync_from_core()
+  debug_assert(h.panel > 0 && h.state.untracked().messages.length() == 0, "a panel with nothing said")
+}
+
+fn PahRig::home(self : PahRig) -> String {
+  "/v1/comma/groups/g_demo/conversations/" + self.app.host.core.point_home()
+}
+
+// (the question under way taken by the server as `id`)
+fn PahRig::taken(self : PahRig, id : String) -> Unit {
+  debug_assert(self.app.host.respond("POST", self.home() + "/messages", 200, "{\"id\":\"" + self.app.host.core.point_home() + "\",\"group_id\":\"g_demo\",\"title\":\"Home\",\"status\":\"active\",\"kind\":\"user_chat\",\"accepted_message_id\":\"" + id + "\",\"messages\":[]}"), "taken")
+  self.h.sync_from_core()
+}
+
+fn PahRig::streams(self : PahRig, text : String, asked : String) -> Unit {
+  debug_assert(self.app.host.stream_push(self.home() + "/events", "data: {\"type\":\"message_draft_started\",\"draft_id\":\"d-" + asked + "\",\"response_key\":\"k-" + asked + "\",\"revision\":0,\"source_message_ids\":[\"" + asked + "\"],\"delta\":\"\",\"text\":\"" + text + "\"}\n\n"), "streams")
+  self.h.sync_from_core()
+}
+
+// (`sources`: the questions it answers, as JSON strings; "" for one that does not say)
+fn PahRig::answers(self : PahRig, id : String, seq : Int, text : String, sources : String) -> Unit {
+  let meta = if sources == "" { "" } else { ",\"metadata\":{\"source_message_ids\":[" + sources + "]}" }
+  debug_assert(self.app.host.stream_push(self.home() + "/events", "data: {\"type\":\"snapshot\",\"messages\":[{\"message_id\":\"" + id + "\",\"kind\":\"message\",\"actor_type\":\"agent\",\"agent_id\":\"agt_1\",\"seq\":" + seq.to_string() + ",\"content\":[{\"type\":\"text\",\"text\":\"" + text + "\"}]" + meta + "}]}\n\n"), "answers")
+  self.h.sync_from_core()
+}
+
+fn PahRig::filled(self : PahRig, id : String, ok : Bool) -> Unit {
+  self.h.accept(PointEv::{ gen: self.queue[self.queue.length() - 1].gen, picking: false, region: false, fill_back: true, fill_msg_id: id, icon_bundle_id: "",
+    raw: if ok { "{\"ok\":true,\"clipboard_restored\":true}" } else { "{\"ok\":false,\"error\":\"window_changed\",\"clipboard_restored\":true}" } })
+}
+
+fn PahRig::said(self : PahRig) -> String {
+  let out : Array[String] = []
+  for m in self.h.state.untracked().messages { out.push((if m.mine { "> " } else { "< " }) + m.text) }
+  out.join(" | ")
+}
+
+fn PahRig::count(self : PahRig) -> Int64 {
+  self.h.drive_state().get_i64("messagesCount").unwrap_or(-1L)
+}
+
+fn PahRig::close(self : PahRig) -> Unit {
+  self.h.shutdown()
+  self.t.dispose()
+}
+
+test "P-603 point_ask: a follow-up keeps what was said before it, and each answer is filled back as itself" {
+  let r = pah_rig()
+  let h = r.h
+  r.pick()
+  h.submit("Rewrite concisely")
+  debug_assert(h.state.untracked().awaiting && r.said() == "> Rewrite concisely" && r.count() == 1L, "asked: " + r.said())
+  r.taken("m-q1")
+  r.streams("Conci", "m-q1")
+  debug_assert(h.state.untracked().draft_text == "Conci" && r.said() == "> Rewrite concisely", "streaming is no message yet")
+  r.answers("a-1", 21, "Concise rewrite.", "\"m-q1\"")
+  debug_assert(!h.state.untracked().awaiting && h.state.untracked().draft_text == "" && h.drive_status() == "answered", "answered")
+  // (its fill-back failed: said at it, gone as more is asked)
+  h.fill_back("a-1")
+  r.filled("a-1", false)
+  debug_assert(h.state.untracked().fill_back_status == "failed" && h.state.untracked().fill_back_msg_id == "a-1", "failed")
+  h.submit("Make it warmer")
+  let st = h.state.untracked()
+  debug_assert(st.awaiting && st.fill_back_status == "" && st.fill_back_msg_id == "" && r.said() == "> Rewrite concisely | < Concise rewrite. | > Make it warmer" && r.count() == 3L, "asked again, all kept: " + r.said())
+  debug_assert(r.app.host.sent[r.app.host.sent.length() - 1].req.body.unwrap_or("").contains("Make it warmer"), "only what is asked now is sent")
+  // (nothing goes back while an answer is waited for)
+  let q = r.queue.length()
+  h.fill_back("a-1")
+  debug_assert(r.queue.length() == q, "not while it waits")
+  r.taken("m-q2")
+  r.answers("a-2", 23, "Warmer rewrite.", "\"m-q2\"")
+  debug_assert(r.said() == "> Rewrite concisely | < Concise rewrite. | > Make it warmer | < Warmer rewrite." && r.count() == 4L, "both rounds: " + r.said())
+  // The first answer, though another came after it; the last one next; never a question, never what is not there.
+  h.fill_back("a-1")
+  let cmd = r.queue[r.queue.length() - 1]
+  debug_assert(cmd.mode == 5 && cmd.text == "Concise rewrite." && cmd.fill_msg_id == "a-1" && h.state.untracked().fill_back_msg_id == "a-1", "the first answer's own words: " + cmd.text)
+  h.fill_back("a-2")
+  debug_assert(r.queue.length() == q + 1, "one at a time")
+  r.filled("a-1", false)
+  h.fill_back("a-2")
+  let cmd = r.queue[r.queue.length() - 1]
+  debug_assert(cmd.text == "Warmer rewrite." && cmd.fill_msg_id == "a-2", "the last answer's own: " + cmd.text)
+  r.filled("a-2", false)
+  let q = r.queue.length()
+  h.fill_back(h.state.untracked().messages[0].id)
+  h.fill_back("a-9")
+  h.fill_back("")
+  debug_assert(r.queue.length() == q, "a question, or an answer not here: nothing")
+  // (the first one filled back closes the panel, all of it gone)
+  h.fill_back("a-1")
+  r.filled("a-1", true)
+  r.now.v += 1200L
+  h.sync_from_core()
+  debug_assert(h.panel == 0 && r.said() == "" && r.count() == 0L, "closed with nothing kept")
+  r.pick()
+  r.close()
+}
+
+test "P-603 point_ask: a question that fails, or whose reply is mixed or says no source, keeps what was said and waits no more" {
+  for way in ["failed", "broken", "mixed", "missing"] {
+    let r = pah_rig()
+    let h = r.h
+    r.pick()
+    h.submit("First?")
+    r.taken("m-q1")
+    r.answers("a-1", 21, "One.", "\"m-q1\"")
+    h.submit("Second?")
+    if way == "failed" {
+      debug_assert(r.app.host.respond("POST", r.home() + "/messages", 400, "{}"), "refused")
+      h.sync_from_core()
+    } else if way == "broken" {
+      // (failed with half an answer shown)
+      r.taken("m-q2")
+      r.streams("Tw", "m-q2")
+      debug_assert(h.state.untracked().draft_text == "Tw", "streaming")
+      h.fail()
+    } else {
+      r.taken("m-q2")
+      r.streams("Tw", "m-q2")
+      debug_assert(h.state.untracked().draft_text == "Tw", "streaming")
+      r.answers("a-2", 23, "Two.", if way == "mixed" { "\"m-q2\",\"m-elsewhere\"" } else { "" })
+    }
+    let st = h.state.untracked()
+    debug_assert(!st.awaiting && !st.mixed_pending && st.draft_text == "" && st.activity_summary is None && h.request == "" && h.turn is None, "\{way}: waits no more")
+    debug_assert(r.said() == "> First? | < One. | > Second?" && r.count() == 3L, "\{way}: kept: " + r.said())
+    debug_assert(h.drive_status() == (match way { "failed" | "broken" => "error"; "mixed" => "mixed_done"; _ => "missing_source" }), "\{way}: " + h.drive_status())
+    // (the answer before it goes back still)
+    h.fill_back("a-1")
+    debug_assert(r.queue[r.queue.length() - 1].text == "One.", "\{way}: the first answer filled back")
+    r.filled("a-1", false)
+    let sent = r.app.host.sent.length()
+    h.submit("Third?")
+    debug_assert(r.app.host.sent.length() == sent && r.count() == 3L, "\{way}: nothing more is asked here")
+    if way == "failed" {
+      h.retry()
+      debug_assert(h.state.untracked().awaiting && r.count() == 3L, "asked again, not said twice")
+      r.taken("m-q2")
+      r.answers("a-2", 23, "Two.", "\"m-q2\"")
+      debug_assert(r.said() == "> First? | < One. | > Second? | < Two.", "answered at last: " + r.said())
+    }
+    r.close()
+  }
+}
+
+test "P-603 point_ask: closed, asked anew, locked, revoked, another workspace, signed out or turned off mid-answer: nothing said, waited for or sent is left" {
+  // (`at`: the question not yet taken by the server, taken, its answer streaming)
+  for way in ["close", "anew", "lock", "revoke", "workspace", "sign out", "off"] {
+    for at in ["sending", "taken", "streaming"] {
+      let what = "\{way}, \{at}"
+      let r = pah_rig()
+      let h = r.h
+      r.pick()
+      h.submit("First?")
+      r.taken("m-q1")
+      r.answers("a-1", 21, "One.", "\"m-q1\"")
+      h.submit("Second?")
+      let req = h.request
+      debug_assert(req != "" && r.app.host.core.quick_chat_send_status(req) is Some(_), "\{what}: under way")
+      if at != "sending" { r.taken("m-q2") }
+      if at == "streaming" { r.streams("Tw", "m-q2") }
+      debug_assert(h.state.untracked().awaiting && h.state.untracked().draft_text == (if at == "streaming" { "Tw" } else { "" }), "\{what}: waiting")
+      match way {
+        "close" => h.cancel()
+        "anew" => h.enter_selection()
+        "lock" => { r.locked.v = true; h.seen = (-1, -1, -1) }
+        "revoke" => r.revoked.v = true
+        "workspace" => r.app.host.cmd(.SelectWorkspace("other"))
+        "sign out" => r.app.host.cmd(.SignOut)
+        _ => h.shortcut = "off"
+      }
+      h.sync_from_core()
+      let st = h.state.untracked()
+      debug_assert(h.panel == 0 && r.said() == "" && !st.awaiting && !st.failed && st.draft_text == "" && st.activity_summary is None, "\{what}: nothing said or waited for: " + r.said())
+      debug_assert(h.request == "" && h.turn is None && h.again is None && h.parent is None && h.round_root == "" && h.thread_root == "", "\{what}: no request of it")
+      debug_assert(r.app.host.core.quick_chat_send_status(req) is None, "\{what}: none in the core")
+      r.locked.v = false
+      r.revoked.v = false
+      // (its answer comes late, and is no one's)
+      if way == "close" || way == "anew" || way == "lock" || way == "revoke" {
+        r.answers("a-2", 23, "Two.", "\"m-q2\"")
+        debug_assert(r.said() == "", "\{what}: a late answer is not shown: " + r.said())
+        r.pick()
+        h.submit("New?")
+        debug_assert(r.said() == "> New?" && r.count() == 1L, "\{what}: the next conversation is its own: " + r.said())
+        let post = json::parse(r.app.host.sent[r.app.host.sent.length() - 1].req.body.unwrap_or("")).unwrap_or(json::Json::Null)
+        debug_assert(comma_protocol::encode(post).contains("New?") && post.get_str("reply_to_message_id") is None, "\{what}: and follows nothing")
+      }
+      r.close()
+    }
+  }
+}

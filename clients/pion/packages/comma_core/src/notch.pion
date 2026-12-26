@@ -100,7 +100,9 @@ fn notch_code_point(s : String, start : Int, len : Int) -> Int {
   }
 }
 
-fn notch_collapse_ws(s : String) -> String {
+///|
+/// `s` as one line: every run of white space one space, none at its ends (quick-chat.ts `oneLine`).
+pub fn notch_one_line(s : String) -> String {
   let sb = StringBuilder::new()
   let mut i = 0
   let mut in_ws = false
@@ -192,12 +194,12 @@ fn normalize_notch_progress(text : Option[String], title : String) -> String {
   if raw == "" {
     return ""
   }
-  let single_line = notch_collapse_ws(raw)
+  let single_line = notch_one_line(raw)
   if single_line == "" {
     return ""
   }
-  let normalized_title = notch_collapse_ws(title)
-  if normalized_title != "" && comma_protocol::ascii_lower(single_line) == comma_protocol::ascii_lower(normalized_title) {
+  let normalized_title = notch_one_line(title)
+  if normalized_title != "" && comma_protocol::unicode_lower(single_line) == comma_protocol::unicode_lower(normalized_title) {
     return ""
   }
   if notch_scalar_count(single_line) > MAX_NOTCH_PROGRESS_LENGTH {
@@ -279,7 +281,11 @@ fn build_notch_items(
     let progress_text = if subtitle != "" { Some(subtitle) } else { None }
     let run_at = match run_started_at.get(t.id) {
       Some(ms) if ms >= 1L => Some(ms)
-      _ => None
+      _ =>
+        match t.run_started_at {
+          Some(at) if at >= 1.0 => Some(at.to_int64())
+          _ => None
+        }
     }
     raw.push(NotchTaskItem::{
       id: t.id,
@@ -463,6 +469,27 @@ pub fn notch_workspace_label(ws : NotchWorkspaceMeta) -> String {
 }
 
 ///|
+/// The name Main's own rows (Quick Chat's sends) go under where the account has several workspaces, else `""`
+/// (workspace-label.ts `mainWorkspaceLabel`): the person's own workspace is `personal`; the team workspace lost keeps
+/// its name.
+pub fn Core::own_row_workspace(self : Core, ws_id : String, personal : String) -> String {
+  let lost = self.lost_workspace()
+  if self.workspaces().length() + (if lost is Some(_) { 1 } else { 0 }) < 2 { return "" }
+  let or_personal = fn(name : String) -> String { if name != "" { name } else { personal } }
+  for w in self.workspaces() {
+    if w.id == ws_id {
+      let kind = self.workspace_kind(w.id)
+      if comma_workspace::is_guest(kind) { return or_personal(w.name.trim().to_string()) }
+      return or_personal(notch_workspace_label(NotchWorkspaceMeta::{ id: w.id, name: w.name, kind, org_name: self.workspace_org_name(w.id) }))
+    }
+  }
+  match lost {
+    Some(l) if l.id == ws_id => or_personal(if l.org_name != "" { l.org_name } else { l.name })
+    _ => ""
+  }
+}
+
+///|
 /// With several workspaces, non-personal rows keep their workspace name on the subtitle line so
 /// team tasks stay distinct; personal rows show only progress (`NotchTaskSync.tsx` `withWorkspaceLabels`).
 pub fn with_workspace_labels(
@@ -496,7 +523,8 @@ pub fn with_workspace_labels(
 }
 
 ///|
-/// Projects the active workspace's running one-shot Tasks from `Core`, overlaid with live Worker steps
+/// Projects the running one-shot Tasks from `Core`, the active workspace's and (on the desktop) the account's others'
+/// together, the newest `MAX_NOTCH_TASKS`, overlaid with live Worker steps
 /// (merging `extra_steps` before workspace labeling so team prefixes like `"Acme · <step>"` are preserved)
 /// and multi-workspace labels (`NotchTaskSync.tsx`).
 pub fn Core::notch_tasks(
@@ -517,6 +545,17 @@ pub fn Core::notch_tasks(
     }
   }
   let running = to_notch_task_items(own, ws_id)
+  let others = self.background_notch_tasks()
+  let merged = if others.length() > 0 {
+    running.extend(others)
+    let sorted = notch_sort_desc(running)
+    while sorted.length() > MAX_NOTCH_TASKS {
+      let _ = sorted.pop()
+    }
+    sorted
+  } else {
+    running
+  }
   let steps : Map[String, String] = Map::new()
   for entry in self.worker_steps() {
     let w = step_words(entry.1)
@@ -530,7 +569,7 @@ pub fn Core::notch_tasks(
       _ => ()
     }
   }
-  let stepped = with_worker_steps(running, steps)
+  let stepped = with_worker_steps(merged, steps)
   let ws_meta : Array[NotchWorkspaceMeta] = []
   for w in self.workspaces() {
     ws_meta.push(NotchWorkspaceMeta::{

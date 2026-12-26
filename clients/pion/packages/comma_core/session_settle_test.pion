@@ -1,0 +1,264 @@
+// The small print of the session lifecycle (lifecycle.ts `requestEmailLogin`, `verifyCode`, `peerReconcile`;
+// electron-lifecycle.ts `#commitIssued`, `#retryUnresolved`): how long an emailed code works and another waits, a code
+// refused once, a burst of 409s, a credential the store can neither keep nor queue, and a retry that shows no session
+// before the server said so.
+
+import "comma_protocol"
+
+let SS_LOGIN : String = "/v1/comma/auth/email/login"
+
+let SS_VERIFY : String = "/v1/comma/auth/email/verify"
+
+fn ss_started() -> FakeHost {
+  let h = FakeHost::new(test_host_info())
+  h.start()
+  debug_assert(phase(h) == "signed_out", "a fresh device")
+  h
+}
+
+fn ss_sent(h : FakeHost, body : String) -> Unit {
+  debug_assert(h.respond("POST", SS_LOGIN, 200, body), "the code's request answered")
+}
+
+// (the sign-in page on its code)
+fn ss_coded(body : String) -> FakeHost {
+  let h = ss_started()
+  h.cmd(CoreCmd::RequestEmailCode("lin@example.com"))
+  ss_sent(h, body)
+  h
+}
+
+// (how long another code waits, in ms, as the page is told)
+fn ss_wait(h : FakeHost) -> Int64 {
+  match h.core.auth().resend_at {
+    Some(at) => at - h.now()
+    None => -1L
+  }
+}
+
+test "session: a code's life and its resend's wait are the server's; an early resend is refused with no request" {
+  let h = ss_coded("{\"challenge_id\":\"ch_1\",\"expires_in\":900,\"resend_after\":30}")
+  debug_assert(ss_wait(h) == 30000L, "30 s: \{ss_wait(h)}")
+  h.advance(29999L)
+  h.cmd(CoreCmd::ResendEmailCode("Lin@Example.com"))
+  debug_assert(sa_count(h, "POST", SS_LOGIN) == 1 && h.core.auth().error == Some("rate_limited") && h.core.auth().awaiting_code, "held, the code kept")
+  h.advance(1L)
+  h.cmd(CoreCmd::ResendEmailCode("lin@example.com"))
+  debug_assert(sa_count(h, "POST", SS_LOGIN) == 2, "asked once its wait is over")
+  ss_sent(h, "{\"challenge_id\":\"ch_2\",\"expires_in\":900}")
+  debug_assert(ss_wait(h) == 60000L, "a minute where the server does not say: \{ss_wait(h)}")
+  // (works: the address goes back to it; to the last millisecond, then no more)
+  h.advance(899999L)
+  let rev = h.core.auth().challenge_rev
+  h.cmd(CoreCmd::RequestEmailCode("lin@example.com"))
+  debug_assert(sa_count(h, "POST", SS_LOGIN) == 2 && h.core.auth().challenge_rev == rev + 1, "the same code, no request")
+  h.advance(1L)
+  h.cmd(CoreCmd::RequestEmailCode("lin@example.com"))
+  debug_assert(sa_count(h, "POST", SS_LOGIN) == 3 && phase(h) == "authenticating", "expired: a new one is asked for")
+  ss_sent(h, "{\"challenge_id\":\"ch_3\"}")
+  h.advance(86400000L)
+  h.cmd(CoreCmd::RequestEmailCode("lin@example.com"))
+  debug_assert(sa_count(h, "POST", SS_LOGIN) == 3, "a life not said is not made up")
+}
+
+test "session: a resend waits for the later of the code's delay and the address's retry-after; the address of a code that works is not held" {
+  let h = ss_coded("{\"challenge_id\":\"ch_1\",\"expires_in\":900,\"resend_after\":60}")
+  h.advance(60000L)
+  h.cmd(CoreCmd::ResendEmailCode("lin@example.com"))
+  debug_assert(h.respond_with("POST", SS_LOGIN, 429, [("retry-after", "45")], "{\"error\":\"rate_limited\"}"), "429")
+  debug_assert(ss_wait(h) == 45000L && h.core.auth().awaiting_code, "the server's 45 s: \{ss_wait(h)}")
+  debug_assert(h.core.auth().cooldown is None, "the address not held")
+  h.cmd(CoreCmd::RequestEmailCode("lin@example.com"))
+  debug_assert(sa_count(h, "POST", SS_LOGIN) == 2 && h.core.auth().error is None, "back to its code")
+  h.advance(44999L)
+  h.cmd(CoreCmd::ResendEmailCode("lin@example.com"))
+  debug_assert(sa_count(h, "POST", SS_LOGIN) == 2, "held till then")
+  h.cmd(CoreCmd::VerifyEmailCode("123456"))
+  debug_assert(h.respond("POST", SS_VERIFY, 200, session_json("s_1", "bearer-1")) && phase(h) == "signed_in", "the code still signs in")
+}
+
+test "session: a code the server refused is not sent for it again; one that got no answer may be" {
+  let h = ss_coded("{\"challenge_id\":\"ch_1\",\"expires_in\":900}")
+  h.cmd(CoreCmd::VerifyEmailCode("000000"))
+  debug_assert(h.respond("POST", SS_VERIFY, 401, "{\"error\":\"invalid_verification_code\"}"), "refused")
+  debug_assert(h.core.auth().error == Some("invalid_challenge") && !h.core.auth().retry_same_code, "typed anew")
+  let rev = h.core.auth().error_rev
+  h.cmd(CoreCmd::VerifyEmailCode("000000"))
+  let a = h.core.auth()
+  debug_assert(sa_count(h, "POST", SS_VERIFY) == 1 && a.error == Some("invalid_challenge") && a.error_rev == rev + 1 && !a.in_flight, "said again, no request")
+  h.cmd(CoreCmd::VerifyEmailCode("123456"))
+  debug_assert(h.fail("POST", SS_VERIFY, "offline") && h.core.auth().retry_same_code, "no answer about it")
+  // (another refusal is not that check's any more)
+  h.cmd(CoreCmd::ResendEmailCode("lin@example.com"))
+  debug_assert(h.core.auth().error == Some("rate_limited") && !h.core.auth().retry_same_code, "the resend's own")
+  h.cmd(CoreCmd::VerifyEmailCode("123456"))
+  debug_assert(sa_count(h, "POST", SS_VERIFY) == 3 && h.respond("POST", SS_VERIFY, 503, "{\"error\":\"unavailable\"}") && h.core.auth().retry_same_code, "the server away: the same again")
+  // (another code is another challenge: what was refused for the first is asked of it)
+  h.advance(60000L)
+  h.cmd(CoreCmd::ResendEmailCode("lin@example.com"))
+  ss_sent(h, "{\"challenge_id\":\"ch_2\"}")
+  h.cmd(CoreCmd::VerifyEmailCode("000000"))
+  debug_assert(sa_count(h, "POST", SS_VERIFY) == 4, "asked of the new one")
+}
+
+// --- One probe for a burst -------------------------------------------------------------------------------------------
+
+// A product request answered 409 (a refresh of the Tasks).
+fn ss_refused(h : FakeHost) -> Unit {
+  h.cmd(CoreCmd::RefreshTasks)
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 409, "{\"error\":\"session_changed\"}"), "refused")
+}
+
+test "session: 409s while the session is read again ask nothing more; its answer binds, and a later one asks anew" {
+  let h = signed_in_host()
+  let before = sa_count(h, "GET", SR_PATH)
+  ss_refused(h)
+  let asked = h.find("GET", SR_PATH)
+  ss_refused(h)
+  ss_refused(h)
+  debug_assert(sa_count(h, "GET", SR_PATH) == before + 1, "one probe: \{sa_count(h, "GET", SR_PATH) - before}")
+  // (the first one's answer is the session's)
+  match asked {
+    Some(r) => h.answer_id(r.id, 200, [], probe_json("s_2").to_bytes())
+    None => debug_assert(false, "asked")
+  }
+  debug_assert(match h.gate() { Some(l) => l.session_id == "s_2"; None => false }, "bound to the new session")
+  // (held while the store takes the answer too)
+  h.vault_slow = true
+  ss_refused(h)
+  debug_assert(sa_count(h, "GET", SR_PATH) == before + 2 && h.respond("GET", SR_PATH, 200, probe_json("s_3")), "asked anew")
+  ss_refused(h)
+  debug_assert(sa_count(h, "GET", SR_PATH) == before + 2, "not again while it is kept")
+  h.release_vault()
+  debug_assert(match h.gate() { Some(l) => l.session_id == "s_3"; None => false }, "bound")
+  ss_refused(h)
+  debug_assert(sa_count(h, "GET", SR_PATH) == before + 3, "over: the next one asks")
+}
+
+test "session: a probe not answered leaves the next 409 its own; the one asked in the background answers a 409 too" {
+  let h = signed_in_host()
+  ss_refused(h)
+  debug_assert(h.fail("GET", SR_PATH, "offline") && phase(h) == "signed_in", "not reached: still signed in")
+  let asked = sa_count(h, "GET", SR_PATH)
+  h.advance(1000L)
+  debug_assert(sa_count(h, "GET", SR_PATH) == asked + 1, "asked again after 1 s")
+  ss_refused(h)
+  debug_assert(sa_count(h, "GET", SR_PATH) == asked + 1, "that ask's answer is this one's")
+  debug_assert(h.fail("GET", SR_PATH, "offline"), "not reached")
+  ss_refused(h)
+  debug_assert(sa_count(h, "GET", SR_PATH) == asked + 2, "none under way: asked")
+}
+
+// --- A credential no one uses ----------------------------------------------------------------------------------------
+
+// (the credentials the store holds that no session uses)
+fn ss_held(h : FakeHost) -> Int {
+  h.book.issued.length() + h.book.pending.length()
+}
+
+// (the code right, the store failing as `fails` says)
+fn ss_unkept(fails : Array[String]) -> FakeHost {
+  let h = ss_coded("{\"challenge_id\":\"ch_1\"}")
+  for f in fails {
+    h.vault_fails.push(f)
+  }
+  h.cmd(CoreCmd::VerifyEmailCode("123456"))
+  debug_assert(h.respond("POST", SS_VERIFY, 200, session_json("s_a", "bearer-a")), "the code right")
+  h
+}
+
+test "session: a credential the store can neither keep nor queue is signed out at the server at once" {
+  let h = ss_unkept(["commit", "quarantine"])
+  debug_assert(phase(h) == "indeterminate" && h.active_bearer() is None, "in doubt: " + phase(h))
+  match h.find("POST", SR_LOGOUT) {
+    Some(r) => debug_assert(r.authorization == Some("Bearer bearer-a"), "that one's")
+    None => debug_assert(false, "signed out at the server")
+  }
+  debug_assert(ss_held(h) == 1, "held till it is")
+  debug_assert(h.respond("POST", SR_LOGOUT, 200, "{\"signed_out\":true}") && ss_held(h) == 0, "then let go")
+  h.cmd(CoreCmd::RetrySession)
+  debug_assert(phase(h) == "signed_out" && sa_count(h, "POST", SR_LOGOUT) == 1, "nothing left of it")
+}
+
+test "session: what neither could end is settled by Try again before the session is said; failing again stays in doubt" {
+  let h = ss_unkept(["commit", "quarantine", "quarantine"])
+  debug_assert(h.fail("POST", SR_LOGOUT, "offline") && phase(h) == "indeterminate", "neither could")
+  h.advance(600000L)
+  debug_assert(sa_count(h, "POST", SR_LOGOUT) == 1, "not by itself")
+  let reads = h.vault_reads
+  h.cmd(CoreCmd::RetrySession)
+  h.cmd(CoreCmd::RetrySession)
+  debug_assert(sa_count(h, "POST", SR_LOGOUT) == 2 && h.vault_reads == reads, "one try, the store not read yet")
+  debug_assert(h.fail("POST", SR_LOGOUT, "offline") && phase(h) == "indeterminate", "still in doubt: " + phase(h))
+  debug_assert(match h.core.session().phase { comma_protocol::SessionPhase::Indeterminate(p) => p.code is comma_protocol::ProblemCode::CredentialMutationUncertain && !p.retryable; _ => false }, "and why")
+  h.cmd(CoreCmd::RetrySession)
+  debug_assert(phase(h) == "signed_out" && h.pending_revocations() == 1, "queued, then signed out: " + phase(h))
+}
+
+test "session: a sign-in given up whose credential nothing could end is in doubt, not signed out" {
+  let h = ss_coded("{\"challenge_id\":\"ch_1\"}")
+  h.cmd(CoreCmd::VerifyEmailCode("123456"))
+  h.cmd(CoreCmd::CancelSignIn)
+  debug_assert(phase(h) == "signed_out", "given up")
+  h.vault_fails.push("quarantine")
+  debug_assert(h.respond("POST", SS_VERIFY, 200, session_json("s_a", "bearer-a")) && phase(h) == "signed_out", "its answer late")
+  debug_assert(h.fail("POST", SR_LOGOUT, "offline") && phase(h) == "indeterminate", "in doubt: " + phase(h))
+  h.cmd(CoreCmd::RetrySession)
+  debug_assert(phase(h) == "signed_out" && h.pending_revocations() == 1, "settled")
+}
+
+test "session: two credentials nothing could end: Try again reads the session once both are settled" {
+  let h = ss_started()
+  for _ in 0..<2 {
+    h.cmd(CoreCmd::RequestEmailCode("lin@example.com"))
+    ss_sent(h, "{\"challenge_id\":\"ch_1\"}")
+    h.cmd(CoreCmd::VerifyEmailCode("123456"))
+    h.cmd(CoreCmd::CancelSignIn)
+  }
+  for s in ["a", "b"] {
+    h.vault_fails.push("quarantine")
+    debug_assert(h.respond("POST", SS_VERIFY, 200, session_json("s_" + s, "bearer-" + s)), "a sign-in given up, answered late")
+    debug_assert(h.fail("POST", SR_LOGOUT, "offline"), "nor the server")
+  }
+  debug_assert(phase(h) == "indeterminate" && ss_held(h) == 2, "both in doubt: \{phase(h)}, \{ss_held(h)}")
+  h.vault_fails.push("quarantine")
+  h.vault_fails.push("quarantine")
+  let reads = h.vault_reads
+  h.cmd(CoreCmd::RetrySession)
+  debug_assert(h.respond("POST", SR_LOGOUT, 200, "{\"signed_out\":true}") && h.vault_reads == reads, "one settled: the other is waited for")
+  debug_assert(h.respond("POST", SR_LOGOUT, 200, "{\"signed_out\":true}") && phase(h) == "signed_out", "both: " + phase(h))
+}
+
+// --- Trying again ----------------------------------------------------------------------------------------------------
+
+test "session: Try again after a store that could not be read shows no session before the server's answer" {
+  let h = FakeHost::new(test_host_info())
+  h.seed_credential("bearer-1", "s_1", "u_1", "lin@example.com")
+  h.vault_fault = Some(comma_protocol::ProblemCode::CredentialStoreUnreadable)
+  h.start()
+  debug_assert(phase(h) == "indeterminate", "not read")
+  h.vault_fault = None
+  h.cmd(CoreCmd::RetrySession)
+  debug_assert(h.has_request("GET", SR_PATH) && h.gate() is None && phase(h) != "signed_in", "asked first: " + phase(h))
+  debug_assert(h.respond("GET", SR_PATH, 200, probe_json("s_1")) && phase(h) == "signed_in" && h.gate() is Some(_), "then signed in")
+  // (the app's start itself shows the kept session at once)
+  let w = FakeHost::new(test_host_info())
+  w.seed_credential("bearer-1", "s_1", "u_1", "lin@example.com")
+  w.start()
+  debug_assert(phase(w) == "signed_in" && w.has_request("GET", SR_PATH), "at the start: at once")
+}
+
+test "session recovery: signing out while a try is waited for lets the wait go; so does another answer" {
+  let h = sr_unreached()
+  h.advance(0L)
+  debug_assert(h.fail("GET", SR_PATH, "offline"), "the first try")
+  let _ = sr_timer(h)
+  h.cmd(CoreCmd::SignOut)
+  debug_assert(h.respond("GET", SR_PATH, 401, "{\"error\":\"unauthorized\"}") && phase(h) == "signed_out", "signed out")
+  let _ = h.respond("GET", "/v1/comma/auth/guest", 200, "{\"enabled\":false}")
+  debug_assert(h.timer_count() == 0, "no wait left: \{h.timer_count()}")
+  let asked = sa_count(h, "GET", SR_PATH)
+  h.advance(600000L)
+  h.cmd(CoreCmd::NetworkBack)
+  debug_assert(sa_count(h, "GET", SR_PATH) == asked, "nor asked")
+}

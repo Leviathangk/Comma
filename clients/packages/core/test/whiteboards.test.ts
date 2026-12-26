@@ -1,0 +1,397 @@
+import { CoreClient } from "@comma/core-kernel/client";
+import { Effect } from "effect";
+import { describe, expect, it } from "vitest";
+import {
+  FakeHost,
+  inProcessOpener,
+  json,
+  signedIn,
+  startTestCore,
+} from "../src/testing/index.ts";
+
+function setup(configureHost?: (host: FakeHost) => void) {
+  const host = new FakeHost();
+  configureHost?.(host);
+  const core = startTestCore(host);
+  const client = new CoreClient(inProcessOpener(core, host), {
+    schedule: () => undefined,
+  });
+  core.observeSession(signedIn("user-1"));
+  return { host, core, client };
+}
+
+describe("whiteboard core calls", () => {
+  it("reads a whiteboard, handles 404, and propagates server errors", async () => {
+    const { host, core, client } = setup();
+    host.api.on("GET", "/v1/comma/groups/grp_1/whiteboards/wb_1", () => ({
+      ...json(200, { board: { id: "wb_1", nodes: [] }, revision: "rev_1" }),
+      headers: [
+        ["content-type", "application/json"],
+        ["etag", '"rev_1"'],
+      ],
+    }));
+    host.api.on("GET", "/v1/comma/groups/grp_1/whiteboards/wb_missing", () =>
+      json(404, { error: "not_found" })
+    );
+    host.api.on("GET", "/v1/comma/groups/grp_1/whiteboards/wb_err", () =>
+      json(503, { error: "boom" })
+    );
+
+    try {
+      const ok = await client.call("whiteboard.get", {
+        groupId: "grp_1",
+        boardId: "wb_1",
+      });
+      expect(ok).toEqual({
+        kind: "ok",
+        board: { id: "wb_1", nodes: [] },
+        revision: "rev_1",
+      });
+
+      const missing = await client.call("whiteboard.get", {
+        groupId: "grp_1",
+        boardId: "wb_missing",
+      });
+      expect(missing).toEqual({ kind: "not_found" });
+
+      const failed = await client.call("whiteboard.get", {
+        groupId: "grp_1",
+        boardId: "wb_err",
+      });
+      expect(failed).toEqual({
+        kind: "error",
+        status: 503,
+        message: "HTTP 503",
+      });
+    } finally {
+      client.close();
+      core.close();
+    }
+  });
+
+  it("saves a whiteboard with If-Match, returns 412 conflict, and rejects empty revision", async () => {
+    const { host, core, client } = setup();
+    const seenIfMatch: string[] = [];
+    host.api.on("PUT", "/v1/comma/groups/grp_1/whiteboards/wb_1", (req) => {
+      const ifMatch =
+        req.headers?.find(([k]) => k.toLowerCase() === "if-match")?.[1] ?? "";
+      seenIfMatch.push(ifMatch);
+      if (ifMatch === '"rev_stale"') {
+        return {
+          ...json(412, {
+            error: "revision_conflict",
+            revision: "rev_remote",
+            board: { id: "wb_1", nodes: [{ id: "n_remote" }] },
+          }),
+          headers: [
+            ["content-type", "application/json"],
+            ["etag", '"rev_remote"'],
+          ],
+        };
+      }
+      return {
+        ...json(200, {
+          board: { id: "wb_1", nodes: [{ id: "n_ok" }] },
+          revision: "rev_2",
+        }),
+        headers: [
+          ["content-type", "application/json"],
+          ["etag", '"rev_2"'],
+        ],
+      };
+    });
+
+    try {
+      const emptyRev = await client.call("whiteboard.put", {
+        groupId: "grp_1",
+        boardId: "wb_1",
+        board: { id: "wb_1" },
+        ifMatch: "   ",
+      });
+      expect(emptyRev).toEqual({
+        kind: "error",
+        status: 428,
+        message: "Missing If-Match revision",
+      });
+      expect(seenIfMatch).toEqual([]);
+
+      const conflict = await client.call("whiteboard.put", {
+        groupId: "grp_1",
+        boardId: "wb_1",
+        board: { id: "wb_1" },
+        ifMatch: "rev_stale",
+      });
+      expect(conflict).toEqual({
+        kind: "conflict",
+        board: { id: "wb_1", nodes: [{ id: "n_remote" }] },
+        revision: "rev_remote",
+      });
+
+      const saved = await client.call("whiteboard.put", {
+        groupId: "grp_1",
+        boardId: "wb_1",
+        board: { id: "wb_1" },
+        ifMatch: "rev_remote",
+      });
+      expect(saved).toEqual({
+        kind: "ok",
+        board: { id: "wb_1", nodes: [{ id: "n_ok" }] },
+        revision: "rev_2",
+      });
+      expect(seenIfMatch).toEqual(['"rev_stale"', '"rev_remote"']);
+    } finally {
+      client.close();
+      core.close();
+    }
+  });
+
+  it("pins attachments, uploads and reads group files, and runs image ops", async () => {
+    const { host, core, client } = setup();
+    host.api.on(
+      "POST",
+      "/v1/comma/groups/grp_1/conversations/cnv1_t/messages/msg_1/attachments/0/workspace-file",
+      () => json(200, { path: "/uploads/pinned.png", name: "pinned.png", size: 42 })
+    );
+    host.api.on("POST", "/v1/comma/groups/grp_1/files", (req) => {
+      const contentType =
+        req.headers?.find(([k]) => k.toLowerCase() === "content-type")?.[1] ?? "";
+      expect(contentType).toContain("multipart/form-data; boundary=");
+      return json(200, { path: "/uploads/uploaded.png", name: "crop.png", size: 4 });
+    });
+    host.api.on("GET", "/v1/comma/groups/grp_1/files", (req) => {
+      const path = new URL(req.path, "http://x").searchParams.get("path");
+      if (path === "/uploads/uploaded.png") {
+        return {
+          status: 200,
+          headers: [["content-type", "image/png"]],
+          body: new Uint8Array([1, 2, 3, 4]),
+        };
+      }
+      return json(404, { error: "not_found" });
+    });
+    host.api.on(
+      "POST",
+      "/v1/comma/workspaces/ws_1/whiteboards/wb_1/image-ops",
+      (req) => {
+        const body = req.body as { action?: string };
+        expect(body.action).toBe("remove_bg");
+        return json(200, {
+          file_path: "/uploads/nobg.png",
+          mime_type: "image/png",
+          name: "nobg.png",
+          size: 128,
+          action: "remove_bg",
+          source_node_id: "n_1",
+          task_conversation_id: "cnv1_t",
+        });
+      }
+    );
+
+    try {
+      const pinned = await client.call("whiteboard.pinAttachment", {
+        groupId: "grp_1",
+        conversationId: "cnv1_t",
+        messageId: "msg_1",
+        attachmentIndex: 0,
+      });
+      expect(pinned).toEqual({
+        path: "/uploads/pinned.png",
+        name: "pinned.png",
+        size: 42,
+      });
+
+      const uploaded = await client.call("whiteboard.uploadFile", {
+        groupId: "grp_1",
+        fileName: "crop.png",
+        bytes: new Uint8Array([1, 2, 3, 4]),
+        mimeType: "image/png",
+      });
+      expect(uploaded).toEqual({
+        path: "/uploads/uploaded.png",
+        name: "crop.png",
+        size: 4,
+      });
+
+      const read = await client.call("whiteboard.readFile", {
+        groupId: "grp_1",
+        filePath: "/uploads/uploaded.png",
+      });
+      expect(read).toEqual({
+        bytes: new Uint8Array([1, 2, 3, 4]),
+        type: "image/png",
+      });
+
+      const missingFile = await client.call("whiteboard.readFile", {
+        groupId: "grp_1",
+        filePath: "/uploads/does-not-exist.png",
+      });
+      expect(missingFile).toBeNull();
+
+      const op = await client.call("whiteboard.runImageOp", {
+        workspaceId: "ws_1",
+        boardId: "wb_1",
+        client_request_id: "wb-op-1",
+        task_conversation_id: "cnv1_t",
+        action: "remove_bg",
+        source_node_id: "n_1",
+        source_file_path: "/uploads/uploaded.png",
+        source_title: "Photo",
+      });
+      expect(op).toEqual({
+        file_path: "/uploads/nobg.png",
+        mime_type: "image/png",
+        name: "nobg.png",
+        size: 128,
+        action: "remove_bg",
+        source_node_id: "n_1",
+        task_conversation_id: "cnv1_t",
+      });
+    } finally {
+      client.close();
+      core.close();
+    }
+  });
+
+  it("streams video uploads via raw PUT and delegates Apple image transcoding to host.transcodeImage", async () => {
+    const { host, core, client } = setup((h) => {
+      h.transcodeImage = (input) =>
+        Effect.succeed({
+          bytes: new Uint8Array([255, 216, 255]),
+          name: input.name.replace(/\.heic$/i, ".jpg"),
+          mediaType: "image/jpeg",
+        });
+    });
+    let seenPath = "";
+    host.api.on("PUT", "/v1/comma/groups/grp_1/files", (req) => {
+      seenPath = req.path;
+      return json(201, {
+        path: "/uploads/aaaaaaaaaaaaaaaaaaaaaa-IMG_4821.mov",
+        name: "IMG_4821.mov",
+        size: 4,
+      });
+    });
+
+    try {
+      const streamed = await client.call("whiteboard.uploadFileStream", {
+        groupId: "grp_1",
+        fileName: "IMG_4821.mov",
+        bytes: new Uint8Array([0, 0, 0, 20]),
+        mimeType: "video/quicktime",
+      });
+      expect(seenPath).toContain("name=IMG_4821.mov&size=4");
+      expect(streamed).toEqual({
+        path: "/uploads/aaaaaaaaaaaaaaaaaaaaaa-IMG_4821.mov",
+        name: "IMG_4821.mov",
+        size: 4,
+      });
+
+      const transcoded = await client.call("whiteboard.transcodeImage", {
+        bytes: new Uint8Array([0, 0, 0, 24]),
+        name: "IMG_0001.heic",
+        mediaType: "image/heic",
+      });
+      expect(transcoded).toEqual({
+        bytes: new Uint8Array([255, 216, 255]),
+        name: "IMG_0001.jpg",
+        mediaType: "image/jpeg",
+      });
+    } finally {
+      client.close();
+      core.close();
+    }
+  });
+
+  it("exports trimmed video clips and normalizes Apple images via backend endpoints", async () => {
+    const { host, core, client } = setup();
+    host.api.on(
+      "POST",
+      "/v1/comma/workspaces/ws_1/whiteboards/wb_1/video-export",
+      (req) => {
+        const body = req.body as {
+          task_conversation_id: string;
+          source_file_path: string;
+          source_title?: string;
+          trim_start_ms: number;
+          trim_end_ms: number;
+          muted: boolean;
+          playback_rate: number;
+        };
+        expect(body.task_conversation_id).toBe("cnv1_t");
+        expect(body.source_file_path).toBe("/uploads/clip.mov");
+        expect(body.source_title).toBe("Clip");
+        expect(body.trim_start_ms).toBe(2000);
+        expect(body.trim_end_ms).toBe(8000);
+        expect(body.muted).toBe(true);
+        expect(body.playback_rate).toBe(1.5);
+        return json(200, {
+          file_path: "/uploads/exported-clip.mp4",
+          mime_type: "video/mp4",
+          name: "exported-clip.mp4",
+          size: 8192,
+          duration_ms: 4000,
+        });
+      }
+    );
+    host.api.on(
+      "POST",
+      "/v1/comma/workspaces/ws_1/whiteboards/wb_1/media-normalize",
+      (req) => {
+        const contentType =
+          req.headers?.find(([k]) => k.toLowerCase() === "content-type")?.[1] ?? "";
+        expect(contentType).toBe("image/heic");
+        expect(req.path).toContain("task_conversation_id=cnv1_t");
+        expect(req.path).toContain("name=IMG_9999.heic");
+        return json(200, {
+          file_path: "/uploads/normalized.jpg",
+          mime_type: "image/jpeg",
+          name: "normalized.jpg",
+          size: 4096,
+          natural_w: 1600,
+          natural_h: 1200,
+        });
+      }
+    );
+
+    try {
+      const exported = await client.call("whiteboard.exportVideo", {
+        workspaceId: "ws_1",
+        boardId: "wb_1",
+        task_conversation_id: "cnv1_t",
+        source_file_path: "/uploads/clip.mov",
+        source_title: "Clip",
+        trim_start_ms: 2000,
+        trim_end_ms: 8000,
+        muted: true,
+        playback_rate: 1.5,
+        format: "mp4",
+      });
+      expect(exported).toEqual({
+        file_path: "/uploads/exported-clip.mp4",
+        mime_type: "video/mp4",
+        name: "exported-clip.mp4",
+        size: 8192,
+        duration_ms: 4000,
+      });
+
+      const normalized = await client.call("whiteboard.normalizeMedia", {
+        workspaceId: "ws_1",
+        boardId: "wb_1",
+        taskConversationId: "cnv1_t",
+        fileName: "IMG_9999.heic",
+        bytes: new Uint8Array([0, 0, 0, 24]),
+        mimeType: "image/heic",
+      });
+      expect(normalized).toEqual({
+        file_path: "/uploads/normalized.jpg",
+        mime_type: "image/jpeg",
+        name: "normalized.jpg",
+        size: 4096,
+        natural_w: 1600,
+        natural_h: 1200,
+      });
+    } finally {
+      client.close();
+      core.close();
+    }
+  });
+});

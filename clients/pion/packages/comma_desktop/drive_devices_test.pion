@@ -1,0 +1,241 @@
+// Drive's devices by name through the whole chain: what the node says of its peers, its files and their versions, to the
+// names the preview, the versions, the kept version's notice and the filter show. The node is the stand-in of
+// drive_delete_test.pion, over a folder of this test's own.
+
+import "comma_app"
+import "comma_app_state"
+import "signals"
+import "view"
+
+// (a node of this computer, Lin-Mac, a device named by its key and one a zone names; notes.md is held by three in three
+// versions, keep.md is from a device no peer names)
+fn ddv_rig(w : World) -> DdRig {
+  let r = dd_rig(w)
+  let _ = fs_write(w, r.dir + "/node/peers", "p1  key:own, key:qmpmjtrw6wzzyyxx  connected\np2  lin-studio@team.example  connected\np3  (untrusted)  idle\n")
+  let _ = fs_write(w, r.dir + "/node/said",
+    "/notes.md/s/key:own/lin-studio@team.example/\n/notes.md/s/\"versions\":1/\"versions\":3/\n" +
+    "/keep.md/s/key:own/key:7fme4gjwohaabbcc/\n")
+  let _ = fs_write(w, r.dir + "/node/versions",
+    "comma-drive/notes.md  3 versions\n" +
+    "    6019afd609cb9521   file               20  seq 9      lin-studio\n" +
+    "    9988aabbccddeeff   file               21  seq 7      key:qmpmjtrw6w\n" +
+    "    aa88aabbccddeeff   file               22  seq 5      key:own\n")
+  r.st.device_name = "Lin-Mac"
+  r.link.send(SynchCmd::Refresh)
+  dd_settle(w, r)
+  r
+}
+
+fn ddv_labels(r : DdRig) -> Array[String] {
+  let out : Array[String] = []
+  for d in signals::untracked(fn() { r.m.ui.drive_local.get().devices }) {
+    out.push(d.id + "=" + d.label + (if d.current { "*" } else { "" }))
+  }
+  out
+}
+
+fn ddv_words(r : DdRig) -> String {
+  let out : Array[String] = []
+  for d in r.t.drawn() {
+    if d.words != "" {
+      out.push(d.words)
+    }
+  }
+  out.join("|")
+}
+
+fn ddv_shows(r : DdRig, words : String) -> Bool {
+  ddv_words(r).contains(words)
+}
+
+test "P-680 Drive devices: this computer by its name, one by its key's first ten, one in the zone without it; a file's device no peer names too" (w : World) {
+  if desktop_os() == DesktopOs::Windows { return }
+  let r = ddv_rig(w)
+  debug_assert(ddv_labels(r) == ["key:own=Lin-Mac*", "key:qmpmjtrw6wzzyyxx=qmpmjtrw6w", "lin-studio@team.example=lin-studio", "key:7fme4gjwohaabbcc=7fme4gjwoh"], ddv_labels(r).join(","))
+  r.st.device_name = ""
+  r.link.send(SynchCmd::Refresh)
+  dd_settle(w, r)
+  debug_assert(ddv_labels(r)[0] == "key:own=This Mac*", "a computer with no name: " + ddv_labels(r)[0])
+  // (the listing refused: the files listed before stay, their devices with them)
+  let _ = fs_write(w, r.dir + "/node/no-list", "1")
+  r.link.send(SynchCmd::Refresh)
+  dd_settle(w, r)
+  debug_assert(r.st.node_status == "error" && dd_listed(r, "synch:comma-drive:keep.md"), "the listing refused, the list kept: " + r.st.node_status)
+  debug_assert(ddv_labels(r).contains("key:7fme4gjwohaabbcc=7fme4gjwoh"), "its device still named: " + ddv_labels(r).join(","))
+  dd_done(w, r)
+}
+
+test "P-680 Drive devices: the first listing refused, this computer and its peers are known all the same, and a version is told by its device's whole origin" (w : World) {
+  if desktop_os() == DesktopOs::Windows { return }
+  let r = ddv_rig(w)
+  // (as before anything was listed)
+  r.st.devices.clear()
+  r.st.listed_files.clear()
+  r.st.listed_said = Map::new()
+  let _ = fs_write(w, r.dir + "/node/no-list", "1")
+  r.link.send(SynchCmd::Refresh)
+  dd_settle(w, r)
+  debug_assert(r.st.node_status == "error", "the listing refused: " + r.st.node_status)
+  debug_assert(ddv_labels(r) == ["key:own=Lin-Mac*", "key:qmpmjtrw6wzzyyxx=qmpmjtrw6w", "lin-studio@team.example=lin-studio"], ddv_labels(r).join(","))
+  debug_assert(r.st.attested_origin("key:qmpmjtrw6w") == "key:qmpmjtrw6wzzyyxx", "a peer by its prefix")
+  debug_assert(r.st.attested_origin("key:nobody") == "key:nobody" && r.st.attested_origin("") == "", "one of no known device as it is; none is no device")
+  dd_done(w, r)
+}
+
+test "P-680 Drive devices: the preview, each version, the kept version's notice and the filter name them so" (w : World) {
+  if desktop_os() == DesktopOs::Windows { return }
+  let r = ddv_rig(w)
+  let id = "synch:comma-drive:notes.md"
+  r.b.act(comma_app_state::AppAction::PreviewFile(Some(id)))
+  dd_settle(w, r)
+  dd_settle(w, r)
+  let vers = signals::untracked(fn() { r.m.ui.drive_local.get().versions_of(id) })
+  let ids : Array[String] = []
+  for v in vers {
+    ids.push(v.device_id)
+  }
+  debug_assert(ids == ["lin-studio@team.example", "key:qmpmjtrw6wzzyyxx", "key:own"], "each version by its device's whole origin: " + ids.join(","))
+  for label in ["lin-studio", "qmpmjtrw6w", "Lin-Mac"] {
+    debug_assert(r.t.query(view::Role::Button, label~) is Some(_), "a version's row: " + label)
+  }
+  debug_assert(!ddv_shows(r, "key:") && !ddv_shows(r, "@team.example"), "no raw origin on the page: " + ddv_words(r))
+  // (this computer's own version is said as one's own, not offered to be kept)
+  r.t.click(view::Role::Button, label="Lin-Mac")
+  r.t.run_shown(200.0)
+  debug_assert(ddv_shows(r, comma_app::msg("drive_versions_yours")) && r.t.query(view::Role::Button, label=comma_app::msg("drive_versions_keep")) is None, "Your version")
+  r.t.click(view::Role::Button, label="qmpmjtrw6w")
+  r.t.run_shown(200.0)
+  r.m.ui.notice.set(None)
+  r.t.click(view::Role::Button, label=comma_app::msg("drive_versions_keep"))
+  dd_settle(w, r)
+  debug_assert(dd_calls(w, r, "adopt") == ["adopt path --select origin=key:qmpmjtrw6wzzyyxx comma-drive/notes.md"], "kept by its whole origin: " + dd_calls(w, r, "adopt").join(","))
+  match signals::untracked(fn() { r.m.ui.notice.get() }) {
+    Some(n) => debug_assert(n.said == "drive_versions_kept_title" && n.said_args == [("device", "qmpmjtrw6w")], "said: " + n.said)
+    None => debug_assert(false, "said")
+  }
+  // (the preview's Device, of a file from a device no peer names)
+  r.b.act(comma_app_state::AppAction::PreviewFile(Some("synch:comma-drive:keep.md")))
+  dd_settle(w, r)
+  debug_assert(ddv_shows(r, "7fme4gjwoh") && !ddv_shows(r, "key:"), "Device: " + ddv_words(r))
+  // (the filter's devices: this one said as This device)
+  r.t.click(view::Role::Button, label=comma_app::msg("drive_filters"))
+  r.t.run_shown(400.0)
+  r.t.click(view::Role::MenuItem, label=comma_app::msg("drive_device_filter_label"))
+  r.t.run_shown(400.0)
+  for words in [comma_app::msg("drive_device_this_mac"), "qmpmjtrw6w", "lin-studio", "7fme4gjwoh"] {
+    debug_assert(ddv_shows(r, words), "in the filter: " + words + " of " + ddv_words(r))
+  }
+  debug_assert(!ddv_shows(r, "key:") && !ddv_shows(r, "@team.example"), "no raw origin in the filter")
+  dd_done(w, r)
+}
+
+test "P-679 Drive upload retry: a file its node could not write goes, tried again from another folder, to the folder it was begun for" (w : World) {
+  if desktop_os() == DesktopOs::Windows { return }
+  let r = dd_rig(w)
+  r.b.act(comma_app_state::AppAction::OpenDrivePath(["sub"]))
+  let _ = proc_exec_capture(w, ["/bin/chmod", "555", r.dir + "/root/sub"])
+  r.b.picked(comma_app_state::PickFor::PickUpload, [("plan.md", "# plan".to_bytes())])
+  dd_settle(w, r)
+  let _ = proc_exec_capture(w, ["/bin/chmod", "755", r.dir + "/root/sub"])
+  let rows = signals::untracked(fn() { r.m.ui.transfers.get() })
+  debug_assert(rows.length() == 1 && rows[0].stage is comma_app_state::TransferStage::Refused(_), "refused by the folder")
+  r.b.act(comma_app_state::AppAction::OpenDrivePath([]))
+  dd_settle(w, r)
+  r.t.click(view::Role::Button, label=comma_app::msg("drive_transfer_retry"))
+  dd_settle(w, r)
+  debug_assert(fs_read(w, r.dir + "/root/sub/plan.md").unwrap_or("") == "# plan", "in the folder it was begun for")
+  debug_assert(!fs_exists(w, r.dir + "/root/plan.md"), "not in the one Drive shows")
+  dd_done(w, r)
+}
+
+fn ddv_versions(r : DdRig, id : String) -> String {
+  let out : Array[String] = []
+  for v in signals::untracked(fn() { r.m.ui.drive_local.get().versions_of(id) }) {
+    out.push(v.device_id + " \{v.seq}")
+  }
+  out.join(",")
+}
+
+// (the versions as the panel shows them from its top: each device's name, "*" where Current stands on its row)
+fn ddv_rows(r : DdRig, names : Array[String]) -> String {
+  let current = comma_app::msg("drive_versions_current")
+  let tops : Array[Double] = []
+  for d in r.t.drawn() {
+    if d.words == current { tops.push(d.y + d.h / 2.0) }
+  }
+  let rows : Array[(Double, String)] = []
+  for name in names {
+    match r.t.query(view::Role::Button, label=name) {
+      Some(b) => {
+        let (_, y, _, h) = b.rect
+        let mut said = name
+        for top in tops {
+          if top >= y && top <= y + h { said = said + "*" }
+        }
+        let mut at = rows.length()
+        while at > 0 && rows[at - 1].0 > y { at = at - 1 }
+        rows.insert(at, (y, said))
+      }
+      None => ()
+    }
+  }
+  let out : Array[String] = []
+  for row in rows { out.push(row.1) }
+  out.join(",")
+}
+
+test "P-695 Drive versions: the copy listed first and marked Current, the others newest first; listed from another device with other contents, read again" (w : World) {
+  if desktop_os() == DesktopOs::Windows { return }
+  let r = ddv_rig(w)
+  let id = "synch:comma-drive:notes.md"
+  let names = ["lin-studio", "qmpmjtrw6w", "Lin-Mac"]
+  let said = fn(origin : String, root : String) {
+    let _ = fs_write(w, r.dir + "/node/said", "/notes.md/s|key:own|" + origin + "|\n/notes.md/s/\"versions\":1/\"versions\":3,\"content_root\":\"" + root + "\"/\n")
+  }
+  // (the node says them in no order Drive shows: the listed one, the peer's, is neither its first nor its newest)
+  let _ = fs_write(w, r.dir + "/node/versions",
+    "comma-drive/notes.md  3 versions\n" +
+    "    aa88aabbccddeeff   file               22  seq 5      key:own\n" +
+    "    9988aabbccddeeff   file               21  seq 7      key:qmpmjtrw6w\n" +
+    "    6019afd609cb9521   file               20  seq 9      lin-studio\n")
+  said("key:qmpmjtrw6wzzyyxx", "9988aabbccddeeff")
+  r.link.send(SynchCmd::Refresh)
+  dd_settle(w, r)
+  r.b.act(comma_app_state::AppAction::PreviewFile(Some(id)))
+  dd_settle(w, r)
+  dd_settle(w, r)
+  debug_assert(ddv_versions(r, id) == "key:qmpmjtrw6wzzyyxx 7,lin-studio@team.example 9,key:own 5", "as shown: " + ddv_versions(r, id))
+  debug_assert(ddv_rows(r, names) == "qmpmjtrw6w*,lin-studio,Lin-Mac", "the rows: " + ddv_rows(r, names))
+  // (the copy shown is the one picked at first)
+  debug_assert(r.t.query(view::Role::Button, label=comma_app::msg("drive_versions_keep")) is Some(_), "the peer's copy picked")
+  // (listed again as it was: nothing to read again)
+  let asked = dd_calls(w, r, "status").length()
+  r.link.send(SynchCmd::Refresh)
+  dd_settle(w, r)
+  debug_assert(dd_calls(w, r, "status").length() == asked, "the same contents: not read again")
+  // (this computer's copy listed now: read again, while the preview stays open)
+  said("key:own", "aa88aabbccddeeff")
+  r.link.send(SynchCmd::Refresh)
+  dd_settle(w, r)
+  dd_settle(w, r)
+  debug_assert(dd_calls(w, r, "status").length() == asked + 1, "read once for the new contents: \{dd_calls(w, r, "status").length() - asked}")
+  debug_assert(ddv_versions(r, id) == "key:own 5,lin-studio@team.example 9,key:qmpmjtrw6wzzyyxx 7", "as shown now: " + ddv_versions(r, id))
+  debug_assert(ddv_rows(r, names) == "Lin-Mac*,lin-studio,qmpmjtrw6w", "the rows now: " + ddv_rows(r, names))
+  debug_assert(ddv_shows(r, comma_app::msg("drive_versions_yours")), "this computer's copy picked")
+  dd_done(w, r)
+}
+
+test "P-695 Drive versions: any device behind a copy lists it, a deletion counts as a copy, copies of one number stay as the node said them, none listed is newest first" {
+  let of = fn(root : String, seq : Int64, attestors : Array[String]) -> SynchParsedVersion {
+    SynchParsedVersion::{ root, kind: if root == "" { "tombstone" } else { "file" }, size: 1L, seq, attestors }
+  }
+  let copies = [of("a", 3L, ["lin-air"]), of("b", 8L, ["lin-studio"]), of("", 8L, ["key:qmpmjtrw6w"]), of("c", 1L, ["lin-mini", "key:7fme4gjwoh"]), of("d", 9L, ["lin-book"])]
+  let order = fn(listed : String) -> String {
+    let out : Array[String] = []
+    for v in versions_as_shown(copies, listed) { out.push(if v.root == "" { "gone" } else { v.root }) }
+    out.join(",")
+  }
+  debug_assert(order("key:7fme4gjwohaabbcc") == "c,d,b,gone,a", "listed by its second device: " + order("key:7fme4gjwohaabbcc"))
+  debug_assert(order("key:qmpmjtrw6wzzyyxx") == "gone,d,b,a,c", "a deletion listed: " + order("key:qmpmjtrw6wzzyyxx"))
+  debug_assert(order("") == "d,b,gone,a,c", "none listed: " + order(""))
+}

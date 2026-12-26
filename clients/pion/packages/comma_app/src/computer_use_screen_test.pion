@@ -1,38 +1,51 @@
-// The computer-use card over the chat (WorkerComputerUseScreen.tsx, ScreenStreamWindow.tsx) over a port scripted here:
-// off by default; on, the open chat's working Worker's session in its corner once its picture plays; closed, it stays
-// closed for that session and comes back with the next; open in the side panel, the screen lives there and the card
-// goes; it drags inside the route; it only looks (no Control asked, nothing sent); another chat lets it go.
+// The inline computer-use preview at the bottom of the open chat (`computer_use_inline_card`) over a port scripted
+// here: off by default; on, the open chat's working Worker's session inline in the chat column once its picture plays
+// (zero height while connecting); collapsed by default (64pt), morphing smoothly into expanded and back over the same
+// single ScreenLook without disconnecting; Show window triggers ScreenWindows.show; Open in side panel opens the right
+// sidebar and hides the preview until the sidebar closes; leaving the chat or turning off the switch lets the look go.
 
 import "comma_app_state"
 import "comma_i18n"
+import "comma_tokens"
 import "comma_ui"
 import "json"
 import "signals"
 import "ui"
 import "view"
 
-// What the scripted port was asked: the looks opened (device, screen, apps), how many were let go, Watch or Control
-// asked of them, the sidebar's own views mounted (their screen and apps); how the open look stands.
 struct CuPort {
   showing : signals::Signal[Option[ScreenTarget]]
   looks : Array[(String, String, Array[String])]
-  mut gone : Int
-  mounts : Array[(String, Array[String])]
+  // The Task each was of ("" a computer's own), and what a card asked of its view (Control or Watch).
+  tasks : Array[String]
   chosen : Array[Bool]
+  mut gone : Int
+  mut retries : Int
+  compacts : Array[() -> Double]
+  rooms : Array[(Double, Double)]
+  mounts : Array[(String, Array[String])]
   now : signals::Signal[ScreenNow]
-  control : signals::Signal[Bool]
-  refused : signals::Signal[String]
-  // A device's name as its station lists it (None: not listed), whether it is gone (not listed, its look trying it
-  // anew); Control said back only as the test says (`slow`).
   listed : signals::Signal[Option[String]]
   gone_now : signals::Signal[Bool]
-  mut slow : Bool
-  // A station from before: Control asked is not what its view wants (`choose` says false).
-  mut keeps : Bool
+  ratio : Double
 }
 
-fn cu_port() -> CuPort {
-  CuPort::{ showing: signals::signal(None), looks: [], gone: 0, mounts: [], chosen: [], now: signals::signal(ScreenNow::ScreenConnecting), control: signals::signal(false), refused: signals::signal(""), listed: signals::signal(None), gone_now: signals::signal(false), slow: false, keeps: false }
+fn cu_port(ratio~ : Double = 1.6) -> CuPort {
+  CuPort::{
+    showing: signals::signal(None),
+    looks: [],
+    tasks: [],
+    chosen: [],
+    gone: 0,
+    retries: 0,
+    compacts: [],
+    rooms: [],
+    mounts: [],
+    now: signals::signal(ScreenNow::ScreenConnecting),
+    listed: signals::signal(None),
+    gone_now: signals::signal(false),
+    ratio,
+  }
 }
 
 fn CuPort::port(self : CuPort) -> ScreenPort {
@@ -49,31 +62,28 @@ fn CuPort::port(self : CuPort) -> ScreenPort {
     copied: fn(_d : String) { (0, false) },
     press: fn(_d : String, _s : String, _action : String) { () },
     shutdown: fn(_d : String, _s : String, _i : String, done : (Bool) -> Unit) { done(false) },
+    carry: fn(_d : String, _t : Bool) { () },
     facts: fn(_d : String) { screen_facts_none() },
     debug: None,
     asks: None,
-    look: fn(slot : view::View, device : String, screen : String, apps : Array[String]) {
+    peek: fn(_s : view::View, _d : String, _x : comma_app_state::ListedDevice) { screen_peeked_none() },
+    look: fn(slot : view::View, device : String, task : String, screen : String, apps : Array[String], opt : ScreenLookOpt) {
+      self.tasks.push(task)
       self.looks.push((device, screen, apps))
+      self.rooms.push(opt.room)
+      self.compacts.push(opt.compact)
       let _ = slot.owns(fn() { self.gone += 1 })
       Some(ScreenLook::{
         showing: fn() { self.showing.get() },
         now: fn() { self.now.get() },
-        ratio: fn() { 1.6 },
-        control: fn() { self.control.get() },
-        choose: fn(on : Bool) {
-          self.chosen.push(on)
-          if self.keeps {
-            return false
-          }
-          if !self.slow || !on {
-            self.control.set(on)
-          }
-          true
-        },
-        refused: fn() { self.refused.get() },
-        can: fn() { true },
+        ratio: fn() { self.ratio },
+        control: fn() { false },
+        choose: fn(on : Bool) { self.chosen.push(on); false },
+        refused: fn() { "" },
+        can: fn() { false },
         listed: fn() { self.listed.get() },
         gone: fn() { self.gone_now.get() },
+        retry: fn() { self.retries += 1 },
       })
     },
   }
@@ -83,7 +93,6 @@ fn cu_json(v : json::Json) -> String {
   match json::stringify(v) { Ok(s) => s; Err(_) => "{}" }
 }
 
-// One computer-use step of `dev_mac` (its call and its result) as a Worker's history carries it.
 fn cu_rec(index : Int, action : String, apps : Array[String]) -> Array[comma_app_state::SessionHistoryRichRecord] {
   let id = "call_" + index.to_string()
   let xs : Array[json::Json] = []
@@ -111,19 +120,25 @@ fn cu_feed(m : comma_app_state::AppModel, steps : Array[Array[comma_app_state::S
   m.more.computer_use_history_rich.set(Some(comma_app_state::SessionHistoryRichFeed::{ conversation: "t1", participant: part, records: rs, recent_records: [], live_records: [], clock_offset_ms: 0L, stream_status: "live", loading: false, has_more: false, next_before: "", error: "" }))
 }
 
-fn cu_app(cp : CuPort, on~ : Bool = true) -> (comma_app_state::AppModel, ui::Tester, Array[comma_app_state::Effect]) {
+fn cu_app(cp : CuPort, on~ : Bool = true, windows~ : Option[ScreenWindows] = None) -> (comma_app_state::AppModel, ui::Tester, Array[comma_app_state::Effect]) {
   set_locale(comma_i18n::Locale::En)
   comma_ui::set_dark(Some(false))
   ui::set_pointing(None)
+  set_screen_windows(windows)
   set_screen_view(Some(cp.port()))
-  let m = comma_app_state::AppModel::new(tasks=[])
+  let tasks = [
+    comma_app_state::TaskItem::{ id: "t1", title: "Task 1", state: comma_app_state::TaskState::InProgress, assignee: "u_lin", priority: 2, updated_ms: 1788564963000L, report: "" },
+    comma_app_state::TaskItem::{ id: "t2", title: "Task 2", state: comma_app_state::TaskState::InProgress, assignee: "u_lin", priority: 2, updated_ms: 1788564963000L, report: "" },
+  ]
+  let m = comma_app_state::AppModel::new(tasks~)
   m.user_id.set("u_lin")
+  m.ui.workspace_id.set("ws-lin")
   if on {
     let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("computerUseScreenEnabled", "true"))))
   }
   let fx : Array[comma_app_state::Effect] = []
   m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
-  let _ = m.dispatch(comma_app_state::AppAction::Navigate(comma_app_state::Route::Chat("t1")))
+  let _ = m.dispatch(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t1"))))
   m.more.participant_status.set(Some(comma_app_state::ParticipantStatusFeed::{ thread: "t1", participant_id: "p1", state: "active", issue: "", trigger: "", source: "", profile_id: "", credits: false, profile_name: "", reset_at_ms: 0L, updated_ms: 0L, exhaustion_scope: "", loop_wake: false, working_provider: "", waiting: false, wait_tool: "", wait_started_ms: 0L, working: [], actor_role: "worker", tool_name: "", tool_goal: "", tool_target: "" }))
   let t = ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
   t.run_for(600.0)
@@ -147,20 +162,27 @@ fn cu_card(t : ui::Tester, name : String) -> Option[(Double, Double, Double, Dou
   None
 }
 
-fn cu_hover_tap(t : ui::Tester, label : String) -> Unit {
-  match t.query(view::Role::Group, label="Safari") {
-    Some(n) => t.move_to(n.rect.0 + n.rect.2 * 0.5, n.rect.1 + n.rect.3 * 0.5)
-    None => ()
-  }
-  t.run_for(400.0)
-  match t.query(view::Role::Button, label~) {
-    Some(b) => t.tap(b.rect.0 + b.rect.2 * 0.5, b.rect.1 + b.rect.3 * 0.5)
-    None => abort("no " + label)
-  }
-  t.run_for(400.0)
+fn cu_rect(t : ui::Tester, label~ : String = "Safari") -> (Double, Double, Double, Double) {
+  match t.query(view::Role::Group, label~) { Some(n) => n.rect; None => abort("no card group " + label) }
 }
 
-test "computer-use card: off by default, nothing read, nothing looked at, no card" {
+fn cu_tap_btn(t : ui::Tester, label : String) -> Unit {
+  match t.query(view::Role::Button, label~) {
+    Some(b) => t.tap(b.rect.0 + b.rect.2 * 0.5, b.rect.1 + b.rect.3 * 0.5)
+    None => abort("no button " + label)
+  }
+  t.run_for(800.0)
+}
+
+fn cu_live(cp : CuPort, windows~ : Option[ScreenWindows] = None) -> (comma_app_state::AppModel, ui::Tester) {
+  let (m, t, _fx) = cu_app(cp, windows~)
+  cp.now.set(ScreenNow::ScreenLive)
+  cu_feed(m, [cu_rec(1, "start", ["Safari"])])
+  t.run_for(800.0)
+  (m, t)
+}
+
+test "computer-use inline preview: off by default, nothing read, nothing looked at, no card" {
   let cp = cu_port()
   let (m, t, fx) = cu_app(cp, on=false)
   cu_feed(m, [cu_rec(1, "start", ["Safari"])])
@@ -170,160 +192,121 @@ test "computer-use card: off by default, nothing read, nothing looked at, no car
   set_screen_view(None)
 }
 
-test "computer-use card: on, the Worker's history is read and its session's app looked at, shown in the corner once it plays" {
+test "computer-use inline preview: hidden while connecting, mounted inline at 64pt collapsed height once live" {
   let cp = cu_port()
   let (m, t, fx) = cu_app(cp)
   debug_assert(cu_loads(fx) >= 1, "the Worker's history read")
   cu_feed(m, [cu_rec(1, "start", ["Safari"])])
   t.run_for(400.0)
   debug_assert(cp.looks.length() == 1 && cp.looks[0].0 == "dev_mac" && cp.looks[0].1 == "app" && cp.looks[0].2 == ["Safari"], "the app looked at")
-  debug_assert(cu_card(t, "Safari") is None, "connecting: not shown")
+  debug_assert(cp.tasks == [""], "a computer's own screen, no Task's sandbox")
+  debug_assert(cu_card(t, "Safari") is None, "connecting: hidden")
   cp.now.set(ScreenNow::ScreenLive)
   t.run_for(800.0)
-  debug_assert(cu_card(t, "Safari") is Some(_), "its name on the picture once it plays")
-  match t.query(view::Role::Group, label="Safari") {
-    // (the route's top end corner, xl in: under the window bar, 4 from the window's end)
-    Some(n) => debug_assert((n.rect.0 + n.rect.2 - (1440.0 - 4.0 - 16.0)).abs() < 1.0 && n.rect.2 == 320.0 && (n.rect.3 - 200.0).abs() < 1.0 && n.rect.1 < 80.0, "in the top end corner, 320 × 200: \{n.rect.0}, \{n.rect.1}, \{n.rect.2}, \{n.rect.3}")
-    None => abort("the card")
-  }
-  // (a later step of the same session: the same card, its view kept)
+  debug_assert(cu_card(t, "Safari") is Some(_), "shown once live")
+  let r = cu_rect(t)
+  // (inline inside chat column, centered in viewport rather than pinned to the top-right corner, 64pt collapsed height)
+  debug_assert((r.3 - comma_tokens::space_7xl).abs() < 1.0, "collapsed height is 64pt: \{r.3}")
+  debug_assert((r.2 - comma_tokens::width_xs).abs() < 1.0, "collapsed width is width_xs (384pt): \{r.2}")
+  debug_assert(r.0 > 200.0 && r.0 + r.2 < 1240.0, "left-aligned inside chat column: \{r.0}, \{r.2}")
+  debug_assert(cu_card(t, msg("remote_screen_preview_controlling_computer")) is Some(_), "collapsed shows controlling computer subtitle")
+  debug_assert(t.query(view::Role::Button, label=msg("remote_screen_close")) is None, "no close button")
+  // (a later step of the same session keeps the same look)
   cu_feed(m, [cu_rec(1, "start", ["Safari"]), cu_rec(2, "left_click", [])])
   t.run_for(400.0)
-  debug_assert(cp.looks.length() == 1 && cp.gone == 0, "the same view")
-  debug_assert(cp.chosen.length() == 0, "never driven")
+  debug_assert(cp.looks.length() == 1 && cp.gone == 0, "the same view kept")
   t.dispose()
   debug_assert(cp.gone == 1, "let go with the page")
   set_screen_view(None)
 }
 
-test "computer-use card: closed stays closed for its session, the next session shows it again" {
+test "computer-use inline preview: expand and collapse morph smoothly over one continuous stream without disconnecting" {
   let cp = cu_port()
-  let (m, t, _fx) = cu_app(cp)
-  cp.now.set(ScreenNow::ScreenLive)
-  cu_feed(m, [cu_rec(1, "start", ["Safari"])])
+  let (_m, t) = cu_live(cp)
+  let collapsed = cu_rect(t)
+  debug_assert((collapsed.3 - comma_tokens::space_7xl).abs() < 1.0, "starts collapsed at 64pt")
+  debug_assert((collapsed.2 - comma_tokens::width_xs).abs() < 1.0, "starts collapsed at width_xs (384pt): \{collapsed.2}")
+  // (expand via Expand preview button)
+  cu_tap_btn(t, msg("remote_screen_preview_expand"))
+  let expanded = cu_rect(t)
+  debug_assert(expanded.2 > collapsed.2 + 100.0, "expanded fills chat column width: \{expanded.2} vs \{collapsed.2}")
+  debug_assert((expanded.0 - collapsed.0).abs() < 1.0, "left edge stays anchored while expanding: \{expanded.0} vs \{collapsed.0}")
+  debug_assert(expanded.3 > 200.0 && expanded.3 <= 44.0 + 440.0 + 8.0 + 1.0, "expanded height within cap: \{expanded.3}")
+  debug_assert(cu_card(t, msg("remote_screen_preview_controlling_computer")) is None, "expanded hides collapsed subtitle")
+  debug_assert(cp.looks.length() == 1 && cp.gone == 0, "expand keeps the single live stream: looks=\{cp.looks.length()}, gone=\{cp.gone}")
+  debug_assert(t.query(view::Role::Button, label=msg("remote_screen_preview_collapse")) is Some(_), "collapse button visible")
+  debug_assert(t.query(view::Role::Button, label=msg("remote_screen_expand")) is Some(_), "side panel button visible")
+  // (collapse via Collapse preview button)
+  cu_tap_btn(t, msg("remote_screen_preview_collapse"))
+  let back = cu_rect(t)
+  debug_assert((back.3 - comma_tokens::space_7xl).abs() < 1.0, "collapsed back to 64pt: \{back.3}")
+  debug_assert((back.2 - comma_tokens::width_xs).abs() < 1.0, "collapsed back to 384pt: \{back.2}")
+  debug_assert(cu_card(t, msg("remote_screen_preview_controlling_computer")) is Some(_), "collapsed restores subtitle")
+  debug_assert(cp.looks.length() == 1 && cp.gone == 0, "collapse keeps the single live stream: looks=\{cp.looks.length()}, gone=\{cp.gone}")
+  // (clicking the collapsed bar body also expands)
+  t.tap(back.0 + back.2 * 0.4, back.1 + back.3 * 0.5)
   t.run_for(800.0)
-  cu_hover_tap(t, msg("remote_screen_close"))
-  debug_assert(cu_card(t, "Safari") is None && cp.gone == 1, "closed: gone, its view let go")
-  cu_feed(m, [cu_rec(1, "start", ["Safari"]), cu_rec(2, "left_click", [])])
-  t.run_for(400.0)
-  debug_assert(cu_card(t, "Safari") is None && cp.looks.length() == 1, "the same session: still closed")
-  cu_feed(m, [cu_rec(1, "start", ["Safari"]), cu_rec(2, "end", []), cu_rec(3, "start", ["Notes"])])
-  t.run_for(800.0)
-  debug_assert(cu_card(t, "Notes") is Some(_) && cp.looks.length() == 2, "the next session: shown again")
+  debug_assert(cu_rect(t).3 > 200.0 && cp.looks.length() == 1 && cp.gone == 0, "clicking bar body expands without reconnecting")
   t.dispose()
   set_screen_view(None)
 }
 
-fn cu_rect(t : ui::Tester) -> (Double, Double, Double, Double) {
-  match t.query(view::Role::Group, label="Safari") { Some(n) => n.rect; None => abort("the card") }
+test "computer-use inline preview: Show window triggers ScreenWindows.show in both collapsed and expanded states" {
+  let cp = cu_port()
+  let shown : Array[(String, comma_app_state::ScreenTab)] = []
+  let (_m, t) = cu_live(cp)
+  // (without ScreenWindows, no Show window button)
+  debug_assert(t.query(view::Role::Button, label=msg("window_show")) is None, "no Show window without host")
+  t.dispose()
+  let cp2 = cu_port()
+  let (_m2, t2) = cu_live(cp2, windows=Some(ScreenWindows::{
+    show: fn(k, tab, _w, _h) { shown.push((k, tab)) },
+    elsewhere: fn(_k) { false },
+    back: fn(_k) { () },
+  }))
+  // (collapsed: ArrowUpRightIcon triggers show without expanding the card)
+  cu_tap_btn(t2, msg("window_show"))
+  debug_assert(shown.length() == 1 && shown[0].1.device == "dev_mac" && shown[0].1.screen == "app" && shown[0].1.apps == ["Safari"], "collapsed Show window called")
+  debug_assert((cu_rect(t2).3 - comma_tokens::space_7xl).abs() < 1.0, "clicking Show window in collapsed bar does not expand")
+  // (expanded: Show window text button triggers show)
+  cu_tap_btn(t2, msg("remote_screen_preview_expand"))
+  cu_tap_btn(t2, msg("window_show"))
+  debug_assert(shown.length() == 2 && shown[1].1.device == "dev_mac", "expanded Show window called")
+  debug_assert(cp2.looks.length() == 1 && cp2.gone == 0, "single stream kept")
+  t2.dispose()
+  set_screen_windows(None)
+  set_screen_view(None)
 }
 
-fn cu_live(cp : CuPort) -> (comma_app_state::AppModel, ui::Tester) {
-  let (m, t, _fx) = cu_app(cp)
-  cp.now.set(ScreenNow::ScreenLive)
-  cu_feed(m, [cu_rec(1, "start", ["Safari"])])
-  t.run_for(800.0)
-  (m, t)
-}
-
-test "computer-use card: opened in the side panel it is that app's tab, no card; the display's tab hides nothing" {
+test "computer-use inline preview: Open in side panel opens the app tab and hides the preview until sidebar closes" {
   let cp = cu_port()
   let (m, t) = cu_live(cp)
-  // (the computer's display open beside the chat: another page, the card stays)
+  // (display tab in sidebar does not hide the app preview)
   m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenScreen("dev_mac", "display")))
   t.run_for(600.0)
-  debug_assert(cu_card(t, "Safari") is Some(_) && cp.gone == 0, "the display's tab: the card stays")
+  debug_assert(cu_card(t, "Safari") is Some(_) && cp.gone == 0, "display tab keeps preview")
   m.act(comma_app_state::AppAction::ToggleRightSidebar)
   t.run_for(600.0)
-  cu_hover_tap(t, msg("remote_screen_expand"))
-  debug_assert(m.screen_in_sidebar("dev_mac", ["Safari"]), "Safari's tab in the side panel")
-  debug_assert(cp.mounts.length() > 0 && cp.mounts[cp.mounts.length() - 1].0 == "app" && cp.mounts[cp.mounts.length() - 1].1 == ["Safari"], "the panel's own view of Safari alone")
-  // (the panel's own toolbar names Safari now: the card is the group of that name)
-  debug_assert(t.query(view::Role::Group, label="Safari") is None && cp.gone == 1, "no card, its view let go")
+  // (expand preview, then click Open in side panel)
+  cu_tap_btn(t, msg("remote_screen_preview_expand"))
+  cu_tap_btn(t, msg("remote_screen_expand"))
+  debug_assert(m.screen_in_sidebar("dev_mac", ["Safari"]), "Safari tab opened in side panel")
+  debug_assert(cp.mounts.length() > 0 && cp.mounts[cp.mounts.length() - 1].0 == "app" && cp.mounts[cp.mounts.length() - 1].1 == ["Safari"], "panel mounted Safari")
+  debug_assert(t.query(view::Role::Group, label="Safari") is None && cp.gone == 1, "inline preview hidden and look released")
+  // (closing right sidebar restores the preview)
   m.act(comma_app_state::AppAction::ToggleRightSidebar)
   t.run_for(800.0)
-  debug_assert(cu_card(t, "Safari") is Some(_) && cp.looks.length() == 2, "the panel closed: the card again")
-  debug_assert(cp.chosen.length() == 0, "the card asked no Control")
+  debug_assert(cu_card(t, "Safari") is Some(_) && cp.looks.length() == 2, "sidebar closed: preview restored")
   t.dispose()
   set_screen_view(None)
 }
 
-test "computer-use card: it drags, settles inside the route, and stays inside it as the window narrows" {
-  let cp = cu_port()
-  let (m, t) = cu_live(cp)
-  let before = cu_rect(t)
-  let (cx, cy) = (before.0 + before.2 * 0.5, before.1 + before.3 * 0.5)
-  t.drag(cx, cy, cx - 300.0, cy + 200.0)
-  t.run_for(800.0)
-  let after = cu_rect(t)
-  debug_assert((after.0 - (before.0 - 300.0)).abs() < 2.0 && (after.1 - (before.1 + 200.0)).abs() < 2.0, "where it was let go: \{after.0}, \{after.1}")
-  // (thrown past the window's end: settled back inside)
-  t.drag(after.0 + 10.0, after.1 + 10.0, 2000.0, after.1 + 10.0)
-  t.run_for(1200.0)
-  let kept = cu_rect(t)
-  debug_assert(kept.0 + kept.2 <= 1440.0, "inside: \{kept.0 + kept.2}")
-  // (to the start of the route, then the window narrowed: still inside, and it closes)
-  t.drag(kept.0 + 10.0, kept.1 + 10.0, -800.0, kept.1 + 10.0)
-  t.run_for(1200.0)
-  m.act(comma_app_state::AppAction::Resized(600.0, 600.0, 1000.0))
-  t.resize(600.0, 600.0)
-  t.run_for(800.0)
-  let small = cu_rect(t)
-  debug_assert(small.0 >= 0.0 && small.0 + small.2 <= 600.0 && small.1 >= 0.0 && small.1 + small.3 <= 600.0, "inside 600 × 600: \{small.0}, \{small.1}, \{small.2}, \{small.3}")
-  cu_hover_tap(t, msg("remote_screen_close"))
-  debug_assert(cu_card(t, "Safari") is None && cp.gone == 1, "closed")
-  t.dispose()
-  set_screen_view(None)
-}
-
-test "computer-use card: the app or the whole display; filling the route it is driven only as asked, and watches again as it leaves" {
-  let cp = cu_port()
-  let (m, t) = cu_live(cp)
-  cu_hover_tap(t, msg("remote_screen_desktop"))
-  debug_assert(cp.looks.length() == 2 && cp.looks[1].1 == "display" && cp.looks[1].2.length() == 0 && cp.gone == 1, "the whole display, a view of its own")
-  debug_assert(t.query(view::Role::Group, label=msg("remote_screen_desktop")) is Some(_), "named Desktop")
-  match t.query(view::Role::Group, label=msg("remote_screen_desktop")) { Some(n) => t.move_to(n.rect.0 + 20.0, n.rect.1 + 60.0); None => () }
-  t.run_for(400.0)
-  match t.query(view::Role::Button, label=msg("remote_screen_desktop")) { Some(b) => t.tap(b.rect.0 + b.rect.2 * 0.5, b.rect.1 + b.rect.3 * 0.5); None => abort("toggle") }
-  t.run_for(400.0)
-  debug_assert(cp.looks.length() == 3 && cp.looks[2].1 == "app" && cp.looks[2].2 == ["Safari"], "back to Safari's windows")
-  // (small, pressed and typed on: nothing asked)
-  let r = cu_rect(t)
-  t.tap(r.0 + r.2 * 0.5, r.1 + r.3 * 0.5)
-  debug_assert(cp.chosen.length() == 0 && t.query(view::Role::Button, label=msg("remote_screen_control")) is None, "small: no Control at all")
-  cu_hover_tap(t, msg("remote_screen_fullscreen"))
-  let (aw, ah) = router_room(m)
-  let full = match t.query(view::Role::Group, label="Safari") { Some(n) => n.rect; None => abort("card") }
-  debug_assert((full.2 - aw).abs() < 1.0 && (full.3 - ah).abs() < 1.0, "the route's whole: \{full.2} × \{full.3} of \{aw} × \{ah}")
-  debug_assert(t.query(view::Role::Button, label=msg("remote_screen_close")) is None, "filling: no Close")
-  match t.query(view::Role::Button, label=msg("remote_screen_control")) { Some(b) => t.tap(b.rect.0 + b.rect.2 * 0.5, b.rect.1 + b.rect.3 * 0.5); None => abort("Control") }
-  t.run_for(400.0)
-  let at = match t.query(view::Role::Button, label=msg("remote_screen_control")) { Some(n) => n.rect.0.to_string() + "," + n.rect.1.to_string(); None => "-" }
-  debug_assert(cp.chosen == [true], "Control asked: \{cp.chosen.length()} at \{at}")
-  // (the computer refuses: back to Watch, why said)
-  cp.refused.set("no")
-  cp.control.set(false)
-  t.run_for(400.0)
-  debug_assert(cu_card(t, msg("remote_screen_control_refused")) is Some(_), "why it was not let drive")
-  match t.query(view::Role::Button, label=msg("remote_screen_control")) { Some(b) => t.tap(b.rect.0 + b.rect.2 * 0.5, b.rect.1 + b.rect.3 * 0.5); None => abort("Control") }
-  t.run_for(400.0)
-  debug_assert(cp.chosen == [true, false, true], "asked again")
-  match t.query(view::Role::Button, label=msg("remote_screen_exit_fullscreen")) { Some(b) => t.tap(b.rect.0 + b.rect.2 * 0.5, b.rect.1 + b.rect.3 * 0.5); None => abort("exit") }
-  t.run_for(600.0)
-  debug_assert(cp.chosen == [true, false, true, false] && !cp.control.get(), "leaving the route's whole: Watch at once")
-  debug_assert(cu_rect(t).2 == 320.0, "small again")
-  t.dispose()
-  set_screen_view(None)
-}
-
-test "computer-use card: once shown it stays though its picture connects again, and still closes" {
+test "computer-use inline preview: once shown it stays across transient reconnects" {
   let cp = cu_port()
   let (_m, t) = cu_live(cp)
   cp.now.set(ScreenNow::ScreenConnecting)
   t.run_for(400.0)
-  debug_assert(cu_card(t, "Safari") is Some(_), "kept while it connects again")
-  cu_hover_tap(t, msg("remote_screen_close"))
-  debug_assert(cu_card(t, "Safari") is None && cp.gone == 1, "closed")
+  debug_assert(cu_card(t, "Safari") is Some(_), "kept while reconnecting")
   t.dispose()
   set_screen_view(None)
 }
@@ -337,163 +320,77 @@ fn cu_android(m : comma_app_state::AppModel) -> Unit {
   cu_feed(m, [[rec, comma_app_state::SessionHistoryRichRecord::{ ..rec, id: id + ":result", kind: "tool", event_kind: "result", tool_calls: [], call_id: id, is_tool_event: true, tool_name: "env.android", raw_json: "{}" }]])
 }
 
-test "computer-use card: a leased device shows only while its station lists it, by its listed name; refused, it says so" {
+test "computer-use inline preview: leased device shows listed name, opens leased screen in sidebar, and shows failure message" {
   let cp = cu_port()
   let (m, t, _fx) = cu_app(cp)
-  // (not listed: its look says it is gone, no card)
   cp.now.set(ScreenNow::ScreenFailed("unsupported"))
   cp.gone_now.set(true)
   cu_android(m)
   t.run_for(800.0)
-  debug_assert(cp.looks.length() == 1 && cp.looks[0].1 == "android:emu-1", "the device looked at")
-  debug_assert(cu_card(t, "emu-1") is None, "not listed: no card")
-  // (as its look makes a view anew: connecting, no longer gone)
-  cp.now.set(ScreenNow::ScreenConnecting)
-  cp.gone_now.set(false)
-  t.run_for(1200.0)
-  debug_assert(cu_card(t, "emu-1") is None, "looked at anew, nothing shown yet: no card")
-  // (it comes: listed, it plays, by its listed name)
+  debug_assert(cp.looks.length() == 1 && cp.looks[0].1 == "android:emu-1", "device looked at")
+  debug_assert(cu_card(t, "emu-1") is None, "gone: hidden")
   cp.listed.set(Some("Pixel 9"))
-  cp.now.set(ScreenNow::ScreenLive)
-  t.run_for(800.0)
-  debug_assert(cu_card(t, "Pixel 9") is Some(_), "listed: by its listed name")
-  // (another instance listed in its place: its name followed)
-  cp.listed.set(Some("Pixel 9 Pro"))
-  t.run_for(400.0)
-  debug_assert(cu_card(t, "Pixel 9 Pro") is Some(_), "the instance listed now")
-  // (connecting again while listed: kept)
-  cp.listed.set(None)
-  cp.now.set(ScreenNow::ScreenConnecting)
-  t.run_for(400.0)
-  debug_assert(cu_card(t, "Pixel 9 Pro") is Some(_), "connecting again: kept")
-  // (gone from the listing: no card)
-  cp.now.set(ScreenNow::ScreenFailed("unsupported"))
-  cp.gone_now.set(true)
-  t.run_for(400.0)
-  debug_assert(cu_card(t, "Pixel 9 Pro") is None, "no longer listed: no card")
-  m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenScreen("dev_mac", "android:emu-1")))
-  cp.listed.set(Some("Pixel 9"))
-  cp.now.set(ScreenNow::ScreenConnecting)
   cp.gone_now.set(false)
   cp.now.set(ScreenNow::ScreenLive)
   t.run_for(800.0)
-  debug_assert(cu_card(t, "Pixel 9") is Some(_), "back, though the side panel shows it too")
-  // (refused for good: the card stays and says it failed)
+  debug_assert(cu_card(t, "Pixel 9") is Some(_), "listed: shown by listed name")
+  debug_assert(cu_card(t, msg("remote_screen_preview_controlling_phone")) is Some(_), "leased phone shows controlling phone subtitle")
+  // (expand and verify Open in side panel opens the leased screen and hides inline card until sidebar closes)
+  cu_tap_btn(t, msg("remote_screen_preview_expand"))
+  cu_tap_btn(t, msg("remote_screen_expand"))
+  debug_assert(cp.mounts.length() > 0 && cp.mounts[cp.mounts.length() - 1].0 == "android:emu-1", "opened leased screen in sidebar")
+  debug_assert(m.screen_in_sidebar("dev_mac", [], screen="android:emu-1"), "leased screen in sidebar")
+  debug_assert(t.query(view::Role::Group, label="Pixel 9") is None && cp.gone == 1, "leased inline card hidden while in sidebar")
+  // (closing sidebar restores inline card still expanded; expanded failure shows remote_screen_failed + Try again calling retry())
+  m.act(comma_app_state::AppAction::ToggleRightSidebar)
+  t.run_for(800.0)
+  debug_assert(cu_card(t, "Pixel 9") is Some(_), "leased inline card restored after sidebar closes")
+  debug_assert(t.query(view::Role::Button, label=msg("remote_screen_preview_collapse")) is Some(_), "restored expanded after sidebar closes")
   cp.now.set(ScreenNow::ScreenFailed("screen_refused"))
   t.run_for(400.0)
-  debug_assert(cu_card(t, "Pixel 9") is Some(_) && cu_card(t, msg("remote_screen_failed")) is Some(_), "refused: said on the card")
+  debug_assert(cu_card(t, msg("remote_screen_failed")) is Some(_), "failure message shown")
+  cu_tap_btn(t, msg("remote_screen_retry"))
+  debug_assert(cp.retries == 1, "Try again invokes look.retry: \{cp.retries}")
   t.dispose()
   set_screen_view(None)
 }
 
-test "computer-use card: Control asked and taken back before the computer said: the ask is the person's, the drive the computer's" {
-  let cp = cu_port()
-  cp.slow = true
-  let (_m, t) = cu_live(cp)
-  cu_hover_tap(t, msg("remote_screen_fullscreen"))
-  let tap = fn(label : String) {
-    match t.query(view::Role::Button, label~) { Some(b) => t.tap(b.rect.0 + b.rect.2 * 0.5, b.rect.1 + b.rect.3 * 0.5); None => abort(label) }
-    t.run_for(300.0)
-  }
-  tap(msg("remote_screen_control"))
-  tap(msg("remote_screen_control"))
-  debug_assert(cp.chosen == [true, false] && !cp.control.get(), "asked, then taken back before it was said: \{cp.chosen.length()}")
-  // (asked again; refused: Watch, asked anew from there)
-  tap(msg("remote_screen_control"))
-  cp.refused.set("no")
-  t.run_for(300.0)
-  tap(msg("remote_screen_control"))
-  debug_assert(cp.chosen == [true, false, true, false, true], "refused: the next press asks again: \{cp.chosen.length()}")
-  // (leaving the route's whole while it waits: Watch at once)
-  tap(msg("remote_screen_exit_fullscreen"))
-  debug_assert(cp.chosen[cp.chosen.length() - 1] == false, "left: Watch")
-  // (showing the whole display while asked: Watch)
-  cu_hover_tap(t, msg("remote_screen_fullscreen"))
-  cp.refused.set("")
-  tap(msg("remote_screen_control"))
-  tap(msg("remote_screen_desktop"))
-  debug_assert(cp.chosen[cp.chosen.length() - 1] == false && cp.looks.length() == 2, "another thing shown: Watch")
-  t.dispose()
-  set_screen_view(None)
-}
-
-test "computer-use card: Control asked of a station from before that keeps Watch: the button is not left pressed" {
-  let cp = cu_port()
-  cp.keeps = true
-  let (_m, t) = cu_live(cp)
-  cu_hover_tap(t, msg("remote_screen_fullscreen"))
-  match t.query(view::Role::Button, label=msg("remote_screen_control")) { Some(b) => t.tap(b.rect.0 + b.rect.2 * 0.5, b.rect.1 + b.rect.3 * 0.5); None => abort("control") }
-  t.run_for(300.0)
-  debug_assert(cp.chosen == [true], "asked once")
-  match t.query(view::Role::Button, label=msg("remote_screen_control")) {
-    Some(b) => debug_assert(b.pressed != Some(true), "not taken: not pressed")
-    None => abort("control")
-  }
-  t.dispose()
-  set_screen_view(None)
-}
-
-test "computer-use card: the card's history refused for good lets the card and its view go" {
+test "computer-use inline preview: leaving chat, disabling switch, signing out, or forbidden history releases ScreenLook" {
   let cp = cu_port()
   let (m, t) = cu_live(cp)
+  let active = fn() { m.more.participant_status.set(Some(comma_app_state::ParticipantStatusFeed::{ thread: "t1", participant_id: "p1", state: "active", issue: "", trigger: "", source: "", profile_id: "", credits: false, profile_name: "", reset_at_ms: 0L, updated_ms: 0L, exhaustion_scope: "", loop_wake: false, working_provider: "", waiting: false, wait_tool: "", wait_started_ms: 0L, working: [], actor_role: "worker", tool_name: "", tool_goal: "", tool_target: "" })) }
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t2"))))
+  t.run_for(600.0)
+  debug_assert(cu_card(t, "Safari") is None && cp.gone == 1, "another chat: released")
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t1"))))
+  active()
+  cu_feed(m, [cu_rec(1, "start", ["Safari"])])
+  t.run_for(800.0)
+  debug_assert(cu_card(t, "Safari") is Some(_), "back in chat: shown")
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("computerUseScreenEnabled", "false"))))
+  t.run_for(600.0)
+  debug_assert(cu_card(t, "Safari") is None && cp.gone == 2, "switch off: released")
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("computerUseScreenEnabled", "true"))))
+  cu_feed(m, [cu_rec(1, "start", ["Safari"])])
+  t.run_for(800.0)
+  debug_assert(cu_card(t, "Safari") is Some(_), "switch on again: shown")
   match m.more.computer_use_history_rich.get() {
     Some(h) => m.more.computer_use_history_rich.set(Some(comma_app_state::SessionHistoryRichFeed::{ ..h, stream_status: "closed", error: "forbidden" }))
     None => abort("history")
   }
   t.run_for(600.0)
-  debug_assert(t.query(view::Role::Group, label="Safari") is None && cp.gone == 1, "refused: gone, its view let go")
-  t.dispose()
-  set_screen_view(None)
-}
-
-test "computer-use card: another chat, the switch off or signing out lets the card and its view go" {
-  let cp = cu_port()
-  let (m, t) = cu_live(cp)
-  let active = fn() { m.more.participant_status.set(Some(comma_app_state::ParticipantStatusFeed::{ thread: "t1", participant_id: "p1", state: "active", issue: "", trigger: "", source: "", profile_id: "", credits: false, profile_name: "", reset_at_ms: 0L, updated_ms: 0L, exhaustion_scope: "", loop_wake: false, working_provider: "", waiting: false, wait_tool: "", wait_started_ms: 0L, working: [], actor_role: "worker", tool_name: "", tool_goal: "", tool_target: "" })) }
-  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Chat("t2")))
-  t.run_for(600.0)
-  debug_assert(cu_card(t, "Safari") is None && cp.gone == 1, "another chat: gone")
-  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Chat("t1")))
-  active()
+  debug_assert(t.query(view::Role::Group, label="Safari") is None && cp.gone == 3, "forbidden history: released")
   cu_feed(m, [cu_rec(1, "start", ["Safari"])])
   t.run_for(800.0)
-  debug_assert(cu_card(t, "Safari") is Some(_), "back in the chat: shown")
-  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("computerUseScreenEnabled", "false"))))
-  t.run_for(600.0)
-  debug_assert(cu_card(t, "Safari") is None && cp.gone == 2, "the switch off: gone")
-  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("computerUseScreenEnabled", "true"))))
-  cu_feed(m, [cu_rec(1, "start", ["Safari"])])
-  t.run_for(800.0)
-  debug_assert(cu_card(t, "Safari") is Some(_), "on again: shown")
+  debug_assert(cu_card(t, "Safari") is Some(_), "restored")
   m.user_id.set("")
   t.run_for(600.0)
-  debug_assert(cu_card(t, "Safari") is None && cp.gone == 3, "signed out: gone")
+  debug_assert(cu_card(t, "Safari") is None && cp.gone == 4, "signed out: released")
   t.dispose()
   set_screen_view(None)
 }
 
-test "computer-use card: its drag room keeps it md inside the route from its xl corner" {
-  let (min_x, max_x, min_y, max_y) = computer_use_drag_room(1000.0, 800.0, 320.0, 200.0)
-  debug_assert(min_x == 8.0 - (1000.0 - 16.0 - 320.0) && max_x == 8.0 && min_y == -8.0 && max_y == 800.0 - 8.0 - 200.0 - 16.0, "the room")
-}
-
-test "computer-use card: refusal, lock and no window take precedence over the name" {
-  let cp = cu_port()
-  let (_m, t) = cu_live(cp)
-  cp.showing.set(Some(ScreenTarget::{ apps: ["Safari"], windows: 0 }))
-  t.run_for(300.0)
-  debug_assert(t.find(msg("remote_screen_no_window", args=[("app", "Safari")])).is_some(), t.semantics_dump())
-  cp.showing.set(Some(ScreenTarget::{ apps: ["loginwindow"], windows: 0 }))
-  t.run_for(300.0)
-  debug_assert(t.find(msg("remote_screen_locked")).is_some(), "lock first")
-  cp.refused.set("no")
-  t.run_for(300.0)
-  debug_assert(t.find(screen_control_refusal("no")).is_some() && t.find(msg("remote_screen_locked")).is_none(), "refusal first")
-  t.dispose()
-  set_screen_view(None)
-}
-
-test "computer-use card: an unnamed app uses the station's name in the no-window notice" {
+test "computer-use inline preview: lock and no-window notices take precedence over title, unnamed app uses station name" {
   let cp = cu_port()
   let (m, t, _fx) = cu_app(cp)
   cp.now.set(ScreenNow::ScreenLive)
@@ -501,62 +398,131 @@ test "computer-use card: an unnamed app uses the station's name in the no-window
   cp.showing.set(Some(ScreenTarget::{ apps: ["Notes"], windows: 0 }))
   t.run_for(800.0)
   debug_assert(t.find(msg("remote_screen_no_window", args=[("app", "Notes")])).is_some(), t.semantics_dump())
+  cp.showing.set(Some(ScreenTarget::{ apps: ["loginwindow"], windows: 0 }))
+  t.run_for(300.0)
+  debug_assert(t.find(msg("remote_screen_locked")).is_some(), "lock notice shown")
   t.dispose()
   set_screen_view(None)
 }
 
-test "P-402 computer-use card registers keep-clear alongside meeting recorder and releases on fullscreen or close" {
-  set_locale(comma_i18n::Locale::En)
-  comma_ui::set_dark(Some(false))
-  ui::set_pointing(None)
-  meeting_window_port.set(false)
+test "computer-use inline preview: hides while open in its own window, restores on close" {
   let cp = cu_port()
-  set_screen_view(Some(cp.port()))
-  let m = comma_app_state::AppModel::new(tasks=[])
-  m.user_id.set("u_lin")
-  m.more.abilities.set(["meeting"])
-  let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("computerUseScreenEnabled", "true"))))
-  let _ = m.dispatch(comma_app_state::AppAction::Navigate(comma_app_state::Route::Chat("t1")))
-  m.more.participant_status.set(Some(comma_app_state::ParticipantStatusFeed::{ thread: "t1", participant_id: "p1", state: "active", issue: "", trigger: "", source: "", profile_id: "", credits: false, profile_name: "", reset_at_ms: 0L, updated_ms: 0L, exhaustion_scope: "", loop_wake: false, working_provider: "", waiting: false, wait_tool: "", wait_started_ms: 0L, working: [], actor_role: "worker", tool_name: "", tool_goal: "", tool_target: "" }))
-  let layer = comma_ui::Layer::new()
-  let t = ui::Tester::tree(fn(root : view::View) {
-    comma_ui::layer_node(root, layer)
-    let f = Frame::{ layer, model: m }
-    status_bars(f)
-  }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
-  // 1. Connecting computer-use card is not registered yet.
-  cu_feed(m, [cu_rec(1, "start", ["Safari"])])
-  t.run_for(400.0)
-  debug_assert(layer.keep_clear_bounds().length() == 0, "connecting card not in keep-clear")
-  // 2. Once live, card registers; meeting recorder appearing registers alongside it (2 regions).
-  cp.now.set(ScreenNow::ScreenLive)
+  let in_win = signals::signal(false)
+  let (_m, t) = cu_live(cp, windows=Some(ScreenWindows::{
+    show: fn(_k, _tab, _w, _h) { in_win.set(true) },
+    elsewhere: fn(_k) { in_win.get() },
+    back: fn(_k) { in_win.set(false) },
+  }))
+  debug_assert(cu_card(t, "Safari") is Some(_) && cp.looks.length() == 1, "visible before popping out")
+  cu_tap_btn(t, msg("window_show"))
+  debug_assert(t.query(view::Role::Group, label="Safari") is None && cp.gone == 1, "hidden and released while in window")
+  in_win.set(false)
   t.run_for(800.0)
-  debug_assert(cu_card(t, "Safari") is Some(_), "live card is visible")
-  debug_assert(layer.keep_clear_bounds().length() == 1, "live card registered in keep-clear: \{layer.keep_clear_bounds().length()}")
-  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::MeetingFound("Zoom"))))
-  t.run_for(400.0)
-  let both = layer.keep_clear_bounds()
-  debug_assert(both.length() == 2, "both card and meeting recorder registered: \{both.length()}")
-  // 3. Entering fullscreen releases the card's keep-clear area (only recorder stays).
-  cu_hover_tap(t, msg("remote_screen_fullscreen"))
-  let in_full = layer.keep_clear_bounds()
-  debug_assert(in_full.length() == 1, "fullscreen card released keep-clear: \{in_full.length()}")
-  debug_assert(layer.recorder_bounds() == Some(in_full[0]), "only recorder remains during fullscreen")
-  // 4. Exiting fullscreen re-registers the card's floating rect.
-  match t.query(view::Role::Button, label=msg("remote_screen_exit_fullscreen")) {
-    Some(b) => t.tap(b.rect.0 + b.rect.2 * 0.5, b.rect.1 + b.rect.3 * 0.5)
-    None => abort("no exit fullscreen button")
+  debug_assert(cu_card(t, "Safari") is Some(_) && cp.looks.length() == 2, "restored after window closes")
+  t.dispose()
+  set_screen_windows(None)
+  set_screen_view(None)
+}
+
+test "computer-use inline preview: critical damping never overshoots full_w during expand" {
+  let cp = cu_port()
+  let (_m, t) = cu_live(cp)
+  let expand_btn = match t.query(view::Role::Button, label=msg("remote_screen_preview_expand")) {
+    Some(b) => b
+    None => abort("no expand button")
   }
-  t.run_for(600.0)
-  debug_assert(layer.keep_clear_bounds().length() == 2, "exiting fullscreen re-registers card")
-  // 5. Closing the card releases its keep-clear area; discarding recorder leaves none.
-  cu_hover_tap(t, msg("remote_screen_close"))
-  debug_assert(layer.keep_clear_bounds().length() == 1, "closing card releases keep-clear")
-  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::StartManual(10000L))))
+  // Measure settled expanded width first via a separate tap, or sample every 16ms across 600ms and verify monotone <= settled.
+  t.tap(expand_btn.rect.0 + expand_btn.rect.2 * 0.5, expand_btn.rect.1 + expand_btn.rect.3 * 0.5)
+  let mut max_w = 0.0
+  for _i in 0..<40 {
+    t.run_for(16.0)
+    let w = cu_rect(t).2
+    if w > max_w { max_w = w }
+  }
   t.run_for(400.0)
-  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::Discard)))
+  let final_w = cu_rect(t).2
+  debug_assert(max_w <= final_w + 0.5, "critical damping must not overshoot final_w: max=\{max_w} vs final=\{final_w}")
+  debug_assert(cp.rooms.length() == 1 && cp.rooms[0] == (768.0, 440.0), "opt.room passed as (768, 440)")
+  debug_assert(cp.compacts.length() == 1 && ((cp.compacts[0])() - 0.0).abs() < 0.01, "opt.compact settles to 0.0 when expanded")
+  t.dispose()
+  set_screen_view(None)
+}
+
+test "computer-use inline preview: preserves expanded state across sidebar/window round-trips and apps changes, resets on session end" {
+  let cp = cu_port()
+  let in_win = signals::signal(false)
+  let (m, t, _fx) = cu_app(cp, windows=Some(ScreenWindows::{
+    show: fn(_k, _tab, _w, _h) { in_win.set(true) },
+    elsewhere: fn(_k) { in_win.get() },
+    back: fn(_k) { in_win.set(false) },
+  }))
+  cp.now.set(ScreenNow::ScreenLive)
+  cu_feed(m, [cu_rec(1, "start", [])])
+  t.run_for(800.0)
+  // Expand the unnamed app card
+  cu_tap_btn(t, msg("remote_screen_preview_expand"))
+  debug_assert(t.query(view::Role::Button, label=msg("remote_screen_preview_collapse")) is Some(_), "expanded initially")
+  // Apps change from [] -> ["Safari"] while expanded: stays expanded
+  cu_feed(m, [cu_rec(1, "start", []), cu_rec(2, "start", ["Safari"])])
   t.run_for(400.0)
-  debug_assert(layer.keep_clear_bounds().length() == 0, "all keep-clear areas released")
+  debug_assert(t.query(view::Role::Button, label=msg("remote_screen_preview_collapse")) is Some(_), "stays expanded when apps changes [] -> Safari")
+  // Move to sidebar and close sidebar: still expanded
+  cu_tap_btn(t, msg("remote_screen_expand"))
+  debug_assert(t.query(view::Role::Group, label="Safari") is None, "hidden in sidebar")
+  m.act(comma_app_state::AppAction::ToggleRightSidebar)
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::Button, label=msg("remote_screen_preview_collapse")) is Some(_), "stays expanded after sidebar round-trip")
+  // Move to own window and close window: still expanded
+  cu_tap_btn(t, msg("window_show"))
+  debug_assert(t.query(view::Role::Group, label="Safari") is None, "hidden in own window")
+  in_win.set(false)
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::Button, label=msg("remote_screen_preview_collapse")) is Some(_), "stays expanded after window round-trip")
+  // Session ends and a new session starts on the same device: resets to collapsed
+  cu_feed(m, [cu_rec(1, "start", []), cu_rec(2, "start", ["Safari"]), cu_rec(3, "end", [])])
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::Group, label="Safari") is None, "ended session hides card")
+  cu_feed(m, [cu_rec(1, "start", []), cu_rec(2, "start", ["Safari"]), cu_rec(3, "end", []), cu_rec(4, "start", ["Safari"])])
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::Button, label=msg("remote_screen_preview_expand")) is Some(_), "new session resets to collapsed")
+  t.dispose()
+  set_screen_windows(None)
+  set_screen_view(None)
+}
+
+test "computer-use inline preview: scrolling up a long thread keeps tail row alive without dropping stream or expanded state" {
+  let cp = cu_port()
+  let (m, t, _fx) = cu_app(cp)
+  let msgs : Array[comma_app_state::Message] = []
+  for i in 0..<60 {
+    msgs.push(comma_app_state::Message::{
+      id: "m_\{i}",
+      from: if i % 2 == 0 { "" } else { "Comma" },
+      at_ms: 1788564963000L + i.to_int64() * 60000L,
+      parts: [comma_app_state::Part::Said("Long message \{i} with enough text to span multiple lines in the thread scroller.")],
+    })
+  }
+  m.act(comma_app_state::AppAction::ChatLoaded("t1", msgs))
+  cp.now.set(ScreenNow::ScreenLive)
+  cu_feed(m, [cu_rec(1, "start", ["Safari"])])
+  t.run_for(800.0)
+  cu_tap_btn(t, msg("remote_screen_preview_expand"))
+  debug_assert(cp.looks.length() == 1 && cp.gone == 0, "single live stream before scroll")
+  // Scroll far up away from the tail row (negative dy scrolls up toward older messages)
+  for _i in 0..<25 {
+    t.wheel(720.0, 450.0, -400.0)
+    t.run_for(16.0)
+  }
+  t.run_for(300.0)
+  debug_assert(cp.looks.length() == 1 && cp.gone == 0, "scrolling up keeps tail row alive: looks=\{cp.looks.length()}, gone=\{cp.gone}")
+  // Scroll back down to bottom: expanded state still held
+  for _i in 0..<25 {
+    t.wheel(720.0, 450.0, 400.0)
+    t.run_for(16.0)
+  }
+  t.run_for(300.0)
+  debug_assert(cp.looks.length() == 1 && cp.gone == 0, "still single live stream after returning to bottom")
+  debug_assert(t.query(view::Role::Button, label=msg("remote_screen_preview_collapse")) is Some(_), "expanded state preserved after scrolling up and back")
   t.dispose()
   set_screen_view(None)
 }

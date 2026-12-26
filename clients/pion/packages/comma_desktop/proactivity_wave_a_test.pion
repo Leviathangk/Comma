@@ -768,14 +768,37 @@ test "wave B1 R2: no fs worker, no realpath ask kept" {
 }
 
 test "file card host (#7781): the last `[windowCorner]` line it writes before it ends is not lost" (w : World) {
-  let dir = "/tmp/comma-fch-" + comma_net::os_random_i64().abs().to_string()
-  let _ = fs_mkdir_private(dir)
-  let prog = dir + "/host.sh"
-  let _ = fs_write_atomic(prog, "#!/bin/sh\necho 'other line /Users/lin/secret.md' >&2\necho '[windowCorner] last placement' >&2\nexit 0\n", mode_0600=true)
-  let _ = ls_fs_chmod_exec(prog)
+  let dir = px_dir(w, "fch")
+  let prog = px_program(w, dir + "/host", "#!/bin/sh\necho 'other line /Users/lin/secret.md' >&2\necho '[windowCorner] last placement' >&2\nexit 0\n")
   let evs : Array[String] = []
   file_card_run_child(w, 3, prog, ProactivityChildLink::new([]), fn(ev : FileCardWorkerEv) {
     match ev { FileCardWorkerEv::Diag(g, l) => evs.push(g.to_string() + " " + l); FileCardWorkerEv::Exited(_, _) => evs.push("exited"); _ => () }
   })
   debug_assert(evs == ["3 [windowCorner] last placement", "exited"], "kept before the exit")
+}
+
+test "the bearer this app signed in with is the one the API worker sends: the vault is read as the vault writes it" (w : World) {
+  let secrets = comma_net::MemorySecretStore::new()
+  debug_assert(vault_active_identity(secrets) == None, "never signed in")
+  let vault = comma_net::CredentialVault::open(secrets)
+  let _ = vault.strip_issued("https://salix.example", "{\"expires_at\":2000000000,\"session_id\":\"s1\",\"token\":\"bearer-lin\",\"user\":{\"id\":\"u-lin\",\"email\":\"lin@example.com\"}}".to_bytes())
+  let _ = vault.change(comma_core::VaultChange::Commit("cred_1"))
+  debug_assert(vault_active_identity(secrets) == Some(("bearer-lin", "u-lin", "lin@example.com")), "the account signed in")
+
+  let now = 1797220000000L
+  let h = wa_signed_in(fn() { now }, proactivity_session_id(true, "u-lin", "lin@example.com"))
+  h.sync_live()
+  let place = comma_host::Place::{ memory: true, dir: "", keychain_service: "" }
+  let cmd = ProactivityApiCmd::AnchorTrigger("ws-1", AnchorType::Github, "github:afk-surf/cue/pull/7800", BreakpointKind::IdlePause, "dev-1", h.service.governance.auth_epoch, now, trigger_context([], [LocalDoc::{ name: "plan.md", excerpt: "secret plan" }], live=Some(h.live_stamp(true))))
+  let sent : Array[String] = []
+  proactivity_api_step(w, "https://salix.example", place, cmd, fn(_e) { () }, h.live, read_identity=Some(fn() { vault_active_identity(secrets) }), transport=Some(fn(_o, b, _cb) { sent.push(b) }))
+  debug_assert(sent.length() == 1 && comma_protocol::ascii_lower(sent[0]).contains("authorization: bearer bearer-lin\r\n"), "sent with it")
+
+  let _ = vault.change(comma_core::VaultChange::SignOut)
+  debug_assert(vault_active_identity(secrets) == None, "signed out")
+
+  let book = comma_core::VaultBook::new()
+  book.active = Some(comma_core::BookCred::{ ref_: "cred_1", bearer: "", session_id: "s1", user_id: "u-lin", email: "lin@example.com", expires_at: 0L, audience: "https://salix.example" })
+  let _ = secrets.set(comma_net::VAULT_KEY, book.to_document())
+  debug_assert(vault_active_identity(secrets) == None, "no bearer, no account")
 }

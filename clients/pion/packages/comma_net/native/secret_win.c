@@ -2,7 +2,8 @@
 // A secret is one file per key, as on Linux (secret_posix.c), but its bytes are sealed with DPAPI for the signed-in
 // user (CryptProtectData, CRYPTPROTECT_UI_FORBIDDEN): another account, or the file taken to another machine, cannot open
 // it. Written atomically (a temp file beside it, flushed, then moved over it). Paths are UTF-8 (`/` or `\`).
-#ifdef _WIN32
+#if defined(_WIN32) || defined(SECRET_WIN_TEST)
+#ifndef SECRET_WIN_TEST
 #define WIN32_LEAN_AND_MEAN
 #ifndef _WIN32_WINNT
 #define _WIN32_WINNT 0x0A00
@@ -11,6 +12,7 @@
 #include <winhttp.h>
 #include <bcrypt.h>
 #include <wincrypt.h>
+#endif
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -63,10 +65,13 @@ static void *read_all(const char *path, int64_t *out_len) {
     return buf;
 }
 
-// Writes `n` bytes to `path` through a temp file beside it: 0, or a negative step that failed.
+// Writes `n` bytes to `path` through a temp file beside it, one of this write's own (two threads may write at once): 0,
+// or a negative step that failed.
 static int32_t write_all(const char *path, const void *data, DWORD n) {
+    static volatile LONG writes = 0;
     char tmp[4096];
-    if (snprintf(tmp, sizeof tmp, "%s.tmp.%lu", path, (unsigned long)GetCurrentProcessId()) >= (int)sizeof tmp) return -1;
+    int len = snprintf(tmp, sizeof tmp, "%s.tmp.%lu.%lu", path, (unsigned long)GetCurrentProcessId(), (unsigned long)InterlockedIncrement(&writes));
+    if (len < 0 || len >= (int)sizeof tmp) return -1;
     wchar_t *wt = wide(tmp), *wp = wide(path);
     if (!wt || !wp) { free(wt); free(wp); return -1; }
     int32_t rc = 0;
@@ -99,16 +104,33 @@ int32_t comma_secret_file_write(const char *path, const char *data) {
     return rc;
 }
 
-// Whether DPAPI failed for want of memory or because the system's key service did not answer, not because of the bytes:
-// the same file may open later.
+// Whether DPAPI failed for want of memory or because the system's key service did not answer (it is asked over RPC, and
+// may be starting, busy or stopping), not because of the bytes: the same file may open later. Any code not named here
+// is the bytes': one that never opens must not be taken for one that may, or nobody could sign in again.
 static int dpapi_unavailable(DWORD e) {
     switch (e) {
     case ERROR_NOT_ENOUGH_MEMORY:
     case ERROR_OUTOFMEMORY:
+    case ERROR_NOT_ENOUGH_SERVER_MEMORY:
+    case ERROR_NO_SYSTEM_RESOURCES:
+    case ERROR_NOT_ENOUGH_QUOTA:
+    case ERROR_COMMITMENT_LIMIT:
+    case ERROR_MAX_THRDS_REACHED:
+    case ERROR_SERVICE_NOT_ACTIVE:
+    case ERROR_SHUTDOWN_IN_PROGRESS:
+    case ERROR_TIMEOUT:
     case RPC_S_SERVER_UNAVAILABLE:
     case RPC_S_SERVER_TOO_BUSY:
     case RPC_S_CALL_FAILED:
     case RPC_S_CALL_FAILED_DNE:
+    case RPC_S_CALL_CANCELLED:
+    case RPC_S_COMM_FAILURE:
+    case RPC_S_NOT_LISTENING:
+    case RPC_S_NO_ENDPOINT_FOUND:
+    case RPC_S_OUT_OF_RESOURCES:
+    case RPC_S_UNKNOWN_IF:
+    case EPT_S_NOT_REGISTERED:
+    case EPT_S_CANT_PERFORM_OP:
         return 1;
     default:
         return 0;
@@ -231,35 +253,55 @@ static struct {
 } comma_winhttp;
 static INIT_ONCE comma_winhttp_once = INIT_ONCE_STATIC_INIT;
 
-// One run of a proxy script. WinHTTP answers on a thread of its own, once; whoever comes second (the answer, or the
-// caller giving up) frees it, so an answer after the time is up touches nothing freed.
-typedef struct {
+// One run of a proxy script, its asker's own. WinHTTP answers on a thread of its own, late or (for a run given up) not
+// at all: it is told the run's number, never its address, and an answer to a number no longer asked about is dropped.
+typedef struct comma_pac_run {
+    struct comma_pac_run *next;
+    DWORD_PTR id;
     HANDLE done;
     DWORD error;
-    LONG left;
 } comma_pac_run;
 
-static void comma_pac_leave(comma_pac_run *run) {
-    if (InterlockedDecrement(&run->left) == 0) {
-        CloseHandle(run->done);
-        free(run);
-    }
+static SRWLOCK comma_pac_lock = SRWLOCK_INIT;
+static comma_pac_run *comma_pac_runs = NULL;
+static DWORD_PTR comma_pac_last = 0;
+
+static void comma_pac_begin(comma_pac_run *run) {
+    AcquireSRWLockExclusive(&comma_pac_lock);
+    // (0 is no run's: what WinHTTP says of the session itself)
+    if (++comma_pac_last == 0) ++comma_pac_last;
+    run->id = comma_pac_last;
+    run->next = comma_pac_runs;
+    comma_pac_runs = run;
+    ReleaseSRWLockExclusive(&comma_pac_lock);
+}
+
+static void comma_pac_end(comma_pac_run *run) {
+    AcquireSRWLockExclusive(&comma_pac_lock);
+    comma_pac_run **at = &comma_pac_runs;
+    while (*at != run) at = &(*at)->next;
+    *at = run->next;
+    ReleaseSRWLockExclusive(&comma_pac_lock);
+    CloseHandle(run->done);
 }
 
 static VOID CALLBACK comma_pac_status(HINTERNET h, DWORD_PTR context, DWORD status, LPVOID info, DWORD len) {
     (void)h;
     (void)len;
-    comma_pac_run *run = (comma_pac_run *)context;
-    if (!run) return;
-    if (status == WINHTTP_CALLBACK_STATUS_GETPROXYFORURL_COMPLETE) {
-        run->error = ERROR_SUCCESS;
-    } else if (status == WINHTTP_CALLBACK_STATUS_REQUEST_ERROR) {
-        run->error = info ? ((WINHTTP_ASYNC_RESULT *)info)->dwError : ERROR_WINHTTP_INTERNAL_ERROR;
-    } else {
+    DWORD error = ERROR_SUCCESS;
+    if (status == WINHTTP_CALLBACK_STATUS_REQUEST_ERROR) {
+        error = info ? ((WINHTTP_ASYNC_RESULT *)info)->dwError : ERROR_WINHTTP_INTERNAL_ERROR;
+    } else if (status != WINHTTP_CALLBACK_STATUS_GETPROXYFORURL_COMPLETE) {
         return;
     }
-    SetEvent(run->done);
-    comma_pac_leave(run);
+    AcquireSRWLockExclusive(&comma_pac_lock);
+    for (comma_pac_run *run = comma_pac_runs; run; run = run->next) {
+        if (run->id != context) continue;
+        run->error = error;
+        SetEvent(run->done);
+        break;
+    }
+    ReleaseSRWLockExclusive(&comma_pac_lock);
 }
 
 static BOOL CALLBACK comma_winhttp_load(PINIT_ONCE once, PVOID arg, PVOID *out) {
@@ -375,22 +417,17 @@ void *comma_pac_proxies(const char *target, const char *script, int32_t timeout_
             opts.dwAutoDetectFlags = WINHTTP_AUTO_DETECT_TYPE_DHCP | WINHTTP_AUTO_DETECT_TYPE_DNS_A;
         }
         opts.fAutoLogonIfChallenged = login ? TRUE : FALSE;
-        comma_pac_run *run = (comma_pac_run *)calloc(1, sizeof *run);
-        if (!run) break;
-        run->left = 2;
-        run->done = CreateEventW(NULL, TRUE, FALSE, NULL);
+        comma_pac_run run = { NULL, 0, CreateEventW(NULL, TRUE, FALSE, NULL), ERROR_SUCCESS };
         HINTERNET resolver = NULL;
-        if (!run->done || comma_winhttp.create_resolver(comma_winhttp.session, &resolver) != ERROR_SUCCESS) {
-            if (run->done) CloseHandle(run->done);
-            free(run);
+        if (!run.done || comma_winhttp.create_resolver(comma_winhttp.session, &resolver) != ERROR_SUCCESS) {
+            if (run.done) CloseHandle(run.done);
             break;
         }
-        DWORD error = comma_winhttp.proxy_for_url(resolver, url, &opts, (DWORD_PTR)run);
-        if (error != ERROR_IO_PENDING) {
-            // (refused at once: no answer comes for it)
-            comma_pac_leave(run);
-        } else if (WaitForSingleObject(run->done, (DWORD)(until - now)) == WAIT_OBJECT_0) {
-            error = run->error;
+        comma_pac_begin(&run);
+        DWORD error = comma_winhttp.proxy_for_url(resolver, url, &opts, run.id);
+        // (refused at once, no answer comes for it)
+        if (error == ERROR_IO_PENDING && WaitForSingleObject(run.done, (DWORD)(until - now)) == WAIT_OBJECT_0) {
+            error = run.error;
             if (error == ERROR_SUCCESS) {
                 WINHTTP_PROXY_RESULT r;
                 memset(&r, 0, sizeof r);
@@ -400,9 +437,9 @@ void *comma_pac_proxies(const char *target, const char *script, int32_t timeout_
                 }
             }
         }
-        // (closing it ends a run still under way)
+        // (closing it ends a run still under way; not under the lock: WinHTTP may answer from within)
         comma_winhttp.close(resolver);
-        comma_pac_leave(run);
+        comma_pac_end(&run);
         if (error == ERROR_WINHTTP_AUTODETECTION_FAILED || error == ERROR_WINHTTP_UNABLE_TO_DOWNLOAD_SCRIPT) *out_len = -2;
         if (error != ERROR_WINHTTP_LOGIN_FAILURE) break;
     }

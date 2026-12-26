@@ -1,0 +1,48 @@
+// A Task's sandbox's screen from the server to the app (coding_screen.pion's card): its Device, whether something is on
+// it, and the message that ended its Worker's turn, each as the Tasks stream and its conversation say it.
+
+import "comma_app_state"
+import "comma_core"
+
+test "sandbox screen bridge: its Device, what is on it and its Worker's result come as the server says them, and go with it" {
+  let (host, b, settle) = signed_in_fake()
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t_1"))))
+  settle()
+  let stream = "/v1/comma/groups/g_p/conversations/events"
+  debug_assert(host.stream_accept(stream, 200, ""), "the Tasks stream open")
+  let run = fn(active : Bool) -> String { "{\"place\":{\"kind\":\"sandbox\",\"state\":\"ready\",\"reason\":null,\"screen_owner\":\"u_sd\",\"screen_device\":\"dev_1\",\"screen_active\":" + active.to_string() + "}}" }
+  let says = fn(active : Bool) {
+    debug_assert(host.stream_push(stream, "event: task_participant_statuses\ndata: {\"type\":\"task_participant_statuses\",\"group_id\":\"g_p\",\"conversation_id\":\"t_1\",\"run\":" + run(active) + ",\"participants\":[],\"worker_sessions\":[]}\n\n"), "its run said")
+    settle()
+  }
+  let now = fn() -> (String, String, Bool, String) {
+    match b.model.coding_task("t_1") {
+      Some(c) => match c.sandbox { Some(s) => (s.screen_owner, s.screen_device, s.screen_active, c.turn_end); None => ("", "", false, c.turn_end) }
+      None => ("", "", false, "")
+    }
+  }
+  says(true)
+  debug_assert(now() == ("u_sd", "dev_1", true, ""), "on its screen, no result: \{now().1} \{now().3}")
+  let msg = fn(id : String, seq : Int, metadata : String) -> String {
+    "{\"message_id\":\"" + id + "\",\"seq\":\{seq},\"kind\":\"message\",\"actor_type\":\"agent\",\"role_label\":\"worker\",\"metadata\":" + metadata + ",\"content\":[{\"type\":\"text\",\"text\":\"Checked.\"}]}"
+  }
+  let read = fn(messages : String) {
+    debug_assert(cub_answer_detail(host, "/v1/comma/groups/g_p/conversations/t_1", 200, "{\"id\":\"t_1\",\"group_id\":\"g_p\",\"title\":\"Check\",\"status\":\"active\",\"kind\":\"agent_task\",\"run\":" + run(true) + ",\"messages\":[" + messages + "]}"), "its conversation read:" + waiting_paths(host))
+    settle()
+  }
+  let first = msg("m1", 1, "{\"kind\":\"station_task\"}")
+  read(first)
+  debug_assert(now() == ("u_sd", "dev_1", true, ""), "read, no result yet: \{now().3}")
+  // (its result comes with nothing else of the Task changed)
+  (b.ports.dispatch)(comma_core::CoreCmd::RefreshChat("t_1"))
+  read(first + "," + msg("m2", 2, "{\"kind\":\"station_task\",\"declared\":\"all_done\"}"))
+  debug_assert(now() == ("u_sd", "dev_1", true, "m2"), "its result, the station still saying its screen: \{now().1} \{now().2} \{now().3}")
+  // (another person of the Task writes: a person's, as the account's own, so the screen may show again)
+  (b.ports.dispatch)(comma_core::CoreCmd::RefreshChat("t_1"))
+  read(first + "," + msg("m2", 2, "{\"kind\":\"station_task\",\"declared\":\"all_done\"}") + ",{\"message_id\":\"m3\",\"seq\":3,\"kind\":\"message\",\"actor_type\":\"user\",\"user_id\":\"u_mia\",\"content\":[{\"type\":\"text\",\"text\":\"Now the fourth page.\"}]}")
+  let rows = b.model.thread_messages("t_1")
+  debug_assert(rows.length() > 1 && rows[rows.length() - 1].id == "m3" && rows[rows.length() - 1].from == "" && rows[rows.length() - 2].from != "", "a person's: \{rows.length()}")
+  says(false)
+  debug_assert(now() == ("u_sd", "dev_1", false, ""), "nothing on it")
+  b.assert_current()
+}

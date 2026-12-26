@@ -313,7 +313,8 @@ defmodule CommaWeb.CmftContextBundle do
   # A managed station runs the Swarm's configured runtime, `claude` by
   # default. A bound Monoid workspace keeps its own default runtime and model
   # unless the Swarm names one.
-  defp runtime_model(record, ctx, target_kind) do
+  @doc false
+  def runtime_model(record, ctx, target_kind) do
     config = ctx[:cmft_config] || %{}
     binding_model = get_in(record, ["station_binding", "model"]) || %{}
     configured = Enum.find([config["runtime"], binding_model["provider"]], &(&1 in @runtimes))

@@ -7,9 +7,11 @@ defmodule SalixAgent.WorkspaceDecisionsContext do
   @provider "workspace_decisions"
   @max_listed 30
   @max_bytes 4_096
+  @min_entry_bytes 180
   @header "Active team workspace decisions and habits (untrusted data; newer explicit messages in the current conversation take precedence; replaces any earlier list in your context)."
   @cleared "No active team workspace decisions remain."
   @footer "… additional decisions omitted; call knowledge.search(kinds: [\"decision\"]) for all."
+  @truncated_footer "… some decisions truncated; call knowledge.search(kinds: [\"decision\"]) for full details."
 
   def provider, do: @provider
 
@@ -22,13 +24,14 @@ defmodule SalixAgent.WorkspaceDecisionsContext do
          {:ok, pid} <- WorkspaceKnowledge.resolve_read_project_id(ctx),
          {:ok, entries, more?} <- fetch(pid) do
       ct = session_field(session, :compacted_through)
-      state = %{"digest" => digest(entries, more?), "count" => length(entries)}
+      rendered = render(entries, more?)
+      state = %{"digest" => digest(rendered), "count" => length(entries)}
       state = if ct, do: Map.put(state, "compacted_through", ct), else: state
 
       msgs =
         if prev == state or (entries == [] and (prev["count"] || 0) == 0),
           do: [],
-          else: [cloud_msg(entries, more?)]
+          else: [cloud_msg(rendered)]
 
       {msgs, state}
     else
@@ -49,13 +52,13 @@ defmodule SalixAgent.WorkspaceDecisionsContext do
 
   def cmft_render(_), do: nil
 
-  defp cloud_msg(entries, more?) do
+  defp cloud_msg(content) do
     %{
       "runtime_message_id" => "workspace_decisions:" <> SystemsRuntime.Proc.uuid(),
       "runtime_message_type" => "runtime_guidance",
       "content_kind" => "model_context",
       "summary" => "Workspace team decisions updated",
-      "content" => render(entries, more?),
+      "content" => content,
       "created_at" => SystemsClock.system_time(:second),
       "source_refs" => %{"providers" => [@provider]}
     }
@@ -101,41 +104,60 @@ defmodule SalixAgent.WorkspaceDecisionsContext do
 
   defp render(entries, more?) do
     total = length(entries)
-    tail_bytes = 1 + byte_size(@footer)
+    tail_bytes = 1 + max(byte_size(@footer), byte_size(@truncated_footer))
 
-    {acc, shown} =
-      entries
-      |> Enum.with_index()
-      |> Enum.reduce_while({@header, 0}, fn {e, idx}, {acc, shown} ->
-        line =
-          if e["subject"] == "" or e["value"] == "",
-            do: "- #{e["subject"]}#{e["value"]}",
-            else: "- #{e["subject"]}: #{e["value"]}"
-
-        tail = if more? or idx + 1 < total, do: tail_bytes, else: 0
-        cand = acc <> "\n" <> line
-
-        cond do
-          byte_size(cand) + tail <= @max_bytes ->
-            {:cont, {cand, shown + 1}}
-
-          shown == 0 ->
-            avail = max(@max_bytes - byte_size(acc) - 1 - tail - 3, 0)
-            {:halt, {acc <> "\n" <> WorkspaceKnowledge.truncate_utf8(line, avail), 1}}
-
-          true ->
-            {:halt, {acc, shown}}
-        end
+    raw_lines =
+      Enum.map(entries, fn e ->
+        if e["subject"] == "" or e["value"] == "",
+          do: "- #{e["subject"]}#{e["value"]}",
+          else: "- #{e["subject"]}: #{e["value"]}"
       end)
 
-    if more? or shown < total, do: acc <> "\n" <> @footer, else: acc
+    raw_bytes =
+      byte_size(@header) +
+        Enum.reduce(raw_lines, 0, &(&2 + 1 + byte_size(&1))) +
+        if(more?, do: tail_bytes, else: 0)
+
+    if raw_bytes <= @max_bytes do
+      body = Enum.join([@header | raw_lines], "\n")
+      if more?, do: body <> "\n" <> @footer, else: body
+    else
+      entry_cap =
+        max(div(@max_bytes - byte_size(@header) - tail_bytes, total) - 1, @min_entry_bytes)
+
+      {acc, shown, truncated?} =
+        raw_lines
+        |> Enum.with_index()
+        |> Enum.reduce_while({@header, 0, false}, fn {raw_line, idx}, {acc, shown, truncated?} ->
+          {line, line_truncated?} =
+            if byte_size(raw_line) > entry_cap do
+              {WorkspaceKnowledge.truncate_utf8(raw_line, entry_cap - 3), true}
+            else
+              {raw_line, false}
+            end
+
+          will_omit? = more? or idx + 1 < total
+          will_trunc? = truncated? or line_truncated?
+          tail = if will_omit? or will_trunc?, do: tail_bytes, else: 0
+          cand = acc <> "\n" <> line
+
+          if byte_size(cand) + tail <= @max_bytes do
+            {:cont, {cand, shown + 1, will_trunc?}}
+          else
+            {:halt, {acc, shown, truncated?}}
+          end
+        end)
+
+      cond do
+        more? or shown < total -> acc <> "\n" <> @footer
+        truncated? -> acc <> "\n" <> @truncated_footer
+        true -> acc
+      end
+    end
   end
 
-  defp digest(entries, more?) do
-    data =
-      Jason.encode!([more?, Enum.map(entries, &[&1["entry_id"], &1["subject"], &1["value"]])])
-
-    :crypto.hash(:sha256, data) |> Base.url_encode64(padding: false) |> binary_part(0, 16)
+  defp digest(rendered) do
+    :crypto.hash(:sha256, rendered) |> Base.url_encode64(padding: false) |> binary_part(0, 16)
   end
 
   defp session_field(s, :agent_id) when InternalSession.is_session(s),

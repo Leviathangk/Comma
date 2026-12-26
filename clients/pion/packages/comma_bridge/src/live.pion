@@ -127,7 +127,8 @@ fn Bridge::home_view(self : Bridge) -> comma_core::HomeChatView {
 // Home's Router chat with its cards (question cards, generated UI, an Agent's requests), as a Task's chat has them;
 // what became of its cards; and its Agent's requests followed while Home shows it.
 fn Bridge::home_from_core(self : Bridge) -> Unit {
-  if !self.home_opened {
+  // (no chat is opened for a workspace lost: that it has none is said)
+  if !self.home_opened && self.ports.core.lost_workspace() is None {
     return
   }
   // (Retry from the notice that said it could not be read or was still being made: resolved again)
@@ -162,7 +163,7 @@ fn Bridge::home_from_core(self : Bridge) -> Unit {
   // Only the transcript and its cards are cached. Retry, watch, focus and read state run every sync.
   let core = self.ports.core
   // (a request's card also says what its plugin's install and its browser are at; the marks take in the questions of the
-  // threads the last Router pass left open or waiting: a pass that changed which they are counts in `projections`)
+  // thread the last Router pass left open: a pass that changed which it is counts in `projections`)
   let key = (core.home_chat_version(), core.version_cards() + core.version_plugins() + core.version_agent_browser(),
     core.version_router_threads() + self.rt.projections, self.model.rt_folded(), comma_app::locale())
   let mut thread_changed = false
@@ -1020,7 +1021,7 @@ fn Bridge::attach_requests(self : Bridge, msgs : Array[comma_app_state::Message]
   }
   if tail.length() > 0 {
     let at = if msgs.length() > 0 { msgs[msgs.length() - 1].at_ms } else { 0L }
-    msgs.push(comma_app_state::Message::{ id: "card:requests", from: "Comma", at_ms: at, parts: tail })
+    msgs.push(comma_app_state::Message::{ id: comma_app_state::requests_tail, from: "Comma", at_ms: at, parts: tail })
   }
 }
 
@@ -1340,7 +1341,7 @@ fn Bridge::drop_card_images(self : Bridge, id : String) -> Unit {
 // Whatever more this reads goes into `home_from_core`'s key too, or Home keeps the old answer.
 fn Bridge::marks_of(self : Bridge, conv : String, refs : Map[String, CardRef]) -> Array[comma_app_state::CardMark] {
   let cards = self.ports.core.chat_cards(conv)
-  // (Home's: its folded threads' questions too, what became of each as the chat's are told)
+  // (Home's: its open thread's questions too, what became of each as the chat's are told)
   let questions = cards.questions.copy()
   if physical_equal(refs, self.home_refs) && conv == self.rt.conv {
     // (a card the chat shows is marked as the chat decides it; a thread's own questions as their thread does)
@@ -1750,7 +1751,7 @@ pub fn plugin_rows(v : comma_core::PluginsView) -> Array[comma_app_state::Plugin
     for r in p.skills {
       skills.push(r.name)
     }
-    let status = if row.activity == "authorizing" {
+    let status = if row.activity == "authorizing" || row.activity == "verifying" {
       comma_app_state::PluginStatus::NeedsSetup
     } else if p.installed {
       comma_app_state::PluginStatus::Connected
@@ -1790,8 +1791,8 @@ pub fn plugins_feed(v : comma_core::PluginsView) -> comma_app_state::PluginsFeed
     match row.activity {
       "installing" => acting.push((row.plugin.id, comma_app_state::PluginActivity::PluginInstalling))
       "uninstalling" => acting.push((row.plugin.id, comma_app_state::PluginActivity::PluginUninstalling))
-      // (a check of the sign-in in flight still waits on the browser, as far as the row says)
-      "authorizing" | "verifying" => acting.push((row.plugin.id, comma_app_state::PluginActivity::PluginAuthorizing))
+      "authorizing" => acting.push((row.plugin.id, comma_app_state::PluginActivity::PluginAuthorizing))
+      "verifying" => acting.push((row.plugin.id, comma_app_state::PluginActivity::PluginVerifying))
       _ => ()
     }
   }
@@ -1971,11 +1972,14 @@ fn Bridge::new_task_from_core(self : Bridge) -> Unit {
   let models = core.task_models()
   if models != self.task_models_seen {
     self.task_models_seen = models
-    let rows : Array[comma_app_state::NewTaskModel] = []
-    for x in models {
-      rows.push(comma_app_state::NewTaskModel::{ id: x.id, name: x.name, vendor: x.vendor, family: x.family, efforts: x.efforts, explicit: x.explicit, default: x.default })
-    }
-    self.model_do(comma_app_state::AppAction::NewTaskModelsLoaded(rows))
+    self.model_do(comma_app_state::AppAction::NewTaskModelsLoaded(cloud_model_rows(models)))
+  }
+  // (what a Task already made can be switched to, from the same reads)
+  let switch = core.task_switch_choices()
+  if switch != self.task_switch_seen {
+    self.task_switch_seen = switch
+    let (c, reading) = switch
+    self.model_do(comma_app_state::AppAction::TaskRunModelsLoaded(comma_app_state::TaskRunModels::{ models: cloud_model_rows(c.models), cloud_vm_station: c.cloud_vm_station, cloud_vm_retired: c.cloud_vm_retired, loading: reading }))
   }
   // (while none is read yet, the model chip spins: NewStationTaskDialog.tsx PropertyChip `loading`)
   let loading = core.task_models_loading()
@@ -1995,6 +1999,19 @@ fn Bridge::new_task_from_core(self : Bridge) -> Unit {
       self.start_told(p.key, false)
     }
   }
+}
+
+// (what the model has before anything is read: `task_run_models_none`)
+fn task_switch_unseen() -> (comma_core::TaskSwitchChoices, Bool) {
+  (comma_core::TaskSwitchChoices::{ models: [], cloud_vm_station: "", cloud_vm_retired: false }, false)
+}
+
+fn cloud_model_rows(models : Array[comma_protocol::CloudTaskModel]) -> Array[comma_app_state::NewTaskModel] {
+  let rows : Array[comma_app_state::NewTaskModel] = []
+  for x in models {
+    rows.push(comma_app_state::NewTaskModel::{ id: x.id, name: x.name, vendor: x.vendor, family: x.family, efforts: x.efforts, explicit: x.explicit, default: x.default })
+  }
+  rows
 }
 
 fn swarm_failure(code : String, detail : String) -> String {
@@ -2131,6 +2148,7 @@ fn Bridge::record_task_refs(self : Bridge, group : String, rows : Array[comma_co
     }
   }
   let mut changed = false
+  let mut facts_changed = false
   for row in rows {
     match row {
       comma_core::ChatRow::Message(msg) => {
@@ -2172,6 +2190,16 @@ fn Bridge::record_task_refs(self : Bridge, group : String, rows : Array[comma_co
                         false
                       }
                   }
+                  // (the newest of its messages says when it changed and what it did)
+                  let activity = block.get_str("activity_status").unwrap_or("")
+                  let news = match self.task_refs.said.get(cid) {
+                    Some((at, did)) => updated_ms > at || (updated_ms == at && did == "" && activity != "")
+                    None => true
+                  }
+                  if news {
+                    self.task_refs.said.set(cid, (updated_ms, activity))
+                    facts_changed = true
+                  }
                   if should_update {
                     self.task_ref_snapshots.set(cid, candidate)
                     self.task_ref_archived.set(cid, task_ref_ended(status))
@@ -2198,6 +2226,7 @@ fn Bridge::record_task_refs(self : Bridge, group : String, rows : Array[comma_co
     }
   }
   self.dispatch_summaries(batches)
+  if facts_changed { self.publish_task_mention_facts() }
   if changed {
     self.publish_task_refs()
     self.publish_archived_refs()
@@ -2279,6 +2308,7 @@ fn Bridge::summary_updates(self : Bridge) -> Unit {
   self.dispatch_summaries(batches)
   self.fed(comma_app_state::MoreFeed::TaskRefMisses(misses))
   self.publish_archived_refs()
+  self.publish_task_mention_facts()
   if changed { self.publish_task_refs() }
 }
 

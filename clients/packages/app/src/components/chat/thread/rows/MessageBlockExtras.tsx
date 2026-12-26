@@ -90,6 +90,7 @@ export function MessageBlockExtras({
       {showAttachments ? (
         <MessageAttachments
           attachments={message.attachments}
+          fromAgent={message.role === "assistant"}
           imagePairs={imagePairs}
           messageId={message.messageId}
           onPreviewLocalFile={onPreviewLocalFile}

@@ -309,7 +309,7 @@ test "NotchHost: non-blocking worker wiring and clean dispose" {
   t.dispose()
 }
 
-test "P0 regression: DeskHost::notch_to makes NotchHost the sole child process owner with fail-closed readiness" {
+test "P0 regression: DeskHost::notch_to makes NotchHost the sole child process owner, active only once it is ready" {
   let b = signed_in_bridge()
   let (desk_w, desk_ctx) : (ui::Worker[DeskCmd, DeskEv], ui::WorkerCtx[DeskCmd, DeskEv]) = ui::Worker::pair()
   let book = script_book([], [])
@@ -360,7 +360,7 @@ test "P0 regression: DeskHost::notch_to makes NotchHost the sole child process o
   nh.dispose()
   t.dispose()
 
-  // Fail-closed test on a fresh NotchHost whose child exits before becoming ready.
+  // A fresh NotchHost whose child exits before becoming ready.
   let b2 = signed_in_bridge()
   let (dw2, _dctx2) : (ui::Worker[DeskCmd, DeskEv], ui::WorkerCtx[DeskCmd, DeskEv]) = ui::Worker::pair()
   let desk2 = DeskHost::new(b2, dw2, "/tmp/comma-notch-p0-failclosed", script_book([], []))
@@ -377,11 +377,129 @@ test "P0 regression: DeskHost::notch_to makes NotchHost the sole child process o
   nctx2.emit(NotchWorkerEv::Exited(1, 1, "spawn failed"))
   t2.frame(ms=16.0)
   debug_assert(desk2.notch_active_prog == "", "early exit never marks active")
-  debug_assert(!signals::untracked(fn() { desk2.prefs.get().show_in_notch }), "early exit reverts show_in_notch fail-closed")
+  debug_assert(signals::untracked(fn() { desk2.prefs.get().show_in_notch && b2.model.pref_on("showInNotch", false) }), "Show in Notch stays as the person set it")
 
   nh2.dispose()
   dw2.close()
   t2.dispose()
+}
+
+// The desktop started over the kept file `kept` ("": none yet), its helpers then found: whether the Notch runs, and what
+// was written.
+fn nh_launch(kept : String, mac~ : Bool = true) -> (Bool, Int) {
+  let b = signed_in_bridge()
+  let (dw, dctx) : (ui::Worker[DeskCmd, DeskEv], ui::WorkerCtx[DeskCmd, DeskEv]) = ui::Worker::pair()
+  let desk = DeskHost::new(b, dw, "/home/lin/.comma", script_book([], []))
+  let nh = NotchHost::new(None, supported=mac)
+  let t = ui::Tester::tree(fn(r : view::View) {
+    r.reacts(fn() { b.model.pref_on("showInNotch", comma_app_state::show_in_notch_default) }, fn(on : Bool) { desk.set_show_in_notch(on) }, at_start=false)
+    notch_follow(nh, b, Some(desk), r)
+  })
+  t.frame(ms=16.0)
+  dctx.emit(DeskEv::Loaded(kept, ""))
+  t.frame(ms=16.0)
+  dctx.emit(DeskEv::Probed(comma_protocol::encode(json::Json::Array([
+    helper_json(Helper::NotchHost, if mac { HelperState::Found("/opt/comma/NotchHost") } else { HelperState::Missing(HelperIssue::NotInstalled) }),
+  ])), ""))
+  t.frame(ms=16.0)
+  t.frame(ms=16.0)
+  let runs = nh.service.is_running()
+  // (its width changed where nobody has said: shown or not as before)
+  let _ = b.model.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("notchSideWidth", "200"))))
+  t.frame(ms=16.0)
+  debug_assert(nh.service.is_running() == runs, "the width alone changed: " + kept)
+  dw.close()
+  let mut saves = 0
+  while true {
+    match dctx.recv() {
+      None => break
+      Some(DeskCmd::Save(_, said)) => if desk_prefs_of(said).notch_side_width != 200 { saves += 1 }
+      _ => ()
+    }
+  }
+  nh.dispose()
+  t.dispose()
+  (runs, saves)
+}
+
+test "P-726: the Notch shows where nobody has said, never where it was turned off, and a computer without one writes nothing" {
+  debug_assert(nh_launch("") == (true, 0), "a first launch")
+  debug_assert(nh_launch("{\"notchSideWidth\":120}") == (true, 0), "a file that does not say")
+  debug_assert(nh_launch("{\"showInNotch\":false}") == (false, 0), "turned off: it stays off")
+  for kept in ["", "{\"showInNotch\":true}", "{\"showInNotch\":false}"] {
+    debug_assert(nh_launch(kept, mac=false) == (false, 0), "no Notch here, the file as it was: " + kept)
+  }
+}
+
+test "P-726: a Notch that cannot run keeps nobody's words: they are in Quick Chat, till it runs again" {
+  comma_app::set_locale(comma_i18n::Locale::En)
+  let kept = fn(q : NhQuick) { signals::untracked(fn() { q.b.model.quick_chat.state.get().kept_draft }) }
+  let (dw, dctx) : (ui::Worker[DeskCmd, DeskEv], ui::WorkerCtx[DeskCmd, DeskEv]) = ui::Worker::pair()
+  let desks : Array[DeskHost] = []
+  let q = nh_quick(desk=Some(fn(b : comma_bridge::Bridge) {
+    let d = DeskHost::new(b, dw, "/home/lin/.comma", script_book([], []))
+    desks.push(d)
+    d
+  }))
+  let ends = fn() {
+    q.nh.heard(NotchWorkerEv::Exited(q.nh.service.generation_now(), 1, "spawn failed"))
+    q.t.frame(ms=16.0)
+  }
+  q.send("Plan the launch")
+  q.fail()
+  debug_assert(kept(q) == "" && q.rows() == "Plan the launch|Send failed, click to try again|failed", "the Notch has it: \{q.rows()}")
+  // It ends before it is ready: the words go back, it is tried once more, and Show in Notch stays on.
+  let first = q.nh.service.generation_now()
+  ends()
+  debug_assert(kept(q) == "Plan the launch", "back in Quick Chat: '\{kept(q)}'")
+  debug_assert(q.nh.service.is_running() && q.nh.service.generation_now() > first && desks[0].notch_active_prog == "", "started once more, not taken as shown")
+  // Not ready yet, so a failure is Quick Chat's; nor once that one ended too.
+  for words in ["Draft the memo", "Book the room"] {
+    q.send(words)
+    q.fail()
+    debug_assert(kept(q) == words, "no Notch to wait in: '\{kept(q)}'")
+    ends()
+  }
+  debug_assert(signals::untracked(fn() { q.b.model.pref_on("showInNotch", false) && desks[0].prefs.get().show_in_notch }), "still on")
+  // One that runs has them again.
+  q.nh.start_if_idle()
+  q.nh.heard(NotchWorkerEv::Line(q.nh.service.generation_now(), "{\"type\":\"ready\",\"payload\":{\"running\":true}}"))
+  q.act(comma_app_state::QuickChatAct::Open)
+  q.act(comma_app_state::QuickChatAct::SetText("Call the venue"))
+  q.act(comma_app_state::QuickChatAct::Submit)
+  q.act(comma_app_state::QuickChatAct::FinishClose)
+  q.fail()
+  debug_assert(kept(q) == "" && q.rows().contains("Call the venue|Send failed, click to try again|failed"), "the Notch has it: '\{kept(q)}' \{q.rows()}")
+  dw.close()
+  while true {
+    match dctx.recv() {
+      None => break
+      Some(DeskCmd::Save(_, said)) => debug_assert(false, "written: " + said)
+      _ => ()
+    }
+  }
+  q.t.dispose()
+  // A Mac whose NotchHost was not found has nowhere to keep them either.
+  let none = nh_quick()
+  none.nh.set_binary_path("")
+  none.send("Plan the launch")
+  none.fail()
+  debug_assert(kept(none) == "Plan the launch", "no NotchHost: '\{kept(none)}'")
+  none.t.dispose()
+}
+
+// One more send (`req`, of `ws`), those the tracker has still listed: whether its row is new.
+fn nh_send(tracker : QuickChatNotchTracker, req : String, text : String, ws : String, group : String, at : Double) -> Bool {
+  let sends : Array[comma_app_state::QuickChatSend] = []
+  for r in tracker.rows {
+    sends.push(nh_qc(r.item.id.slice(3, r.item.id.length()).to_string(), r.item.title, r.item.workspace_id, comma_app_state::QuickChatSendStage::QcUnderWay))
+  }
+  sends.push(nh_qc(req, text, ws, comma_app_state::QuickChatSendStage::QcUnderWay))
+  tracker.follow_sends(sends, at, fn(_ws : String) { group }, fn(_s : comma_app_state::QuickChatSend) { "" }).1
+}
+
+fn nh_qc(req : String, text : String, ws : String, stage : comma_app_state::QuickChatSendStage, shown~ : Int = 1) -> comma_app_state::QuickChatSend {
+  comma_app_state::QuickChatSend::{ request_id: req, workspace_id: ws, text, title: text, files: [], stage, shown, in_notch: false, before: "" }
 }
 
 test "P1 #1 regression: Quick Chat provisional row replaces in place and disappears when real task finishes" {
@@ -389,7 +507,7 @@ test "P1 #1 regression: Quick Chat provisional row replaces in place and disappe
   let tracker = QuickChatNotchTracker::new()
 
   // 1. Quick Chat send creates provisional row.
-  debug_assert(tracker.on_send("req-42", "Summarize Q4 metrics", "ws-1", "grp-1", 100.0, []), "provisional row added")
+  debug_assert(nh_send(tracker, "req-42", "Summarize Q4 metrics", "ws-1", "grp-1", 100.0), "provisional row added")
   let _ = svc.set_main_tasks(tracker.rows, notify=true)
   debug_assert(svc.current_tasks().length() == 1 && svc.current_tasks()[0].id == "qc:req-42", "provisional row shown")
 
@@ -411,7 +529,7 @@ test "P1 #1 regression: Quick Chat provisional row replaces in place and disappe
 
 test "P-105 #7410: a bound Quick Chat row takes its task's progress, never a workspace name alone, and leaves no zombie" {
   let tracker = QuickChatNotchTracker::new()
-  debug_assert(tracker.on_send("req-7", "Plan the launch", "ws-1", "grp-1", 100.0, []), "provisional row")
+  debug_assert(nh_send(tracker, "req-7", "Plan the launch", "ws-1", "grp-1", 100.0), "provisional row")
   debug_assert(tracker.rows[0].item.progress_text.is_none(), "nothing to shimmer before a task")
   // 1. Bound with no renderer row to stand in for it: the Notch shows the row's own progress.
   let reading = nh_task("task-7", 120.0, subtitle="Reading the brief", progress_text=Some("Reading the brief"))
@@ -438,8 +556,8 @@ test "P-105 #7410: a bound Quick Chat row takes its task's progress, never a wor
 
 test "P-105 #7410: a task binds the oldest unbound row of its own workspace, never another workspace's" {
   let tracker = QuickChatNotchTracker::new()
-  debug_assert(tracker.on_send("req-a", "Plan the launch", "ws-1", "grp-1", 100.0, []), "A in ws-1")
-  debug_assert(tracker.on_send("req-b", "Draft the memo", "ws-2", "grp-2", 110.0, []), "B in ws-2")
+  debug_assert(nh_send(tracker, "req-a", "Plan the launch", "ws-1", "grp-1", 100.0), "A in ws-1")
+  debug_assert(nh_send(tracker, "req-b", "Draft the memo", "ws-2", "grp-2", 110.0), "B in ws-2")
   let task_a = nh_task("task-a", 120.0, subtitle="Reading the brief", progress_text=Some("Reading the brief"), workspace_id="ws-1")
   debug_assert(tracker.reconcile_tasks([task_a]), "bound")
   let a = tracker.rows[0]; let b = tracker.rows[1]
@@ -452,16 +570,16 @@ test "P-105 #7410: a task binds the oldest unbound row of its own workspace, nev
 test "P-105 #7410: a row's send seen later keeps its own view of the Tasks before it; a row takes only its own message's Task" {
   // 1. A sent, then B sent once A's Task is in the core but not yet seen here: A still takes it, and leaves with it.
   let tracker = QuickChatNotchTracker::new()
-  debug_assert(tracker.on_send("req-a", "Plan the launch", "ws-1", "grp-1", 100.0, []), "A")
-  debug_assert(tracker.on_send("req-b", "Draft the memo", "ws-2", "grp-2", 110.0, ["task-a"]), "B")
+  debug_assert(nh_send(tracker, "req-a", "Plan the launch", "ws-1", "grp-1", 100.0), "A")
+  debug_assert(nh_send(tracker, "req-b", "Draft the memo", "ws-2", "grp-2", 110.0), "B")
   let task_a = nh_task("task-a", 120.0, subtitle="Reading the brief", progress_text=Some("Reading the brief"))
   debug_assert(tracker.reconcile_tasks([task_a]), "bound")
   debug_assert(tracker.rows[0].stands_for == Some("task-a") && tracker.rows[0].item.progress_text == Some("Reading the brief"), "A takes its Task")
   debug_assert(tracker.reconcile_tasks([]) && tracker.rows.length() == 1 && tracker.rows[0].item.id == "qc:req-b", "A leaves with it, no zombie")
   // 2. A then B in one workspace; B's Task (asked by B's message) comes first, A's never: B takes it, A untouched.
   let two = QuickChatNotchTracker::new()
-  debug_assert(two.on_send("req-a", "Plan the launch", "ws-1", "grp-1", 100.0, []), "A")
-  debug_assert(two.on_send("req-b", "Draft the memo", "ws-1", "grp-1", 110.0, []), "B")
+  debug_assert(nh_send(two, "req-a", "Plan the launch", "ws-1", "grp-1", 100.0), "A")
+  debug_assert(nh_send(two, "req-b", "Draft the memo", "ws-1", "grp-1", 110.0), "B")
   debug_assert(two.waiting_messages() == ["req-a", "req-b"], "both wait for their messages")
   let task_b = nh_task("task-b", 130.0, subtitle="Drafting", progress_text=Some("Drafting"))
   let parents : Map[String, String] = Map::new(); parents.set("task-b", "msg-b")
@@ -481,7 +599,7 @@ test "P-105 #7410: a row's send seen later keeps its own view of the Tasks befor
 test "P-105 #7410 R4: a Task done before its row's message is known takes the row away; a Task asked by no message never takes a row that waits" {
   // 1. The Task (asked by msg-a) finished before the send's receipt came: the row leaves at once, no zombie.
   let done = QuickChatNotchTracker::new()
-  debug_assert(done.on_send("req-a", "Plan the launch", "ws-1", "grp-1", 100.0, []), "A")
+  debug_assert(nh_send(done, "req-a", "Plan the launch", "ws-1", "grp-1", 100.0), "A")
   let finished = [NotchAgentTask::{ id: "task-a", parent: "msg-a", running: false, updated_at: 120.0 }]
   debug_assert(!done.reconcile_tasks([], agent_tasks=finished, allow_heuristic=false), "no receipt yet: the row waits")
   debug_assert(done.rows.length() == 1, "still there")
@@ -490,7 +608,7 @@ test "P-105 #7410 R4: a Task done before its row's message is known takes the ro
   debug_assert(done.rows.length() == 0, "the row left with its finished Task")
   // 2. While A waits for its receipt, a Task asked by no message shows in its workspace: never A's.
   let wait = QuickChatNotchTracker::new()
-  debug_assert(wait.on_send("req-a", "Plan the launch", "ws-1", "grp-1", 100.0, []), "A")
+  debug_assert(nh_send(wait, "req-a", "Plan the launch", "ws-1", "grp-1", 100.0), "A")
   let stray = nh_task("task-x", 110.0, subtitle="Elsewhere", progress_text=Some("Elsewhere"))
   debug_assert(!wait.reconcile_tasks([stray], allow_heuristic=false), "no guess")
   debug_assert(wait.rows[0].stands_for.is_none(), "A does not take X")
@@ -502,15 +620,25 @@ test "P-105 #7410 R4: a Task done before its row's message is known takes the ro
   debug_assert(wait.reconcile_tasks([stray], agent_tasks=ended, allow_heuristic=false) && wait.rows.length() == 0, "and leaves with it")
 }
 
-test "P-105 #7410 R4: the Notch binds a Quick Chat row as the send's receipt comes, its Task already in the core" {
-  let task = "{\"group_id\":\"g_demo\",\"id\":\"t-qc\",\"kind\":\"agent_task\",\"status\":\"active\",\"title\":\"Plan the launch\",\"parent_message_id\":\"m_qc_a\",\"updated_at\":1719999990}"
-  let app = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 9L), fn(_s) { () }, more_tasks=[task])
+// Quick Chat over the demo account, the Notch following it: what the native Notch is told, and what it says back.
+struct NhQuick {
+  app : comma_bridge::DemoApp
+  b : comma_bridge::Bridge
+  nh : NotchHost
+  t : ui::Tester
+  sent : Array[(String, String, String)]
+}
+
+// (`desk`: with the desktop that starts the Notch, as the app has it)
+fn nh_quick(more_tasks~ : Array[String] = [], desk~ : Option[(comma_bridge::Bridge) -> DeskHost] = None) -> NhQuick {
+  let app = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 9L), fn(_s) { () }, more_tasks~)
+  let sent : Array[(String, String, String)] = []
   let ports = comma_bridge::BridgePorts::{
     core: app.host.core,
     signals: app.signals,
     dispatch: fn(c : comma_core::CoreCmd) {
       match c {
-        comma_core::CoreCmd::QuickChatSend(_, _, _) => app.host.cmd(c)
+        comma_core::CoreCmd::QuickChatSend(ws, id, text) => { sent.push((ws, id, text)); app.host.cmd(c) }
         _ => app.dispatch(c)
       }
     },
@@ -526,32 +654,237 @@ test "P-105 #7410 R4: the Notch binds a Quick Chat row as the send's receipt com
   b.act(comma_app_state::AppAction::TypeCode("424242"))
   app.settle(); b.sync()
   let nh = NotchHost::new(None, supported=true)
-  let t = ui::Tester::tree(fn(r : view::View) { notch_follow(nh, b, None, r) })
+  nh.set_binary_path("/app/NotchHost")
+  let d = match desk { Some(f) => Some(f(b)); None => None }
+  let t = ui::Tester::tree(fn(r : view::View) { notch_follow(nh, b, d, r) })
   t.frame(ms=16.0)
-  let row = fn() -> Option[MainNotchTaskItem] {
-    for r in nh.service.main_tasks { if r.item.id == "qc:qc_req_a" { return Some(r) } }
-    None
+  NhQuick::{ app, b, nh, t, sent }
+}
+
+fn NhQuick::act(self : NhQuick, a : comma_app_state::QuickChatAct) -> Unit {
+  self.b.act(comma_app_state::AppAction::QuickChat(a))
+  self.t.frame(ms=16.0)
+}
+
+fn NhQuick::send(self : NhQuick, text : String) -> Unit {
+  self.act(comma_app_state::QuickChatAct::Open)
+  self.act(comma_app_state::QuickChatAct::SetText(text))
+  self.act(comma_app_state::QuickChatAct::Submit)
+  self.act(comma_app_state::QuickChatAct::FinishClose)
+}
+
+// The server's answer to the send under way.
+fn NhQuick::answer(self : NhQuick, status : Int, body : String) -> Unit {
+  match self.app.host.find("POST", "/v1/comma/groups/g_demo/conversations/") {
+    Some(req) => debug_assert(self.app.host.respond("POST", req.req.path, status, body), "answered")
+    None => debug_assert(false, "a send is on its way")
   }
-  let cur = b.model.quick_chat.state.untracked()
-  b.model.quick_chat.state.set(comma_app_state::QuickChatState::{ ..cur, text: "Plan the launch", workspace_id: "ws_demo", active_request_id: "qc_req_a" })
-  t.frame(ms=16.0)
-  match row() {
-    Some(r) => debug_assert(r.stands_for.is_none(), "waiting for its message")
-    None => debug_assert(false, "the row shows")
+  let _ = self.app.signals.apply(self.app.host.core)
+  self.b.sync()
+  self.t.frame(ms=16.0)
+}
+
+// Fails the send under way for good: unanswered, tried again after its second, unanswered again.
+fn NhQuick::fail(self : NhQuick) -> Unit {
+  self.answer(503, "{}")
+  self.app.host.advance(1000L)
+  self.answer(503, "{}")
+}
+
+// The native Notch said `action` of the row `id`.
+fn NhQuick::says(self : NhQuick, action : String, id : String) -> Unit {
+  self.nh.heard(NotchWorkerEv::Line(self.nh.service.generation_now(), "{\"type\":\"action\",\"payload\":{\"action\":\"\{action}\",\"value\":\"\{id}\"}}"))
+  self.t.frame(ms=16.0)
+}
+
+// Quick Chat's rows shown, as `words|line under them|state`.
+fn NhQuick::rows(self : NhQuick) -> String {
+  let out : Array[String] = []
+  for r in self.nh.service.current_tasks() {
+    if r.id.starts_with("qc:") { out.push(r.title + "|" + r.subtitle + "|" + r.status.as_str()) }
   }
-  ports.dispatch(comma_core::CoreCmd::QuickChatSend("ws_demo", "qc_req_a", "Plan the launch"))
-  match app.host.find("POST", "/v1/comma/groups/g_demo/conversations/") {
-    Some(req) => debug_assert(app.host.respond("POST", req.req.path, 200, "{\"id\":\"conv_qc_other\",\"group_id\":\"g_demo\",\"title\":\"Home\",\"status\":\"active\",\"kind\":\"user_chat\",\"accepted_message_id\":\"m_qc_a\"}"), "receipt")
-    None => debug_assert(false, "the send went out")
+  out.join(", ")
+}
+
+let nh_taken : String = "{\"id\":\"conv_qc_other\",\"group_id\":\"g_demo\",\"title\":\"Home\",\"status\":\"active\",\"kind\":\"user_chat\",\"accepted_message_id\":\"m_qc_a\"}"
+
+test "P-105 #7410 R4: the Notch binds a Quick Chat row as the send's receipt comes, its Task already in the core" {
+  let q = nh_quick(more_tasks=["{\"group_id\":\"g_demo\",\"id\":\"t-qc\",\"kind\":\"agent_task\",\"status\":\"active\",\"title\":\"Plan the launch\",\"parent_message_id\":\"m_qc_a\",\"updated_at\":1719999990}"])
+  q.send("Plan the launch")
+  debug_assert(q.nh.service.main_tasks.length() == 1 && q.nh.service.main_tasks[0].stands_for.is_none(), "waiting for its message")
+  q.answer(200, nh_taken)
+  debug_assert(q.nh.service.main_tasks.length() == 1, "the row is there")
+  let r = q.nh.service.main_tasks[0]
+  debug_assert(r.stands_for == Some("t-qc") && r.item.title == "Plan the launch" && r.item.status == comma_core::NotchTaskStatus::InProgress, "bound by the receipt alone")
+  // Clicked, it opens its Task.
+  q.says("task:open", r.item.id)
+  debug_assert(signals::untracked(fn() { q.b.model.route.get() }) != comma_app_state::Route::Home, "its Task's chat")
+  q.t.dispose()
+}
+
+test "M-44: the Notch says a Quick Chat is being sent, then sent till a Task takes its row, and a click opens Home" {
+  comma_app::set_locale(comma_i18n::Locale::En)
+  let q = nh_quick()
+  // (gone there first: the demo account answers what waits as any other command goes)
+  q.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  q.send("Plan\n  the launch")
+  debug_assert(q.rows() == "Plan the launch|Sending…|in_progress", q.rows())
+  let id = q.nh.service.main_tasks[0].item.id
+  // (a click on one still being sent opens nothing)
+  q.says("task:open", id)
+  debug_assert(signals::untracked(fn() { q.b.model.route.get() }) == comma_app_state::Route::Place(comma_app_state::Nav::Drive), "nothing opened")
+  q.answer(200, nh_taken)
+  debug_assert(q.rows() == "Plan the launch|Sent|sent", q.rows())
+  // Another language says it again, at once; hours on it is still there, as the Electron app keeps it.
+  comma_app::set_locale(comma_i18n::Locale::ZhCn)
+  q.t.frame(ms=16.0)
+  debug_assert(q.rows() == "Plan the launch|已发送|sent", q.rows())
+  comma_app::set_locale(comma_i18n::Locale::En)
+  q.app.host.advance(7_200_000L)
+  let _ = q.app.signals.apply(q.app.host.core)
+  q.b.sync()
+  q.t.frame(ms=16.0)
+  debug_assert(q.rows() == "Plan the launch|Sent|sent", q.rows())
+  q.says("task:open", id)
+  debug_assert(signals::untracked(fn() { q.b.model.route.get() }) == comma_app_state::Route::Home, "Home, where it went")
+  // Its × takes it out.
+  q.says("task:dismiss", id)
+  debug_assert(q.rows() == "", q.rows())
+  q.t.dispose()
+}
+
+test "M-44: a failed Quick Chat says to click it: one more try of the same message, until it goes, no draft left in Quick Chat" {
+  comma_app::set_locale(comma_i18n::Locale::En)
+  let q = nh_quick()
+  q.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  q.send("Plan the launch")
+  q.fail()
+  debug_assert(q.rows() == "Plan the launch|Send failed, click to try again|failed", q.rows())
+  debug_assert(signals::untracked(fn() { q.b.model.quick_chat.state.get().kept_draft }) == "", "the Notch has its words")
+  match signals::untracked(fn() { q.b.model.ui.notice.get() }) {
+    Some(n) => debug_assert(n.title == comma_app::msg("quick_chat_send_failed"), "the notice sends to the Notch: \{n.title}")
+    None => debug_assert(false, "nothing said")
   }
-  debug_assert(app.host.core.quick_chat_message_id("qc_req_a") == Some("m_qc_a"), "message known")
-  let _ = app.signals.apply(app.host.core)
-  t.frame(ms=16.0)
-  match row() {
-    Some(r) => debug_assert(r.stands_for == Some("t-qc") && r.item.title == "Plan the launch", "bound by the receipt alone")
-    None => debug_assert(false, "the row is there")
+  let id = q.nh.service.main_tasks[0].item.id
+  let first = q.sent[0]
+  q.says("task:open", id)
+  q.says("task:open", id)
+  debug_assert(q.sent.length() == 2 && q.sent[1] == first, "the same message once more, however often clicked: \{q.sent.length()}")
+  debug_assert(q.rows() == "Plan the launch|Sending…|in_progress", q.rows())
+  debug_assert(signals::untracked(fn() { q.b.model.route.get() }) == comma_app_state::Route::Place(comma_app_state::Nav::Drive), "nothing opened")
+  q.fail()
+  debug_assert(q.rows() == "Plan the launch|Send failed, click to try again|failed", "failed again: \{q.rows()}")
+  q.says("task:open", id)
+  q.answer(200, nh_taken)
+  debug_assert(q.sent.length() == 3 && q.sent[2] == first && q.rows() == "Plan the launch|Sent|sent", q.rows())
+  // Refused: why, and a click lets it go.
+  q.send("Draft the memo")
+  q.answer(403, "{\"error\":\"forbidden\"}")
+  debug_assert(q.rows() == "Draft the memo|Couldn’t send|failed, Plan the launch|Sent|sent" || q.rows() == "Plan the launch|Sent|sent, Draft the memo|Couldn’t send|failed", q.rows())
+  for r in q.nh.service.main_tasks {
+    if r.item.status == comma_core::NotchTaskStatus::Failed { q.says("task:open", r.item.id); break }
   }
-  t.dispose()
+  debug_assert(q.sent.length() == 4 && q.rows() == "Plan the launch|Sent|sent", "let go: \{q.rows()}")
+  q.t.dispose()
+}
+
+test "M-44: with the Notch hidden a failure never sends the person there, and Quick Chat off or signing out leaves no row" {
+  comma_app::set_locale(comma_i18n::Locale::En)
+  let set = fn(q : NhQuick, k : String, v : String) {
+    let _ = q.b.model.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(k, v))))
+    q.t.frame(ms=16.0)
+  }
+  let q = nh_quick()
+  set(q, "showInNotch", "false")
+  q.send("Plan the launch")
+  q.fail()
+  let st = signals::untracked(fn() { q.b.model.quick_chat.state.get() })
+  debug_assert(st.kept_draft == "Plan the launch", "its words are back in Quick Chat")
+  match signals::untracked(fn() { q.b.model.ui.notice.get() }) {
+    Some(n) => debug_assert(n.title == comma_app::msg("quick_chat_send_failed_windows"), "said so: \{n.title}")
+    None => debug_assert(false, "nothing said")
+  }
+  // Turned on, the Notch has the row; Quick Chat off takes it out.
+  set(q, "showInNotch", "true")
+  debug_assert(q.rows() == "Plan the launch|Send failed, click to try again|failed", q.rows())
+  set(q, "quickChatEnabled", "false")
+  debug_assert(q.rows() == "" && q.nh.service.main_tasks.length() == 0, "off: \{q.rows()}")
+  set(q, "quickChatEnabled", "true")
+  q.act(comma_app_state::QuickChatAct::Open)
+  q.act(comma_app_state::QuickChatAct::Close)
+  q.act(comma_app_state::QuickChatAct::FinishClose)
+  q.send("Draft the memo")
+  debug_assert(q.rows() == "Draft the memo|Sending…|in_progress", q.rows())
+  q.b.act(comma_app_state::AppAction::SignOut)
+  q.app.settle(); q.b.sync()
+  q.t.frame(ms=16.0)
+  debug_assert(q.rows() == "" && q.nh.service.main_tasks.length() == 0, "signed out: \{q.rows()}")
+  q.t.dispose()
+}
+
+test "M-44: a row dismissed as its message goes, or the Notch turned off as it waits there, leaves its words to Quick Chat" {
+  comma_app::set_locale(comma_i18n::Locale::En)
+  let kept = fn(q : NhQuick) { signals::untracked(fn() { q.b.model.quick_chat.state.get().kept_draft }) }
+  let q = nh_quick()
+  q.send("Plan the launch")
+  q.says("task:dismiss", q.nh.service.main_tasks[0].item.id)
+  debug_assert(q.rows() == "", "taken out: \{q.rows()}")
+  q.fail()
+  debug_assert(q.rows() == "" && kept(q) == "Plan the launch", "its words back: '\{kept(q)}' \{q.rows()}")
+  match signals::untracked(fn() { q.b.model.ui.notice.get() }) {
+    Some(n) => debug_assert(n.title == comma_app::msg("quick_chat_send_failed_windows"), "never to a row not there: \{n.title}")
+    None => debug_assert(false, "nothing said")
+  }
+  q.t.dispose()
+  let p = nh_quick()
+  p.send("Draft the memo")
+  p.fail()
+  debug_assert(kept(p) == "" && p.rows() == "Draft the memo|Send failed, click to try again|failed", "the Notch has it: \{p.rows()}")
+  let _ = p.b.model.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("showInNotch", "false"))))
+  p.t.frame(ms=16.0)
+  debug_assert(kept(p) == "Draft the memo", "the Notch off: back in Quick Chat: '\{kept(p)}'")
+  p.t.dispose()
+}
+
+test "M-44: a failed Quick Chat row clicked is tried again where it stands, the Notch left open; a sent one closes it" {
+  let svc = NotchService::new(true, binary_path="/app/NotchHost", presentation=NotchPresentation::{ visible: true, side_width: 156 })
+  for each in [(comma_core::NotchTaskStatus::InProgress, 0, 0), (comma_core::NotchTaskStatus::Failed, 1, 0), (comma_core::NotchTaskStatus::Sent, 1, 1)] {
+    let (status, opens, closes) = each
+    let _ = svc.set_main_tasks([MainNotchTaskItem::{ item: comma_core::NotchTaskItem::{ ..nh_task("qc:a", 100.0), status }, stands_for: None }])
+    let mut opened = 0
+    let mut closed = 0
+    for o in svc.on_worker_line(svc.generation_now(), "{\"type\":\"action\",\"payload\":{\"action\":\"task:open\",\"value\":\"qc:a\"}}") {
+      match o {
+        NotchOut::OpenTask(_) => opened = opened + 1
+        NotchOut::SendLine(_, l) => if nh_validate_swift_contract_line(l).get_str("method") == Some("close") { closed = closed + 1 }
+        _ => ()
+      }
+    }
+    debug_assert(opened == opens && closed == closes, "\{status.as_str()}: opened \{opened}, closed \{closed}")
+  }
+}
+
+test "M-44: a row dates from Return, its failure and each new try; its Task's once taken, it never comes back when that ends" {
+  let says = fn(s : comma_app_state::QuickChatSend) -> String { quick_chat_row_key(s.stage) }
+  let group = fn(_ws : String) -> String { "grp-1" }
+  let tracker = QuickChatNotchTracker::new()
+  let way = comma_app_state::QuickChatSendStage::QcUnderWay
+  let failed = comma_app_state::QuickChatSendStage::QcFailed("timeout")
+  let sent = comma_app_state::QuickChatSendStage::QcSent
+  debug_assert(tracker.follow_sends([nh_qc("a", "Plan", "ws-1", way)], 100.0, group, says) == (true, true), "new: the Notch says so")
+  debug_assert(tracker.follow_sends([nh_qc("a", "Plan", "ws-1", way)], 150.0, group, says) == (false, false), "nothing new")
+  debug_assert(tracker.rows[0].item.updated_at == 100.0, "from Return")
+  debug_assert(tracker.follow_sends([nh_qc("a", "Plan", "ws-1", failed, shown=2)], 200.0, group, says) == (true, false), "failed, quietly")
+  debug_assert(tracker.rows[0].item.updated_at == 200.0 && tracker.rows[0].item.subtitle == "quick_chat_task_failed", "from its failure")
+  debug_assert(tracker.follow_sends([nh_qc("a", "Plan", "ws-1", way, shown=3)], 300.0, group, says) == (true, false) && tracker.rows[0].item.updated_at == 300.0, "from its new try")
+  debug_assert(tracker.follow_sends([nh_qc("a", "Plan", "ws-1", sent, shown=3)], 400.0, group, says) == (true, false) && tracker.rows[0].item.updated_at == 300.0, "sent where it stands")
+  let ids : Map[String, String] = Map::new(); ids.set("a", "msg-a")
+  let run = nh_task("task-a", 450.0, subtitle="Reading", progress_text=Some("Reading"))
+  debug_assert(tracker.reconcile_tasks([run], message_ids=ids, agent_tasks=[NotchAgentTask::{ id: "task-a", parent: "msg-a", running: true, updated_at: 450.0 }], allow_heuristic=false), "its Task")
+  debug_assert(tracker.follow_sends([nh_qc("a", "Plan", "ws-1", sent, shown=3)], 500.0, group, says) == (false, false) && tracker.rows[0].item.subtitle == "Reading", "the Task's words stand")
+  debug_assert(tracker.reconcile_tasks([], agent_tasks=[NotchAgentTask::{ id: "task-a", parent: "msg-a", running: false, updated_at: 600.0 }], allow_heuristic=false) && tracker.rows.length() == 0, "ended")
+  debug_assert(tracker.follow_sends([nh_qc("a", "Plan", "ws-1", sent, shown=3)], 700.0, group, says) == (false, false) && tracker.rows.length() == 0, "no row again")
+  debug_assert(tracker.follow_sends([], 800.0, group, says) == (false, false), "nothing left")
 }
 
 test "P1 #2 regression: AirDrop transfer projection, accept/decline forwarding, and notchSideWidth persistence" {

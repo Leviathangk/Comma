@@ -42,6 +42,8 @@ fn tlr_host() -> FakeHost {
     "bootstrap asked",
   )
   debug_assert(h.stream_accept("/v1/comma/groups/g_1/conversations/events", 200, ""), "stream stays up")
+  // (the other workspace's list, which the desktop reads for its Notch)
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_2/conversations?archive=include", 200, "{\"data\":[]}"), "g_2 read in the background")
   h
 }
 
@@ -133,7 +135,15 @@ test "in-flight task list retry does not block workspace switch (A->B and A->B->
   debug_assert(h.core.tasks_view().error == None, "workspace switch clears prior error")
 
   // Switch B -> A while stale_a_req is still unanswered: A starts a fresh read; answering stale_a_req must be ignored.
+  let mut background_a = -1
+  for r in h.waiting() {
+    if r.id != stale_a_req.id && r.req.path.starts_with(g1_path) {
+      background_a = r.id
+    }
+  }
+  debug_assert(background_a >= 0, "g_1 read in the background while B is worked in")
   h.cmd(CoreCmd::SelectWorkspace("ws_1"))
+  h.answer_id(background_a, 200, [], tlr_task_page("g_1", "t_bg", "Background A").to_bytes())
   h.answer_id(stale_a_req.id, 200, [], tlr_task_page("g_1", "t_old", "Stale A").to_bytes())
   debug_assert(h.core.tasks_view().items.length() == 0, "stale A response ignored after A->B->A")
   debug_assert(h.core.tasks_view().loading, "fresh A request still loading after stale A arrived")
@@ -210,6 +220,7 @@ test "team workspace lost while first-page GET is in flight recovers cleanly whe
   // Case 1: g_t first-page GET answered while ws_t is lost; restoring ws_t immediately starts a fresh GET.
   let h1 = lost_host()
   let gt_path = "/v1/comma/groups/g_t/conversations?archive=include"
+  debug_assert(h1.respond("GET", gt_path, 200, "{\"data\":[]}"), "ws_t read in the background")
   h1.cmd(CoreCmd::SelectWorkspace("ws_t"))
   debug_assert(h1.has_request("GET", gt_path), "ws_t first read started")
   debug_assert(h1.core.tasks_view().loading, "ws_t loading")
@@ -227,6 +238,7 @@ test "team workspace lost while first-page GET is in flight recovers cleanly whe
 
   // Case 2: old g_t GET replies AFTER ws_t is restored; stale generation is ignored and fresh read completes.
   let h2 = lost_host()
+  debug_assert(h2.respond("GET", gt_path, 200, "{\"data\":[]}"), "ws_t read in the background")
   h2.cmd(CoreCmd::SelectWorkspace("ws_t"))
   let stale_gt = match h2.find("GET", gt_path) {
     Some(r) => r

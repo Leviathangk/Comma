@@ -1,0 +1,299 @@
+// A Task's status line (ActivityLine.tsx ParticipantStatusSlot's `taskSlot`): who works in it by name, each with a face,
+// what one of them does now, or each stop with whose it is; and the client's own word while its Worker has not reported
+// (workerStarting.ts).
+
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "view"
+
+// (a face on the line: the Router's mark in motion, alone; the same still, beside a Worker's; a Worker's, its model's
+// maker's ("" or `comma`: Comma's own))
+#derive(Eq)
+enum LineFace {
+  RouterMoving
+  RouterStill
+  WorkerOf(String)
+}
+
+// (one of the line's participants (`SlotPresentation`): `step` what it does now, `started` since when (ms, 0 not told))
+struct LineItem {
+  key : String
+  name : String
+  label : String
+  router : Bool
+  step : Option[String]
+  started : Int64
+  stop : Option[comma_app_state::ParticipantStatusFeed]
+}
+
+// (`name · label`, a name not told left out)
+fn LineItem::words(self : LineItem) -> String {
+  if self.name != "" { self.name + " · " + self.label } else { self.label }
+}
+
+// (what Task `thread`'s line stands on, None before the host said anything of it)
+fn task_line_in(m : comma_app_state::AppModel, thread : String) -> Option[comma_app_state::TaskLine] {
+  for l in m.more.task_lines.get() {
+    if l.thread == thread {
+      return Some(l)
+    }
+  }
+  None
+}
+
+// (whether Task `thread`'s Worker is starting (`workerStarting`); a status set by hand here counts at once)
+fn task_starting(m : comma_app_state::AppModel, thread : String) -> Bool {
+  let line = match task_line_in(m, thread) { Some(l) => l; None => return false }
+  match comma_app_state::find_task(m.tasks.get(), thread) {
+    Some(t) if t.state != comma_app_state::TaskState::InProgress => return false
+    _ => ()
+  }
+  let (place, sandbox) = match m.task_detail_of(thread) {
+    Some(d) => match d.run { Some(r) => (r.place, r.sandbox_state); None => ("", "") }
+    None => ("", "")
+  }
+  comma_app_state::worker_starting(line.in_progress, line.newest, place, sandbox, m.is_together(thread))
+}
+
+// (`taskPresentations`, `requestedPresentations`: the Router first, then by key; one who stopped shows nothing)
+fn line_items(m : comma_app_state::AppModel, people : Array[comma_app_state::TaskLinePerson]) -> Array[LineItem] {
+  let out : Array[LineItem] = []
+  for p in people {
+    let s = p.status
+    if s.state != "active" && s.state != "error" {
+      continue
+    }
+    let active = s.state == "active"
+    let router = s.actor_role == "router"
+    let item = LineItem::{
+      key: s.participant_id,
+      // (a participant keeps the name it joined with; the Router goes by its name now)
+      name: if router { strip_router_name(m) } else { comma_app_state::router_display_name(p.name, "Agent") },
+      label: if active { msg("chat_activity_working") } else { chat_issue_label(s.issue, trigger=s.trigger, source=s.source, profile_name=s.profile_name, reset_at_ms=s.reset_at_ms, updated_ms=s.updated_ms) },
+      router,
+      step: if !active {
+        None
+      } else if s.tool_goal.trim(" ").to_string() != "" {
+        Some(s.tool_goal.trim(" ").to_string())
+      } else {
+        match tool_label(s.tool_name, false, target=s.tool_target) {
+          Some(w) => Some(w)
+          None => tool_label(s.wait_tool, false)
+        }
+      },
+      started: if active && s.wait_tool != "" { s.wait_started_ms } else { 0L },
+      stop: if active { None } else { Some(s) },
+    }
+    let mut at = out.length()
+    while at > 0 && ((item.router && !out[at - 1].router) || (item.router == out[at - 1].router && item.key < out[at - 1].key)) {
+      at -= 1
+    }
+    out.insert(at, item)
+  }
+  out
+}
+
+// (`taskLiveExecution`: whose step the line says: the first Worker's that has one, else the first's)
+fn line_step(items : Array[LineItem]) -> Option[LineItem] {
+  for x in items {
+    if x.stop is Some(_) { return None }
+  }
+  for x in items {
+    if !x.router && x.step is Some(_) { return Some(x) }
+  }
+  for x in items {
+    if x.step is Some(_) { return Some(x) }
+  }
+  None
+}
+
+// (since when the step the line says waits, ms; 0 none)
+fn line_step_started(m : comma_app_state::AppModel, thread : String) -> Int64 {
+  match task_line_in(m, thread) {
+    Some(l) =>
+      match l.people {
+        Some(ps) => match line_step(line_items(m, ps)) { Some(x) => x.started; None => 0L }
+        None => 0L
+      }
+    None => 0L
+  }
+}
+
+// (routerNameSpacing.ts `cjk`: Han, kana, Hangul, and the CJK and full-width marks)
+fn sits_flush(c : Int) -> Bool {
+  (c >= 0x1100 && c <= 0x11FF) || (c >= 0x2E80 && c <= 0x2FDF) || (c >= 0x3000 && c <= 0x30FF) || (c >= 0x3130 && c <= 0x318F) || (c >= 0x31F0 && c <= 0x31FF) ||
+  (c >= 0x3400 && c <= 0x4DBF) || (c >= 0x4E00 && c <= 0x9FFF) || (c >= 0xA960 && c <= 0xA97F) || (c >= 0xAC00 && c <= 0xD7FF) || (c >= 0xF900 && c <= 0xFAFF) ||
+  (c >= 0xFF00 && c <= 0xFFEF) || (c >= 0x20000 && c <= 0x323AF)
+}
+
+// (the character `words` has at byte `at`, its first)
+fn char_from(words : String, at : Int) -> Int {
+  let b = fn(i : Int) { if i < words.length() { words.code_unit_at(i) } else { 0 } }
+  let a = b(at)
+  if a >= 0xF0 {
+    (a & 0x07) * 262144 + (b(at + 1) & 0x3F) * 4096 + (b(at + 2) & 0x3F) * 64 + (b(at + 3) & 0x3F)
+  } else if a >= 0xE0 {
+    (a & 0x0F) * 4096 + (b(at + 1) & 0x3F) * 64 + (b(at + 2) & 0x3F)
+  } else if a >= 0xC0 {
+    (a & 0x1F) * 64 + (b(at + 1) & 0x3F)
+  } else {
+    a
+  }
+}
+
+// (`withRouterNameSpacing`: a space between two of those goes, so a Chinese name sits flush in the copy)
+fn name_spacing(words : String) -> String {
+  let parts : Array[String] = []
+  let mut from = 0
+  for i in 1..<words.length() - 1 {
+    if words.code_unit_at(i) == 0x20 {
+      let mut before = i - 1
+      while before > 0 && (words.code_unit_at(before) & 0xC0) == 0x80 {
+        before -= 1
+      }
+      if sits_flush(char_from(words, before)) && sits_flush(char_from(words, i + 1)) {
+        parts.push(words.slice(from, i))
+        from = i + 1
+      }
+    }
+  }
+  parts.push(words.slice(from, words.length()))
+  parts.join("")
+}
+
+// (who works, by name: one, two, the Router and so many Workers, or so many)
+fn working_words(items : Array[LineItem]) -> String {
+  let named : Array[LineItem] = []
+  let mut router = ""
+  for x in items {
+    if x.name != "" {
+      named.push(x)
+      if x.router && router == "" { router = x.name }
+    }
+  }
+  name_spacing(match named.length() {
+    0 => items[0].label
+    1 => msg("chat_active_single", args=[("name", named[0].name)])
+    2 => msg("chat_active_pair", args=[("first", named[0].name), ("second", named[1].name)])
+    n =>
+      if router != "" {
+        msg("chat_active_router_workers", args=[("router", router), ("count", (n - 1).to_string())])
+      } else {
+        msg("chat_active_workers", args=[("count", n.to_string())])
+      }
+  })
+}
+
+// (`avatars`: on Comma's own model, or while its maker is not known, a Worker shows Comma's mark, so that mark is drawn
+// once: the Router's while it works, else the Worker's)
+fn line_faces(items : Array[LineItem], vendor : String) -> Array[(String, LineFace)] {
+  if vendor == "" || vendor == "comma" {
+    let x = items[0]
+    return [(x.key, if x.router { LineFace::RouterMoving } else { LineFace::WorkerOf(vendor) })]
+  }
+  let out : Array[(String, LineFace)] = []
+  for x in items {
+    out.push((x.key, if !x.router { LineFace::WorkerOf(vendor) } else if items.length() > 1 { LineFace::RouterStill } else { LineFace::RouterMoving }))
+  }
+  out
+}
+
+///|
+/// What Task `thread`'s line says at `now` of its participants `people`, none of them told or at work and its Worker
+/// starting: Working. Each stop with whose it is, `; ` between them; else what a Worker does now, with how long; else its
+/// round's milestone, a Worker at work; else who works, by name.
+fn task_slot_line(m : comma_app_state::AppModel, thread : String, people : Array[comma_app_state::TaskLinePerson], now : Int64) -> SlotLine {
+  let mut items = line_items(m, people)
+  if items.length() == 0 {
+    if !task_starting(m, thread) {
+      return SlotLine::SlotNone
+    }
+    items = [LineItem::{ key: "worker-starting", name: "", label: msg("chat_activity_working"), router: false, step: None, started: 0L, stop: None }]
+  }
+  let detail = m.task_detail_of(thread)
+  let all : Array[String] = []
+  let stops : Array[LineItem] = []
+  let stopped : Array[String] = []
+  let mut a_worker = false
+  for x in items {
+    all.push(x.words())
+    if x.stop is Some(_) {
+      stops.push(x)
+      stopped.push(x.words())
+    }
+    if !x.router { a_worker = true }
+  }
+  if stops.length() > 0 {
+    // (a stop alone is the one its notice can say what to do about)
+    return SlotLine::SlotTaskStop(stopped.join("; "), if stops.length() == 1 { stops[0].stop } else { None }, stops[0].name, all.join("\n"))
+  }
+  let vendor = match detail { Some(d) => match d.run { Some(r) => run_vendor(r); None => "" }; None => "" }
+  let faces = line_faces(items, vendor)
+  match line_step(items) {
+    Some(x) => {
+      let step = x.step.unwrap_or("")
+      let words = if x.started > 0L && now > x.started { with_elapsed(step, (now - x.started) / 1000L, false) } else { step }
+      return SlotLine::SlotTask(words, step, faces, words)
+    }
+    None => ()
+  }
+  let milestone = match detail { Some(d) => d.live_milestone.trim(" ").to_string(); None => "" }
+  if milestone != "" && a_worker {
+    return SlotLine::SlotTask(milestone, milestone, faces, milestone)
+  }
+  let words = working_words(items)
+  SlotLine::SlotTask(words, words, faces, all.join("\n"))
+}
+
+// (`.comma-chat-activity-avatars`: a 24 disc for each of `faces`, each 16 on from the one before and over it, ringed 2 in
+// the panel's ground (`outline`), the row as wide as they are; one more or less moves the others and the width over
+// state-change on smooth-out. `held`: the steps of the mark in motion, in it while that is drawn)
+fn line_faces_node(parent : view::View, faces : () -> Array[(String, LineFace)], held : Array[view::StepCycle]) -> Unit {
+  let side = comma_tokens::space_3xl
+  let step = 16.0
+  let ring = 2.0
+  let wide = fn() { side + (if faces().length() > 1 { (faces().length() - 1).to_double() * step } else { 0.0 }) }
+  let _ = parent.box(fn(row : view::View) -> Unit {
+    let across = comma_ui::Eased::new(signals::untracked(wide))
+    row.reacts(wide, fn(to : Double) { across.go(row, to, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out) }, at_start=false)
+    let _ = row.width(view::Live::By(fn() { Some(across.shown(row)) })).height(view::Live::Is(Some(side))).shrink(view::Live::Is(0.0))
+    row.each(faces, fn(f : (String, LineFace)) { f.0 }, fn(slot : view::View, face : signals::Signal[(String, LineFace)]) -> Unit {
+      let place = fn() {
+        let key = face.get().0
+        for i, f in faces() {
+          if f.0 == key { return i.to_double() * step }
+        }
+        0.0
+      }
+      let at = comma_ui::Eased::new(signals::untracked(place))
+      slot.reacts(place, fn(to : Double) { at.go(slot, to, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out) }, at_start=false)
+      let _ = slot.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None)).width(view::Live::Is(Some(side))).height(view::Live::Is(Some(side)))
+      .offset(view::Live::By(fn() { (at.shown(slot), 0.0) }))
+      let _ = slot.box(fn(o : view::View) -> Unit {
+        let _ = o.over(view::Live::Is(true), edges=(Some(-ring), Some(-ring), Some(-ring), Some(-ring))).points(view::Live::Is(false)).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { comma_ui::colors().main_panel_bg }))
+      })
+      slot.switch_by(fn() { face.get().1 }, fn(v : view::View, f : LineFace) -> Unit {
+        match f {
+          LineFace::RouterMoving => {
+            let mine = router_disc(v)
+            for c in mine { held.push(c) }
+            v.owns(fn() {
+              let left : Array[view::StepCycle] = []
+              for c in held {
+                let mut own = false
+                for x in mine { if physical_equal(x, c) { own = true } }
+                if !own { left.push(c) }
+              }
+              held.clear()
+              for c in left { held.push(c) }
+            })
+          }
+          LineFace::RouterStill => model_mark(v, "comma", side~, ink=fn() { comma_ui::colors().text_primary })
+          LineFace::WorkerOf(vendor) => model_mark(v, vendor, side~)
+        }
+      })
+    })
+  })
+}

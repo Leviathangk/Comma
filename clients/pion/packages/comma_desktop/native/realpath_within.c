@@ -26,6 +26,7 @@ char *comma_proactivity_realpath_within(const char *path, int64_t ms, int64_t *o
 #define RP_CLOCK(t) clock_gettime(CLOCK_MONOTONIC, (t))
 #endif
 #define RP_THREADS 4
+#define RP_MOST_MS 86400000LL /* a day: past it, `ms` as nanoseconds on top of the clock would not fit */
 
 typedef struct rp_ask {
   struct rp_ask *next;
@@ -121,7 +122,8 @@ static int rp_wait(rp_ask *a, int64_t until) {
 /* malloc'ed (free), *out_len its bytes; NULL where the path cannot be made real or not within `ms`. */
 char *comma_proactivity_realpath_within(const char *path, int64_t ms, int64_t *out_len) {
   if (out_len) *out_len = 0;
-  if (!path || !path[0]) return NULL;
+  if (!path || !path[0] || ms <= 0) return NULL;
+  if (ms > RP_MOST_MS) ms = RP_MOST_MS;
   rp_ask *a = (rp_ask *)calloc(1, sizeof(rp_ask));
   if (!a) return NULL;
   if (!(a->path = strdup(path))) { free(a); return NULL; }

@@ -1,0 +1,416 @@
+// The detected meetings of an app that was restarted (tasks.ts `#settle`, `#enter`'s `recover`): one never recorded and
+// gone since is dismissed, and one of an app whose earlier meeting is unfinished asks whether it goes on with it.
+
+import "comma_protocol"
+import "json"
+
+let MP_TASKS : String = "/v1/comma/groups/g_1/meeting-tasks"
+let MP_WAV : String = "/data/recordings/recording-2.wav"
+
+fn mp_cmd(h : FakeHost, c : MeetingCmd) -> Unit {
+  h.cmd(CoreCmd::Meeting(c))
+}
+
+// The meeting `key` of `app` entered, its Task told: its occurrence.
+fn mp_entered(h : FakeHost, key : String, app : String) -> String {
+  mp_cmd(h, MeetingCmd::Enter(key, app, 0, false))
+  let occ = h.core.meeting_occurrence(key)
+  debug_assert(occ != "" && h.respond("POST", MP_TASKS, 200, mt_receipt(occ, "awaiting_recording", 0)), "entered: " + key)
+  occ
+}
+
+// The device started again, signed in as `user`.
+fn mp_restarted(h : FakeHost, user~ : String = "u_1", workspaces~ : String = WORKSPACES) -> FakeHost {
+  let h2 = FakeHost::new(test_host_info())
+  for k in h.store.keys() {
+    h2.store.set(k, h.store.get(k).unwrap_or(""))
+  }
+  h2.files.set(MP_WAV, MT_SIZE)
+  h2.start()
+  mt_sign_in(h2, user, workspaces~)
+  h2
+}
+
+fn mp_present(h : FakeHost, meetings : Array[(String, String)]) -> Unit {
+  mp_cmd(h, MeetingCmd::Present(meetings.to_imm()))
+}
+
+fn mp_action(h : FakeHost, occ : String) -> String {
+  for e in h.core.meeting_entries() {
+    if e.occurrence_id == occ {
+      return e.action
+    }
+  }
+  "none"
+}
+
+fn mp_entry(h : FakeHost, occ : String) -> comma_protocol::MeetingEntry {
+  for e in h.core.meeting_entries() {
+    if e.occurrence_id == occ {
+      return e
+    }
+  }
+  abort("no entry " + occ)
+}
+
+// The question asked now, for `app`: its id.
+fn mp_asked(h : FakeHost, app : String) -> Int {
+  match h.core.meeting_ask() {
+    Some((id, name)) => {
+      debug_assert(name == app, "asked of " + app + ": " + name)
+      id
+    }
+    None => {
+      debug_assert(false, "asked of " + app)
+      -1
+    }
+  }
+}
+
+fn mp_told(h : FakeHost, occ : String) -> String {
+  mt_last_body(h, "POST", MP_TASKS + "/" + occ).get_str("action").unwrap_or("nothing")
+}
+
+test "meetings present: one entered before a restart, never recorded and gone since, is dismissed and its Task told" {
+  let h = mt_host()
+  let zoom = mp_entered(h, "zoom:1", "Zoom")
+  let h2 = mp_restarted(h)
+  mp_present(h2, [("teams:9", "Teams")])
+  debug_assert(mp_action(h2, zoom) == "dismiss" && mp_told(h2, zoom) == "dismiss", "dismissed: " + mp_action(h2, zoom) + " " + mt_sent(h2))
+  // (told once)
+  mp_present(h2, [])
+  debug_assert(h2.respond("POST", MP_TASKS + "/" + zoom, 200, mt_receipt(zoom, "dismissed", 1)), "taken")
+  mp_present(h2, [])
+  debug_assert(mt_count(h2, "POST", MP_TASKS) == 1, "once: " + mt_sent(h2))
+}
+
+test "meetings present: one still there, of an app still in a meeting, recorded, by hand, or another account's is kept" {
+  let h = mt_host()
+  let by_key = mp_entered(h, "zoom:1", "Zoom")
+  let by_app = mp_entered(h, "teams:1", "Teams")
+  let by_hand = mp_entered(h, "manual:1:1", "")
+  let recorded = mp_entered(h, "webex:1", "Webex")
+  let begun = mp_entered(h, "discord:1", "Discord")
+  mp_cmd(h, MeetingCmd::Change("webex:1", "recording", MP_WAV))
+  mp_cmd(h, MeetingCmd::Change("discord:1", "recording", ""))
+  let h2 = mp_restarted(h)
+  mp_present(h2, [("zoom:1", "Zoom renamed"), ("teams:2", "Teams")])
+  for occ in [by_key, by_app, by_hand] {
+    debug_assert(mp_action(h2, occ) == "", "kept: " + occ + " " + mp_action(h2, occ))
+  }
+  debug_assert(mp_action(h2, recorded) == "recording", "its recording is not closed: " + mp_action(h2, recorded))
+  debug_assert(mp_action(h2, begun) == "recording", "nor one begun whose file was not told yet: " + mp_action(h2, begun))
+  let h3 = mp_restarted(h, user="u_2")
+  mp_present(h3, [])
+  debug_assert(mp_action(h3, by_key) == "" && mp_action(h3, by_app) == "", "another account's untouched")
+  // (one its key owns in this run stands by its key alone: another meeting of its app is not it)
+  mp_present(h, [("zoom:2", "Zoom"), ("teams:1", "Teams")])
+  debug_assert(mp_action(h, by_key) == "dismiss" && mp_action(h, by_app) == "", "owned by its key: " + mp_action(h, by_key))
+}
+
+test "meetings present: a dismissal the journal could not save is not sent" {
+  let h = mt_host()
+  let zoom = mp_entered(h, "zoom:1", "Zoom")
+  let h2 = mp_restarted(h)
+  h2.store_fails = true
+  mp_present(h2, [])
+  debug_assert(mt_count(h2, "POST", MP_TASKS) == 0, "nothing sent: " + mt_sent(h2) + mp_action(h2, zoom))
+}
+
+test "a meeting of an app whose earlier one is unfinished asks first; resumed, it goes on in the earlier one's Task" {
+  let h = mt_host()
+  let old = mp_entered(h, "zoom:1", "Zoom")
+  let h2 = mp_restarted(h)
+  mp_cmd(h2, MeetingCmd::Enter("zoom:2", "Zoom", 0, false))
+  let id = mp_asked(h2, "Zoom")
+  debug_assert(h2.core.meeting_occurrence("zoom:2") == "" && h2.core.meeting_entered("zoom:2") && !h2.core.meeting_entered("zoom:3"), "on its way, no Task yet")
+  debug_assert(h2.core.meeting_entries().length() == 1 && mt_count(h2, "POST", MP_TASKS) == 0, "nothing made before the answer")
+  mp_cmd(h2, MeetingCmd::Continue(id + 1, false))
+  debug_assert(mp_asked(h2, "Zoom") == id, "another question's answer is not this one's")
+  mp_cmd(h2, MeetingCmd::Continue(id, true))
+  debug_assert(h2.core.meeting_ask() is None && h2.core.meeting_occurrence("zoom:2") == old, "the earlier one's")
+  debug_assert(h2.core.meeting_entries().length() == 1 && h2.core.meeting_entries()[0].key == "zoom:2" && mp_action(h2, old) == "", "one entry, under the key it has now")
+  mp_cmd(h2, MeetingCmd::Continue(id, false))
+  debug_assert(h2.core.meeting_occurrence("zoom:2") == old && mp_action(h2, old) == "", "answered once")
+  mp_present(h2, [("zoom:2", "Zoom")])
+  mp_cmd(h2, MeetingCmd::Change("zoom:2", "recording", MP_WAV))
+  debug_assert(mp_told(h2, old) == "recording" && mt_count(h2, "POST", MP_TASKS) == 1, "recorded into its Task, no other made: " + mt_sent(h2))
+  // (kept: a third start finds it under its new key)
+  let h3 = mp_restarted(h2)
+  debug_assert(h3.core.meeting_interrupted() == [("zoom:2", MP_WAV)], "saved so")
+}
+
+test "a new meeting instead dismisses the earlier one never recorded, and has a Task of its own" {
+  let h = mt_host()
+  let old = mp_entered(h, "zoom:1", "Zoom")
+  let h2 = mp_restarted(h)
+  mp_cmd(h2, MeetingCmd::Enter("zoom:2", "Zoom", 0, false))
+  mp_cmd(h2, MeetingCmd::Continue(mp_asked(h2, "Zoom"), false))
+  let now = h2.core.meeting_occurrence("zoom:2")
+  debug_assert(now != "" && now != old && mp_action(h2, old) == "dismiss" && mp_action(h2, now) == "", "a new one, the earlier dismissed")
+  debug_assert(mp_told(h2, old) == "dismiss" && h2.respond("POST", MP_TASKS + "/" + old, 200, mt_receipt(old, "dismissed", 1)), "its Task told")
+  debug_assert(mt_last_body(h2, "POST", MP_TASKS).get_str("occurrence_id") == Some(now), "then the new one's made: " + mt_sent(h2))
+  // (one paused before the restart is not thrown away for it)
+  let h4 = mt_host()
+  let paused = mp_entered(h4, "zoom:1", "Zoom")
+  mp_cmd(h4, MeetingCmd::Change("zoom:1", "paused", ""))
+  let h5 = mp_restarted(h4)
+  mp_cmd(h5, MeetingCmd::Enter("zoom:2", "Zoom", 0, false))
+  mp_cmd(h5, MeetingCmd::Change("zoom:2", "recording", MP_WAV))
+  mp_cmd(h5, MeetingCmd::Continue(mp_asked(h5, "Zoom"), false))
+  debug_assert(mp_action(h5, paused) == "paused" && h5.core.meeting_occurrence("zoom:2") != paused, "left as it is: " + mp_action(h5, paused))
+  debug_assert(mp_restarted(h5).core.meeting_interrupted() == [("zoom:2", MP_WAV)], "with no recording that is not its own")
+}
+
+test "a new meeting the journal could not save leaves the earlier one as it is" {
+  let h = mt_host()
+  let old = mp_entered(h, "zoom:1", "Zoom")
+  let h2 = mp_restarted(h)
+  mp_cmd(h2, MeetingCmd::Enter("zoom:2", "Zoom", 0, false))
+  h2.store_fails = true
+  mp_cmd(h2, MeetingCmd::Continue(mp_asked(h2, "Zoom"), false))
+  debug_assert(mt_count(h2, "POST", MP_TASKS) == 0 && h2.core.meeting_occurrence("zoom:2") == "" && !h2.core.meeting_entered("zoom:2"), "nothing sent: " + mt_sent(h2))
+  debug_assert((match h2.core.meeting_state("zoom:2") { Some(s) => s.status == "error"; None => false }) && mp_action(h2, old) == "", "said, the earlier one kept: " + mp_action(h2, old))
+}
+
+test "what is told of the meeting asked about, and of who is present, waits for the answer; another's meeting goes on" {
+  let h = mt_host()
+  let old = mp_entered(h, "zoom:1", "Zoom")
+  let h2 = mp_restarted(h)
+  mp_cmd(h2, MeetingCmd::Enter("zoom:2", "Zoom", 0, false))
+  let id = mp_asked(h2, "Zoom")
+  mp_cmd(h2, MeetingCmd::Change("zoom:2", "recording", MP_WAV))
+  mp_cmd(h2, MeetingCmd::Enter("teams:1", "Teams", 0, false))
+  mp_present(h2, [])
+  mp_present(h2, [("zoom:2", "Zoom"), ("teams:1", "Teams")])
+  let teams = h2.core.meeting_occurrence("teams:1")
+  debug_assert(teams != "" && mt_count(h2, "POST", MP_TASKS) == 1 && mp_action(h2, old) == "" && mp_action(h2, teams) == "", "the other made alone: " + mt_sent(h2))
+  mp_cmd(h2, MeetingCmd::Continue(id, true))
+  debug_assert(mp_action(h2, old) == "recording" && teams != "" && mp_action(h2, teams) == "", "then done, the last word on who is present alone: " + mp_action(h2, old) + "/" + mp_action(h2, teams))
+}
+
+test "another meeting's upload goes on while the question stands, and what waits for the answer still does" {
+  let h = mt_host()
+  let old = mp_entered(h, "zoom:1", "Zoom")
+  let h2 = mp_restarted(h)
+  h2.files.set(MT_WAV, MT_SIZE)
+  let _ = mp_entered(h2, "teams:1", "Teams")
+  mp_cmd(h2, MeetingCmd::Finalize("teams:1", MT_WAV, MT_NAME, MT_SIZE, MT_MS, 1, 16000, true, ""))
+  mp_cmd(h2, MeetingCmd::Enter("zoom:2", "Zoom", 0, false))
+  let id = mp_asked(h2, "Zoom")
+  mp_cmd(h2, MeetingCmd::Change("zoom:2", "recording", MP_WAV))
+  debug_assert(h2.respond("POST", MT_UPLOADS, 201, "{\"upload_id\":\"up_1\",\"part_size\":8388608}") && h2.has_request("PUT", MT_UPLOADS), "the other goes on: " + mt_sent(h2))
+  mp_cmd(h2, MeetingCmd::Continue(id, true))
+  debug_assert(mp_action(h2, old) == "recording", "what waited was not lost: " + mp_action(h2, old))
+}
+
+test "a new meeting refused for want of room lets what waited go on" {
+  let h = mt_host()
+  let old = mp_entered(h, "zoom:1", "Zoom")
+  for i in 0..<31 {
+    mp_cmd(h, MeetingCmd::Enter("manual:" + i.to_string() + ":1", "", 0, false))
+    mp_cmd(h, MeetingCmd::Change("manual:" + i.to_string() + ":1", "recording", ""))
+  }
+  let h2 = mp_restarted(h)
+  debug_assert(h2.core.meeting_entries().length() == 32, "no more room")
+  mp_cmd(h2, MeetingCmd::Enter("zoom:2", "Zoom", 0, false))
+  let id = mp_asked(h2, "Zoom")
+  mp_cmd(h2, MeetingCmd::Enter("teams:1", "Teams", 0, false))
+  mp_present(h2, [])
+  mp_cmd(h2, MeetingCmd::Continue(id, false))
+  for key in ["zoom:2", "teams:1"] {
+    debug_assert(match h2.core.meeting_state(key) { Some(s) => s.status == "error"; None => false }, "said: " + key)
+  }
+  debug_assert(mp_action(h2, old) == "dismiss" && !h2.core.meeting_entered("teams:1"), "nothing left waiting: nobody in a meeting, the earlier one closed")
+}
+
+test "a meeting being saved is on its way to its Task" {
+  let h = mt_host()
+  h.store_keep_held = true
+  mp_cmd(h, MeetingCmd::Enter("zoom:1", "Zoom", 0, false))
+  debug_assert(h.core.meeting_occurrence("zoom:1") == "" && h.core.meeting_entered("zoom:1"), "being saved")
+  h.answer_kept()
+  debug_assert(h.core.meeting_occurrence("zoom:1") != "" && h.core.meeting_entered("zoom:1"), "saved")
+}
+
+test "the question is its account's: it goes on in the same account's next session, and ends with another's" {
+  for other in [false, true] {
+    let h = mt_host()
+    let old = mp_entered(h, "zoom:1", "Zoom")
+    let h2 = mp_restarted(h)
+    mp_cmd(h2, MeetingCmd::Enter("zoom:2", "Zoom", 0, false))
+    let id = mp_asked(h2, "Zoom")
+    mp_cmd(h2, MeetingCmd::Change("zoom:2", "recording", MP_WAV))
+    if other {
+      h2.cmd(CoreCmd::SignOut)
+      debug_assert(h2.core.meeting_ask() is None, "signed out, not asked")
+      let _ = h2.respond("POST", "/v1/comma/auth/logout", 200, "{\"signed_out\":true}")
+      mt_sign_in(h2, "u_2")
+      mp_present(h2, [])
+      debug_assert(h2.core.meeting_ask() is None && !h2.core.meeting_entered("zoom:2"), "nor another account")
+      mp_cmd(h2, MeetingCmd::Continue(id, true))
+      debug_assert(h2.core.meeting_occurrence("zoom:2") == "" && mp_action(h2, old) == "", "its answer comes too late")
+    } else {
+      mt_session_changed(h2)
+      debug_assert(mp_asked(h2, "Zoom") == id, "still asked")
+      mp_cmd(h2, MeetingCmd::Continue(id, true))
+      debug_assert(h2.core.meeting_occurrence("zoom:2") == old && mp_action(h2, old) == "recording", "and answered: " + mp_action(h2, old))
+    }
+  }
+}
+
+test "nothing is asked of a meeting by hand, of another app or workspace, of one its key owns, or whose recording a crash left" {
+  let two = "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Lin's workspace\",\"status\":\"ready\"},{\"group_id\":\"g_2\",\"id\":\"ws_2\",\"name\":\"Team\",\"status\":\"ready\"}]}"
+  let none = fn(h : FakeHost, key : String, app : String, why : String) {
+    mp_cmd(h, MeetingCmd::Enter(key, app, 0, false))
+    debug_assert(h.core.meeting_ask() is None && h.core.meeting_occurrence(key) != "", why)
+  }
+  let h = mt_host()
+  let _ = mp_entered(h, "zoom:1", "Zoom")
+  none(h, "zoom:2", "Zoom", "two at once in one run")
+  let one = mt_host()
+  let _ = mp_entered(one, "zoom:1", "Zoom")
+  let r = mp_restarted(one)
+  none(r, "manual:2:1", "", "by hand")
+  none(r, "teams:1", "Teams", "another app")
+  let r2 = mp_restarted(one, workspaces=two)
+  r2.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  none(r2, "zoom:2", "Zoom", "another workspace")
+  let cut = mt_host()
+  let _ = mp_entered(cut, "zoom:1", "Zoom")
+  mp_cmd(cut, MeetingCmd::Change("zoom:1", "recording", MP_WAV))
+  none(mp_restarted(cut), "zoom:2", "Zoom", "its recording is the recovery's")
+}
+
+test "an answer given while the journal is being saved is taken before what waits for it" {
+  let h = mt_host()
+  let old = mp_entered(h, "zoom:1", "Zoom")
+  let h2 = mp_restarted(h)
+  h2.files.set(MT_WAV, MT_SIZE)
+  let _ = mp_entered(h2, "teams:1", "Teams")
+  mp_cmd(h2, MeetingCmd::Finalize("teams:1", MT_WAV, MT_NAME, MT_SIZE, MT_MS, 1, 16000, true, ""))
+  mp_cmd(h2, MeetingCmd::Enter("zoom:2", "Zoom", 0, false))
+  let id = mp_asked(h2, "Zoom")
+  h2.store_keep_held = true
+  debug_assert(h2.respond("POST", MT_UPLOADS, 201, "{\"upload_id\":\"up_1\",\"part_size\":8388608}") && !h2.has_request("PUT", MT_UPLOADS), "the other's upload being saved")
+  mp_cmd(h2, MeetingCmd::Change("zoom:2", "recording", MP_WAV))
+  mp_cmd(h2, MeetingCmd::Continue(id, true))
+  debug_assert(mp_asked(h2, "Zoom") == id, "the answer waits for it")
+  h2.answer_kept()
+  debug_assert(h2.core.meeting_ask() is None && h2.core.meeting_occurrence("zoom:2") == old && mp_action(h2, old) == "recording", "then it is taken, and what waited done: " + mp_action(h2, old))
+  debug_assert(h2.has_request("PUT", MT_UPLOADS), "and what was being saved was: " + mt_sent(h2))
+}
+
+test "an earlier meeting closed elsewhere while the question stands is not gone on with" {
+  let h = mt_host()
+  mp_cmd(h, MeetingCmd::Enter("zoom:1", "Zoom", 0, false))
+  let old = h.core.meeting_occurrence("zoom:1")
+  let h2 = mp_restarted(h)
+  mp_cmd(h2, MeetingCmd::Retry(false, "", false))
+  mp_cmd(h2, MeetingCmd::Enter("zoom:2", "Zoom", 0, false))
+  let id = mp_asked(h2, "Zoom")
+  debug_assert(h2.respond("POST", MP_TASKS, 200, mt_receipt(old, "dismissed", 1)), "its Task is closed: " + mt_sent(h2))
+  mp_cmd(h2, MeetingCmd::Continue(id, true))
+  let now = h2.core.meeting_occurrence("zoom:2")
+  debug_assert(now != "" && now != old, "a Task of its own: " + mt_sent(h2))
+}
+
+test "meetings present: one whose recording the journal could not save waits for its Retry, and is not dismissed" {
+  let h = mt_host()
+  h.files.set(MT_WAV, MT_SIZE)
+  let zoom = mp_entered(h, "zoom:1", "Zoom")
+  h.store_fails = true
+  mp_cmd(h, MeetingCmd::Finalize("zoom:1", MT_WAV, MT_NAME, MT_SIZE, MT_MS, 1, 16000, true, ""))
+  h.store_fails = false
+  mp_present(h, [])
+  debug_assert(mp_action(h, zoom) == "" && mt_count(h, "POST", MP_TASKS + "/" + zoom) == 0, "kept: " + mp_action(h, zoom))
+  mp_cmd(h, MeetingCmd::Retry(true, zoom, false))
+  debug_assert(mt_count(h, "POST", MT_UPLOADS) == 1, "sent on Retry: " + mt_sent(h))
+}
+
+test "a recording made while the question stands is recovered into the earlier one's Task if the app ends before the answer" {
+  for held in [false, true] {
+    let h = mt_host()
+    let old = mp_entered(h, "zoom:1", "Zoom")
+    let h2 = mp_restarted(h)
+    // (held: both told while the journal is being saved, so the question comes after them)
+    h2.store_keep_held = held
+    if held { mp_cmd(h2, MeetingCmd::Enter("manual:1:1", "", 0, false)) }
+    mp_cmd(h2, MeetingCmd::Enter("zoom:2", "Zoom", 0, false))
+    mp_cmd(h2, MeetingCmd::Change("zoom:2", "recording", MP_WAV))
+    if held { h2.answer_kept() }
+    debug_assert(h2.core.meeting_ask() is Some(_) && mp_action(h2, old) == "" && mt_count(h2, "POST", MP_TASKS + "/" + old) == 0, "asked, the earlier one told nothing: " + mt_sent(h2))
+    let h3 = mp_restarted(h2)
+    debug_assert(h3.core.meeting_interrupted() == [("zoom:1", MP_WAV)], "left to recover, held=\{held}")
+    mp_present(h3, [])
+    debug_assert(mp_action(h3, old) == "", "not closed for being over: " + mp_action(h3, old))
+    mp_cmd(h3, MeetingCmd::Enter("zoom:3", "Zoom", 0, false))
+    debug_assert(h3.core.meeting_ask() is None && h3.core.meeting_occurrence("zoom:3") != old, "nor asked about again")
+    mp_cmd(h3, MeetingCmd::Recover(MP_WAV, "recording-2.wav", MT_SIZE, MT_MS, 1, 16000, true, "", MP_WAV))
+    match mp_entry(h3, old).final_ {
+      Some(f) => debug_assert(f.source_path == MP_WAV, "its recording")
+      None => debug_assert(false, "recovered into it")
+    }
+  }
+}
+
+test "a recording thrown away, or the answer's, is not recovered into the earlier one's Task" {
+  let h = mt_host()
+  let old = mp_entered(h, "zoom:1", "Zoom")
+  let thrown = mp_restarted(h)
+  mp_cmd(thrown, MeetingCmd::Enter("zoom:2", "Zoom", 0, false))
+  mp_cmd(thrown, MeetingCmd::Change("zoom:2", "recording", MP_WAV))
+  mp_cmd(thrown, MeetingCmd::Change("zoom:2", "paused", ""))
+  debug_assert(mp_restarted(thrown).core.meeting_interrupted().length() == 1, "paused, still its recording")
+  mp_cmd(thrown, MeetingCmd::Change("zoom:2", "discard", ""))
+  let next = mp_restarted(thrown)
+  debug_assert(next.core.meeting_interrupted().length() == 0, "thrown away")
+  mp_present(next, [])
+  debug_assert(mp_action(next, old) == "dismiss", "so it is closed, over: " + mp_action(next, old))
+  let other = mp_restarted(h)
+  mp_cmd(other, MeetingCmd::Enter("zoom:2", "Zoom", 0, false))
+  mp_cmd(other, MeetingCmd::Change("zoom:2", "recording", MP_WAV))
+  mp_cmd(other, MeetingCmd::Continue(mp_asked(other, "Zoom"), false))
+  debug_assert(mp_action(other, old) == "dismiss" && mp_entry(other, old).capture_path == "", "the earlier one closed, with no recording")
+  debug_assert(mp_restarted(other).core.meeting_interrupted() == [("zoom:2", MP_WAV)], "the new one's")
+}
+
+test "a recording the journal could not note is asked of once, and is still the answer's" {
+  let h = mt_host()
+  let old = mp_entered(h, "zoom:1", "Zoom")
+  let h2 = mp_restarted(h)
+  mp_cmd(h2, MeetingCmd::Enter("zoom:2", "Zoom", 0, false))
+  h2.store_fails = true
+  mp_cmd(h2, MeetingCmd::Change("zoom:2", "recording", MP_WAV))
+  h2.store_fails = false
+  mp_cmd(h2, MeetingCmd::Continue(mp_asked(h2, "Zoom"), true))
+  debug_assert(mp_action(h2, old) == "recording" && mp_entry(h2, old).capture_path == MP_WAV, "recorded in it: " + mp_action(h2, old))
+}
+
+test "another meeting recorded while the question stands is saved: a second of its app is a new one, unasked" {
+  let h = mt_host()
+  let old = mp_entered(h, "zoom:1", "Zoom")
+  let teams = mp_entered(h, "teams:1", "Teams")
+  let h2 = mp_restarted(h)
+  mp_cmd(h2, MeetingCmd::Enter("zoom:2", "Zoom", 0, false))
+  let id = mp_asked(h2, "Zoom")
+  mp_cmd(h2, MeetingCmd::Enter("zoom:3", "Zoom", 0, false))
+  debug_assert(h2.core.meeting_occurrence("zoom:3") != "", "a new one at once")
+  mp_cmd(h2, MeetingCmd::Change("zoom:2", "recording", "/data/recordings/recording-3.wav"))
+  // (one begun by hand is no earlier meeting's, whatever app it names)
+  for m in [("zoom:3", "Zoom", "/data/recordings/recording-4.wav"), ("manual:4:1", "Teams", "/data/recordings/recording-5.wav")] {
+    mp_cmd(h2, MeetingCmd::Enter(m.0, m.1, 0, false))
+    mp_cmd(h2, MeetingCmd::Change(m.0, "recording", m.2))
+    let occ = h2.core.meeting_occurrence(m.0)
+    debug_assert(occ != "" && occ != old && mp_entry(h2, occ).capture_path == m.2, "its own, saved: " + m.0)
+  }
+  debug_assert(mp_asked(h2, "Zoom") == id && mp_entry(h2, old).capture_path == "/data/recordings/recording-3.wav", "still asked, only its own recording noted")
+  // (one with a question of its own to come waits for the first, and so does what is said of it)
+  mp_cmd(h2, MeetingCmd::Enter("teams:2", "Teams", 0, false))
+  mp_cmd(h2, MeetingCmd::Change("teams:2", "recording", MP_WAV))
+  debug_assert(h2.core.meeting_occurrence("teams:2") == "" && h2.core.meeting_entered("teams:2") && mp_asked(h2, "Zoom") == id, "waits its turn")
+  debug_assert(mp_entry(h2, old).capture_path == "/data/recordings/recording-3.wav", "its recording is not noted in the other's: " + mp_entry(h2, old).capture_path)
+  mp_cmd(h2, MeetingCmd::Continue(id, true))
+  mp_cmd(h2, MeetingCmd::Continue(mp_asked(h2, "Teams"), true))
+  debug_assert(mp_action(h2, old) == "recording" && h2.core.meeting_occurrence("teams:2") == teams && mp_action(h2, teams) == "recording", "each its own: " + mp_action(h2, old) + "/" + mp_action(h2, teams))
+}

@@ -259,7 +259,9 @@ enum ExtraReq {
   LabelChange(String, String)
   Archived(String, Bool)
   Unarchive(String, String)
-  Archive(String, String)
+  // (when it was asked, the Task's Group and id: the change ends with its own answer, whatever became of the
+  // session or the workspace shown since)
+  Archive(RequestMark, String, String)
   // (group, Task, the instance of its conversation the accept was asked under)
   Accept(String, String, Int)
   Shared(String, Bool)
@@ -1709,6 +1711,11 @@ fn Core::archive_station_task(self : Core, id : String, archived : Bool) -> Unit
   let key = (if archived { "archive:" } else { "unarchive:" }) + id
   // (one at a time, either way: what it shows meanwhile is the change under way)
   if self.extra.busy.contains("archive:" + id) || self.extra.busy.contains("unarchive:" + id) {
+    // (coming out of the archive still: this one is not taken, and said so)
+    if archived && self.task_archives.get(id) != Some(TaskArchiving::Asked) {
+      self.task_archives.set(id, TaskArchiving::Refused)
+      self.bump_extra()
+    }
     return
   }
   let mut refused = "unavailable"
@@ -1724,15 +1731,56 @@ fn Core::archive_station_task(self : Core, id : String, archived : Bool) -> Unit
     (Some(_), Some(at)) => {
       let seq = self.begin_station_write(at, StationField::Status, Some(station_status_value(if archived { "archived" } else { "in_progress" })))
       self.extra.busy.push(key)
+      if archived { self.task_archives.set(id, TaskArchiving::Asked) }
       self.extra.failed = None
       self.bump_extra()
       let body = if archived { Some(comma_protocol::encode(comma_protocol::jobj([("requireFinished", json::Json::Bool(true))]))) } else { None }
-      self.ask_station_task(at, if archived { "POST" } else { "DELETE" }, "/archive", body, StationTaskChange::Archived(seq, archived))
+      self.ask_station_task(at, if archived { "POST" } else { "DELETE" }, "/archive", body, StationTaskChange::Archived(seq, archived, self.station_row_mark(at)))
     }
     _ => {
+      if archived { self.task_archives.set(id, TaskArchiving::Refused) }
       self.extra.failed = Some((key, refused))
       self.bump_extra()
     }
+  }
+}
+
+///|
+/// A Task asked to be archived: still under way, done, or refused.
+#derive(Eq)
+pub enum TaskArchiving {
+  Asked
+  Done
+  Refused
+}
+
+///|
+/// How the archiving of Task `id` last asked for goes (None: not asked for in this account).
+pub fn Core::task_archive(self : Core, id : String) -> Option[TaskArchiving] {
+  self.task_archives.get(id)
+}
+
+// Archives Task `id` as the list has it, else as its summary (useTaskArchive.ts `useTaskSummary`: a Task a chat mentions
+// need not be listed). True when it is under way.
+fn Core::archive_task(self : Core, group : String, id : String) -> Bool {
+  if self.task_archives.get(id) == Some(TaskArchiving::Asked) {
+    return true
+  }
+  let task = match self.known_task(id) { Some(t) => t; None => return false }
+  match (task.updated_at, self.lease()) {
+    (Some(version), Some(lease)) => {
+      let key = "archive:" + id
+      let at = if task.group_id == "" { group } else { task.group_id }
+      if !self.extra_request("POST", comma_protocol::archive_path(at, id), Some(comma_protocol::unarchive_body(version)), ExtraReq::Archive(self.request_mark(lease), at, id)) {
+        return false
+      }
+      self.task_archives.set(id, TaskArchiving::Asked)
+      if !self.extra.busy.contains(key) { self.extra.busy.push(key) }
+      self.extra.failed = None
+      self.bump_extra()
+      true
+    }
+    _ => false
   }
 }
 
@@ -1744,6 +1792,7 @@ fn Core::station_task_archived(self : Core, at : StationTaskAt, seq : Int, archi
     Some(_) => None
   }
   if self.settle_station_write(at, StationField::Status, seq, failed is None, said, fields) is Some(_) {
+    if archived { self.task_archives.set(at.conv, if failed is None { TaskArchiving::Done } else { TaskArchiving::Refused }) }
     self.extra_settled((if archived { "archive:" } else { "unarchive:" }) + at.conv, failed)
   }
 }
@@ -2302,22 +2351,12 @@ fn Core::on_ws_extra_cmd(self : Core, cmd : ExtraCmd) -> Unit {
         self.archive_station_task(id, true)
         asked = true
       } else {
-        for t in self.tasks.items {
-          if t.id == id {
-            match t.updated_at {
-              Some(v) => {
-                self.extra_change("archive:" + id, "POST", comma_protocol::archive_path(group, id), Some(comma_protocol::unarchive_body(v)), ExtraReq::Archive(group, id))
-                asked = true
-              }
-              None => ()
-            }
-            break
-          }
-        }
+        asked = self.archive_task(group, id)
       }
-      // (a Task not in the list, or without the version the server checks, cannot be archived: said as a failed change,
-      // never dropped (useTaskArchive.ts `tasks_archive_unavailable`))
+      // (a Task not known, or without the version the server checks, cannot be archived, nor one whose request cannot go:
+      // said as a failed change, never dropped (useTaskArchive.ts `tasks_archive_unavailable`))
       if !asked {
+        self.task_archives.set(id, TaskArchiving::Refused)
         self.extra.failed = Some(("archive:" + id, "unavailable"))
         self.bump_extra()
       }
@@ -3104,9 +3143,9 @@ fn Core::briefing_next_wait(self : Core) -> Option[Int64] {
   if x.briefing_wait {
     return Some(REC_DISCOVERY_MS)
   }
-  match (x.briefing, self.tz_offset_sec) {
-    (Some(b), Some(resolver)) if b.schedule_on =>
-      match ms_until_daily_delivery(b.hour, b.minute, b.timezone, self.now, resolver) {
+  match x.briefing {
+    Some(b) if b.schedule_on =>
+      match ms_until_daily_delivery(b.hour, b.minute, b.timezone, self.now) {
         Some(delay) => Some(delay + REC_DELIVERY_GRACE_MS)
         None => None
       }
@@ -3414,6 +3453,8 @@ fn Core::on_extra_http(self : Core, gen : Int, req : ExtraReq, r : HttpResult, t
     // (a Requests change's request and its refusal's lookup: the call's own, taken by its id)
     ExtraReq::ReqCall(id) => return self.requests_call_answered(id, r, timed_out)
     ExtraReq::RequestLookup(ws, _, _, refusal, id) => return self.requests_lookup_answered(ws, id, refusal, r, timed_out)
+    ExtraReq::Archive(mark, _, _) =>
+      return self.on_product_alive(mark, r, timed_out, fn(v : json::Json) { self.on_extra_answer(req, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_extra_answer(req, Err(e.code)) })
     ExtraReq::Loop(n, step) =>
       return self.on_product(gen, r, timed_out, fn(v : json::Json) { self.loop_answered(n, step, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.loop_answered(n, step, Err(e.code)) })
     _ => ()
@@ -3826,7 +3867,8 @@ fn Core::on_extra_answer(self : Core, req : ExtraReq, r : Result[json::Json, Str
     }
     ExtraReq::Unarchive(_group, id) =>
       match r {
-        Ok(_) => {
+        Ok(j) => {
+          self.took_archive_answer(id, j)
           match x.archived {
             Some(rows) => x.archived = Some(keep(rows, fn(t : comma_protocol::ArchivedTask) { t.id != id }))
             None => ()
@@ -3835,9 +3877,12 @@ fn Core::on_extra_answer(self : Core, req : ExtraReq, r : Result[json::Json, Str
         }
         Err(e) => self.extra_settled("unarchive:" + id, Some(e))
       }
-    ExtraReq::Archive(_group, id) =>
+    ExtraReq::Archive(_mark, _group, id) => {
+      self.task_archives.set(id, if r is Ok(_) { TaskArchiving::Done } else { TaskArchiving::Refused })
       match r {
-        Ok(_) => {
+        Ok(j) => {
+          self.took_archive_answer(id, j)
+          self.summary_archived(id, j)
           // (gone from the Task list and its buckets; the archived list is read again when it is shown)
           self.tasks.items = keep(self.tasks.items, fn(t : comma_protocol::TaskConversation) { t.id != id })
           self.ver_tasks = self.ver_tasks + 1
@@ -3845,6 +3890,7 @@ fn Core::on_extra_answer(self : Core, req : ExtraReq, r : Result[json::Json, Str
         }
         Err(e) => self.extra_settled("archive:" + id, Some(e))
       }
+    }
     ExtraReq::EnablePersonalMeetingThenJoin(ws_id, group, meet_url, title, retried) =>
       match r {
         Ok(j) => {
@@ -5016,9 +5062,7 @@ fn Core::sync_cloud_bot_suppression_from_sessions(self : Core) -> Unit {
   self.meeting.cloud_bot_suppressing = sup
   self.meeting.cloud_bot_any_active = any
   if sup {
-    self.meeting.cloud_bot_list_loaded = true
     self.meeting.cloud_bot_list_ok = true
-    self.meeting.cloud_bot_list_at = self.now
   }
   if changed {
     self.meeting_bump()

@@ -35,7 +35,12 @@ import {
 } from "./AscKit";
 import { AscScreenshots } from "./AscScreenshots";
 import { ascCategoryLabel } from "./ascViews";
-import { PhoneDynamicIslandIcon, TabletIcon } from "@comma/ui/components/icons";
+import {
+  PhoneDynamicIslandIcon,
+  StarFilledIcon,
+  StarIcon,
+  TabletIcon,
+} from "@comma/ui/components/icons";
 
 /** The App Store markets the ASO view offers, by storefront code. */
 export const ascMarkets = [
@@ -114,24 +119,15 @@ function Stars({ rating, size = "sm" }: { rating: number; size?: "sm" | "md" }) 
     <span aria-hidden className="flex shrink-0 items-center gap-[1px]">
       {[0, 1, 2, 3, 4].map((i) => {
         const filled = rating >= i + 0.75;
+        const Star = filled ? StarFilledIcon : StarIcon;
         return (
-          <svg
+          <Star
             key={i}
             className={cx(
               size === "md" ? "size-3.5" : "size-3",
               filled ? "text-fg-warning-secondary" : "text-fg-senary"
             )}
-            viewBox="0 0 16 16"
-          >
-            <path
-              d="M8 1.6l1.9 4 4.4.5-3.3 3 .9 4.3L8 11.2l-3.9 2.2.9-4.3-3.3-3 4.4-.5z"
-              fill={filled ? "currentColor" : "none"}
-              stroke="currentColor"
-              strokeLinejoin="round"
-              strokeWidth="1.2"
-              vectorEffect="non-scaling-stroke"
-            />
-          </svg>
+          />
         );
       })}
     </span>

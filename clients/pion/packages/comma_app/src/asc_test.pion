@@ -925,22 +925,11 @@ fn asc_aso_sample(
   })
 }
 
-test "ASC aso hero, keyword tiers, custom keyword refresh and market failure toast" {
+test "ASC aso hero, keyword tiers, market failure toast and the keywords edit" {
   let (m, t) = asc_show_detail("aso", asc_aso_sample("us", true, false, true, false), 460.0)
   let fx = effects_of(m)
   debug_assert(shows(t, "4.8") && shows(t, "#14") && shows(t, "iPhone") && shows(t, "iPad"), "hero ratings and placements")
   debug_assert(shows(t, "#6") && shows(t, "#28") && shows(t, "#112") && shows(t, "calm"), "sorted keywords")
-  // Submit custom keyword check.
-  t.click(view::Role::TextField, label=msg("asc_aso_keywords"))
-  t.type_text("journal, habits")
-  t.run_for(100.0)
-  let rbtns = t.all(view::Role::Button, label=msg("asc_refresh"))
-  let (rkx, rky) = rs_mid(rbtns[rbtns.length() - 1])
-  t.tap(rkx, rky)
-  t.run_for(200.0)
-  let mut kw_sent = ""
-  for e in fx { if e is comma_app_state::Effect::Asc("w", "aso-keywords", b) { kw_sent = b } }
-  debug_assert(kw_sent.contains("\"country\":\"us\"") && kw_sent.contains("\"journal\"") && kw_sent.contains("\"habits\""), "keyword-ranks sent [\{kw_sent}]")
   // Switch market -> Core SSOT drives loading overlay -> cancel back to US sends AscDo -> failure toast keeps us.
   t.tap_by_name(msg("asc_aso_market") + ": " + asc_region("US"))
   t.run_for(300.0)
@@ -974,24 +963,6 @@ test "ASC aso hero, keyword tiers, custom keyword refresh and market failure toa
   let n = signals::untracked(fn() { m.ui.notice.get() })
   debug_assert(match n { Some(x) => x.said == "asc_aso_market_failed" && x.said_args == [("market", asc_region("JP"))]; None => false }, "market failed toast")
   debug_assert(t.all(view::Role::Status, label=msg("asc_aso_market_loading", args=[("market", asc_region("JP"))])).is_empty(), "overlay cleared")
-  // Over-100-UTF16 single keyword disables Refresh button.
-  let mut long_kw = ""
-  for _i in 0..<101 { long_kw = long_kw + "a" }
-  t.click(view::Role::TextField, label=msg("asc_aso_keywords"))
-  t.key(ui::key_code_select_all)
-  t.type_text(long_kw)
-  t.run_for(150.0)
-  let rbtns2 = t.all(view::Role::Button, label=msg("asc_refresh"))
-  debug_assert(rbtns2[rbtns2.length() - 1].disabled, "101-char keyword disables Refresh")
-  t.click(view::Role::TextField, label=msg("asc_aso_keywords"))
-  t.key(ui::key_code_select_all)
-  t.type_text("plan")
-  asc_act(m, comma_app_state::SidebarAct::AscFeed(comma_protocol::AscSnapshot::{ ..m.asc.get(), reading: true }))
-  t.run_for(150.0)
-  let rbtns3 = t.all(view::Role::Button, label=msg("asc_refresh"))
-  debug_assert(rbtns3[rbtns3.length() - 1].disabled, "reading disables Refresh")
-  asc_act(m, comma_app_state::SidebarAct::AscFeed(comma_protocol::AscSnapshot::{ ..m.asc.get(), reading: false }))
-  t.run_for(100.0)
   // Edit keywords opens Metadata dialog focused on keywords with caret at end.
   t.tap_by_name(msg("asc_aso_edit_keywords"))
   t.run_for(350.0)
@@ -1003,6 +974,142 @@ test "ASC aso hero, keyword tiers, custom keyword refresh and market failure toa
   let mut kw_md = ""
   for e in fx { if e is comma_app_state::Effect::Asc("w", "aso-metadata", b) { kw_md = b } }
   debug_assert(kw_md.contains("\"keywords\":\"plan,notes,focus,extra\""), "caret at end appended to keywords [\{kw_md}]")
+  t.dispose()
+}
+
+// (the ground `words` stand on: the smallest one drawn under all of them, as x, y, width, height and its color)
+fn aso_under(t : ui::Tester, words : String) -> (Double, Double, Double, Double, Int64) {
+  let (x, y, w, h, _) = aso_words(t, words)
+  let mut out = (0.0, 0.0, 100000.0, 100000.0, 0L)
+  for d in t.drawn() {
+    if d.ground != 0L && d.x <= x && d.y <= y && d.x + d.w >= x + w && d.y + d.h >= y + h && d.w * d.h < out.2 * out.3 { out = (d.x, d.y, d.w, d.h, d.ground) }
+  }
+  out
+}
+
+// (where `words` are drawn in the sidebar, and how much of them shows)
+fn aso_words(t : ui::Tester, words : String) -> (Double, Double, Double, Double, Double) {
+  let left = rs_side(t).rect.0
+  for d in t.drawn() { if d.words == words && d.x >= left { return (d.x, d.y, d.w, d.h, d.alpha) } }
+  debug_assert(false, "drawn: \{words}")
+  (0.0, 0.0, 0.0, 0.0, 0.0)
+}
+
+fn aso_near(a : Double, b : Double) -> Bool { a - b < 1.0 && b - a < 1.0 }
+
+// (the sample with `keywords` in its version and with or without ranks, its app `app`)
+fn aso_with(app : String, keywords : String, ranks : Bool) -> comma_protocol::AscDetail {
+  guard asc_aso_sample("us", true, true, ranks, false) is comma_protocol::AscDetail::Aso(a) && a.metadata is Some(md) else { panic("an aso sample") }
+  let loc = comma_protocol::AscLoc::{ ..md.app_infos[0].localizations[0], keywords }
+  let made = comma_protocol::AscMetadata::{ ..md, app_id: app, app_infos: [comma_protocol::AscAppInfoLocs::{ id: "ai1", localizations: [loc] }], versions: [comma_protocol::AscMetaVersion::{ ..md.versions[0], localizations: [loc] }] }
+  comma_protocol::AscDetail::Aso(comma_protocol::AscAso::{ ..a, app_id: app, metadata: Some(made) })
+}
+
+test "ASC aso keywords: the ranks are one card and nothing asks for words of one's own" {
+  let (m, t) = asc_show_detail("aso", asc_aso_sample("us", true, true, true, false), 460.0)
+  debug_assert(t.all(view::Role::TextField, label=msg("asc_aso_keywords")).is_empty(), "no field to type keywords into")
+  debug_assert(t.all(view::Role::Button, label=msg("asc_refresh")).length() == 1, "one Refresh, the page's own")
+  // The distances below are those of Electron's AscAsoView, drawn at the same width.
+  let summary = msg("asc_aso_tiers_summary", args=[("ranked", "3"), ("total", "4"), ("limit", "200")])
+  let title = aso_words(t, msg("asc_aso_keywords"))
+  let first = aso_words(t, summary)
+  debug_assert(aso_near(first.1 - title.1, 42.0), "the summary first in the card: \{first.1 - title.1}")
+  debug_assert(aso_near(aso_words(t, "plan").1 - first.1, 86.0), "the best keyword under the bands and the legend: \{aso_words(t, "plan").1 - first.1}")
+  debug_assert(aso_near(aso_words(t, "notes").1 - aso_words(t, "plan").1, 44.0) && aso_words(t, "calm").1 > aso_words(t, "focus").1, "a row each, the unranked last")
+  let hero = aso_under(t, "4.8")
+  let card = aso_under(t, summary)
+  debug_assert(card.4 == asc_surface() && aso_near(card.0, hero.0) && aso_near(card.2, hero.2), "the ranks' card as wide as the first")
+  let tab = t.get(view::Role::Radio, label=msg("asc_aso_tab_keywords")).rect
+  debug_assert(aso_near(tab.1 - (hero.1 + hero.3), 18.0), "the tabs 16 under the first card, 2 in their track: \{tab.1 - hero.1 - hero.3}")
+  debug_assert(aso_under(t, msg("asc_aso_tab_reviews")).4 == comma_ui::colors().bg_quaternary, "the tabs' track, in the light, the segmented control's own")
+  let edit = t.get(view::Role::Button, label=msg("asc_aso_edit_keywords")).rect
+  debug_assert(aso_near(edit.3, 24.0) && aso_near(card.0 + card.2 - edit.0 - edit.2, 6.0), "the edit's words end where the card's do: \{edit.3} \{card.0 + card.2 - edit.0 - edit.2}")
+  debug_assert(aso_near(aso_words(t, msg("asc_aso_edit_keywords")).3, 18.0), "in the small type")
+  let (ex, ey) = rs_mid(t.get(view::Role::Button, label=msg("asc_aso_edit_keywords")))
+  t.move_to(ex, ey)
+  t.run_for(400.0)
+  debug_assert(aso_under(t, msg("asc_aso_edit_keywords")).4 == comma_ui::alpha(comma_ui::colors().text_secondary, 0.09), "a wash of its own ink under the pointer")
+  let _ = m
+  t.dispose()
+}
+
+test "ASC dates: a time where there is one, the day alone where that is asked for" {
+  debug_assert(asc_when("2026-12-23T17:05:00Z") == "Dec 23, 5:05 PM" && asc_when("2026-12-23T00:30:00Z") == "Dec 23, 12:30 AM", asc_when("2026-12-23T17:05:00Z"))
+  debug_assert(asc_when("2026-12-23T17:05:00Z", day_only=true) == "Dec 23" && asc_when("2026-12-23") == "Dec 23" && asc_when("") == "", "the day alone")
+  let (_m, t) = asc_show_detail("aso", asc_aso_sample("us", true, true, true, true), 460.0)
+  debug_assert(shows(t, msg("asc_aso_checked", args=[("time", "Dec 23, 10:00 AM")])), "when the ranks were checked")
+  t.tap_by_name(msg("asc_aso_tab_reviews"))
+  t.run_for(300.0)
+  debug_assert(shows(t, "Dec 19"), "a review's day")
+  t.dispose()
+}
+
+test "ASC aso keywords: without ranks one flat notice stands in the section, in no card" {
+  for dark in [false, true] {
+    comma_ui::set_dark(Some(dark))
+    for kws in ["plan,notes", ""] {
+      let said = msg(if kws == "" { "asc_aso_keywords_empty" } else { "asc_aso_keywords_failed" })
+      let (_m, t) = asc_show_detail("aso", aso_with("a", kws, false), 460.0)
+      debug_assert(t.all(view::Role::TextField, label=msg("asc_aso_keywords")).is_empty() && t.all(view::Role::Button, label=msg("asc_refresh")).length() == 1, "nothing to type or send")
+      let words = aso_words(t, said)
+      let well = aso_under(t, said)
+      let hero = aso_under(t, "4.8")
+      debug_assert(well.4 == asc_well_bg() && aso_near(well.0, hero.0) && aso_near(well.2, hero.2), "the notice's own ground, as wide as the card above (dark \{dark})")
+      debug_assert(aso_near(words.0 - well.0, 12.0) && aso_near(words.1 - well.1, 8.0) && aso_near(well.3, words.3 + 16.0), "12 and 8 around its words: \{words.0 - well.0} \{words.1 - well.1} \{well.3 - words.3}")
+      debug_assert(aso_near(well.1 - aso_words(t, msg("asc_aso_keywords")).1, 30.0), "8 under the section's title")
+      let mut carded = false
+      for d in t.drawn() { if d.ground == asc_surface() && d.w <= hero.2 + 1.0 && d.x <= words.0 && d.y <= words.1 && d.y + d.h >= words.1 + words.3 && d.x + d.w >= words.0 + words.2 { carded = true } }
+      debug_assert(!carded, "no card around it (dark \{dark})")
+      t.dispose()
+    }
+  }
+  comma_ui::set_dark(Some(false))
+}
+
+test "ASC aso keywords: a refresh, a refused market, a save under way and another app or page leave nothing stuck" {
+  let (m, t) = asc_show_detail("aso", aso_with("a", "plan,notes", false), 460.0)
+  let failed = msg("asc_aso_keywords_failed")
+  let edit = fn() { t.get(view::Role::Button, label=msg("asc_aso_edit_keywords")) }
+  let feed = fn(f : (comma_protocol::AscSnapshot) -> comma_protocol::AscSnapshot) { asc_act(m, comma_app_state::SidebarAct::AscFeed(f(m.asc.get()))); t.run_for(500.0) }
+  // The page's Refresh: the notice stays while it reads, and the ranks take its place.
+  feed(fn(v) { comma_protocol::AscSnapshot::{ ..v, reading: true } })
+  debug_assert(shows(t, failed) && !edit().disabled, "the notice stays while reading, the edit at hand")
+  feed(fn(v) { comma_protocol::AscSnapshot::{ ..v, reading: false, detail: Some(aso_with("a", "plan,notes", true)) } })
+  debug_assert(!shows(t, failed) && shows(t, "#6") && !edit().disabled, "the ranks in its place")
+  // A refresh that failed keeps what was read.
+  feed(fn(v) { comma_protocol::AscSnapshot::{ ..v, stale: true } })
+  debug_assert(shows(t, "#6") && !edit().disabled, "the ranks kept when a refresh fails")
+  feed(fn(v) { comma_protocol::AscSnapshot::{ ..v, stale: false } })
+  // Another market: dimmed and out of reach until it is read, and whole again when it is refused.
+  // (the one of a market, and the one of none, which nothing may leave behind)
+  let overlay = fn() { t.all(view::Role::Status, label=msg("asc_aso_market_loading", args=[("market", asc_region("JP"))])).length() + t.all(view::Role::Status, label=msg("asc_aso_market_loading", args=[("market", asc_region(""))])).length() }
+  debug_assert(aso_words(t, "#6").4 == 1.0 && overlay() == 0, "whole before")
+  feed(fn(v) { comma_protocol::AscSnapshot::{ ..v, aso_pending_country: "jp", reading: true } })
+  debug_assert(aso_near(aso_words(t, "#6").4 * 100.0, 40.0) && aso_near(aso_words(t, "#14").4 * 100.0, 40.0) && overlay() == 1 && edit().disabled, "dimmed to 0.4 and waited on: \{aso_words(t, "#6").4}")
+  feed(fn(v) { comma_protocol::AscSnapshot::{ ..v, aso_pending_country: "", reading: false, failed_action: "aso-country", action_seq: 1 } })
+  debug_assert(aso_words(t, "#6").4 == 1.0 && aso_words(t, "#14").4 == 1.0 && overlay() == 0 && !edit().disabled, "whole again once refused, nothing loading")
+  // A change under way elsewhere does not hold the edit; its dialog holds the save.
+  feed(fn(v) { comma_protocol::AscSnapshot::{ ..v, acting: "aso-reply" } })
+  t.tap_by_name(msg("asc_aso_edit_keywords"))
+  t.run_for(350.0)
+  debug_assert(t.all(view::Role::Dialog, label=msg("asc_aso_edit_title")).length() == 1 && t.get(view::Role::Button, label=msg("asc_save")).disabled, "open while a change runs, its save held")
+  t.tap_by_name(msg("asc_cancel"))
+  t.run_for(350.0)
+  // Another app while a market is waited on: its own page, nothing of the first left.
+  feed(fn(v) { comma_protocol::AscSnapshot::{ ..v, acting: "", aso_pending_country: "jp", reading: true } })
+  let b = comma_protocol::AscApp::{ id: "b", name: "Meadow", bundle_id: "org.example.meadow", sku: None, primary_locale: None, icon_url: None }
+  feed(fn(v) {
+    guard v.status is Some(s) else { panic("a status") }
+    comma_protocol::AscSnapshot::{ ..v, status: Some(comma_protocol::AscStatus::{ ..s, default_app_id: Some("b"), apps: [s.apps[0], b] }), aso_pending_country: "", reading: false, detail: Some(aso_with("b", "", false)) }
+  })
+  debug_assert(shows(t, msg("asc_aso_keywords_empty")) && !shows(t, "#6") && overlay() == 0 && !edit().disabled, "the other app's own notice")
+  // Reviews and back.
+  t.tap_by_name(msg("asc_aso_tab_reviews"))
+  t.run_for(300.0)
+  debug_assert(!shows(t, msg("asc_aso_keywords_empty")), "gone with its tab")
+  t.tap_by_name(msg("asc_aso_tab_keywords"))
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("asc_aso_keywords_empty")) && !edit().disabled, "and there again")
   t.dispose()
 }
 

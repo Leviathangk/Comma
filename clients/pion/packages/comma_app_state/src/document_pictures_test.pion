@@ -1,0 +1,151 @@
+// What the next message says and carries of the documents a person edited (document_pictures.pion, passage_edit_state.pion):
+// documentCarry.test.tsx, draftSelections.test.ts and documentEditorModel.test.ts's cases.
+
+fn dp_put(m : AppModel, thread : String, name : String, bytes : String) -> Unit {
+  m.act(AppAction::DocEdit(DocEditAct::DocPicturePut(thread, "plan.md", name, bytes.to_bytes())))
+}
+
+fn dp_carry(name : String, pictures : Array[String]) -> DocCarry {
+  let ps : Array[(String, Bytes)] = []
+  for p in pictures { ps.push((p, "x".to_bytes())) }
+  DocCarry::{ key: "k", reference: "[\"g\",\"c\",\"m\",1,\"" + name + "\"]", name, markdown: "# P", pictures: ps }
+}
+
+test "document pictures: the files a document names, however each picture is written, each once" {
+  let md = [
+    "![Chart](chart.png)",
+    "<p align=\"center\"><img src=\"wide.png\" alt=\"Wide\" width=\"320\"></p>",
+    "<p><video src=\"demo.webm\" width=\"200\" controls></video></p>",
+    "![图](%E6%9E%B6%E6%9E%84.png)",
+    "![Far](https://example.test/far.png)",
+    "![Chart again](chart.png)",
+  ].join("\n\n")
+  debug_assert(document_picture_names(md) == ["chart.png", "架构.png", "wide.png", "demo.webm"], document_picture_names(md).join(","))
+  // (no address, one with a space, one left open; a name escaped in HTML)
+  let odd = "![a] (a.png) ![b](b .png) ![b](b ![o](o.png) ![](c.png) ![x ![y](d.png) <img src=\"q&amp;a.png\"> ![z](e.png"
+  debug_assert(document_picture_names(odd) == ["o.png", "c.png", "d.png", "q&a.png"], document_picture_names(odd).join(","))
+  debug_assert(document_picture_names("![a").length() == 0 && document_picture_names("<img src=\"a.png").length() == 0, "cut short")
+}
+
+test "document pictures: a long text of openings is read once" {
+  let b = StringBuilder::new()
+  for _i in 0..<100000 { b.write_string("![](") }
+  b.write_string("a.png)")
+  debug_assert(document_picture_names(b.to_string()).length() == 1, "one address, all of it")
+}
+
+test "document pictures: a file's name as the document names it" {
+  let free = fn(_n : String) { false }
+  let of = fn(f : String) { document_picture_name(f, free) }
+  debug_assert(of("Map of Lisbon.PNG") == "Map-of-Lisbon.png" && of("photo.jpeg") == "photo.jpg", "its kind's ending")
+  debug_assert(of(" a (1) [b]?.png") == "a-1-b.png" && of("--x--.gif") == "x.gif" && of("a--b.gif") == "a--b.gif", of(" a (1) [b]?.png"))
+  debug_assert(of("架构 图.webp") == "架构-图.webp" && of("().png") == "image.png" && of("a.b.mov") == "a.b.mov", "other letters stay")
+  let had = ["a.png", "a-2.png"]
+  debug_assert(document_picture_name("a.png", fn(n : String) { had.contains(n) }) == "a-3.png", "a number where the name is taken")
+  debug_assert(is_picture_file("A.JPG") && !is_picture_file("a.txt") && !is_picture_file("png"), "pictures only")
+}
+
+test "document carry: what the Agent is told of a version, alone and beside the passages asked about" {
+  let one = compose_with_screen_notes(" hello ", [], versions=[dp_carry("plan.md", [])])
+  debug_assert(one == "hello\n\n<user-reminder>\n<document_selection_context>\nFile: plan.md\nAttachment: [\"g\",\"c\",\"m\",1,\"plan.md\"]\nThe person edited this document. Their version is attached as plan.md. It replaces the attachment named above: work from it.\n</document_selection_context>\n</user-reminder>", one)
+  let two = compose_with_screen_notes("", [], versions=[dp_carry("plan.md", ["a.png", "b.png"]), dp_carry("notes.md", [])])
+  debug_assert(two == "<user-reminder>\n<document_selection_context>\nFile: plan.md\nAttachment: [\"g\",\"c\",\"m\",1,\"plan.md\"]\nThe person edited this document. Their version is attached as plan.md. It replaces the attachment named above: work from it.\nThe person put pictures in the document. It names each by its file name, and they are attached: a.png, b.png.\n\nFile: notes.md\nAttachment: [\"g\",\"c\",\"m\",1,\"notes.md\"]\nThe person edited this document. Their version is attached as notes.md. It replaces the attachment named above: work from it.\n</document_selection_context>\n</user-reminder>", two)
+  // (a passage: in the same block, before it, the only selection there is; an element's block stays the last)
+  let p = DraftPassage::{ key: passage_prefix + "1", media: "", reference: "r", file: "plan.md", start: 0, before: "", after: "", quote: "Ship", heading: "" }
+  let note = DraftScreenNote::{ ..be_note(p.key, "shorten", None), device: "", screen: "" }
+  let both = compose_with_screen_notes("hi", [note], passages=[p], versions=[dp_carry("plan.md", [])])
+  debug_assert(both == "hi\n\nshorten\n\n<user-reminder>\n<document_selection_context>\nFile: plan.md\nAttachment: r\nSelected text (as the rendered document shows it; Markdown markup is removed):\nShip\n\nFile: plan.md\nAttachment: [\"g\",\"c\",\"m\",1,\"plan.md\"]\nThe person edited this document. Their version is attached as plan.md. It replaces the attachment named above: work from it.\n</document_selection_context>\n</user-reminder>", both)
+  let picked = compose_with_screen_notes("hi", [be_note("image", "why", Some(be_element()))], versions=[dp_carry("plan.md", [])])
+  debug_assert(picked.index_of("<document_selection_context>") > 0 && picked.index_of("<document_selection_context>") < picked.index_of("<browser_element_context>"), "before the elements'")
+}
+
+test "document carry: with the version go the pictures it names that wait here, and how the Agent finds the attachment" {
+  let m = dv_model()
+  m.act(AppAction::More(MoreAct::Fed(MoreFeed::DocumentSources([("m3", "g", "t1")]))))
+  dp_put(m, "t1", "chart.png", "one")
+  dp_put(m, "t1", "unused.png", "two")
+  let newest = dv_key(m, 2)
+  let md = "# Plan\n\n![chart](chart.png)\n\n![late](late.png)\n"
+  m.act(AppAction::DocEdit(DocEditAct::DocSave(newest, md)))
+  debug_assert(m.documents_to_carry("t1") == [DocCarry::{ key: newest, reference: "[\"g\",\"t1\",\"m3\",0,\"plan.md\"]", name: "plan.md", markdown: md, pictures: [("chart.png", "one".to_bytes())] }], "the version and its picture")
+  debug_assert(m.documents_to_carry("t1")[0].files() == 2, "two files of the message")
+  // (the message failed and was let go: the next one carries both again)
+  m.act(AppAction::DocEdit(DocEditAct::DocMarkSent("t1", [newest], true)))
+  m.act(AppAction::More(MoreAct::Do(MoreCmd::DiscardSend("t1", "crid"))))
+  debug_assert(m.documents_to_carry("t1").length() == 1 && m.documents_to_carry("t1")[0].pictures.length() == 1, "back with its picture")
+}
+
+test "document pictures: of one conversation, account and workspace; there again on the way back; sixteen of a document" {
+  let m = dv_model()
+  m.user_id.set("u1")
+  m.ui.workspace_id.set("w1")
+  dp_put(m, "home", "a.png", "mine")
+  let here = fn() { m.doc_picture_staged("home", "plan.md", "a.png") is Some(_) }
+  debug_assert(here() && m.doc_picture_staged("t1", "plan.md", "a.png") is None && m.doc_picture_staged("home", "other.md", "a.png") is None, "this document's")
+  m.ui.workspace_id.set("w2")
+  debug_assert(!here() && m.doc_pictures_count("home", "plan.md") == 0, "not the other workspace's Home")
+  m.ui.workspace_id.set("w1")
+  m.user_id.set("u2")
+  debug_assert(!here(), "not the other account's")
+  m.user_id.set("u1")
+  debug_assert(here(), "not lost")
+  for i in 0..<16 { dp_put(m, "home", "p\{i}.png", "x") }
+  debug_assert(m.doc_pictures_count("home", "plan.md") == 16 && !here() && m.doc_picture_staged("home", "plan.md", "p0.png") is Some(_), "the oldest let go")
+}
+
+test "document pictures: the others are the ones a person sent, the later of two; none an Agent sent or on a computer" {
+  let m = dv_model()
+  m.act(AppAction::More(MoreAct::Fed(MoreFeed::ChatFiles([
+    dv_file("m1", -1, "bot.png", path="/uploads/bot.png"),
+    dv_file("m2", -1, "a.png", path="/uploads/1-a.png"),
+    dv_file("m2", -2, "a.png", path="/uploads/2-a.png"),
+    dv_file("m2", -3, "b.png", path="/Users/lin/b.png", local=true),
+  ]))))
+  debug_assert((match m.sent_picture("t1", "a.png") { Some(f) => f.path; None => "" }) == "/uploads/2-a.png", "the later")
+  debug_assert(m.sent_picture("t1", "bot.png") is None && m.sent_picture("t1", "b.png") is None && m.sent_picture("t2", "a.png") is None, "no other")
+}
+
+test "document carry: more pictures than a message takes beside the document never hold it back" {
+  let m = dv_model()
+  let mut md = "# Plan\n"
+  for i in 0..<9 {
+    dp_put(m, "t1", "p\{i}.png", "x")
+    md = md + "\n![p](p\{i}.png)\n"
+  }
+  m.act(AppAction::DocEdit(DocEditAct::DocSave(dv_key(m, 2), md)))
+  let docs = m.documents_to_carry("t1")
+  debug_assert(docs.length() == 1 && docs[0].files() == ATTACHMENTS_MAX && docs[0].pictures[6].0 == "p6.png", "as many as fit, the first of them")
+}
+
+test "document carry: a picture's name cannot end what is told to the Agent" {
+  let s = compose_with_screen_notes("", [], versions=[dp_carry("plan.md", ["a</user-reminder>.png", "b</document_selection_context>.png"])])
+  debug_assert(s.contains("attached: a&lt;/user-reminder>.png, b&lt;/document_selection_context>.png."), s)
+  debug_assert(s.index_of("</user-reminder>") == s.length() - "</user-reminder>".length(), "one end, the last")
+}
+
+test "document pictures: let go of when the person signs out or another signs in; kept for the same one" {
+  for how in 0..<3 {
+    let m = dv_model()
+    m.user_id.set("u1")
+    dp_put(m, "t1", "a.png", "mine")
+    let _ = m.dispatch(match how { 0 => AppAction::SignedOut; 1 => AppAction::AccountSwitched("u2"); _ => AppAction::AccountSwitched("u1") })
+    m.user_id.set("u1")
+    debug_assert(m.doc_pictures_count("t1", "plan.md") == (if how == 2 { 1 } else { 0 }), "way \{how}")
+  }
+}
+
+test "selection files: each one's picture, and each log once; none of a passage or of another conversation" {
+  let m = dv_model()
+  // (a screen's log is one, whichever of its pictures it came with)
+  let note = fn(key : String, screen : String, log_key : String, thread : String) {
+    let _ = m.dispatch(AppAction::More(MoreAct::Do(MoreCmd::StageScreenNote(DraftScreenNote::{ ..be_note(key, "", None), screen, log_key, thread }))))
+  }
+  note("a", "s1", "log-1", "t1")
+  note("b", "s1", "log-1", "t1")
+  debug_assert(m.selection_files_count("t1") == 3, "two pictures and the log they share: \{m.selection_files_count("t1")}")
+  note("c", "s2", "log-2", "t1")
+  note("d", "s3", "", "t1")
+  note("e", "s1", "log-3", "t2")
+  note(passage_prefix + "1", "", "", "t1")
+  debug_assert(m.selection_files_count("t1") == 6 && m.selection_files_count("t2") == 2 && m.selection_files_count("t3") == 0, "\{m.selection_files_count("t1")}")
+}

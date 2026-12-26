@@ -96,6 +96,7 @@ export function TaskLabelPicker({
           autoFocus
           className="w-full"
           fieldSize="sm"
+          flat
           onChange={(event) => setQuery(event.target.value)}
           placeholder={messages.task_panel_label_search_placeholder()}
           suppressFocusRing

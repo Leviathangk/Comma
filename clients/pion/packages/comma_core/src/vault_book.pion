@@ -22,7 +22,9 @@ pub struct VaultBook {
   pub mut kept : Array[BookCred]
   // Issued to a sign-in, not yet committed or queued.
   issued : Map[String, BookCred]
-  // Queued for revocation at the server.
+  // Queued for revocation at the server, at most `MAX_PENDING_REVOCATIONS`: a full queue takes no more and lets none go
+  // (secure-store.ts). A sign-in that would need room is refused; a credential signed out or forgotten leaves this device
+  // all the same; one to quarantine is ended at the server at once (`NotQueued`).
   pub mut pending : Array[BookCred]
   pub mut next_ref : Int64
 }
@@ -73,13 +75,18 @@ fn same_account(a : BookCred, b : BookCred) -> Bool {
   a.user_id != "" && a.user_id == b.user_id && a.audience == b.audience
 }
 
-fn VaultBook::queue(self : VaultBook, c : BookCred) -> Unit {
+// Whether `c` is queued now: not when the queue is full.
+fn VaultBook::queue(self : VaultBook, c : BookCred) -> Bool {
   for p in self.pending {
     if p.ref_ == c.ref_ {
-      return
+      return true
     }
   }
+  if self.pending.length() >= MAX_PENDING_REVOCATIONS {
+    return false
+  }
   self.pending.push(c)
+  true
 }
 
 // What a change did to the book.
@@ -90,6 +97,9 @@ pub enum BookMove {
   Unchanged
   // `quarantine`: written, then answered `Queued`.
   Queued
+  // `quarantine` with the queue full: written, then answered `Queued(false)`; its bearer stays with the issued ones for
+  // the sign-out at the server (`Release`, `Revoked` let it go).
+  NotQueued
 }
 
 // `change` (BearerVaultChange). The caller writes the book when it moved, then answers.
@@ -99,8 +109,20 @@ pub fn VaultBook::change(self : VaultBook, c : VaultChange) -> BookMove {
     match self.issued.get(ref_) {
       None => BookMove::Unchanged
       Some(cred) => {
+        // (all of it or nothing: what this retires must fit, and with no one signed in a full queue is emptied first,
+        // secure-store.ts `setSession`)
+        let mut retires = if self.active is Some(_) { 1 } else { 0 }
+        for k in self.kept {
+          if same_account(k, cred) {
+            retires += 1
+          }
+        }
+        let room = MAX_PENDING_REVOCATIONS - self.pending.length()
+        if retires > room || (self.active is None && room <= 0) {
+          return BookMove::Unchanged
+        }
         match self.active {
-          Some(old) => self.queue(old)
+          Some(old) => { let _ = self.queue(old) }
           None => ()
         }
         self.issued.remove(ref_)
@@ -113,7 +135,7 @@ pub fn VaultBook::change(self : VaultBook, c : VaultChange) -> BookMove {
           }
         }
         for k in gone {
-          self.queue(k)
+          let _ = self.queue(k)
         }
         self.keep_kept(fn(k : BookCred) { same_account(k, cred) })
         BookMove::Wrote
@@ -135,7 +157,7 @@ pub fn VaultBook::change(self : VaultBook, c : VaultChange) -> BookMove {
           }
         }
         for k in dup {
-          self.queue(k)
+          let _ = self.queue(k)
         }
         self.keep_kept(fn(k : BookCred) { same_account(k, a) })
         BookMove::Wrote
@@ -153,7 +175,7 @@ pub fn VaultBook::change(self : VaultBook, c : VaultChange) -> BookMove {
     }
     VaultChange::SignOut => {
       match self.active {
-        Some(a) => self.queue(a)
+        Some(a) => { let _ = self.queue(a) }
         None => ()
       }
       self.active = None
@@ -162,8 +184,10 @@ pub fn VaultBook::change(self : VaultBook, c : VaultChange) -> BookMove {
     VaultChange::Quarantine(ref_) => {
       match self.issued.get(ref_) {
         Some(cred) => {
+          if !self.queue(cred) {
+            return BookMove::NotQueued
+          }
           self.issued.remove(ref_)
-          self.queue(cred)
         }
         None =>
         // Committed under a sign-in that was retired meanwhile: no one's session, so it goes too.
@@ -171,7 +195,10 @@ pub fn VaultBook::change(self : VaultBook, c : VaultChange) -> BookMove {
           Some(a) =>
           if a.ref_ == ref_ {
             self.active = None
-            self.queue(a)
+            if !self.queue(a) {
+              self.issued.set(ref_, a)
+              return BookMove::NotQueued
+            }
           }
           None => ()
         }
@@ -255,7 +282,7 @@ pub fn VaultBook::change(self : VaultBook, c : VaultChange) -> BookMove {
         None => BookMove::Unchanged
         Some(g) => {
           self.keep_kept(fn(k : BookCred) { k.ref_ == ref_ })
-          self.queue(g)
+          let _ = self.queue(g)
           BookMove::Wrote
         }
       }
@@ -424,7 +451,8 @@ fn cred_ref_num(ref_ : String) -> Int64 {
   n
 }
 
-// None when the document cannot be read (the vault is then indeterminate, never silently empty).
+// None when the document cannot be read (the vault is then indeterminate, never silently empty). A queue longer than
+// `MAX_PENDING_REVOCATIONS` (an earlier build kept no bound) is read whole and takes no more until it is short enough.
 pub fn VaultBook::from_document(text : String) -> Option[VaultBook] {
   let doc = match json::parse(text) {
     Ok(d) => d

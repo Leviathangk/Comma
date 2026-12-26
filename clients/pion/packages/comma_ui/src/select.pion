@@ -104,6 +104,27 @@ fn select_place(trigger_y : Double, trigger_h : Double, row_y : Double, row_h : 
   SelectPlace::{ top, most: at_least(0.0, at_most(tall, window_h - inset - top)), scrolled, inset }
 }
 
+// (getAnchoredPopoverOffset and `contentHeight`: how far down the rows of `all` the one `chosen` is, the first where none
+// is, and how tall they are in all. Counted, never measured: each as tall as the trigger (`row_h`), in the order given,
+// with the separators; a group's heading, a subtitle and the row that says more are on their way are left out. So a list
+// opens level with its trigger by its first row or heading, never over what stands above the trigger)
+fn select_counted(all : Array[SelectItem], chosen : String, row_h : Double) -> (Double, Double) {
+  let separator = 2.0 * comma_tokens::space_xs + comma_tokens::border_width_0_5
+  let found = select_at(all, chosen)
+  let anchor = if found < 0 { 0 } else { found }
+  let mut row_y = comma_tokens::space_xs + row_h * anchor.to_double()
+  let mut rows_h = 2.0 * comma_tokens::space_xs + row_h * all.length().to_double()
+  for i, it in all {
+    if it.divided {
+      rows_h += separator
+      if i <= anchor {
+        row_y += separator
+      }
+    }
+  }
+  (row_y, rows_h)
+}
+
 // (an option's look in `r`, in its `px-sm` gutter (SelectItem.tsx: `rounded-sm px-md text-sm text-secondary` at the
 // size's row height, `py-md` with a subtitle; `bg-secondary` while the keys' focus shows on it or, not the chosen one,
 // under the pointer; the chosen one `text-primary` with its `size-4 text-fg-brand-primary` tick, whose slot every row
@@ -242,7 +263,9 @@ pub fn select_list_node(layer : Layer, trigger : view::View, open : signals::Sig
     let all = signals::untracked(items)
     if k.mods == 0 && (k.code == ui::key_code_down || k.code == ui::key_code_up) {
       by.v = Some(if k.code == ui::key_code_down { SelectBy::ByFirst } else { SelectBy::ByLast })
-      cause(fn() { open.set(true) })
+      if select_opens(items, loading) {
+        cause(fn() { open.set(true) })
+      }
       return true
     }
     let now = select_at(all, signals::untracked(chosen))
@@ -292,6 +315,11 @@ pub fn select_list_node(layer : Layer, trigger : view::View, open : signals::Sig
   })
 }
 
+// (react-stately's useSelectState: a list with nothing in it does not open; a row that says more are on their way is one)
+fn select_opens(items : () -> Array[SelectItem], loading : () -> Option[String]) -> Bool {
+  signals::untracked(fn() { items().length() > 0 || loading() is Some(_) })
+}
+
 // (useTypeSelect's TYPEAHEAD_DEBOUNCE_WAIT_MS)
 let select_typed_ms : Double = 1000.0
 
@@ -316,19 +344,11 @@ fn select_panel(m : view::View, trigger : view::View, open : signals::Signal[Boo
   let content : signals::Ref[Option[view::View]] = signals::ref_new(None)
   let options : signals::Ref[Array[(SelectItem, view::View)]] = signals::ref_new([])
   let place = fn(first : Bool) -> Unit {
-    guard content.v is Some(c) && m.alive() && trigger.alive() else { return }
+    guard m.alive() && trigger.alive() else { return }
     let (tx, ty, tw_, th) = trigger.laid_window_now()
     let (ww, wh) = signals::untracked(fn() { ui::window_size_now() })
-    let (_, cy, _, ch) = c.laid_window_now()
-    let now = signals::untracked(chosen)
-    let mut row = (comma_tokens::space_xs, rows.height())
-    for i, o in options.v {
-      if i == 0 || o.0.id == now {
-        let (_, y, _, h) = o.1.laid_window_now()
-        row = (y - cy, h)
-      }
-    }
-    let p = select_place(ty, th, row.0, row.1, ch, rows.most(), wh, signals::untracked(fn() { overlay_safe_top.get(trigger) }), grown_by.v)
+    let (row_y, rows_h) = select_counted(signals::untracked(items), signals::untracked(chosen), th)
+    let p = select_place(ty, th, row_y, th, rows_h, rows.most(), wh, signals::untracked(fn() { overlay_safe_top.get(trigger) }), grown_by.v)
     inset.v = p.inset
     tallest.set(p.most)
     let room = ww - p.inset - m.laid_window_now().2
@@ -362,6 +382,8 @@ fn select_panel(m : view::View, trigger : view::View, open : signals::Signal[Boo
     grown_by.v = by_
     place(false)
   }
+  // (over a group's heading or between rows as over a row, which tells of its own)
+  let _ = m.on_pointer_moved(reveal)
   // (another chosen tells the two rows it goes between alone)
   let is_chosen = m.selected(fn() { Some(chosen()) })
   let list = headless::listbox(m, label, is_chosen, fn(id : String) {
@@ -431,8 +453,8 @@ fn select_panel(m : view::View, trigger : view::View, open : signals::Signal[Boo
     .alpha(view::Live::By(fn() { if grown.get() != 1 && scroll.reach() - scroll.drawn(s.tree) >= 1.0 { 1.0 } else { 0.0 } }))
     let _ = icon_node(s, comma_icons::outlined_chevron_down_small, tw(4.0), fn() { colors().text_quaternary })
   })
-  // (laid out once, it is put where its rows' own places say, before it is first drawn; again as the window or what it
-  // holds changes size)
+  // (laid out once, it is put where its trigger's place and its rows' count say, before it is first drawn; again as the
+  // window or what it holds changes size)
   let _ = m.after_layout(fn() {
     place(true)
     let now = signals::untracked(chosen)
@@ -478,7 +500,7 @@ fn select_options(s : view::View, lb : headless::Listbox[String], all : Array[Se
       }
       let item = it
       if item.divided {
-        let _ = divider_node(s, inset=comma_tokens::space_md)
+        let _ = divider_node(s).margin(view::Live::Is((comma_tokens::space_md, comma_tokens::space_xs, comma_tokens::space_md, comma_tokens::space_xs)))
       }
       let _ = s.box(fn(gutter : view::View) -> Unit {
         let _ = gutter.padding(view::Live::Is((comma_tokens::space_sm, 0.0, comma_tokens::space_sm, 0.0)))
@@ -544,7 +566,10 @@ pub fn select_node(parent : view::View, layer : Layer, items : () -> Array[Selec
       return
     }
     if !press() {
-      cause(fn() { open.set(!signals::untracked(fn() { open.get() })) })
+      let next = !signals::untracked(fn() { open.get() })
+      if !next || select_opens(items, loading) {
+        cause(fn() { open.set(next) })
+      }
     }
   }, disabled=disabled, fn(t : view::View, _d : headless::Disclosure) -> Unit {
     t.reacts(fn() { t.pressed() }, fn(down : Bool) -> Unit {
@@ -552,7 +577,7 @@ pub fn select_node(parent : view::View, layer : Layer, items : () -> Array[Selec
         by_down.v = false
       } else if !t.window_down_is_finger() && !signals::untracked(disabled) {
         by_down.v = true
-        if !press() {
+        if !press() && select_opens(items, loading) {
           cause(fn() { open.set(true) })
         }
       }

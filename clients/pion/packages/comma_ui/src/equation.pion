@@ -95,9 +95,8 @@ fn hex_of(ink : Int64) -> String {
   out.to_string()
 }
 
-///|
-/// `tex` laid out on a line of its own (`display`) or in a line of words, its letters `size` big, in `ink`.
-pub fn equation_drawn(tex : String, size : Double, ink : Int64, display~ : Bool = true) -> Result[EquationDrawn, EquationWritten] {
+// `tex` laid out by itself, its letters `size` big, with where it reaches from its own corner (left, top, right, foot).
+fn equation_laid(tex : String, size : Double, display : Bool) -> Result[(texmath_outline::DisplayList, (Double, Double, Double, Double)), EquationWritten] {
   for name in ["\\ce", "\\pu", "\\tag"] {
     if has_command(tex, name) {
       return Err(EquationWritten::NotDrawn)
@@ -112,9 +111,12 @@ pub fn equation_drawn(tex : String, size : Double, ink : Int64, display~ : Bool 
   if d.missing_glyphs > 0 {
     return Err(EquationWritten::NotDrawn)
   }
-  let mut inked = false
-  for p in d.paths { if p.color != "" { inked = true } }
-  for r in d.rects { if r.color != "" { inked = true } }
+  for i, r in d.rects {
+    // (`.katex .frac-line`, `.overline-line`, `.hline`, …: `min-height: 1px`, on the foot it has)
+    if r.height > 0.0 && r.height < 1.0 && r.width > r.height {
+      d.rects[i] = texmath_outline::RuleRect::{ ..r, y: r.y + r.height - 1.0, height: 1.0 }
+    }
+  }
   // (the outlines reach past the layout's box where a letter leans out of it)
   let (x0, y0, x1, y1) = match d.bounding_box() {
     Some(b) => (if b.min_x < 0.0 { b.min_x } else { 0.0 }, if b.min_y < 0.0 { b.min_y } else { 0.0 }, b.max_x, b.max_y)
@@ -125,18 +127,29 @@ pub fn equation_drawn(tex : String, size : Double, ink : Int64, display~ : Bool 
   if !(w <= equation_most_side && h <= equation_most_side && w * h <= equation_most_ground) {
     return Err(EquationWritten::NotDrawn)
   }
+  Ok((d, (x0, y0, x0 + w, y0 + h)))
+}
+
+///|
+/// `tex` laid out on a line of its own (`display`) or in a line of words, its letters `size` big, in `ink`.
+pub fn equation_drawn(tex : String, size : Double, ink : Int64, display~ : Bool = true) -> Result[EquationDrawn, EquationWritten] {
+  let (d, reach) = equation_laid(tex, size, display)?
+  let (x0, y0, x1, y1) = reach
+  let mut inked = false
+  for p in d.paths { if p.color != "" { inked = true } }
+  for r in d.rects { if r.color != "" { inked = true } }
   let svg_opts = texmath_outline::SvgOptions::{ ..texmath_outline::SvgOptions::default(), padding: 0.0, default_fill: if inked { hex_of(ink) } else { "currentColor" } }
-  Ok(EquationDrawn::{ svg: texmath_outline::render_svg(d, opts=svg_opts), x: x0, y: y0, w, h, width: d.width, above: d.height, under: d.depth, inked })
+  Ok(EquationDrawn::{ svg: texmath_outline::render_svg(d, opts=svg_opts), x: x0, y: y0, w: x1 - x0, h: y1 - y0, width: d.width, above: d.height, under: d.depth, inked })
 }
 
 ///|
 /// A `$$` block (`.math-block`, `.katex-display`): the equation in the middle of a bordered surface, drawn sideways where
-/// it is wider than the page; one that cannot be drawn as it is written. The node.
-pub fn equation_block_node(parent : view::View, tex : String, role~ : comma_tokens::TypeRole = comma_tokens::type_small) -> view::View {
+/// it is wider than the page; one that cannot be drawn as it is written; its corners `corner`. The node.
+pub fn equation_block_node(parent : view::View, tex : String, role~ : comma_tokens::TypeRole = comma_tokens::type_small, corner~ : Double = comma_tokens::radius_xl) -> view::View {
   parent.box(fn(s : view::View) -> Unit {
-    let pad = comma_tokens::space_md
+    let pad = comma_tokens::space_md + comma_tokens::border_width_0_5
     let _ = s.fills_across(view::Live::Is(true)).min_width(view::Live::Is(Some(0.0))).padding(view::Live::Is((pad, pad, pad, pad))).clips(view::Live::Is(true))
-    face(s, fn() { comma_tokens::radius_xl }, fn() { colors().markdown_bg_tool }, edge=fn() { (comma_tokens::border_width_0_5, colors().markdown_border_table) })
+    face(s, fn() { corner }, fn() { colors().markdown_bg_tool }, edge=fn() { (comma_tokens::border_width_0_5, colors().markdown_border_table) })
     let ink = fn() { colors().markdown_text_primary }
     let drawn = signals::untracked(fn() { equation_drawn(tex, role.size * equation_scale, ink()) })
     // (`.math-block { padding: 0.5rem; min-height: 40px }`)

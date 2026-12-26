@@ -457,8 +457,6 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole, early : Ea
   app.core.set_stations_always(true)
   // (the person's presence at this computer told each minute: presence.pion)
   app.core.set_presence_host(true)
-  // (platform IANA timezone offset lookup for daily recommendation delivery scheduling)
-  app.core.set_tz_offset_sec(os_tz_offset_sec)
   let bridge = comma_bridge::Bridge::new(app.ports(fn(u : String) { let _ = hostapi::open_url(u) }, platform_now(), desktop_os() == DesktopOs::MacOS))
   // (a plugin's sign-in page refused at once lets its attempt go and says so: `Bridge::on_open_page`)
   bridge.on_open_page(fn(u : String) { hostapi::open_url(u) })
@@ -528,6 +526,7 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole, early : Ea
     }
     _ => ""
   }
+  comma_app::set_pdf_region_reader(Some(comma_host::read_pdf_region))
   let mini = comma_host::install_mini_app_host(bridge, log=fn(s : String) { hostapi::log(s) })
   // (this device's desktop preferences read before the window: an icon turned off never shows; the desk worker reads and
   // keeps them from then on)
@@ -541,21 +540,30 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole, early : Ea
   // (Drive's Download all kept as one folder in Downloads: its folders and files written on a thread of their own)
   let (drive_folder_worker, drive_folder_ctx) : (ui::Worker[DriveFolderCmd, DriveFolderEv], ui::WorkerCtx[DriveFolderCmd, DriveFolderEv]) = ui::Worker::pair()
   install_drive_folders(bridge, drive_folder_worker)
+  let (open_file_worker, open_file_ctx) : (ui::Worker[OpenFileCmd, OpenFileEv], ui::WorkerCtx[OpenFileCmd, OpenFileEv]) = ui::Worker::pair()
   shell.use_velopack(role.velo, role.kind == UpdateKind::VelopackLibraryMissing)
   // The desktop's own parts (desk.pion, audio_host.pion, quick_chat.pion; comma_host's windows, clipboard and drops),
   // their files and programs on two threads of their own.
   let (desk_worker, desk_ctx) : (ui::Worker[DeskCmd, DeskEv], ui::WorkerCtx[DeskCmd, DeskEv]) = ui::Worker::pair()
   let (audio_worker, audio_ctx) : (ui::Worker[AudioCmd, AudioEv], ui::WorkerCtx[AudioCmd, AudioEv]) = ui::Worker::pair()
   let (audio_util_worker, audio_util_ctx) : (ui::Worker[AudioUtilCmd, AudioEv], ui::WorkerCtx[AudioUtilCmd, AudioEv]) = ui::Worker::pair()
+  let (meeting_save_worker, meeting_save_ctx) : (ui::Worker[MeetingSaveCmd, MeetingSaveEv], ui::WorkerCtx[MeetingSaveCmd, MeetingSaveEv]) = ui::Worker::pair()
   let (audio_probe_worker, audio_probe_ctx) : (ui::Worker[AudioProbeCmd, AudioEv], ui::WorkerCtx[AudioProbeCmd, AudioEv]) = ui::Worker::pair()
   let (qc_dict_worker, qc_dict_ctx) : (ui::Worker[QcDictCmd, QcDictEv], ui::WorkerCtx[QcDictCmd, QcDictEv]) = ui::Worker::pair()
   let (qc_ws_worker, qc_ws_ctx) : (ui::Worker[QcWsCmd, QcDictEv], ui::WorkerCtx[QcWsCmd, QcDictEv]) = ui::Worker::pair()
   // (pictures made to fit an upload and Office files read: a thread of their own, never behind the desk's slow programs)
   let (files_worker, files_ctx) : (ui::Worker[comma_host::FilesCmd, comma_host::FilesEv], ui::WorkerCtx[comma_host::FilesCmd, comma_host::FilesEv]) = ui::Worker::pair()
-  let files = comma_host::install_files(bridge, files_worker)
+  let files = comma_host::install_files(bridge, files_worker, makes_jpegs=makes_photo_jpegs())
+  // (the composer's dictation as it is spoken: its socket on a thread of its own, never behind Quick Chat's)
+  let (live_ws_worker, live_ws_ctx) : (ui::Worker[QcWsCmd, QcDictEv], ui::WorkerCtx[QcWsCmd, QcDictEv]) = ui::Worker::pair()
+  // (one shared monotonic wake thread for the composer's dictation, Quick Chat leave, meeting probes, Quick CUA, preview and shot timers)
+  let wake_hub = WakeHub::new()
+  let live_wake = wake_hub.slot()
+  let live = DictationLive::new(bridge, live_ws_worker, now=fn() { qc_mono_ms() }, wake_at=fn(at : Int64) { live_wake.wake_at(at) })
+  let _ = ui::on_before_frame(fn() { live.poll() })
   let book = comma_host::native_window_book()
   let scripted = env_get(w, "COMMA_AUDIO_FAKE").unwrap_or("").to_int().unwrap_or(0)
-  let audio = AudioHost::new(bridge, audio_worker, dir, scripted~, util_worker=audio_util_worker, probe_worker=audio_probe_worker)
+  let audio = AudioHost::new(bridge, audio_worker, dir, scripted~, util_worker=audio_util_worker, probe_worker=audio_probe_worker, live~)
   let connector_dirs = electron_user_data_dirs(w, opts.channel, dir)
   let desk = DeskHost::new(bridge, desk_worker, dir, book, wipe=fn() { app.wipe_store() }, audio~, prefs~, connector_dirs~, drive_held=drive_hold != "")
   ends_to = Some(desk)
@@ -639,7 +647,7 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole, early : Ea
   let qc_dict = QuickChatDictation::new(bridge, qc_dict_worker, ws_worker=Some(qc_ws_worker), api_base=opts.api(), scripted~)
   quick.attach_dictation(qc_dict)
   // (Quick Control Computer: macOS, beside Quick Chat and its dictation; followed each frame)
-  let cua_wake = WakeClock::new()
+  let cua_wake = wake_hub.slot()
   let (cua_apps_worker, cua_apps_ctx) : (ui::Worker[CuaAppCmd, CuaAppEv], ui::WorkerCtx[CuaAppCmd, CuaAppEv]) = ui::Worker::pair()
   let cua_apps_stop = AtomicInt::new(0)
   let lc_enabled = mac && comma_net::live_control_enabled(w, channel=opts.channel)
@@ -654,13 +662,14 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole, early : Ea
   cua.skydive = Some(SkydiveHost::new(skydive_prog != "", bridge, skydive_worker))
   cua.attach_dictation(qc_dict)
   shell.cua = Some(cua)
-  let _ = ui::on_before_frame(fn() { cua.follow(signals::untracked(fn() { bridge.model.pref_on("quickChatEnabled", true) })) })
+  let _ = ui::on_before_frame(fn() { cua.follow(signals::untracked(fn() { quick_chat_runs(bridge.model) })) })
   let _ = ui::on_before_frame(fn() { qc_dict.poll() })
-  // (Quick Chat's leaving windows by their time, the clock's thread waking the frame: `QcLeaveClock`)
+  // (Quick Chat's leaving windows by their time, woken by a slot on the shared `WakeHub`)
   let _ = ui::on_before_frame(fn() { let _ = quick.poll_leave(qc_mono_ms()) })
-  let qc_leave_ch = quick.leave_clock.ch
-  // (the meeting presence probe's next time woken by a clock of its own, whether a window draws or not: WakeClock)
-  let meeting_wake = WakeClock::new()
+  quick.leave_clock.wake = Some(wake_hub.slot())
+  // (the meeting presence probe's next time woken by a slot on the shared `WakeHub`, whether a window draws or not)
+  let meeting_wake = wake_hub.slot()
+  let meeting_keep_wake = wake_hub.slot()
   desk.on_reset_close(fn() {
     aux.reset_close()
     mac_apps.begin_reset()
@@ -692,11 +701,11 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole, early : Ea
   let (call_delivery_worker, call_delivery_ctx) : (ui::Worker[CallDeliveryCmd, CallDeliveryEv], ui::WorkerCtx[CallDeliveryCmd, CallDeliveryEv]) = ui::Worker::pair()
   // (the person's home and the file system's answers for Lane F: `proactivity_stat`, run off the render thread via `proactivity_fs_worker`)
   // (the draft preview's lease and undo timers woken by a clock of their own, the preview window shown or not)
-  let preview_wake = WakeClock::new()
+  let preview_wake = wake_hub.slot()
   let file_card_presenter = FileCardPresenter::new(if mac { Some(proactivity_fc_worker) } else { None }, supported=mac)
   nearby.set_on_prompting(fn(active : Bool) { file_card_presenter.set_explicit_surface("nearby", active) })
   shell.file_card_presenter = Some(file_card_presenter)
-  if mac { let cd = CallDeliveryPresenter::new(file_card_presenter, dir, worker=Some(call_delivery_worker)); cd.cleanup_expired(); shell.call_delivery = Some(cd) }
+  if mac { let cd = CallDeliveryPresenter::new(file_card_presenter, dir, worker=Some(call_delivery_worker), labels=fn() { file_card_labels(signals::untracked(fn() { comma_app::locale_id(comma_app::locale()) })) }, appearance=fn() { proactivity_appearance_of(signals::untracked(fn() { bridge.model.theme.get() })) }); cd.cleanup_expired(); shell.call_delivery = Some(cd) }
   let proactivity_host = ProactivityHost::new(None, if mac { Some(proactivity_sensor_worker) } else { None }, presenter=Some(file_card_presenter), api_worker=if mac { Some(proactivity_api_worker) } else { None }, fs_worker=if mac { Some(proactivity_fs_worker) } else { None }, prewarm_worker=if mac { Some(proactivity_prewarm_worker) } else { None }, live=proactivity_live, local_cli_worker=if mac { Some(proactivity_cli_worker) } else { None }, sse_worker=if mac { Some(proactivity_sse_worker) } else { None }, sse_interrupt=proactivity_sse_interrupt, supported=mac, wall_ms=Some(fn() { clock_now_ms(w) }), mono_ms=Some(fn() { clock_monotonic_us() / 1000L }), home_directory=user_home(w), tmp_directories=[node_tmpdir(comma_store::temp_dir())], downloads_dir=downloads_dir(w), watch_has_events=ls_proactivity_watch_has_events, stat_probe=fn(p : String) { proactivity_stat(w, p) }, preview_ports=PreviewWindowPorts::{ ..preview_window_ports(), wake_at: fn(at : Int64) { preview_wake.wake_at(at) } })
   if mac { let gp = dir + "/proactivity-governance.json"; proactivity_host.attach_governance_store(fs_read(w, gp).unwrap_or(""), fn(g) { let _ = fs_write_atomic(gp, encode_persisted_governance(g), mode_0600=true) }) }
   shell.proactivity = Some(proactivity_host)
@@ -706,10 +715,10 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole, early : Ea
   // (a device's debugging touches the disk on a thread of its own: an app read to install, a recording written)
   let (screen_files_worker, screen_files_ctx) : (ui::Worker[ScreenFileCmd, ScreenFileEv], ui::WorkerCtx[ScreenFileCmd, ScreenFileEv]) = ui::Worker::pair()
   let screen_files = ScreenFiles::new(screen_files_worker)
-  install_remote_screen(Some(core_screen_way(app.core, fn(cmd : comma_core::CoreCmd) { app.dispatch(cmd) })), files=Some(screen_files))
+  install_remote_screen(Some(core_screen_way(app.core, fn(cmd : comma_core::CoreCmd) { app.dispatch(cmd) })), files=Some(screen_files), log=fn(line : String) { io_eprintln(line) })
   // (a screenshot of it dragged out to the desktop: a file of its own in the temporary folder, written on the same
   // disk's thread, let go of on a clock of its own: screen_shot_drag.pion)
-  let shot_wake = WakeClock::new()
+  let shot_wake = wake_hub.slot()
   let shots = install_screen_shot_drag(screen_files, comma_store::temp_dir(), fn() { qc_mono_ms().to_double() }, fn(at : Double) { shot_wake.wake_at(at.to_int64()) })
   let _ = ui::on_before_frame(fn() { shots.poll() })
   comma_app::order_names_as_host()
@@ -765,6 +774,13 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole, early : Ea
   let os_sys = install_os_system(bridge, defer_location=true)
   let (loc_worker, loc_ctx) : (ui::Worker[LocCmd, LocEv], ui::WorkerCtx[LocCmd, LocEv]) = ui::Worker::pair()
   os_sys.attach_location(loc_worker)
+  // (the Computer Use helper's grants (computer_use_grants.pion): a thread that reads them and one that opens its window)
+  let (cu_read_worker, cu_read_ctx) : (ui::Worker[CuCmd, CuEv], ui::WorkerCtx[CuCmd, CuEv]) = ui::Worker::pair()
+  let (cu_open_worker, cu_open_ctx) : (ui::Worker[CuCmd, CuEv], ui::WorkerCtx[CuCmd, CuEv]) = ui::Worker::pair()
+  let cu_grants_stop = AtomicInt::new(0)
+  if mac {
+    os_sys.attach_computer_use(cu_read_worker, cu_open_worker)
+  }
   let (point_worker, point_ctx) : (ui::Worker[PointCmd, PointEv], ui::WorkerCtx[PointCmd, PointEv]) = ui::Worker::pair()
   let point_hover_gen = AtomicInt::new(0)
   let pa_env = if mac { env_get(w, "COMMA_POINT_ASK").unwrap_or("").trim() } else { "" }
@@ -831,6 +847,9 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole, early : Ea
   aux.sheet = sheet
   // (the meeting lane from the start: a recording a crash interrupted is queued again at the sign-in)
   shell.more_host().wake = Some(meeting_wake)
+  shell.more_host().keep_wake = Some(meeting_keep_wake)
+  shell.more_host().opens_with(open_file_worker)
+  shell.more_host().keeps_with(meeting_save_worker, synch_host.recording_drive())
   shell.follow_meetings()
   // (a chat file the cache does not hold is written to Downloads by the net worker as it arrives, whatever its size)
   bridge.on_stream_downloads(downloads_dir(w) != "")
@@ -892,11 +911,7 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole, early : Ea
     aux.quit_close()
   })
   quit_ctl.reg.on_quit("clocks", fn() {
-    quick.leave_clock.stop()
-    meeting_wake.stop()
-    cua_wake.stop()
-    preview_wake.stop()
-    shot_wake.stop()
+    wake_hub.stop()
     update_clock.stop()
   })
   quit_ctl.reg.on_quit("voice_and_audio", fn() {
@@ -909,6 +924,7 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole, early : Ea
     audio_probe_worker.close()
     qc_dict_worker.close()
     qc_ws_worker.close()
+    live_ws_worker.close()
     desk.awake.release()
   })
   quit_ctl.reg.on_quit("device_setup", fn() {
@@ -930,6 +946,11 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole, early : Ea
     cua_apps_stop.store(1)
     cua_apps_worker.close()
   })
+  quit_ctl.reg.on_quit("computer_use_grants", fn() {
+    cu_grants_stop.store(1)
+    cu_read_worker.close()
+    cu_open_worker.close()
+  })
   quit_ctl.reg.on_quit("auxiliary_workers", fn() {
     mac_worker.close()
     cal_worker.close()
@@ -941,6 +962,7 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole, early : Ea
     browser_import_worker.close()
     download_worker.close()
     drive_folder_worker.close()
+    open_file_worker.close()
     updates.close()
   })
   // (the net worker opens the vault and the cache only once the window is up: on Windows and Linux a second launch
@@ -956,11 +978,7 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole, early : Ea
     })
     spawn(s, fn() -> Unit { voice_audio_core.run_loop(w, s, voice_audio_ch) })
     spawn(s, fn() -> Unit { update_ctx.run_loop(fn(cmd : UpdateCmd, emit : (UpdateEv) -> Unit) { update_step(w, cmd, emit) }) })
-    spawn(s, fn() -> Unit { qc_leave_clock_run(qc_leave_clock_next(qc_leave_ch), fn() { qc_mono_ms() }, fn() { ui::wake_now() }) })
-    spawn(s, fn() -> Unit { meeting_wake.run(fn() { ui::wake_now() }) })
-    spawn(s, fn() -> Unit { cua_wake.run(fn() { ui::wake_now() }) })
-    spawn(s, fn() -> Unit { preview_wake.run(fn() { ui::wake_now() }) })
-    spawn(s, fn() -> Unit { shot_wake.run(fn() { ui::wake_now() }) })
+    spawn(s, fn() -> Unit { wake_hub.run(fn() { ui::wake_now() }) })
     spawn(s, fn() -> Unit {
       update_clock_run(update_clock, fn() { clock_monotonic_us() / 1000L }, fn() { ls_clock_now_ms() }, fn(ms : Int) { ls_sleep_ms(ms) }, fn() { ui::wake_now() })
     })
@@ -1051,7 +1069,7 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole, early : Ea
         ui::wake_now()
       })
     }
-    spawn(s, fn() -> Unit { files_ctx.run_loop(fn(cmd : comma_host::FilesCmd, emit : (comma_host::FilesEv) -> Unit) { comma_host::files_step_io(w, cmd, emit) }) })
+    spawn(s, fn() -> Unit { files_ctx.run_loop(fn(cmd : comma_host::FilesCmd, emit : (comma_host::FilesEv) -> Unit) { comma_host::files_step_io(w, cmd, emit, jpeg=fn(b : Bytes) { photo_jpeg(b) }) }) })
     spawn(s, fn() -> Unit { mac_ctx.run_loop(fn(cmd : MacCmd, emit : (MacEv) -> Unit) { mac_step(w, cmd, mac_reset_gen, emit) }) })
     match bl_control {
       Some((fd, _)) => spawn(s, fn() -> Unit { blender_serve(w, BlenderServe::new(dir + "/blender", blender_place_of(w, desktop_os(), user_home(w)), bl_scripts, fd, bl_token, fn(ev : BlenderSaid) { bl_said.emit(ev) }, invoke=fn(c : ClientControlCall) { if c.module_id == "in-app-browser" { cc_calls.emit(c) } else { cc_module_calls.emit(c) } }, written=fn(id : Int, ok : Bool) { cc_written.emit((id, ok)) }, artifacts=dir + "/client-control", blender_enabled=blender_available), bl_asks) })
@@ -1107,9 +1125,18 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole, early : Ea
     spawn(s, fn() -> Unit { cal_ctx.run_loop(fn(cmd : CalCmd, emit : (CalEv) -> Unit) { mini_calendar_step(w, cmd, emit) }) })
     spawn(s, fn() -> Unit { audio_ctx.run_loop(fn(cmd : AudioCmd, emit : (AudioEv) -> Unit) { audio_step(w, cmd, emit) }) })
     spawn(s, fn() -> Unit { audio_util_ctx.run_loop(fn(cmd : AudioUtilCmd, emit : (AudioEv) -> Unit) { audio_util_step(w, cmd, emit) }) })
+    // (a recording being kept as the app quits is given up within a step, its WAV recovered at the next start)
+    let meeting_save_slot = quit_ctl.reg.register_slot("the meeting recording", fn() {
+      shell.more_host().stop_keeping()
+      meeting_save_worker.close()
+    })
+    spawn(s, fn() -> Unit {
+      meeting_save_slot.run(fn() { meeting_save_ctx.run_loop(fn(cmd : MeetingSaveCmd, emit : (MeetingSaveEv) -> Unit) { meeting_save_step(w, cmd, emit) }) })
+    })
     spawn(s, fn() -> Unit { audio_probe_ctx.run_loop(fn(cmd : AudioProbeCmd, emit : (AudioEv) -> Unit) { audio_probe_step(w, cmd, emit) }) })
     spawn(s, fn() -> Unit { qc_dict_ctx.run_loop(fn(cmd : QcDictCmd, emit : (QcDictEv) -> Unit) { qc_dict_step(w, cmd, emit) }) })
     spawn(s, fn() -> Unit { qc_ws_ctx.run_loop(fn(cmd : QcWsCmd, emit : (QcDictEv) -> Unit) { qc_ws_step(w, cmd, emit) }) })
+    spawn(s, fn() -> Unit { live_ws_ctx.run_loop(fn(cmd : QcWsCmd, emit : (QcDictEv) -> Unit) { qc_ws_step(w, cmd, emit) }) })
     spawn(s, fn() -> Unit { sound_ctx.run_loop(fn(cmd : SoundCmd, emit : (SoundEv) -> Unit) { sound_step(w, cmd, emit) }) })
     if mac {
       let vs_slot = quit_ctl.reg.register_slot("voice_sample", fn() {
@@ -1133,9 +1160,14 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole, early : Ea
         None => ()
       }
     }
+    if mac {
+      spawn(s, fn() -> Unit { cu_grants_run(w, cu_read_ctx, res, inherited_layout, cu_grants_stop) })
+      spawn(s, fn() -> Unit { cu_grants_run(w, cu_open_ctx, res, inherited_layout, cu_grants_stop) })
+    }
     spawn(s, fn() -> Unit { loc_ctx.run_loop(fn(cmd : LocCmd, emit : (LocEv) -> Unit) { loc_step(w, cmd, emit) }) })
     spawn(s, fn() -> Unit { passkey_tunnels_run(w, passkey_ctx) })
     spawn(s, fn() -> Unit { download_ctx.run_loop(fn(cmd : BrowserDownloadCmd, emit : (BrowserDownloadEv) -> Unit) { browser_download_step(cmd, emit) }) })
+    spawn(s, fn() -> Unit { open_files_loop(open_file_ctx, system_open_file_ports()) })
     let screen_files_slot = quit_ctl.reg.register_slot("the screenshots' files", fn() { screen_files_worker.close() })
     spawn(s, fn() -> Unit {
       screen_files_slot.run(fn() { screen_files_run(w, screen_files_ctx) })
@@ -1210,7 +1242,7 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole, early : Ea
                 None => ""
               }
               let mark = json::JsonObject::from_pairs([
-                ("pid", json::Json::Int(comma_proc_pid().to_int64())),
+                ("pid", json::Json::Int(unsafe { comma_proc_pid() }.to_int64())),
                 ("exe", json::Json::Str(exe)),
                 ("build", json::Json::Str(info.version)),
                 ("buildCode", json::Json::Int(info.version_code.to_int64())),
@@ -1308,6 +1340,7 @@ fn demo(w : World, run_app : String) -> Int {
   let app = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 7L), comma_bridge::apply_settings)
   let bridge = comma_bridge::Bridge::new(app.ports(fn(u : String) { let _ = hostapi::open_url(u) }, platform_now(), desktop_os() == DesktopOs::MacOS))
   app.on_step(fn() { bridge.sync() })
+  comma_app::set_pdf_region_reader(Some(comma_host::read_pdf_region))
   let mini = comma_host::install_mini_app_host(bridge, log=fn(s : String) { let _ = w
     io_println(s) })
   comma_app::set_web_views(Some(fn(slot : view::View, what : comma_app::WebSlot) -> Bool {
@@ -1445,6 +1478,7 @@ pub fn main(world : World) -> Int {
     }
     Mode::Probe(u) => probe(world, if u == "" { opts.api() } else { u })
     Mode::MeshProbe(station) => mesh_probe(world, station)
+    Mode::NativeProbe(dir) => native_probe(world, dir)
     Mode::Smoke(u) => smoke(world, u)
     Mode::ElectronHandoff => {
       // (the window's own check, before anything is read or written)
@@ -1585,18 +1619,18 @@ test "P1-301: offscreen 2x light and dark composer large-attachment progress sho
     let _ = m.dispatch(comma_app_state::AppAction::SetThemeChoice(if dark { comma_app_state::ThemeChoice::Dark } else { comma_app_state::ThemeChoice::Light }))
     // Populate 12 mixed attachments: active chunked large uploads with real %/MB progress, queued uploads, failed retry, and completed binaries
     let items : Array[comma_app_state::DraftAttachment] = [
-      comma_app_state::DraftAttachment::{ key: "p-1", name: "Comma-2.4.0-arm64.dmg", size: 134217728L, pasted: false, status: comma_app_state::AttachmentStatus::Uploading },
-      comma_app_state::DraftAttachment::{ key: "p-2", name: "benchmark-traces.tar.gz", size: 52428800L, pasted: false, status: comma_app_state::AttachmentStatus::Uploading },
-      comma_app_state::DraftAttachment::{ key: "p-3", name: "design-assets-v4.zip", size: 24117248L, pasted: false, status: comma_app_state::AttachmentStatus::Uploaded("/uploads/design-assets-v4.zip") },
-      comma_app_state::DraftAttachment::{ key: "p-4", name: "camera-dump.mov", size: 314572800L, pasted: false, status: comma_app_state::AttachmentStatus::AttachFailed("network_reset") },
-      comma_app_state::DraftAttachment::{ key: "p-5", name: "release-notes.pdf", size: 6422528L, pasted: false, status: comma_app_state::AttachmentStatus::Uploading },
-      comma_app_state::DraftAttachment::{ key: "p-6", name: "weights-q4.bin", size: 429916160L, pasted: false, status: comma_app_state::AttachmentStatus::Queued },
-      comma_app_state::DraftAttachment::{ key: "p-7", name: "metrics-2026-12.parquet", size: 18874368L, pasted: false, status: comma_app_state::AttachmentStatus::Uploaded("/uploads/metrics.parquet") },
-      comma_app_state::DraftAttachment::{ key: "p-8", name: "ios-symbols.dSYM.zip", size: 45088768L, pasted: false, status: comma_app_state::AttachmentStatus::Queued },
-      comma_app_state::DraftAttachment::{ key: "p-9", name: "crash-report-01.log", size: 12582912L, pasted: false, status: comma_app_state::AttachmentStatus::Queued },
-      comma_app_state::DraftAttachment::{ key: "p-10", name: "crash-report-02.log", size: 14680064L, pasted: false, status: comma_app_state::AttachmentStatus::Queued },
-      comma_app_state::DraftAttachment::{ key: "p-11", name: "archive-part-a.7z", size: 73400320L, pasted: false, status: comma_app_state::AttachmentStatus::Queued },
-      comma_app_state::DraftAttachment::{ key: "p-12", name: "archive-part-b.7z", size: 68157440L, pasted: false, status: comma_app_state::AttachmentStatus::Queued },
+      comma_app_state::DraftAttachment::{ key: "p-1", name: "Comma-2.4.0-arm64.dmg", size: 134217728L, pasted: false, disk: false, status: comma_app_state::AttachmentStatus::Uploading },
+      comma_app_state::DraftAttachment::{ key: "p-2", name: "benchmark-traces.tar.gz", size: 52428800L, pasted: false, disk: false, status: comma_app_state::AttachmentStatus::Uploading },
+      comma_app_state::DraftAttachment::{ key: "p-3", name: "design-assets-v4.zip", size: 24117248L, pasted: false, disk: false, status: comma_app_state::AttachmentStatus::Uploaded("/uploads/design-assets-v4.zip") },
+      comma_app_state::DraftAttachment::{ key: "p-4", name: "camera-dump.mov", size: 314572800L, pasted: false, disk: false, status: comma_app_state::AttachmentStatus::AttachFailed("network_reset") },
+      comma_app_state::DraftAttachment::{ key: "p-5", name: "release-notes.pdf", size: 6422528L, pasted: false, disk: false, status: comma_app_state::AttachmentStatus::Uploading },
+      comma_app_state::DraftAttachment::{ key: "p-6", name: "weights-q4.bin", size: 429916160L, pasted: false, disk: false, status: comma_app_state::AttachmentStatus::Queued },
+      comma_app_state::DraftAttachment::{ key: "p-7", name: "metrics-2026-12.parquet", size: 18874368L, pasted: false, disk: false, status: comma_app_state::AttachmentStatus::Uploaded("/uploads/metrics.parquet") },
+      comma_app_state::DraftAttachment::{ key: "p-8", name: "ios-symbols.dSYM.zip", size: 45088768L, pasted: false, disk: false, status: comma_app_state::AttachmentStatus::Queued },
+      comma_app_state::DraftAttachment::{ key: "p-9", name: "crash-report-01.log", size: 12582912L, pasted: false, disk: false, status: comma_app_state::AttachmentStatus::Queued },
+      comma_app_state::DraftAttachment::{ key: "p-10", name: "crash-report-02.log", size: 14680064L, pasted: false, disk: false, status: comma_app_state::AttachmentStatus::Queued },
+      comma_app_state::DraftAttachment::{ key: "p-11", name: "archive-part-a.7z", size: 73400320L, pasted: false, disk: false, status: comma_app_state::AttachmentStatus::Queued },
+      comma_app_state::DraftAttachment::{ key: "p-12", name: "archive-part-b.7z", size: 68157440L, pasted: false, disk: false, status: comma_app_state::AttachmentStatus::Queued },
     ]
     let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Attachments(comma_app_state::ThreadAttachments::{ by: [("t-smoke", comma_app_state::Attachments::{ items, refused: None })] }))))
     let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::AttachProgress([

@@ -8,6 +8,7 @@
 // by their file names).
 
 import "comma_app_state"
+import "comma_protocol"
 import "comma_icons"
 import "comma_tokens"
 import "comma_ui"
@@ -437,6 +438,16 @@ fn decoded_path(src : String) -> String {
   codec::decode_uri_component(src).unwrap_or(src)
 }
 
+// (a message's own blocks and those its containers hold, in the order they are read)
+fn within_containers(blocks : Array[comma_protocol::ChatBlock], out : Array[markdown::Block]) -> Unit {
+  for b in blocks {
+    match b {
+      comma_protocol::ChatBlock::Plain(x) => out.push(x)
+      comma_protocol::ChatBlock::Boxed(c) => within_containers(c.blocks, out)
+    }
+  }
+}
+
 ///|
 /// The before and after pictures a reply's Markdown (`sources`) names among its attached `files`
 /// (`beforeAfterImagePairs`): a paragraph holding two of them and nothing else, one labelled before and one after
@@ -497,7 +508,9 @@ pub fn before_after_pairs(sources : Array[String], files : Array[comma_app_state
     }
   }
   for src in sources {
-    (visit.v)(comma_ui::parse_chat_markdown(src).blocks)
+    let blocks : Array[markdown::Block] = []
+    within_containers(comma_ui::parse_chat_markdown(src), blocks)
+    (visit.v)(blocks)
   }
   pairs
 }
@@ -788,7 +801,7 @@ fn compared_media(m : comma_app_state::AppModel, c : ImageComparison, layers : A
       let im = if l.0 == 0 { c.before } else { c.after }
       let (sw, sh) = share_of(natural_of(m, im.key), natural)
       if x >= fw * l.1 / 100.0 && x < fw * l.2 / 100.0 && x >= 0.0 && x < fw * sw && y >= 0.0 && y < fh * sh {
-        return Some(picture_media(m, im.key, im.alt))
+        return Some(picture_media(m, im.key, im.alt, generated=true))
       }
     }
     None
@@ -816,43 +829,9 @@ fn compare_card(parent : view::View, m : comma_app_state::AppModel, st : Compare
     })
   }
   let natural = fn() { compare_union(natural_of(m, c.before.key), natural_of(m, c.after.key)) }
-  let _ = parent.box(fn(card : view::View) -> Unit {
-    // (`.chat-panel-preview-card`: as wide as the column, `container-sm` at most, `rounded-xl` on popup-secondary, its
-    // ring outside it and `shadow-xs`; a press anywhere on it opens it)
-    let _ = card.clips(view::Live::Is(true)).min_width(view::Live::Is(Some(0.0))).presses(view::Live::Is(true)).on_press(open).cursor(view::Live::By(fn() { comma_ui::interactive_cursor() }))
-    comma_ui::face(card, fn() { comma_tokens::radius_xl }, fn() { comma_ui::colors().bg_popup_secondary }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
-    let hand = comma_ui::eased_by(card, fn() { comma_ui::lit(card, fn() { true }) }, comma_tokens::css_button_state_duration, comma_tokens::css_button_state_easing)
-    let held = comma_ui::eased_by(card, fn() { card.pressed() }, comma_tokens::css_button_state_duration, comma_tokens::css_button_state_easing)
-    let _ = card.box(fn(head : view::View) -> Unit {
-      // (`.chat-panel-preview-card-header`: `min-h-[60px]`, `gap-lg`, `py-[md+xxs] px-lg`; bg-secondary under the pointer,
-      // bg-tertiary while the card is held)
-      let _ = head
-      .row(view::Live::Is(true))
-      .wraps(view::Live::Is(Some(comma_tokens::space_md)))
-      .lines_up(view::Live::Is(Some(view::Along::Middle)))
-      .gap(view::Live::Is(comma_tokens::space_lg))
-      .min_height(view::Live::Is(Some(60.0)))
-      .padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md + comma_tokens::space_xxs, comma_tokens::space_lg, comma_tokens::space_md + comma_tokens::space_xxs)))
-      .ground(view::Live::By(fn() { let c = comma_ui::colors(); comma_ui::mix(c.bg_tertiary, held.shown(card), comma_ui::alpha(c.bg_secondary, hand.shown(card))) }))
-      let _ = head.box(fn(d : view::View) -> Unit {
-        let _ = d.basis(view::Live::Is(Some(comma_tokens::space_11xl))).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xxs))
-        let _ = words_node(d, fn() { title }, comma_tokens::type_small, fn() { comma_ui::colors().markdown_text_primary }, max_lines=1)
-        d.show(fn() { compare_pair_facts(natural_of(m, c.before.key), natural_of(m, c.after.key), c.before.size, c.after.size) != "" }, fn(s : view::View) -> Unit {
-          let _ = words_node(s, fn() { compare_pair_facts(natural_of(m, c.before.key), natural_of(m, c.after.key), c.before.size, c.after.size) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_quaternary }, max_lines=1)
-        })
-      })
-      // (Compare, the frame of a file row's Open: `secondaryActionTreatment px-lg`)
-      let _ = headless::button(head, fn() { name }, fn(_v : view::View) { open() }, fn(x : view::View, _b : headless::Button) -> Unit {
-        secondary_action_look(x, fn() { true })
-        let _ = x
-        .margin_auto(view::Live::Is((true, false, false, false)))
-        .max_width(view::Live::Is(None), within=true)
-        .min_width(view::Live::Is(Some(0.0)))
-        .shrink(view::Live::Is(1.0))
-        .padding(view::Live::By(fn() { let edge = comma_ui::default_border_width(x); (comma_tokens::space_lg + edge, comma_tokens::space_xs + edge, comma_tokens::space_lg + edge, comma_tokens::space_xs + edge) }))
-        let _ = words_node(x, fn() { msg("chat_image_compare_action") }, comma_tokens::type_small, fn() { comma_ui::colors().button_secondary_fg }, weight=comma_tokens::weight_medium, max_lines=1).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-      })
-    })
+  let facts = fn() { compare_pair_facts(natural_of(m, c.before.key), natural_of(m, c.after.key), c.before.size, c.after.size) }
+  let act = fn(head : view::View) -> () -> Bool { preview_card_action(head, fn() { name }, fn() { msg("chat_image_compare_action") }, open) }
+  let _ = preview_card_node(parent, open, fn() { title }, facts, act, fn(card : view::View) -> Unit {
     let shown : signals::Ref[Option[view::View]] = signals::ref_new(None)
     match chat_menus.untracked(card) {
       // (its pictures alone: its header and what is beside them open none, as `.comma-chat-block-extras`)
@@ -878,9 +857,7 @@ fn compare_card(parent : view::View, m : comma_app_state::AppModel, st : Compare
       .clips(view::Live::Is(true))
       .ground(view::Live::By(fn() { comma_ui::colors().bg_secondary }))
       .points(view::Live::Is(false))
-      let _ = pic.box(fn(top : view::View) -> Unit {
-        let _ = top.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), None)).height(view::Live::Is(Some(comma_tokens::border_width_0_5))).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
-      })
+      preview_card_line(pic)
       let _ = pic.box(fn(frame : view::View) -> Unit {
         shown.v = Some(frame)
         let fit = fn() -> (Double, Double) {
@@ -911,10 +888,6 @@ fn compare_card(parent : view::View, m : comma_app_state::AppModel, st : Compare
           .ground(view::Live::By(fn() { comma_ui::colors().border_brand }))
         })
       })
-    })
-    // (the ring outside the picture too: drawn over all it holds)
-    let _ = card.box(fn(ring : view::View) -> Unit {
-      let _ = ring.over(view::Live::Is(true)).points(view::Live::Is(false)).radius(view::Live::Is(comma_tokens::radius_xl)).edge(view::Live::By(fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }))
     })
   })
 }

@@ -28,12 +28,15 @@ import { useNearViewportActivation } from "./useNearViewportActivation";
 
 export function MessageAttachments({
   attachments,
+  fromAgent = false,
   imagePairs,
   messageId,
   onPreviewLocalFile,
   section = "all",
 }: {
   attachments: ChatAttachment[];
+  /** The message is an agent's: its images may open in its Task's board. */
+  fromAgent?: boolean | undefined;
   /** Images the message shows as the before and after of one change, compared in place of two separate pictures. */
   imagePairs?: readonly BeforeAfterImagePair[] | undefined;
   messageId: string;
@@ -73,6 +76,7 @@ export function MessageAttachments({
     useNearViewportActivation(targets.previewImages, inlineVideos);
   const images = useImagePreviews({
     attachments,
+    fromAgent,
     messageId,
     nearViewport,
     onPreviewLocalFile,

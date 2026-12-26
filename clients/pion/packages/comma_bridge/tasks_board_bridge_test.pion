@@ -453,3 +453,42 @@ test "Home's status card: a followed Task's Worker's model maker, its step's sta
   debug_assert(marks.length() == 1 && marks[0].0 == "t-a" && marks[0].1 == 1720000001000L, "the same step's start")
   b.assert_current()
 }
+
+test "the desktop's 2 followed Workers are the newest running of every workspace; a Tasks page shown keeps its own first" {
+  let ws = fn(n : String) { "{\"group_id\":\"g_" + n + "\",\"id\":\"ws_" + n + "\",\"name\":\"W" + n + "\",\"kind\":\"standard\",\"status\":\"ready\"}" }
+  let row = fn(group : String, id : String, at : Int, more : String) {
+    "{\"group_id\":\"" + group + "\",\"id\":\"" + id + "\",\"kind\":\"agent_task\",\"status\":\"active\",\"title\":\"" + id + "\",\"updated_at\":" + at.to_string() + more + "}"
+  }
+  let (host, b, settle) = signed_in_host("{\"data\":[" + ws("1") + "," + ws("2") + "]}")
+  // (the Tasks whose Workers are followed, of those named)
+  let followed = fn() -> String {
+    let out : Array[String] = []
+    for x in [("g_1", "own"), ("g_1", "both"), ("g_2", "new"), ("g_2", "old")] {
+      if host.stream_open("/v1/comma/groups/" + x.0 + "/conversations/events?wait=30000&conversation_id=" + x.1) {
+        out.push(x.1)
+      }
+    }
+    out.join(",")
+  }
+  let list = fn(group : String, rows : Array[String]) {
+    debug_assert(host.respond("GET", "/v1/comma/groups/" + group + "/conversations?archive=include", 200, "{\"data\":[" + rows.join(",") + "]}"), "the list of " + group)
+    settle()
+  }
+  let both = row("g_1", "both", 900, ",\"together\":[\"u_2\"],\"together_count\":2")
+  list("g_1", [row("g_1", "own", 200, ""), both])
+  debug_assert(followed() == "own,both", "one workspace read yet: " + followed())
+  list("g_2", [row("g_2", "old", 100, ""), row("g_2", "new", 300, "")])
+  debug_assert(followed() == "own,new", "the newest running of both, before a Task together: " + followed())
+  b.act(comma_app_state::AppAction::Navigate(TBB_BOARD))
+  settle()
+  debug_assert(followed() == "own,both", "the board's own first: " + followed())
+  host.cmd(comma_core::CoreCmd::RefreshTasks)
+  list("g_1", [row("g_1", "own", 200, "")])
+  debug_assert(followed() == "own,new", "room left goes to the others' newest: " + followed())
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  settle()
+  host.cmd(comma_core::CoreCmd::RefreshTasks)
+  list("g_1", [])
+  debug_assert(followed() == "new,old", "none of its own: " + followed())
+  b.assert_current()
+}

@@ -268,10 +268,69 @@ pub fn decode_snapshot_entry(text : String) -> Option[LocalFileSnapshotEntry] {
   }
 }
 
+// (how much of a source is held at once: snapshot-store.ts `LOCAL_FILE_CHUNK_BYTES`)
+let LFS_CHUNK_BYTES : Int = 262144
+
+// (the plain file at `src` copied to `dst`, a chunk held at a time, `copied` told what is copied after each: its size and
+// SHA-256. Past `max_bytes`, or not as it was opened once its end is read (snapshot-store.ts `sameSourceSnapshot`):
+// refused. Whatever fails, nothing is left at `dst`)
+fn lfs_copy(src : String, dst : String, max_bytes : Int64, copied : (Int64) -> Unit) -> Result[(Int64, String), String] {
+  // Safety: `out` is this function's own 16 bytes: the size at 0, the reason at 8, both written by the call however it ends
+  let out = unsafe { ptr_alloc(16L) }
+  // Safety: both strings are held past the call by the lengths read under it
+  let h = unsafe { comma_fs_copy_open(src.as_cstr(), dst.as_cstr(), out, ptr_offset(out, 8L)) }
+  let _ = src.length() + dst.length()
+  let opened = unsafe { ptr_read_i64(out, 0L) }
+  let why = unsafe { ptr_read_i32(out, 8L) }
+  // Safety: freed once, and not read after
+  unsafe { ptr_free(out) }
+  if h == 0L {
+    return Err(if why == 2 { "object_write_failed" } else { "source_read_failed" })
+  }
+  let hash = crypto::Sha256::new()
+  let buf = Bytes::new(LFS_CHUNK_BYTES)
+  let mut total = 0L
+  let mut failed = if opened > max_bytes { "file_too_large" } else { "" }
+  while failed == "" {
+    // Safety: `buf` has LFS_CHUNK_BYTES and is held past the loop; `h` is open till `comma_fs_copy_close`
+    let n = unsafe { comma_fs_copy_read(h, bytes_data_ptr(buf), LFS_CHUNK_BYTES) }
+    if n < 0 {
+      failed = "source_read_failed"
+    } else if n == 0 {
+      break
+    } else if total + n.to_int64() > max_bytes {
+      failed = "file_too_large"
+    } else {
+      hash.update_slice(buf, 0, n)
+      // Safety: `n` is what was just read into `buf`, never more than it holds
+      if unsafe { comma_fs_copy_write(h, bytes_data_ptr(buf), n) } != 0 {
+        failed = "object_write_failed"
+      } else {
+        total = total + n.to_int64()
+        copied(total)
+      }
+    }
+  }
+  let _ = buf.length()
+  if failed == "" && unsafe { comma_fs_copy_same(h, total) } == 0 {
+    failed = "source_changed"
+  }
+  // Safety: closed once on every way out, and `h` is not used after
+  if unsafe { comma_fs_copy_close(h, if failed == "" { 1 } else { 0 }) } != 0 && failed == "" {
+    failed = "object_write_failed"
+  }
+  if failed != "" {
+    let _ = ls_fs_remove(dst)
+    return Err(failed)
+  }
+  Ok((total, hash.finalize_hex()))
+}
+
 ///|
-/// Snapshots a local file on disk into `<root>/objects/<sha256>` and writes its V2 entry record under
-/// `<root>/entries/<lfi1_...>.json` in `"draft"` state. Enforces the 512 MiB cap and returns only the
-/// opaque `LocalFileSnapshotEntry` (never exposing the original host path).
+/// Snapshots a local file on disk, an empty one too, into `<root>/objects/<object_id>` and writes its V2 entry record
+/// under `<root>/entries/<object_id>.json` in `"draft"` state. Enforces the 512 MiB cap and returns only the
+/// opaque `LocalFileSnapshotEntry` (never exposing the original host path). A file that changes while it is copied is
+/// refused, and an attempt that fails leaves nothing behind. `copied` is told the bytes copied after each chunk.
 pub fn LocalFileSnapshotStore::snapshot_file(
   self : LocalFileSnapshotStore,
   source_path : String,
@@ -279,6 +338,8 @@ pub fn LocalFileSnapshotStore::snapshot_file(
   media_type : String,
   owner_user_id : String,
   now_ms : Int64,
+  max_bytes~ : Int64 = LOCAL_FILE_SNAPSHOT_MAX_BYTES,
+  copied~ : (Int64) -> Unit = fn(_n : Int64) { () },
 ) -> Result[LocalFileSnapshotEntry, String] {
   if source_path == "" || !ls_fs_exists(source_path) {
     return Err("source_not_found")
@@ -289,24 +350,6 @@ pub fn LocalFileSnapshotStore::snapshot_file(
   if !self.ensure_dirs() {
     return Err("store_dir_failed")
   }
-  let size = ls_fs_size(source_path)
-  if size < 0L {
-    return Err("source_stat_failed")
-  }
-  if size == 0L {
-    return Err("empty_file")
-  }
-  if size > LOCAL_FILE_SNAPSHOT_MAX_BYTES {
-    return Err("file_too_large")
-  }
-  let bytes = match ls_fs_read_bytes(source_path) {
-    Some(b) => b
-    None => return Err("source_read_failed")
-  }
-  if bytes.length().to_int64() > LOCAL_FILE_SNAPSHOT_MAX_BYTES {
-    return Err("file_too_large")
-  }
-  let digest = bytes_to_hex(crypto::sha256(bytes))
   let ref_id = fresh_local_file_ref()
   // 1:1 with `systems/station/src/connector/local-file-index.ts:130,215-218,262`:
   // `object_id` is the exact 43-char base64url suffix of `lfi1_<43>`, entry is `entries/<object_id>.json`,
@@ -314,8 +357,9 @@ pub fn LocalFileSnapshotStore::snapshot_file(
   let object_id = ref_id.slice(5, ref_id.length())
   let obj_path = self.root + "/objects/" + object_id
   let tmp_path = self.root + "/tmp/" + object_id + "." + comma_net::os_random_i64().to_string()
-  if !native_write_private(tmp_path, bytes) {
-    return Err("object_write_failed")
+  let (size, digest) = match lfs_copy(source_path, tmp_path, max_bytes, copied) {
+    Ok(r) => r
+    Err(e) => return Err(e)
   }
   if !ls_fs_rename(tmp_path, obj_path) {
     let _ = ls_fs_remove(tmp_path)
@@ -327,7 +371,7 @@ pub fn LocalFileSnapshotStore::snapshot_file(
     object_id,
     display_name: if display_name != "" { display_name } else { "file" },
     media_type: if media_type != "" { media_type } else { "application/octet-stream" },
-    size: bytes.length().to_int64(),
+    size,
     sha256: digest,
     owner_user_id,
     state: "draft",
@@ -335,6 +379,8 @@ pub fn LocalFileSnapshotStore::snapshot_file(
   }
   let entry_path = self.root + "/entries/" + object_id + ".json"
   if !fs_write_atomic(entry_path, encode_snapshot_entry(entry), mode_0600=true) {
+    // (an object without its record is read by nothing: gone with the attempt that made it)
+    let _ = ls_fs_remove(obj_path)
     return Err("entry_write_failed")
   }
   Ok(entry)

@@ -67,7 +67,9 @@ cloud space, meetings, and personal IM reads (`list_chats`, `search_chats`,
 operations instead of hand-writing `curl` calls for personal chat reads. Bot local-mirror search (`search_messages`), directory lookups, and IM send/write
 operations stay outside `lark-member`. To send or reply to a Lark message as
 the signed-in sole Workspace owner, use `personal_im.send_message`
-(`provider: "lark"`). In a personal sole-owner Workspace (`standard`/`guest`),
+(`provider: "lark"`); pass `image_path` to send an image, alone or with text.
+To join a public group as that owner, use `personal_im.join_chat`; a private
+group needs one of its members to add them. In a personal sole-owner Workspace (`standard`/`guest`),
 it sends directly without confirmation cards, allowlists, or attribution
 suffixes — including from Comma App, WeChat, Telegram, schedules/loops, and
 allowed owner Workers — while still refusing foreign users, passive proactive

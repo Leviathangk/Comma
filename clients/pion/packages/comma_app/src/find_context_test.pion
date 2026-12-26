@@ -1,0 +1,254 @@
+// The find's match the thread does not hold (ConversationView.tsx `revealMessageId`, useConversationThread.ts
+// `revealMessageHandle`, useReplyHistory.ts `loadReplyTarget`): read with the messages around it, once, and brought as it
+// comes; let go as the read fails, brings none of it, or the reader goes elsewhere first (a scroll, another match or
+// jump, the find closed, another Task or workspace, signed out). The thread is never pulled to it after.
+
+import "comma_app_state"
+import "comma_ui"
+import "ui"
+import "view"
+
+fn fcx_search(m : comma_app_state::AppModel, hits : Array[String], at~ : Int = 0, status~ : String = "ready", query~ : String = "plan") -> Unit {
+  ctc_fed(m, comma_app_state::MoreFeed::Search(Some(comma_app_state::SearchFeed::{ thread: srv_id, query, hits, at, status })))
+}
+
+fn fcx_find(m : comma_app_state::AppModel, hits : Array[String]) -> Unit {
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::SearchOpen(srv_id)))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::SearchType("plan")))
+  fcx_search(m, hits)
+}
+
+fn fcx_move(m : comma_app_state::AppModel, by : Int) -> Unit {
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::SearchMove(by)))
+}
+
+fn fcx_reading(m : comma_app_state::AppModel, on : Bool) -> Unit {
+  comma_ui::cause(fn() { m.chat_loading.set(on) })
+}
+
+let fcx_foot : String = "Answer 69: the build passed."
+
+test "Find context: a match outside the thread is read once with the messages around it, brought and lit; back at it, held, nothing is read" {
+  let (m, fx, t, _sc) = srv_open()
+  fcx_find(m, ["late", "u-30"])
+  t.run_for(100.0)
+  debug_assert(srv_reads(fx, "late") == 1 && tar_in_view(t, fcx_foot), "read, the thread where it was: \{srv_reads(fx, "late")}")
+  srv_context(m, "loading:1:late")
+  t.run_for(20000.0)
+  debug_assert(srv_reads(fx, "late") == 1 && tar_in_view(t, fcx_foot), "a slow read waited for, asked once")
+  srv_loaded(m, [srv_late()])
+  srv_context(m, "ready:1:late")
+  t.run_shown(150.0)
+  debug_assert(tar_in_view(t, srv_late_words) && mf_over(t, srv_late_words) > 0.4, "brought and lit")
+  t.run_for(1500.0)
+  fcx_move(m, 1)
+  t.run_for(1500.0)
+  debug_assert(tar_in_view(t, "Question 30: how is the release going today?") && srv_reads(fx, "u-30") == 0, "the next, held: brought, nothing read")
+  fcx_move(m, -1)
+  t.run_shown(150.0)
+  debug_assert(tar_in_view(t, srv_late_words) && mf_over(t, srv_late_words) > 0.4 && srv_reads(fx, "late") == 1, "back at it: held now")
+  debug_assert(m.ui.notice.get() is None, "nothing said")
+  cas_done(t)
+}
+
+test "Find context: a read that fails, brings none of it, gives way to another or is never taken up lets the match go, saying nothing; stepped to anew it is read anew" {
+  for how in ["failed", "failed at once", "ready", "replaced", "never"] {
+    let (m, fx, t, _sc) = srv_open()
+    if how == "failed at once" {
+      m.on_effect(fn(e : comma_app_state::Effect) {
+        fx.push(e)
+        if e == comma_app_state::Effect::More(comma_app_state::MoreCmd::MessageContext(srv_id, "late")) {
+          srv_context(m, "loading:1:late")
+          srv_context(m, "failed:1:late")
+        }
+      })
+    }
+    fcx_find(m, ["late", "u-30"])
+    t.run_for(100.0)
+    if how == "never" {
+      t.run_for(15100.0)
+    } else if how != "failed at once" {
+      srv_context(m, "loading:1:late")
+      t.run_for(100.0)
+      srv_context(m, match how { "failed" => "failed:1:late"; "ready" => "ready:1:late"; _ => "loading:2:other" })
+      t.run_for(400.0)
+    }
+    debug_assert(srv_reads(fx, "late") == 1 && m.ui.notice.get() is None, "\{how}: read once, nothing said: \{srv_reads(fx, "late")}")
+    srv_loaded(m, [srv_late()])
+    t.run_for(900.0)
+    debug_assert(!tar_in_view(t, srv_late_words) && tar_in_view(t, fcx_foot) && mf_seen(t).length() == 0, "\{how}: come later, it moves nothing")
+    debug_assert(t.query(view::Role::Button, label=msg("task_find_next"), disabled=false) is Some(_), "\{how}: the find goes on")
+    srv_loaded(m, [])
+    t.run_for(300.0)
+    fcx_move(m, 1)
+    t.run_for(1500.0)
+    fcx_move(m, -1)
+    t.run_for(100.0)
+    debug_assert(srv_reads(fx, "late") == 2, "\{how}: stepped to anew, read anew: \{srv_reads(fx, "late")}")
+    cas_done(t)
+  }
+}
+
+test "Find context: the reader going elsewhere while the match is read lets it go" {
+  for how in ["scrolled", "keys", "back to the foot", "closed", "a match held", "another match read", "other words", "a milestone", "a reply's message", "a message sent", "workspace", "signed out"] {
+    let (m, fx, t, sc) = srv_open()
+    if how == "back to the foot" { srv_wheel(t, -(sc.most() * 0.5)) }
+    if how == "a reply's message" {
+      mf_step(m, "a-7", thread=srv_id)
+      t.run_for(1500.0)
+    }
+    fcx_find(m, ["late", if how == "another match read" { "other" } else { "u-30" }])
+    t.run_for(50.0)
+    srv_context(m, "loading:1:late")
+    t.run_for(100.0)
+    debug_assert(srv_reads(fx, "late") == 1, "\{how}: read")
+    let sent = [srv_mine("mine")]
+    match how {
+      "scrolled" => srv_wheel(t, -200.0)
+      "keys" => {
+        let (x, y) = srv_mid(t)
+        t.move_to(x, y)
+        t.key(15) // (Page Up)
+        t.run_for(300.0)
+      }
+      "back to the foot" => t.click(view::Role::Button, label=msg("chat_back_to_bottom"))
+      "closed" => t.click(view::Role::Button, label=msg("task_find_close"))
+      "a match held" | "another match read" => fcx_move(m, 1)
+      "other words" => m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::SearchType("notes")))
+      "a milestone" => mf_step(m, "a-21", thread=srv_id)
+      "a reply's message" => t.click(view::Role::Button, label=msg("chat_reply_view", args=[("message", msg("chat_reply_load_earlier"))]))
+      "a message sent" => srv_send(m, sent)
+      "workspace" => m.act(comma_app_state::AppAction::WorkspaceSwitched)
+      _ => m.act(comma_app_state::AppAction::SignedOut)
+    }
+    t.run_for(1500.0)
+    // (the workspace left or signed out: its page is gone with the find; the Task opened there again starts at its foot)
+    if how == "workspace" || how == "signed out" {
+      debug_assert(t.query(view::Role::ScrollArea, label=msg("chat_region")) is None && m.more.search_for.get() == "", "\{how}: the thread and its find gone")
+      srv_context(m, "ready:1:late")
+      m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some(srv_id))))
+    }
+    m.act(comma_app_state::AppAction::ChatLoaded(srv_id, cas_join([srv_late()], if how == "a message sent" { cas_join(cas_messages(70), sent) } else { cas_messages(70) })))
+    t.run_for(900.0)
+    debug_assert(!tar_in_view(t, srv_late_words), "\{how}: come later, the thread is not taken to it")
+    debug_assert(srv_reads(fx, "late") == 1, "\{how}: read once")
+    if how == "another match read" {
+      debug_assert(srv_reads(fx, "other") == 1, "\{how}: the other read")
+      srv_context(m, "loading:2:other")
+      t.run_for(100.0)
+      srv_loaded(m, [srv_other()])
+      srv_context(m, "ready:2:other")
+      t.run_for(1500.0)
+      debug_assert(tar_in_view(t, srv_other_words), "\{how}: the other brought")
+    }
+    cas_done(t)
+  }
+}
+
+test "Find context: the Task left while the match is read and opened again is at its foot" {
+  let (m, fx, t, _sc) = srv_open()
+  fcx_find(m, ["late"])
+  t.run_for(50.0)
+  srv_context(m, "loading:1:late")
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None)))
+  t.run_for(600.0)
+  srv_context(m, "ready:1:late")
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some(srv_id))))
+  srv_loaded(m, [srv_late()])
+  t.run_for(1500.0)
+  debug_assert(!tar_in_view(t, srv_late_words) && tar_in_view(t, fcx_foot) && srv_reads(fx, "late") == 1, "at its foot, read once")
+  cas_done(t)
+}
+
+test "Find context: a palette hit's Message is still brought where the find's own search fails or lacks it" {
+  for how in ["error", "not among them"] {
+    let (m, fx, t, _sc) = srv_open()
+    m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::SearchOpen(srv_id)))
+    m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::SearchType("plan")))
+    comma_ui::cause(fn() { m.more.search_reveal.set("late") })
+    t.run_for(100.0)
+    srv_context(m, "loading:1:late")
+    t.run_for(100.0)
+    if how == "error" { fcx_search(m, [], at=-1, status="error") } else { fcx_search(m, ["u-30"]) }
+    t.run_for(100.0)
+    srv_loaded(m, [srv_late()])
+    srv_context(m, "ready:1:late")
+    t.run_for(1500.0)
+    debug_assert(srv_reads(fx, "late") == 1 && tar_in_view(t, srv_late_words), "\{how}: brought")
+    cas_done(t)
+  }
+}
+
+test "Find context: while the thread's own history is read nothing is asked; it brings the match, or the match is read after, or let go" {
+  for how in ["brings it", "without it", "scrolled", "closed", "not told of"] {
+    let (m, fx, t, _sc) = srv_open()
+    if how == "not told of" { cas_live(m, []) } else { fcx_reading(m, true) }
+    fcx_find(m, ["late"])
+    t.run_for(100.0)
+    debug_assert(srv_reads(fx, "late") == 0, "\{how}: nothing asked yet")
+    match how {
+      "brings it" => {
+        srv_loaded(m, [srv_late()])
+        fcx_reading(m, false)
+        t.run_shown(150.0)
+        debug_assert(tar_in_view(t, srv_late_words) && mf_over(t, srv_late_words) > 0.4 && srv_reads(fx, "late") == 0, "brought and lit, nothing read")
+      }
+      "without it" => {
+        fcx_reading(m, false)
+        t.run_for(100.0)
+        debug_assert(srv_reads(fx, "late") == 1, "read after")
+      }
+      "scrolled" | "closed" => {
+        if how == "scrolled" { srv_wheel(t, -200.0) } else { t.click(view::Role::Button, label=msg("task_find_close")) }
+        fcx_reading(m, false)
+        t.run_for(300.0)
+        srv_loaded(m, [srv_late()])
+        t.run_for(900.0)
+        debug_assert(srv_reads(fx, "late") == 0 && !tar_in_view(t, srv_late_words), "\{how}: let go")
+      }
+      _ => {
+        t.run_for(15100.0)
+        cas_live(m, [comma_app_state::ChatLive::{ thread: srv_id, status: None, activity: None, older: true, older_cursor: "", reply: comma_app_state::ReplyWait::NotAwaited }])
+        srv_loaded(m, [srv_late()])
+        t.run_for(900.0)
+        debug_assert(srv_reads(fx, "late") == 0 && !tar_in_view(t, srv_late_words), "let go after 15 s")
+      }
+    }
+    cas_done(t)
+  }
+}
+
+test "Find context: in a thread that need not move, the match its history brings is lit where it stands, one read for it is not" {
+  for how in ["history", "read"] {
+    let (m, _fx, t, _sc) = srv_open()
+    m.act(comma_app_state::AppAction::ChatLoaded(srv_id, cas_messages(4)))
+    t.run_for(600.0)
+    if how == "history" { fcx_reading(m, true) }
+    fcx_find(m, ["late"])
+    t.run_for(100.0)
+    m.act(comma_app_state::AppAction::ChatLoaded(srv_id, cas_join([srv_late()], cas_messages(4))))
+    if how == "history" { fcx_reading(m, false) }
+    t.run_shown(150.0)
+    debug_assert(tar_in_view(t, srv_late_words) && (mf_over(t, srv_late_words) > 0.4) == (how == "history"), "\{how}: \{mf_over(t, srv_late_words)}")
+    cas_done(t)
+  }
+}
+
+test "Find context: a reply's message asked for in the match's stead is still brought as the find is closed" {
+  let (m, _fx, t, _sc) = srv_open()
+  mf_step(m, "a-7", thread=srv_id)
+  t.run_for(1500.0)
+  fcx_find(m, ["late"])
+  t.run_for(100.0)
+  t.click(view::Role::Button, label=msg("chat_reply_view", args=[("message", msg("chat_reply_load_earlier"))]))
+  t.run_for(50.0)
+  srv_context(m, "loading:2:other")
+  t.run_for(50.0)
+  t.click(view::Role::Button, label=msg("task_find_close"))
+  t.run_for(200.0)
+  srv_loaded(m, [srv_other()])
+  srv_context(m, "ready:2:other")
+  t.run_for(1500.0)
+  debug_assert(tar_in_view(t, srv_other_words), "brought")
+  cas_done(t)
+}

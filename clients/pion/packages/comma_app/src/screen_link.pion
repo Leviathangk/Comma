@@ -1,0 +1,457 @@
+// A link to a screen alone on its line in an Agent's message, as its card (remote-screen/ScreenLink.tsx, screenLinks.ts,
+// styles/remote-screen.css `.comma-screen-card`): the screen live over its words where its station previews it, else a
+// row with its mark; "Screen ended" once its station no longer lists it (another boot in its place is not the one the
+// message meant). A press shows it in the side panel. A link within a sentence, in a list, a quote, a heading or code
+// stays words, and so does every one while its message still streams in, where the mesh is off, or where the host shows
+// no screens (the web). A computer's own screen has no preview and asks nothing of its station.
+//
+// What it reads: a device's card the computer's list, shared (screen_device.pion `screens_followed`), and its preview,
+// both only while the card is in view in a window shown; a display's card the person's computers (`WatchComputers`).
+// All of it only while the card's page is in front (`while_seen`): a page left stays made, out of sight.
+
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "markdown"
+import "signals"
+import "ui"
+import "view"
+
+///|
+/// A screen named in a message (screenLinks.ts `ScreenLink`): `label` its link's words, "" for a bare address.
+#derive(Eq)
+pub struct ScreenLink {
+  pub device : String
+  pub screen : String
+  pub label : String
+}
+
+///|
+/// A paragraph cut around its screens' cards: words, or a card.
+pub enum CardPart {
+  PartWords(Array[markdown::Inline])
+  PartScreen(ScreenLink)
+}
+
+// How many bytes the blank (JavaScript's `\s`) at byte `i` of `text` takes; 0 where none begins there.
+fn blank_len(text : String, i : Int) -> Int {
+  let n = text.length()
+  let c = text.code_unit_at(i)
+  let more = fn(at : Int) { text.code_unit_at(at) & 0x3F }
+  let (cp, len) = if c < 0x80 {
+    (c, 1)
+  } else if c >= 0xC0 && c < 0xE0 && i + 1 < n {
+    (((c & 0x1F) << 6) | more(i + 1), 2)
+  } else if c >= 0xE0 && c < 0xF0 && i + 2 < n {
+    (((c & 0x0F) << 12) | (more(i + 1) << 6) | more(i + 2), 3)
+  } else {
+    return 0
+  }
+  if voice_space(cp) { len } else { 0 }
+}
+
+// Whether a blank is anywhere in `text`.
+fn holds_blank(text : String) -> Bool {
+  for i in 0..<text.length() { if blank_len(text, i) > 0 { return true } }
+  false
+}
+
+///|
+/// `text` with each screen link as its words (screenLinks.ts `withoutScreenLinks`): a link its label, a bare address
+/// nothing.
+pub fn without_screen_links(text : String) -> String {
+  let scheme = "comma:screen/"
+  if !text.contains(scheme) {
+    return text
+  }
+  let n = text.length()
+  let out = StringBuilder::new()
+  // (written so far; the `[` a label may have begun at, -1 none)
+  let mut from = 0
+  let mut open = -1
+  let mut i = 0
+  while i < n {
+    let c = text.code_unit_at(i)
+    if c == 0x5B {
+      // (`[^\]\n]*` takes a `[` too: the first of a line's is the label's)
+      if open < 0 { open = i }
+      i += 1
+    } else if c == 0x0A {
+      open = -1
+      i += 1
+    } else if c == 0x5D {
+      let at = i + 2
+      if open >= 0 && i + 1 < n && text.code_unit_at(i + 1) == 0x28 && at + scheme.length() <= n && text.slice(at, at + scheme.length()).to_string() == scheme {
+        let mut end = at
+        while end < n && text.code_unit_at(end) != 0x29 && blank_len(text, end) == 0 { end += 1 }
+        if end < n && text.code_unit_at(end) == 0x29 {
+          out.write_string(text.slice(from, open).to_string())
+          out.write_string(text.slice(open + 1, i).to_string())
+          from = end + 1
+          i = from
+          open = -1
+          continue
+        }
+      }
+      open = -1
+      i += 1
+    } else if c == 0x63 && i + scheme.length() < n && text.slice(i, i + scheme.length()).to_string() == scheme && blank_len(text, i + scheme.length()) == 0 {
+      let mut end = i
+      while end < n && blank_len(text, end) == 0 { end += 1 }
+      out.write_string(text.slice(from, i).to_string())
+      from = end
+      i = end
+    } else {
+      i += 1
+    }
+  }
+  out.write_string(text.slice(from, n).to_string())
+  out.to_string()
+}
+
+// The link a line is, when it is nothing else (`linkOf`): a link, or the address as plain words.
+fn screen_link_of_line(line : Array[markdown::Inline]) -> Option[ScreenLink] {
+  let mut words = ""
+  let mut link : Option[ScreenLink] = None
+  for x in line {
+    match x {
+      markdown::Inline::Text(s) => words = words + s
+      markdown::Inline::Link(href, _, xs) => {
+        if link is Some(_) { return None }
+        match parse_screen_link(href) {
+          Some((device, screen)) => link = Some(ScreenLink::{ device, screen, label: js_trim(inline_words(xs)) })
+          None => return None
+        }
+      }
+      _ => return None
+    }
+  }
+  let said = js_trim(words)
+  match link {
+    Some(l) => if said == "" { Some(l) } else { None }
+    None => match parse_screen_link(said) { Some((device, screen)) => Some(ScreenLink::{ device, screen, label: "" }); None => None }
+  }
+}
+
+///|
+/// Paragraph `inl` cut around each line that is a screen's link alone, the words before and after kept
+/// (`screenLinkCards`); None where no line is.
+pub fn screen_card_parts(inl : Array[markdown::Inline]) -> Option[Array[CardPart]] {
+  let mut may = false
+  for x in inl {
+    match x {
+      markdown::Inline::Text(s) => if s.contains("comma:screen/") { may = true }
+      markdown::Inline::Link(href, _, _) => if href.starts_with("comma:screen/") { may = true }
+      _ => ()
+    }
+  }
+  if !may { return None }
+  let out : Array[CardPart] = []
+  let mut words : Array[markdown::Inline] = []
+  let mut carded = false
+  let put_words = fn(xs : Array[markdown::Inline]) {
+    // (without the break after the last line; nothing where they say nothing)
+    while xs.length() > 0 && (xs[xs.length() - 1] is markdown::Inline::SoftBreak || xs[xs.length() - 1] is markdown::Inline::HardBreak) {
+      let _ = xs.pop()
+    }
+    let mut says = false
+    for x in xs {
+      match x {
+        markdown::Inline::Text(s) => if js_trim(s) != "" { says = true }
+        markdown::Inline::SoftBreak | markdown::Inline::HardBreak => ()
+        _ => says = true
+      }
+    }
+    if says { out.push(CardPart::PartWords(xs)) }
+  }
+  let mut line : Array[markdown::Inline] = []
+  for i in 0..=inl.length() {
+    let brk = if i == inl.length() { None } else { match inl[i] { markdown::Inline::SoftBreak | markdown::Inline::HardBreak => Some(inl[i]); _ => None } }
+    if i < inl.length() && brk is None {
+      line.push(inl[i])
+      continue
+    }
+    match screen_link_of_line(line) {
+      Some(link) => {
+        carded = true
+        put_words(words)
+        words = []
+        out.push(CardPart::PartScreen(link))
+      }
+      None => {
+        words.extend(line)
+        match brk { Some(b) => words.push(b); None => () }
+      }
+    }
+    line = []
+  }
+  if !carded { return None }
+  put_words(words)
+  Some(out)
+}
+
+///|
+/// Whether an Agent's message in `m` shows its screens' cards: where the host shows screens and the mesh is on.
+fn screen_cards_on(m : comma_app_state::AppModel) -> Bool {
+  screen_port.v is Some(_) && screens_enabled(m)
+}
+
+// Paragraph `now`, its words drawn by `words`, or cut around its screens' cards while `on` and it has any; `ver` changes
+// as what it says does.
+fn card_paragraph_node(parent : view::View, m : comma_app_state::AppModel, now : () -> Array[markdown::Inline], ver : () -> Int, on : () -> Bool, code_ground : () -> Int64, words : (view::View) -> Unit) -> Unit {
+  parent.switch_by(fn() {
+    if !on() { return -1 }
+    let v = ver()
+    if screen_card_parts(now()) is Some(_) { v } else { -1 }
+  }, fn(slot : view::View, v : Int) {
+    let _ = slot.min_width(view::Live::Is(Some(0.0)))
+    let parts = if v < 0 { None } else { screen_card_parts(now()) }
+    match parts {
+      None => words(slot)
+      Some(ps) => {
+        // (each a block of the message: `.node-slot + .node-slot`)
+        let _ = slot.gap(view::Live::Is(comma_tokens::space_lg))
+        for p in ps {
+          match p {
+            CardPart::PartWords(xs) => md_block_one(slot, markdown::Block::Paragraph(xs), 0.0, code_ground~, model=m)
+            CardPart::PartScreen(link) => screen_link_card(slot, m, link)
+          }
+        }
+      }
+    }
+  })
+}
+
+// `.comma-screen-card[data-live="true"] { width: 280px }`
+let screen_card_width : Double = 280.0
+
+// `.comma-screen-card:focus-visible { outline: 2px solid; outline-offset: 2px }`
+let screen_card_outline : Double = 2.0
+
+// The preview's shape as its station lists it, within bounds: the card does not change size as a picture comes.
+fn screen_card_ratio(d : comma_app_state::ListedDevice) -> Double {
+  if d.width <= 0.0 || d.height <= 0.0 { return 16.0 / 10.0 }
+  let r = d.width / d.height
+  if r > 2.0 { 2.0 } else if r < 0.75 { 0.75 } else { r }
+}
+
+///|
+/// The card of `link` in `parent` (`ScreenLinkCard`).
+pub fn screen_link_card(parent : view::View, m : comma_app_state::AppModel, link : ScreenLink) -> Unit {
+  let display = link.screen == "display"
+  let mark = if display { "MacbookIcon" } else { "PhoneDynamicIslandIcon" }
+  let xs = comma_tokens::space_xs
+  let _ = parent.box(fn(row : view::View) -> Unit {
+    let _ = row.row(view::Live::Is(true)).min_width(view::Live::Is(Some(0.0)))
+    let in_view = in_view_by(row)
+    let shown = row.memo_by(fn() { ui::window_visible_here() && in_view() }, fn(a, b) { a == b })
+    // (what its computer last listed, kept while it is out of view, so it is there at once as it comes back; the device
+    // the card first found there: another in its place later is not the one the message meant)
+    let seen : signals::Signal[Option[comma_app_state::ScreenListing]] = signals::signal(None)
+    let meant = signals::signal("")
+    let there = fn() -> Option[comma_app_state::ListedDevice] {
+      match seen.get() {
+        Some(l) => {
+          for d in l.screens {
+            if d.id == link.screen { return if meant.get() == "" || d.instance == meant.get() { Some(d) } else { None } }
+          }
+          None
+        }
+        None => None
+      }
+    }
+    let computer = fn() -> Option[String] {
+      for r in m.devices.get().rows {
+        if r.id == link.device && r.station_id != "" { return Some(r.name) }
+      }
+      None
+    }
+    if display {
+      watch_computers(row, m)
+    } else {
+      let unfollow : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
+      while_seen(row, shown, fn(now : Bool) {
+        (unfollow.v)()
+        unfollow.v = if !now { fn() { () } } else {
+          screens_followed(row, m, link.device, fn(l : comma_app_state::ScreenListing) {
+            if meant.untracked() == "" {
+              for d in l.screens { if d.id == link.screen { meant.set(d.instance); break } }
+            }
+            seen.set(Some(l))
+          })
+        }
+      })
+    }
+    row.switch_by(fn() { if display { computer() is None } else { seen.get() is Some(_) && there() is None } }, fn(slot : view::View, gone : Bool) {
+      let _ = slot.row(view::Live::Is(true)).min_width(view::Live::Is(Some(0.0)))
+      if gone {
+        let _ = comma_ui::tag_node(slot, fn() { msg("remote_screen_ended") }, icon=ic(mark))
+        return
+      }
+      let _ = slot.margin(view::Live::Is((0.0, xs, 0.0, xs)))
+      // (a label that is the screen's id says nothing of it)
+      let bare = if link.screen.starts_with("android:") { link.screen.slice(8, link.screen.length()).to_string() } else if link.screen.starts_with("simulator:") { link.screen.slice(10, link.screen.length()).to_string() } else { link.screen }
+      let named = if !display && (link.label == link.screen || link.label == bare) { "" } else { link.label }
+      let title = fn() -> String {
+        if named != "" { return named }
+        match (there(), if display { computer() } else { None }) {
+          (Some(d), _) => comma_app_state::screen_title_part(d.title, 0)
+          (_, Some(name)) => name
+          _ => msg(if display { "remote_screen_display" } else if link.screen.starts_with("simulator:") { "remote_screen_simulator" } else { "remote_screen_device" })
+        }
+      }
+      let line = fn() -> String {
+        if display { return msg("remote_screen_display") }
+        match there() {
+          Some(d) => {
+            let version = comma_app_state::screen_title_part(d.title, 1)
+            if version != "" { version } else { msg("remote_screen_device_running") }
+          }
+          None => msg("remote_screen_info_unavailable")
+        }
+      }
+      let live = fn() -> Option[comma_app_state::ListedDevice] { match there() { Some(d) if d.peek => Some(d); _ => None } }
+      let tall = fn() { live() is Some(_) }
+      let off = fn() { !display && there() is None }
+      let _ = comma_ui::plain_button_node(slot, fn() { title() + " · " + msg("remote_screen_expand") }, fn() {
+        m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenScreen(link.device, link.screen)))
+      }, fn(b : view::View) {
+        let md = comma_tokens::space_md
+        let _ = b
+        .row(view::Live::By(fn() { !tall() }))
+        .lines_up(view::Live::By(fn() { if tall() { None } else { Some(view::Along::Middle) } }))
+        .width(view::Live::By(fn() { if tall() { Some(screen_card_width) } else { None } }))
+        .min_width(view::Live::Is(Some(0.0)))
+        .shrink(view::Live::Is(1.0))
+        .gap(view::Live::By(fn() { if tall() { 0.0 } else { comma_tokens::space_lg } }))
+        .padding(view::Live::By(fn() { if tall() { (xs, xs, xs, 0.0) } else { (md, md, comma_tokens::space_xl, md) } }))
+        let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { !off() }) }, comma_tokens::ms_state_change, comma_tokens::ease_surface_smooth_out)
+        comma_ui::face(b, fn() { comma_tokens::radius_xl }, fn() {
+          // (under the hand `var(--color-bg-primary-hover)`, which no theme sets: no ground, the bubble's seen through it)
+          comma_ui::alpha(comma_ui::colors().bg_primary, 1.0 - hand.shown(b))
+        }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) })
+        let _ = b.focus_ring(view::Live::By(fn() { Some((screen_card_outline, screen_card_outline, comma_ui::colors().border_brand)) }))
+        b.switch_by(fn() { match live() { Some(d) => d.instance; None => "" } }, fn(at : view::View, _instance : String) {
+          let _ = at.shrink(view::Live::Is(0.0))
+          match signals::untracked(live) {
+            Some(d) => screen_card_peek(at, link.device, d, fn() { match live() { Some(now) => screen_card_ratio(now); None => screen_card_ratio(d) } }, mark, shown)
+            None => {
+              let _ = at.box(fn(tile : view::View) -> Unit {
+                let side = comma_tokens::space_4xl
+                let _ = tile.width(view::Live::Is(Some(side))).height(view::Live::Is(Some(side))).radius(view::Live::Is(comma_tokens::radius_md)).ground(view::Live::By(fn() { comma_ui::colors().bg_secondary }))
+                screen_card_mark(tile, mark)
+              })
+            }
+          }
+        })
+        let _ = b.box(fn(w : view::View) -> Unit {
+          let lg = comma_tokens::space_lg
+          let _ = w.min_width(view::Live::Is(Some(0.0))).shrink(view::Live::Is(1.0)).gap(view::Live::Is(comma_tokens::space_xxs))
+          .padding(view::Live::By(fn() { if tall() { (lg, md, lg, lg) } else { (0.0, 0.0, 0.0, 0.0) } }))
+          let _ = words_node(w, title, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
+          let _ = words_node(w, line, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, max_lines=1)
+        })
+      }, disabled=off, hover_ground=false, rings=false)
+    })
+  })
+}
+
+// The screen's mark in the middle of `at`.
+fn screen_card_mark(at : view::View, mark : String) -> Unit {
+  let _ = at.lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+  let _ = comma_ui::icon_node(at, ic(mark), comma_tokens::space_xl, fn() { comma_ui::colors().text_tertiary })
+}
+
+// The screen live over the card's words (`ScreenPeek`): its mark until a picture comes, cropped from the top where it is
+// taller than the preview, its corners concentric with the card's.
+fn screen_card_peek(parent : view::View, device : String, d : comma_app_state::ListedDevice, ratio : () -> Double, mark : String, shown : () -> Bool) -> Unit {
+  let _ = parent.box(fn(p : view::View) -> Unit {
+    let _ = p.fills_across(view::Live::Is(true)).aspect(view::Live::By(ratio)).clips(view::Live::Is(true))
+    .radius(view::Live::Is(comma_tokens::radius_xl - comma_tokens::space_xs))
+    .ground(view::Live::By(fn() { comma_ui::colors().bg_secondary }))
+    let drawn = match screen_port.v {
+      Some(port) => {
+        let peek = (port.peek)(p, device, d)
+        while_seen(p, shown, peek.show)
+        peek.drawn
+      }
+      None => fn() { false }
+    }
+    p.show(fn() { !drawn() }, at_once=true, fn(over : view::View) {
+      let _ = over.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).points(view::Live::Is(false))
+      screen_card_mark(over, mark)
+    })
+  })
+}
+
+// Whether `v` is in view in what scrolls it (ScreenLink.tsx `inView`), told as it is laid out or scrolled: `slot_in_view_state`
+// itself tells no reader. In view where nothing scrolls it.
+fn in_view_by(v : view::View) -> () -> Bool {
+  let host = match v.scroll_holding() { Some(sc) => sc.shown_by(); None => None }
+  let now = signals::signal(host is None)
+  match host {
+    Some(h) => {
+      let look = fn(_x : Double, _y : Double, _w : Double, _h : Double) {
+        let here = slot_in_view_state(v) == 1
+        if here != now.untracked() { now.set(here) }
+      }
+      let _ = v.owns(v.on_layout(look))
+      let _ = v.owns(h.on_layout(look))
+    }
+    None => ()
+  }
+  fn() { now.get() }
+}
+
+// `told` true while `shown` and `v`'s page is in front, false as either ends or `v` goes. A page left (another route's,
+// another conversation's) keeps its views: it lies as it lay and its timers run, while what it reads by is held still, so
+// what costs is ended here as it leaves.
+fn while_seen(v : view::View, shown : () -> Bool, told : (Bool) -> Unit) -> Unit {
+  let front = signals::ref_new(false)
+  let want = signals::ref_new(false)
+  let last = signals::ref_new(false)
+  let say = fn() {
+    let now = front.v && want.v
+    if now != last.v {
+      last.v = now
+      told(now)
+    }
+  }
+  v.reacts(shown, fn(now : Bool) {
+    want.v = now
+    say()
+  })
+  let _ = v.when_active(while_covered=true, fn() {
+    front.v = true
+    say()
+    fn() {
+      front.v = false
+      say()
+    }
+  })
+}
+
+// The person's computers read while `v`'s page is in front (`useOwnComputers`): the reads are Settings › Devices' own,
+// one a person whatever number of cards asks.
+fn watch_computers(v : view::View, m : comma_app_state::AppModel) -> Unit {
+  watch_while_seen(v, fn() { true }, fn(on : Bool) { m.act(comma_app_state::AppAction::WatchComputers(on)) })
+}
+
+// `watch` told true while `shown` and `v`'s page is in front, and false once after.
+fn watch_while_seen(v : view::View, shown : () -> Bool, watch : (Bool) -> Unit) -> Unit {
+  let on = signals::ref_new(false)
+  let cancel : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
+  while_seen(v, shown, fn(now : Bool) {
+    (cancel.v)()
+    if now {
+      // (never within what makes the card)
+      cancel.v = ui::after(v, 0.0, fn() {
+        on.v = true
+        watch(true)
+      })
+    } else if on.v {
+      on.v = false
+      watch(false)
+    }
+  })
+}

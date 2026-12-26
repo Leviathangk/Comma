@@ -1,0 +1,58 @@
+// What this package's tests make through the system, the same on each: a link, a named pipe, a scratch directory, and a
+// stand-in program written as a shell script. No POSIX symbol is declared here or in any test of this package: Windows'
+// C runtime has no `symlink` or `mkfifo`, and one declared is linked whether or not its test returns early.
+
+import "comma_store"
+import "fs"
+
+// (a symbolic link at `path` to `target`. On Windows it needs the right to make one (an administrator's, as CI has, or
+// Developer Mode): without it this is false and its test says so, never passed over)
+fn px_link(w : World, target : String, path : String) -> Bool {
+  fs::symlink(w, target, path) is Ok(_)
+}
+
+// (a named pipe in the file system, POSIX only: Windows keeps its pipes in a namespace of their own)
+fn px_fifo(w : World, path : String) -> Bool {
+  proc_exec_capture(w, ["/usr/bin/mkfifo", path]) is Ok(_)
+}
+
+// (a fresh directory a shell script and this process name alike. Windows: under the system's temporary directory with
+// its drive and `/`, since `/tmp` is one place to a Windows program and another to Git's `sh`)
+fn px_dir(w : World, tag : String) -> String {
+  let base = if desktop_os() == DesktopOs::Windows { comma_store::temp_dir() } else { "/tmp" }
+  let dir = (if base.ends_with("/") { base } else { base + "/" }) + "comma-" + tag + "-" + os_random_hex(8)
+  debug_assert(fs_mkdir_p(w, dir), "made: " + dir)
+  dir
+}
+
+fn px_done(w : World, dir : String) -> Unit {
+  let _ = fs::remove_all(w, dir)
+}
+
+// (what a path under a directory ends its names with here, as the app joins them)
+fn px_sep() -> String {
+  if desktop_os() == DesktopOs::Windows { "\\" } else { "/" }
+}
+
+// (a shell script at `path` that runs as a program, and the name to run it by. Windows starts no `#!` file: the name is
+// `<path>.cmd` beside it, which gives it to `sh` (Git for Windows', on PATH in CI). Whole, since `proc_exec_capture` adds
+// no ending but `.exe`; with `\`, as cmd.exe takes it)
+fn px_program(w : World, path : String, script : String) -> String {
+  debug_assert(fs_write(w, path, script) is Ok(_), "written: " + path)
+  if desktop_os() == DesktopOs::Windows {
+    debug_assert(fs_write(w, path + ".cmd", "@sh \"%~dpn0\" %*\r\n") is Ok(_), "written: " + path + ".cmd")
+    return path.replace("/", "\\") + ".cmd"
+  }
+  debug_assert(fs_chmod(w, path, 493), "made to run: " + path)
+  path
+}
+
+test "test tools: a script written as a program runs by its name, with its arguments, output and exit code" (w : World) {
+  let dir = px_dir(w, "px")
+  let bin = px_program(w, dir + "/tool", "#!/bin/sh\nprintf '%s|%s' \"$1\" \"$2\" > '" + dir + "/asked'\necho said\n[ \"$1\" != fail ] || exit 3\n")
+  debug_assert(proc_exec_capture(w, [bin, "a b", "c=d"]) == Ok("said\n"), "run, its output")
+  debug_assert(fs_read(w, dir + "/asked") == Ok("a b|c=d"), "its arguments whole, and the directory one place to both: " + fs_read(w, dir + "/asked").unwrap_or("none"))
+  debug_assert(proc_exec_capture(w, [bin, "fail", ""]) is Err(_), "its exit code")
+  px_done(w, dir)
+  debug_assert(!fs_exists(w, dir), "put away")
+}

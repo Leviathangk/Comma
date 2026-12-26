@@ -314,10 +314,15 @@ test "electron handoff: no token, password or envelope reaches what the sign-in 
 }
 
 test "electron handoff: a program that hangs is stopped at its limit, and one that is not there is said so" {
+  // (Windows: cmd.exe counting far past the limit, one that needs no console and starts no child of its own)
+  let win = desktop_os() == DesktopOs::Windows
+  let cmd = "C:\\Windows\\System32\\cmd.exe"
+  let (hangs, hangs_args) = if win { (cmd, ["/d", "/c", "for", "/l", "%i", "in", "(1,1,100000000)", "do", "@rem"]) } else { ("/bin/sleep", ["5"]) }
+  let (ends, ends_args) = if win { (cmd, ["/d", "/c", "exit", "3"]) } else { ("/bin/sh", ["-c", "exit 3"]) }
   let start = ls_clock_now_ms()
-  debug_assert(run_bounded("/bin/sleep", ["5"], 300L) == "timeout", "killed at its limit")
+  debug_assert(run_bounded(hangs, hangs_args, 300L) == "timeout", "killed at its limit")
   debug_assert(ls_clock_now_ms() - start < 2000L, "well before the program would have ended")
-  debug_assert(run_bounded("/bin/sh", ["-c", "exit 3"], 5000L) == "exit 3", "its exit code")
+  debug_assert(run_bounded(ends, ends_args, 5000L) == "exit 3", "its exit code")
   debug_assert(run_bounded("/nonexistent/synch", ["daemon", "stop"], 1000L) != "exit 0", "not there: never a success")
 }
 
@@ -457,6 +462,12 @@ fn ho_setup(tag : String) -> HandoffPlace {
   HandoffPlace::{ os: DesktopOs::Linux, app_id: "surf.comma.desktop.staging", electron: e, pion: root + "/pion", sep: "/", synch_bin: "", log: fn(_ : String) { () }, until_ms: -1L, halt: fn() { false } }
 }
 
+// (the same, on Windows as Windows: a lock really held there is let go before a folder is moved, which one open in it stops)
+fn ho_setup_locks(tag : String) -> HandoffPlace {
+  let p = ho_setup(tag)
+  if desktop_os() == DesktopOs::Windows { HandoffPlace::{ ..p, os: DesktopOs::Windows } } else { p }
+}
+
 // (one launch's directory step against the journal on disk, as the run does it)
 fn ho_run(p : HandoffPlace, stop_after~ : Int = -1) -> (Bool, Handoff) {
   let journal = p.pion + "/electron-handoff.json"
@@ -514,7 +525,7 @@ test "electron handoff: a power cut at every change leaves a state the next laun
 }
 
 test "electron handoff: a writer that holds its lock defers the group, checked where its directory is now" {
-  let p = ho_setup("held")
+  let p = ho_setup_locks("held")
   let l = ls_fs_try_lock(p.electron + "/synchronicity/lifecycle.lock")
   let (ok, h) = ho_run(p)
   debug_assert(ok && h.dirs_state == "decide" && h.reason == "synch-held", "waits: " + h.to_json())
@@ -526,7 +537,7 @@ test "electron handoff: a writer that holds its lock defers the group, checked w
   }
   debug_assert(ho_run(p).1.dirs_state == "committed", "let go: moved")
   // (cut after the first two renames, the Drive node's lock then held on this app's side, where its directory now is)
-  let q = ho_setup("held-new")
+  let q = ho_setup_locks("held-new")
   let _ = ho_run(q, stop_after=2)
   let l2 = ls_fs_try_lock(q.pion + "/synchronicity/lifecycle.lock")
   let (_, h2) = ho_run(q)
@@ -629,43 +640,50 @@ test "reviewOwnership old directory absent at plan reappears before commit" {
 }
 
 // (the reviewer's probe on `799032fff4`: the Electron app's instances directory cannot be listed when deciding)
-extern "C" fn chmod(path : Ptr, mode : Int) -> Int
 test "reviewOwnership cannot list the old station's instances when deciding" {
+ // (POSIX: Windows has no mode bits that shut a directory or a file to its owner)
+ if desktop_os() == DesktopOs::Windows {
+  return
+ }
  let p = ho_setup("unreadable-instances")
  let path = p.electron + "/station/connector/instances"
- debug_assert(chmod(path.as_cstr(),0) == 0,"fixture")
+ debug_assert(unsafe { comma_browser_chmod_path(path.as_cstr(),0) } == 0,"fixture")
  let (_,h) = ho_run(p)
  let after = p.pion + "/station/connector/instances"
- let _ = chmod(after.as_cstr(),448)
- let _ = chmod(path.as_cstr(),448)
+ let _ = unsafe { comma_browser_chmod_path(after.as_cstr(),448) }
+ let _ = unsafe { comma_browser_chmod_path(path.as_cstr(),448) }
  debug_assert(handoff_views(h).0 != "", "station enabled; state=" + h.dirs_state + " old file in active directory=" + ls_fs_exists(after + "/ws_1-0123456789ab.json").to_string())
 }
 
 test "electron handoff: what cannot be read is never taken for nothing: it waits, nothing moved, and goes on once readable" {
+  // (POSIX: Windows has no mode bits that shut a directory or a file to its owner)
+  if desktop_os() == DesktopOs::Windows {
+    return
+  }
   // (the instances directory unreadable: no plan, nothing moved, neither runs; readable again: moved out, then the station)
   let p = ho_setup("unreadable-then")
   let inst = p.electron + "/station/connector/instances"
-  let _ = chmod(inst.as_cstr(), 0)
+  let _ = unsafe { comma_browser_chmod_path(inst.as_cstr(), 0) }
   let (_, h) = ho_run(p)
   debug_assert(h.dirs_state == "decide" && h.reason == "unreadable" && h.group.length() == 0, "waits, no plan: " + h.to_json())
   debug_assert(ho_owner(p.electron + "/station") == "electron station" && !ls_fs_exists(p.pion + "/station"), "nothing moved")
   debug_assert(handoff_views(h) == ("deferred:unreadable", "deferred:unreadable"), "both told why")
-  let _ = chmod(inst.as_cstr(), 448)
+  let _ = unsafe { comma_browser_chmod_path(inst.as_cstr(), 448) }
   let (_, h2) = ho_run(p)
   debug_assert(h2.dirs_state == "committed" && h2.instances.length() == 0 && h2.instances_moved == 1, "then planned whole and done")
   debug_assert(ls_fs_exists(p.pion + "/electron-handoff-quarantine/ws_1-0123456789ab.json") && handoff_views(h2) == ("", ""), "moved out before the station runs")
   // (the Electron app's whole folder unreadable: not taken for absent)
   let q = ho_setup("unreadable-root")
-  let _ = chmod(q.electron.as_cstr(), 0)
+  let _ = unsafe { comma_browser_chmod_path(q.electron.as_cstr(), 0) }
   let (_, h3) = ho_run(q)
-  let _ = chmod(q.electron.as_cstr(), 448)
+  let _ = unsafe { comma_browser_chmod_path(q.electron.as_cstr(), 448) }
   debug_assert(h3.dirs_state == "decide" && h3.reason == "unreadable", "not absent: " + h3.to_json())
   // (this app's side of one unreadable while renaming: the plan waits as it is)
   let r = ho_setup("unreadable-renaming")
   let _ = ho_run(r, stop_after=1)
-  let _ = chmod(r.pion.as_cstr(), 0)
+  let _ = unsafe { comma_browser_chmod_path(r.pion.as_cstr(), 0) }
   let (_, h4) = ho_run_noread(r)
-  let _ = chmod(r.pion.as_cstr(), 448)
+  let _ = unsafe { comma_browser_chmod_path(r.pion.as_cstr(), 448) }
   debug_assert(h4.dirs_state == "renaming" && h4.reason == "unreadable", "waits as it is: " + h4.to_json())
   debug_assert(ho_run(r).1.dirs_state == "committed", "then carried on")
 }
@@ -701,7 +719,7 @@ test "electron handoff: on macOS the static connector's job is booted out by its
   let _ = fs_mkdir_private(dir)
   let plist = dir + "/" + id + ".salix-connect.plist"
   let _ = fs_write_atomic(plist, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict><key>Label</key><string>" + id + ".salix-connect</string><key>ProgramArguments</key><array><string>/bin/sleep</string><string>600</string></array><key>RunAtLoad</key><true/></dict></plist>\n", mode_0600=false)
-  let domain = "gui/" + comma_proc_uid().to_string()
+  let domain = "gui/" + unsafe { comma_proc_uid() }.to_string()
   debug_assert(run_bounded("/bin/launchctl", ["bootstrap", domain, plist], 5000L) == "exit 0", "the job loaded")
   let _ = ls_fs_remove(plist)
   debug_assert(!ls_fs_exists(plist), "its plist gone")
@@ -862,7 +880,7 @@ test "electron handoff: a file held open for 5 s, then let go: moved within the 
 }
 
 test "electron handoff: the old station's lock let go after 32 s: moved within the launch; never let go: the wait stays" {
-  let p = ho_setup("lock32")
+  let p = ho_setup_locks("lock32")
   let l = ls_fs_try_lock(p.electron + "/station/run/station.lock")
   let held = [true]
   let let_go = fn() {
@@ -876,7 +894,7 @@ test "electron handoff: the old station's lock let go after 32 s: moved within t
   }
   let (end, told) = ho_follow(p, HandoffHooks::none(), fn(t : Int64) { if t >= 32000L { let_go() } })
   debug_assert(end == ("", "") && told.length() == 1 && told[0].1 == 32000L, "committed at 32 s")
-  let q = ho_setup("lockever")
+  let q = ho_setup_locks("lockever")
   let l2 = ls_fs_try_lock(q.electron + "/station/run/station.lock")
   let (end2, told2) = ho_follow(q, HandoffHooks::none(), fn(_ : Int64) { () })
   debug_assert(end2 == ("deferred:station-held", "deferred:station-held") && told2.length() == 0, "still waiting at the end, said so")

@@ -1,0 +1,112 @@
+// What a Task's status line stands on (task_line.pion), where a page cannot tell it apart.
+
+import "comma_protocol"
+import "json"
+
+test "task line: a joined Task's read refused for good says nothing at work, its transcript kept" {
+  // (another's Task keeps its messages past the refusal: its brief must not read as a Worker starting for good)
+  let h = nt_joined([nt_msg("m1", 1, "user", "Compare staging", more=",\"client_request_id\":\"delegate-task-t9\"")])
+  let brief = fn() -> Bool {
+    match h.core.task_line("t9") {
+      Some(l) => l.newest is Some(n) && n.brief
+      None => false
+    }
+  }
+  debug_assert(brief(), "its brief the newest")
+  nt_task_said(h)
+  let gone = "{\"error\":{\"code\":\"not_found\",\"message\":\"gone\"}}"
+  debug_assert(h.respond("GET", NT_TASK_DETAIL + "?after_seq=1", 404, gone), "refused")
+  debug_assert(brief(), "read once more: its last word kept")
+  h.advance(1250L)
+  debug_assert(h.respond("GET", NT_TASK_DETAIL + "?after_seq=1", 404, gone), "refused again")
+  debug_assert(h.core.chat_view("t9") is Some(v) && v.rows.length() == 1, "its transcript kept")
+  match h.core.task_line("t9") {
+    Some(l) => debug_assert(l.newest is None && l.people is None && !l.in_progress, "nothing at work")
+    None => debug_assert(false, "its line held")
+  }
+}
+
+fn tln_said(h : FakeHost, conv : String) -> TaskLineSaid {
+  match h.core.task_line(conv) {
+    Some(l) => l
+    None => abort("no line for " + conv)
+  }
+}
+
+fn tln_newest(h : FakeHost, conv : String) -> TaskNewest {
+  match tln_said(h, conv).newest {
+    Some(n) => n
+    None => abort("nothing newest in " + conv)
+  }
+}
+
+test "task line: who works is not known until its stream has said it, though it said nobody" {
+  let h = nt_joined([nt_msg("m1", 1, "user", "Compare staging")])
+  debug_assert(tln_said(h, "t9").people is None, "not told yet")
+  debug_assert(h.stream_push(NT_TASK_EVENTS, "event: task_participant_statuses\ndata: {\"type\":\"task_participant_statuses\",\"group_id\":\"g_h\",\"conversation_id\":\"t9\",\"participants\":[]}\n\n"), "told")
+  debug_assert(tln_said(h, "t9").people is Some(ps) && ps.length() == 0, "told: nobody")
+}
+
+test "task line: a send on its way is the newest, one that did not go says so, over what the server has" {
+  let h = nt_joined([nt_router("r1", 1, "Done")])
+  debug_assert(tln_newest(h, "t9").from_router && !tln_newest(h, "t9").from_person, "the Router's word")
+  let c = cu_chat_of(h, "t9")
+  c.sends.push(PendingSend::{ client_request_id: "c-1", text: "Go on", status: SendStatus::Sending, created_at: 0L, message_type: None })
+  let sending = tln_newest(h, "t9")
+  debug_assert(sending.from_person && !sending.failed && !sending.from_router, "on its way")
+  c.sends.push(PendingSend::{ client_request_id: "c-2", text: "And this", status: SendStatus::Failed("http_500"), created_at: 0L, message_type: None })
+  debug_assert(tln_newest(h, "t9").from_person && tln_newest(h, "t9").failed, "the last one did not go")
+}
+
+test "task line: what the transcript does not show is not the newest" {
+  let h = nt_joined([nt_msg("m1", 1, "user", "Compare staging")])
+  match json::parse(nt_msg("s2", 2, "system", "Handed on", more=",\"agent_input\":{\"x\":1}")) {
+    Ok(v) => match comma_protocol::decode_message(v, "$") { Ok(m) => cu_chat_of(h, "t9").messages.push(m); Err(e) => abort(e.message) }
+    Err(_) => abort("bad json")
+  }
+  debug_assert(tln_newest(h, "t9").from_person, "the person's word still")
+}
+
+test "task line: a Task's own word of its state counts where its list is older, its list's where that is as new" {
+  let h = nt_joined([nt_msg("m1", 1, "user", "Compare staging")])
+  let at = fn(row : comma_protocol::TaskConversation) -> Bool {
+    h.core.tasks.items = [row]
+    tln_said(h, "t9").in_progress
+  }
+  h.core.work.read_revs.set("t9", 200.0)
+  debug_assert(cu_chat_of(h, "t9").conv_status == "active", "its conversation: at work")
+  debug_assert(at(nt_task("t9", "completed", 100.0)), "an older row that says it is over does not count")
+  debug_assert(!at(nt_task("t9", "completed", 200.0)), "one as new does")
+  debug_assert(!at(nt_task("t9", "completed", 300.0)), "a newer one does")
+  debug_assert(at(nt_task("t9", "active", 300.0)), "at work by both")
+  debug_assert(!at(nt_task("t9", "active", 300.0, task_loop=Some(nt_loop("active")))), "a Loop is never a Worker starting")
+  // (one a computer hosts is listed apart)
+  h.core.tasks.items = []
+  debug_assert(tln_said(h, "t9").in_progress, "listed nowhere: its conversation's")
+  h.core.tasks.station_items = [nt_task("t9", "completed", 300.0)]
+  debug_assert(!tln_said(h, "t9").in_progress, "over by the computers' list")
+}
+
+test "task line: a question asks till it is answered; its answer on its way, or not gone, is the newest itself" {
+  let h = lv_chat_with_card()
+  let path = "/v1/comma/groups/g_1/conversations/t_run/messages"
+  let newest = fn() { tln_newest(h, "t_run") }
+  debug_assert(newest().asks && !newest().from_person, "asked")
+  h.cmd(CoreCmd::AnswerCard("t_run", "m_q", ["now"].to_imm(), None, false))
+  debug_assert(lv_card_state(h) == "sending" && !newest().asks && newest().from_person && !newest().failed, "its answer on its way")
+  debug_assert(h.fail("POST", path, "offline"), "lost")
+  debug_assert(lv_card_state(h) == "failed:network" && !newest().asks && newest().failed, "not gone")
+}
+
+test "task line: a Task a computer hosts has its line though the server never listed it" {
+  let h = stf_open("{\"n\":1,\"kind\":\"message\",\"authorKind\":\"person\",\"author\":\"lin@example.com\",\"text\":\"Go\"}")
+  debug_assert(h.core.shown_task("station:mac-1:7") is None, "no Task of the server's")
+  debug_assert(tln_newest(h, "station:mac-1:7").from_person, "its line all the same")
+}
+
+test "task line: a computer's turn goes on after its post, not after one that failed" {
+  let post = nt_msg("m2", 2, "agent", "Halfway", more=",\"metadata\":{\"kind\":\"station_task\"}")
+  let failed = nt_msg("m3", 3, "system", "It stopped", more=",\"metadata\":{\"kind\":\"station_task\",\"message_type\":\"task_turn_failed\",\"task_turn_failed\":{\"reason\":\"oom\"}}")
+  debug_assert(tln_newest(nt_joined([post]), "t9").continues_turn, "its turn goes on")
+  debug_assert(!tln_newest(nt_joined([post, failed]), "t9").continues_turn, "its turn failed")
+}

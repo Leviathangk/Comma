@@ -1,5 +1,6 @@
 import { useCommaMessages } from "@comma/i18n/react";
 import { Button } from "@comma/ui/components/Button";
+import { CheckLargeIcon, EyedropperIcon } from "@comma/ui/components/icons";
 import { MenuPopover, menuSurfaceClasses } from "@comma/ui/components/menu";
 import { useEffect, useState } from "react";
 import {
@@ -23,34 +24,6 @@ type EyeDropperApi = { open(): Promise<{ sRGBHex: string }> };
 type EyeDropperWindow = Window & { EyeDropper?: new () => EyeDropperApi };
 
 const CUSTOM_SEED = "#6172f3";
-
-function CheckGlyph() {
-  return (
-    <svg aria-hidden fill="none" viewBox="0 0 16 16">
-      <path
-        d="M3.5 8.5l3 3 6-7"
-        stroke="currentColor"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-        strokeWidth="2"
-      />
-    </svg>
-  );
-}
-
-function EyedropperGlyph() {
-  return (
-    <svg aria-hidden fill="none" viewBox="0 0 20 20">
-      <path
-        d="M12.5 4.5l3 3M10.5 6.5l3 3-6.25 6.25a1.5 1.5 0 0 1-1.06.44H4.5v-1.69c0-.4.16-.78.44-1.06L10.5 6.5zM12 5l2-2a1.41 1.41 0 0 1 2 2l-2 2"
-        stroke="currentColor"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-        strokeWidth="1.5"
-      />
-    </svg>
-  );
-}
 
 /**
  * Label colour: a row of preset swatches, plus a custom picker (saturation /
@@ -141,7 +114,7 @@ export function LabelColorPicker({
                 key={preset}
                 value={preset}
               >
-                {color === preset ? <CheckGlyph /> : null}
+                {color === preset ? <CheckLargeIcon /> : null}
               </Radio>
             ))}
             <span aria-hidden className="comma-label-picker-divider" />
@@ -152,7 +125,7 @@ export function LabelColorPicker({
               {...(custom ? { style: { backgroundColor: color } } : {})}
               value="custom"
             >
-              {custom ? <CheckGlyph /> : null}
+              {custom ? <CheckLargeIcon /> : null}
             </Radio>
           </RadioGroup>
           {customOpen ? (
@@ -178,7 +151,7 @@ export function LabelColorPicker({
                       onClick={() => void pickFromScreen()}
                       type="button"
                     >
-                      <EyedropperGlyph />
+                      <EyedropperIcon />
                     </button>
                   ) : null}
                   <ColorSlider

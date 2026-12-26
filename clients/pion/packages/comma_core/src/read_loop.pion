@@ -342,6 +342,8 @@ fn Core::on_detail(self : Core, gen : Int, conv : String, round : Int, req : Int
 fn record_detail(c : ChatState, conversation : comma_protocol::Conversation, v : json::Json, etag : String) -> Unit {
   c.title = conversation.title
   c.kind = conversation.kind
+  // (an answer read on from a message held never says where the Task came from)
+  take_origin(c, conversation, whole=conversation.messages is Some(_) && conversation.after_seq.is_none())
   c.conv_status = conversation.status
   let loop_ended = match v.get("loop") {
     None | Some(json::Json::Null) => true
@@ -417,6 +419,7 @@ fn Core::read_failed(self : Core, c : ChatState, e : comma_protocol::ApiError) -
     if e.status == Some(401) || (!self.joined_task(c.group_id, c.conversation_id) && (c.refused_once || !c.history_known)) {
       c.messages = []
       c.coverage = []
+      forget_origin(c)
       c.title = ""
       c.review_version = 0L
       c.activity_data_rev = c.activity_data_rev + 1
@@ -584,21 +587,22 @@ fn Core::read_task_event(self : Core, c : ChatState, e : comma_protocol::SseEven
 // `boundWorker`, `workerSessions`, `taskRun`) ----------------------------------------------------------------------
 
 ///|
-/// What a conversation shows of its Task: its line (from its participants, ActivityLine.tsx `taskPresentations`), its
-/// participants, its bound Worker ("" none), its Worker sessions and where it runs. Its conversation's alone: made
+/// What a conversation shows of its Task: the one status that stands for it, everyone its line names (ActivityLine.tsx
+/// `taskPresentations`), its participants, its bound Worker ("" none), its Worker sessions and where it runs. Its conversation's alone: made
 /// empty with the conversation (its run the one remembered for it), its run set by its detail, the whole of it
 /// replaced by each snapshot its stream says of it, cleared when the conversation is let go or its read refused for
 /// good; the Tasks stream and the Worker feeds keep their own word apart (the list's store, task-workers.ts).
 #derive(Eq)
 pub struct TaskShown {
   line : Option[comma_protocol::ParticipantStatus]
+  people : Array[(String, comma_protocol::ParticipantStatus)]
   participants : Array[comma_protocol::TaskParticipantEntry]
   bound : String
   workers : Array[comma_protocol::WorkerSessionInfo]
   run : Option[comma_protocol::TaskRunInfo]
 }
 
-pub let task_shown_none : TaskShown = TaskShown::{ line: None, participants: [], bound: "", workers: [], run: None }
+pub let task_shown_none : TaskShown = TaskShown::{ line: None, people: [], participants: [], bound: "", workers: [], run: None }
 
 // (at most this many runs remembered, `REMEMBERED_TASK_RUNS`)
 let REMEMBERED_TASK_RUNS : Int = 64
@@ -722,6 +726,7 @@ fn Core::took_shown_run(self : Core, c : ChatState, run : Option[comma_protocol:
 /// run it leaves out shows none, the remembered one kept); the same again changes nothing.
 fn Core::took_shown_snapshot(self : Core, c : ChatState, v : json::Json) -> Unit {
   let line = match comma_protocol::decode_task_line_status(v, "$") { Ok(ps) => ps; Err(_) => None }
+  let people = match comma_protocol::decode_task_line_people(v, "$") { Ok(ps) => ps; Err(_) => [] }
   let participants = match comma_protocol::decode_task_participant_statuses(v, "$") { Ok((_, ps)) => ps; Err(_) => [] }
   let bound = match comma_protocol::decode_task_worker(v, "$") { Ok(w) => w.participant; Err(_) => "" }
   let (run, workers) = match comma_protocol::read_task_run_event(v) {
@@ -736,7 +741,7 @@ fn Core::took_shown_snapshot(self : Core, c : ChatState, v : json::Json) -> Unit
     None => ()
   }
   c.received_statuses = true
-  let next = TaskShown::{ line, participants, bound, workers, run }
+  let next = TaskShown::{ line, people, participants, bound, workers, run }
   if next != c.shown {
     self.set_shown(c, next)
   }

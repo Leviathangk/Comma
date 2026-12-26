@@ -1,0 +1,270 @@
+// What a Task is switched to and how it is chosen (TaskRunDialog.tsx, TaskRunBlockedCard.tsx): a sandbox's models, a
+// computer's runtimes and models, what is sent, and every way the wait and the dialog end. Made-up data.
+
+import "comma_app_state"
+import "comma_tokens"
+import "ui"
+import "view"
+
+fn trd_device(id : String, name : String, models : Array[(String, Array[String])]) -> comma_app_state::DeviceRow {
+  comma_app_state::DeviceRow::{ id, name, kind: "computer", connected: true, access: "full", station_id: "", link: "", screen_view: false, tasks_readiness: "ready", task_models: models, os: "", source: "", hostname: "", cpu_model: "", memory_gb: 0, os_version: "", disconnected_at: 0L, runtimes: [] }
+}
+
+fn trd_devices(m : comma_app_state::AppModel, rows : Array[comma_app_state::DeviceRow], cloud~ : Option[comma_app_state::DeviceRow] = None, loading~ : Bool = false, failed~ : Bool = false) -> Unit {
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::DevicesLoaded(comma_app_state::DevicesFeed::{ ..comma_app_state::devices_feed_empty, rows, cloud, loaded: !loading && !failed, loading, failed })))
+}
+
+fn trd_models(m : comma_app_state::AppModel, ids : Array[(String, String)], loading~ : Bool = false) -> Unit {
+  let rows : Array[comma_app_state::NewTaskModel] = []
+  for x in ids {
+    rows.push(comma_app_state::NewTaskModel::{ id: x.0, name: x.1, vendor: "anthropic", family: "", efforts: [], explicit: false, default: false })
+  }
+  m.act(comma_app_state::AppAction::TaskRunModelsLoaded(comma_app_state::TaskRunModels::{ ..comma_app_state::task_run_models_none, models: rows, loading }))
+}
+
+fn trd_run(place : String, models : Array[(String, Array[String])]) -> comma_app_state::TaskRunView {
+  comma_app_state::TaskRunView::{ place, device_id: "", place_name: "", sandbox_state: if place == "sandbox" { "ready" } else { "" }, repo: "", model_kind: "platform", model_name: "", model_provider: "", vendor: "comma", task_models: models }
+}
+
+fn trd_detail(run : comma_app_state::TaskRunView) -> comma_app_state::TaskDetail {
+  comma_app_state::TaskDetail::{ ..tfd_detail("t-q4"), run: Some(run) }
+}
+
+fn trd_trigger(now : String) -> String {
+  msg("task_run_model") + ": " + now
+}
+
+fn trd_open_list(t : ui::Tester, now : String) -> Unit {
+  t.click(view::Role::Button, label=trd_trigger(now))
+  t.run_for(300.0)
+}
+
+// (chooses `words` in the dropdown that shows `now`: a long list may have it below its fold)
+fn trd_pick(t : ui::Tester, now : String, words : String) -> Unit {
+  trd_open_list(t, now)
+  t.act(view::Role::Option, view::Action::Activate, label=words)
+  t.run_for(400.0)
+}
+
+fn trd_switch(t : ui::Tester) -> Unit {
+  t.click(view::Role::Button, label=msg("task_run_confirm"))
+  t.run_for(100.0)
+}
+
+// (what the open list offers, in order)
+fn trd_offers(t : ui::Tester) -> Array[String] {
+  let out : Array[String] = []
+  for o in t.all(view::Role::Option) {
+    out.push(o.label)
+  }
+  out
+}
+
+// (the Task's page with Run on another model open)
+fn trd_opened(run : comma_app_state::TaskRunView) -> (comma_app_state::AppModel, Array[comma_app_state::Effect], ui::Tester) {
+  let (m, fx, t) = tfd_task_page(1920.0)
+  tfd_fed(m, trd_detail(run))
+  t.run_for(300.0)
+  trd_show(t)
+  (m, fx, t)
+}
+
+fn trd_show(t : ui::Tester) -> Unit {
+  t.click(view::Role::Button, label=msg("task_panel_run_model_platform") + " · " + msg("task_run_switch"))
+  t.run_for(400.0)
+}
+
+fn trd_sent(fx : Array[comma_app_state::Effect]) -> Array[(String, String, String, String, String)] {
+  let out : Array[(String, String, String, String, String)] = []
+  for e in fx {
+    match e {
+      comma_app_state::Effect::More(comma_app_state::MoreCmd::SetTaskRun("t-q4", p)) => out.push((p.place, p.device_id, p.model_kind, p.provider, p.model))
+      _ => ()
+    }
+  }
+  out
+}
+
+fn trd_default_of(runtime : String) -> String {
+  msg("task_panel_run_model_runtime_default", args=[("runtime", runtime)])
+}
+
+test "task run dialog: a computer's runtimes and models under its name, Comma's and the Cloud VM's under theirs; Switch sends the one chosen" {
+  let (m, fx, t) = trd_opened(trd_run("salix", []))
+  trd_models(m, [("claude-opus-5-5", "Opus 5.5")])
+  trd_devices(m, [trd_device("dev_1", "Mac Studio", [("codex", ["gpt-6.1"]), ("claude", ["opus"])])], cloud=Some(trd_device("vm_1", "Cloud VM", [("codex", ["gpt-5.5"])])))
+  t.run_for(300.0)
+  debug_assert(t.get(view::Role::Button, label=msg("task_run_confirm")).disabled, "nothing chosen: nothing to switch to")
+  trd_open_list(t, msg("task_run_pick"))
+  debug_assert(trd_offers(t) == [msg("task_run_default_model"), "Opus 5.5", msg("task_run_default_model"), "gpt-5.5", trd_default_of("Claude Code"), "opus", trd_default_of("Codex"), "gpt-6.1"], "each place's: \{trd_offers(t).join(" / ")}")
+  for words in [msg("task_panel_run_place_comma"), msg("task_panel_run_place_cloud_vm"), "Mac Studio"] {
+    debug_assert(shows(t, words), "its heading: " + words)
+  }
+  t.act(view::Role::Option, view::Action::Activate, label="gpt-6.1")
+  t.run_for(400.0)
+  trd_switch(t)
+  debug_assert(trd_sent(fx) == [("station", "dev_1", "runtime", "codex", "gpt-6.1")], "the computer, the runtime and the model: \{trd_sent(fx).length()} \{joined(drawn_words(t))}")
+  t.run_for(300.0)
+  // (its runtime alone: that runtime's default)
+  trd_pick(t, "gpt-6.1", trd_default_of("Claude Code"))
+  trd_switch(t)
+  trd_pick(t, trd_default_of("Claude Code"), "gpt-5.5")
+  trd_switch(t)
+  trd_pick(t, "gpt-5.5", "Opus 5.5")
+  trd_switch(t)
+  let sent = trd_sent(fx)
+  debug_assert(sent.length() == 4 && sent[1] == ("station", "dev_1", "runtime", "claude", "") && sent[2] == ("cloud_vm", "", "runtime", "codex", "gpt-5.5") && sent[3] == ("salix", "", "catalog", "", "claude-opus-5-5"), "as each is named")
+  // (under way: no second one)
+  tfd_fed(m, comma_app_state::TaskDetail::{ ..trd_detail(trd_run("salix", [])), switching: true })
+  t.run_for(300.0)
+  debug_assert(t.get(view::Role::Button, label=trd_trigger("Opus 5.5")).disabled && t.get(view::Role::Button, label=msg("task_run_confirm")).disabled, "held while it switches")
+  t.dispose()
+}
+
+test "task run dialog: a sandbox Task is offered its own sandbox's models alone, and never waits for the others" {
+  let (m, fx, t) = trd_opened(trd_run("sandbox", [("claude", ["opus", "sonnet"])]))
+  trd_models(m, [("claude-opus-5-5", "Opus 5.5")], loading=true)
+  trd_devices(m, [trd_device("dev_1", "Mac Studio", [("codex", ["gpt-6.1"])])], loading=true)
+  t.run_for(300.0)
+  trd_open_list(t, msg("task_run_pick"))
+  debug_assert(trd_offers(t) == [trd_default_of("Claude Code"), "opus", "sonnet"], "its own: \{trd_offers(t).join(" / ")}")
+  debug_assert(shows(t, msg("task_panel_run_place_sandbox_plain")) && !shows(t, msg("common_loading")), "under the sandbox, nothing on its way")
+  t.act(view::Role::Option, view::Action::Activate, label="sonnet")
+  t.run_for(400.0)
+  trd_switch(t)
+  debug_assert(trd_sent(fx) == [("sandbox", "", "runtime", "claude", "sonnet")], "the sandbox, the runtime and the model")
+  // (stopped: its models go, and so does the choice)
+  tfd_fed(m, trd_detail(trd_run("sandbox", [])))
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Button, label=trd_trigger(msg("task_run_pick"))) is Some(_) && t.get(view::Role::Button, label=msg("task_run_confirm")).disabled, "nothing left to switch to")
+  trd_open_list(t, msg("task_run_pick"))
+  debug_assert(t.query(view::Role::Listbox) is None && !shows(t, msg("common_loading")), "no list to open, and nothing waited for")
+  t.dispose()
+}
+
+test "task run dialog: a row says more are being read, gone once they are, were refused, or have none to give" {
+  for failed in [false, true] {
+    let (m, _fx, t) = trd_opened(trd_run("salix", []))
+    trd_models(m, [], loading=true)
+    trd_devices(m, [], loading=true)
+    t.run_for(300.0)
+    trd_open_list(t, msg("task_run_pick"))
+    debug_assert(trd_offers(t) == [msg("task_run_default_model")] && shows(t, msg("common_loading")), "Comma's default at once, more on their way")
+    trd_models(m, [])
+    t.run_for(300.0)
+    debug_assert(shows(t, msg("common_loading")), "the computers still are")
+    trd_devices(m, [], failed~)
+    t.run_for(300.0)
+    debug_assert(!shows(t, msg("common_loading")) && trd_offers(t) == [msg("task_run_default_model")], "no more waited for (failed: \{failed})")
+    t.dispose()
+  }
+}
+
+test "task run dialog: what may be chosen is read while it is open and let go as it closes; each opening is its own" {
+  let (m, _fx, t) = trd_opened(trd_run("salix", []))
+  let run = trd_run("salix", [])
+  let watched = fn() { (m.task_runs_watched.untracked(), m.computers_watched.untracked()) }
+  debug_assert(watched() == (1, 1), "read while open")
+  trd_pick(t, msg("task_run_pick"), msg("task_run_default_model"))
+  trd_switch(t)
+  tfd_fed(m, comma_app_state::TaskDetail::{ ..trd_detail(run), refusal: "station_outdated" })
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("task_run_refused_outdated")), "why it was refused")
+  t.click(view::Role::Button, label=msg("task_run_cancel"))
+  t.run_for(500.0)
+  debug_assert(!dpt_open(t, msg("task_run_title")) && watched() == (0, 0), "closed: let go")
+  trd_show(t)
+  debug_assert(dpt_open(t, msg("task_run_title")) && watched() == (1, 1), "opened again: read again")
+  debug_assert(!shows(t, msg("task_run_refused_outdated")) && t.query(view::Role::Button, label=trd_trigger(msg("task_run_pick"))) is Some(_), "neither the refusal nor the choice of before")
+  // (the page left with it open)
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  t.run_for(700.0)
+  debug_assert(watched() == (0, 0), "its page left: let go")
+  t.dispose()
+}
+
+test "task run dialog: a Task that becomes one whose run is not switched closes it" {
+  let (m, _fx, t) = trd_opened(trd_run("salix", []))
+  debug_assert(dpt_open(t, msg("task_run_title")), "open")
+  tfd_fed(m, trd_detail(comma_app_state::TaskRunView::{ ..trd_run("sandbox", []), repo: "example/site" }))
+  t.run_for(500.0)
+  debug_assert(!dpt_open(t, msg("task_run_title")) && m.task_runs_watched.untracked() == 0, "a coding Task's sandbox: closed")
+  t.dispose()
+}
+
+test "task run dialog: a Task that becomes one done together closes it, and has no choice of its run" {
+  let (m, _fx, t) = trd_opened(trd_run("salix", []))
+  debug_assert(dpt_open(t, msg("task_run_title")) && task_run_switchable(Some(m), "t-q4"), "open")
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Together(["t-q4"]))))
+  debug_assert(!task_run_switchable(Some(m), "t-q4"), "not switched")
+  t.run_for(500.0)
+  debug_assert(!dpt_open(t, msg("task_run_title")) && m.task_runs_watched.untracked() == 0, "closed")
+  t.dispose()
+}
+
+test "task run blocked card: a sandbox Task may be moved to any place from it; read while it stands; a Task not switched has no choice" {
+  let (m, fx, t) = tfd_task_page(1920.0)
+  let run = trd_run("sandbox", [("claude", ["opus"])])
+  trd_devices(m, [trd_device("dev_1", "Mac Studio", [("codex", ["gpt-6.1"])])])
+  tfd_fed(m, comma_app_state::TaskDetail::{ ..trd_detail(run), blocked: Some(("m3", "Claude is not signed in")), refusal: "device_offline" })
+  t.run_for(300.0)
+  debug_assert(m.task_runs_watched.untracked() == 1 && tfd_did(fx, comma_app_state::MoreCmd::ReadTaskRunChoices), "read")
+  debug_assert(!shows(t, msg("task_run_refused_offline")), "a refusal of a switch not asked here is not said")
+  trd_open_list(t, msg("task_run_pick"))
+  debug_assert(trd_offers(t) == [msg("task_run_default_model"), trd_default_of("Codex"), "gpt-6.1"], "any place: \{trd_offers(t).join(" / ")}")
+  t.act(view::Role::Option, view::Action::Activate, label="gpt-6.1")
+  t.run_for(400.0)
+  trd_switch(t)
+  debug_assert(trd_sent(fx) == [("station", "dev_1", "runtime", "codex", "gpt-6.1")], "to the computer: \{trd_sent(fx).length()} \{joined(drawn_words(t))}")
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("task_run_refused_offline")), "asked here: said here")
+  tfd_fed(m, comma_app_state::TaskDetail::{ ..trd_detail(comma_app_state::TaskRunView::{ ..run, repo: "example/site" }), blocked: Some(("m3", "Claude is not signed in")) })
+  t.run_for(300.0)
+  debug_assert(shows(t, "Claude is not signed in") && !shows(t, msg("task_run_confirm")) && m.task_runs_watched.untracked() == 0, "only what happened")
+  t.dispose()
+}
+
+test "task run dialog: with no refusal, Cancel and Switch stand right under the dropdown; one said comes between" {
+  let (m, _fx, t) = trd_opened(trd_run("salix", []))
+  let under = fn() {
+    let at = t.get(view::Role::Button, label=trd_trigger(msg("task_run_default_model")))
+    let go = t.get(view::Role::Button, label=msg("task_run_confirm"))
+    go.rect.1 - (at.rect.1 + at.rect.3)
+  }
+  trd_pick(t, msg("task_run_pick"), msg("task_run_default_model"))
+  // (Dialog.tsx: `p-2xl` around the body, whose last is the dropdown)
+  let before = under()
+  trd_switch(t)
+  tfd_fed(m, comma_app_state::TaskDetail::{ ..trd_detail(trd_run("salix", [])), refusal: "device_offline" })
+  t.run_for(500.0)
+  debug_assert(before < comma_tokens::space_3xl && under() > before, "\{before} then \{under()}")
+  t.dispose()
+}
+
+test "task run dialog: a Task a station hosts is offered the computers alone, from its details and from a turn that failed" {
+  let id = "station:mac-1:7"
+  let failure = comma_app_state::TurnFailure::{ reason: "auth", error: "Signed out", code: "" }
+  let run = comma_app_state::TaskRunView::{ ..trd_run("station", []), device_id: "dev_1", place_name: "Mac Studio", model_kind: "runtime", model_provider: "codex", vendor: "" }
+  for from in ["details", "failed"] {
+    let (m, fx) = tfd_model(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some(id)))
+    m.act(comma_app_state::AppAction::ChatLoaded(id, [comma_app_state::Message::{ id: "m1", from: "Worker", at_ms: 1L, parts: [comma_app_state::Part::TurnFailed(failure)] }]))
+    let t = page(m, w=1920.0)
+    t.run_for(400.0)
+    tfd_fed(m, comma_app_state::TaskDetail::{ ..ttf_detail(id, Some(("m1", failure))), run: Some(run) })
+    t.run_for(300.0)
+    let now = trd_default_of("Codex")
+    t.click(view::Role::Button, label=if from == "details" { now + " · " + msg("task_run_switch") } else { msg("task_run_switch") })
+    t.run_for(400.0)
+    debug_assert(shows(t, msg("task_run_title")) && shows(t, msg("task_panel_run", args=[("place", "Mac Studio"), ("model", now)])), from + ": open, with where it runs now: \{joined(drawn_words(t))}")
+    trd_models(m, [("claude-opus-5-5", "Opus 5.5")])
+    trd_devices(m, [trd_device("dev_1", "Mac Studio", [("codex", ["gpt-6.1"])]), trd_device("dev_2", "Work Laptop", [("claude", ["opus"])])], cloud=Some(trd_device("vm_1", "Cloud VM", [("codex", ["gpt-5.5"])])))
+    t.run_for(300.0)
+    trd_open_list(t, msg("task_run_pick"))
+    debug_assert(trd_offers(t) == [now, "gpt-6.1", trd_default_of("Claude Code"), "opus"], from + ": the computers': \{trd_offers(t).join(" / ")}")
+    t.act(view::Role::Option, view::Action::Activate, label="opus")
+    t.run_for(400.0)
+    trd_switch(t)
+    debug_assert(tfd_did(fx, comma_app_state::MoreCmd::SetTaskRun(id, comma_app_state::TaskRunPick::{ place: "station", device_id: "dev_2", model_kind: "runtime", model: "opus", provider: "claude" })), from + ": the other computer, its runtime and model")
+    t.dispose()
+  }
+}

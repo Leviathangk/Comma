@@ -1,0 +1,245 @@
+// Desktop in a computer's screen panel (ScreenStreamPanel.tsx `toggleTarget`, ScreenStreamChrome.tsx
+// `ScreenStreamTargetAction`, remoteScreenStream.ts `useScreenStreamTarget`): the app and the whole display one press
+// apart in the same tab, what goes with the switch and what is let go of, and the same choice wherever the screen shows.
+
+import "comma_app_state"
+import "comma_i18n"
+import "signals"
+import "ui"
+import "view"
+
+fn st_desktop(t : ui::Tester) -> Option[ui::SemNode] {
+  t.query(view::Role::Button, label=msg("remote_screen_desktop"))
+}
+
+fn st_pressed(t : ui::Tester) -> Bool {
+  match st_desktop(t) { Some(b) => b.pressed == Some(true); None => abort("Desktop") }
+}
+
+fn st_press(t : ui::Tester) -> Unit {
+  t.click(view::Role::Button, label=msg("remote_screen_desktop"))
+  // (off it: its own name is a tooltip under the pointer)
+  t.move_to(4.0, 300.0)
+  t.run_for(500.0)
+}
+
+test "P-640 Desktop switches a computer's screen between its whole display and its app in the same tab, a view of its own each time" {
+  let sc = scripted_screen()
+  let t = sac_rig(sc, "display")
+  debug_assert(st_pressed(t) && sc.mounts == [("display", [])], "the whole display: pressed")
+  st_press(t)
+  debug_assert(sc.mounts == [("display", []), ("app", [])] && sc.unmounts == 1, "the app in front, the display's view let go")
+  debug_assert(!st_pressed(t) && t.find(msg("remote_screen_app")).is_some() && t.find(msg("remote_screen_desktop")).is_none(), "not pressed, named App till the computer says which")
+  sc.facts.set(ScreenFacts::{ ..screen_facts_none(), showing: Some(ScreenTarget::{ apps: ["Safari"], windows: 1 }) })
+  t.run_for(100.0)
+  debug_assert(t.find("Safari").is_some(), "then by its name")
+  st_press(t)
+  debug_assert(sc.mounts.length() == 3 && sc.mounts[2].0 == "display" && sc.unmounts == 2 && st_pressed(t) && t.find("Safari").is_none(), "the whole display again")
+  t.dispose()
+  debug_assert(sc.unmounts == 3, "the panel gone: nothing left open")
+  // (an app's tab: its apps kept for the way back)
+  let ap = scripted_screen()
+  let a = sac_rig(ap, "app", apps=["Notes", "Mail"])
+  debug_assert(!st_pressed(a) && a.find("Notes, Mail").is_some(), "its app")
+  st_press(a)
+  debug_assert(st_pressed(a) && a.find("Notes, Mail").is_none(), "the whole display")
+  st_press(a)
+  debug_assert(ap.mounts.length() == 3 && ap.mounts[2] == ("app", ["Notes", "Mail"]) && a.find("Notes, Mail").is_some(), "back to the same apps")
+  a.dispose()
+  set_screen_view(None)
+}
+
+test "P-640 Desktop is there however a computer's screen stands, a Task's sandbox and its own window too, between the sound and the window's; a device has none" {
+  let host = sw_host()
+  set_screen_windows(Some(host.windows()))
+  let m = comma_app_state::AppModel::new(tasks=[])
+  m.ui.workspace_id.set("ws-one")
+  let sc = scripted_screen()
+  let port = sc.port()
+  set_locale(comma_i18n::Locale::En)
+  set_screen_view(Some(port))
+  let tab = comma_app_state::ScreenTab::{ host: "", device: "dev_1", task: "", screen: "display", apps: [] }
+  let rig = fn(windowed : Bool) {
+    let t = ui::Tester::tree(fn(root : view::View) {
+      let _ = root.fill()
+      follow_device_prefs(root, m)
+      bind_screen_sound(root, "dev_1", port.now, ScreenSound::{ available: signals::signal(true), muted: signals::signal(false), toggle: fn() { () } })
+      if windowed { desktop_screen_page(root, m, tab, fn() { () }) } else { side_screen_place(root, Frame::{ layer: own_layer(root, None), model: m }, tab) }
+    }, w=720.0, h=480.0)
+    t.set_a11y(true)
+    t.run_for(200.0)
+    t
+  }
+  for windowed in [false, true] {
+    let t = rig(windowed)
+    for one in [ScreenNow::ScreenConnecting, ScreenNow::ScreenFailed("unreachable"), ScreenNow::ScreenLive] {
+      sc.now.set(one)
+      t.run_for(100.0)
+      debug_assert(t.query(view::Role::Button, label=msg("remote_screen_desktop"), disabled=true) is None && st_desktop(t) is Some(_), "never off")
+    }
+    let x = fn(name : String) { t.get(view::Role::Button, label=msg(name)).rect.0 }
+    let (sound, desk, out) = (x("remote_screen_mute"), x("remote_screen_desktop"), x(if windowed { "window_move_back" } else { "remote_screen_open_window" }))
+    debug_assert(sound < desk && desk < out && (desk - sound - (out - desk)).abs() < 0.5, "between them, evenly: \{sound} \{desk} \{out}")
+    t.dispose()
+  }
+  let task = sac_rig(sc, "display", task="task_1", m~)
+  debug_assert(st_desktop(task) is Some(_), "a Task's sandbox")
+  task.dispose()
+  for screen in ["android:emu-5554", "simulator:A"] {
+    let t = sac_rig(sc, screen, m~)
+    debug_assert(st_desktop(t) is None, "a device: " + screen)
+    t.dispose()
+  }
+  set_screen_windows(None)
+  set_screen_view(None)
+}
+
+test "P-640 Desktop: Control is let go of and the frame held put away; a takeover goes on, its strip there throughout" {
+  let sc = scripted_screen()
+  sc.control.set(true)
+  let t = sac_rig(sc, "display")
+  st_press(t)
+  debug_assert(sc.chosen == [false] && sc.carried.length() == 0, "Control let go of, not taken up again")
+  t.dispose()
+  // An Agent's: its strip stays while the new view has said nothing yet.
+  let ag = scripted_screen()
+  ag.facts.set(sac_facts(Some(true)))
+  let a = sac_rig(ag, "display")
+  a.click(view::Role::Button, label=msg("remote_screen_desktop"))
+  ag.facts.set(sac_facts(None))
+  a.run_for(200.0)
+  debug_assert(sac_bar(a, "chat_browser_status_agent") && ag.chosen.length() == 0 && ag.carried.length() == 0, "the Agent's strip stays; watching still")
+  ag.facts.set(sac_facts(Some(false)))
+  a.run_for(200.0)
+  debug_assert(!sac_bar(a, "chat_browser_status_agent"), "no Agent there: gone")
+  a.dispose()
+  let tk = scripted_screen()
+  tk.control.set(true)
+  tk.facts.set(sac_facts(Some(true), takeover=true))
+  let km = comma_app_state::AppModel::new(tasks=[])
+  let k = sac_rig(tk, "display", m=km)
+  st_press(k)
+  debug_assert(tk.carried == [true] && tk.chosen.length() == 0 && sac_button(k, "chat_browser_return_control"), "the takeover goes on in the other: \{tk.carried.length()} \{tk.chosen.length()}")
+  screen_target_toggle(screen_source_key(km.ui.workspace_id.untracked(), "dev_1", []), "display")
+  k.run_for(100.0)
+  debug_assert(tk.mounts.length() == 3 && tk.carried == [true], "switched from elsewhere: watched")
+  tk.facts.set(sac_facts(Some(true)))
+  k.run_for(100.0)
+  st_press(k)
+  debug_assert(tk.mounts.length() == 4 && tk.carried == [true], "handed back: the next is only watched")
+  k.dispose()
+  set_screen_view(None)
+}
+
+test "P-640 Desktop: an Agent's strip is as the station last said as the screen is switched, from here or elsewhere, though the other view never opens" {
+  for ended in [true, false] {
+    let sc = scripted_screen()
+    sc.facts.set(sac_facts(Some(true)))
+    let m = comma_app_state::AppModel::new(tasks=[])
+    let t = sac_rig(sc, "display", m~)
+    if ended {
+      // (it was there as Desktop was pressed, and left since)
+      st_press(t)
+      sc.facts.set(sac_facts(Some(false)))
+      t.run_for(200.0)
+      debug_assert(!sac_bar(t, "chat_browser_status_agent"), "it left: no strip")
+    }
+    let was = sc.mounts.length()
+    sc.facts.set(sac_facts(None))
+    screen_target_toggle(screen_source_key(m.ui.workspace_id.untracked(), "dev_1", []), "display")
+    t.frame(ms=16.0)
+    debug_assert(sc.mounts.length() == was + 1 && sac_bar(t, "chat_browser_status_agent") == !ended, "switched from elsewhere: \{if ended { "none comes back" } else { "it stays" }}")
+    sc.now.set(ScreenNow::ScreenFailed("unreachable"))
+    t.run_for(60000.0)
+    debug_assert(sac_bar(t, "chat_browser_status_agent") == !ended, "nor while the other view fails")
+    t.dispose()
+    set_screen_view(None)
+  }
+}
+
+test "P-640 Desktop puts away the frame held to ask about; one held of the app is named by the app it shows" {
+  let sc = scripted_screen()
+  let m = comma_app_state::AppModel::new(tasks=[])
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Chat("c-42")))
+  m.sidebar.host.set("c-42")
+  sc.now.set(ScreenNow::ScreenLive)
+  sc.shows.v = true
+  let t = screen_rig(sc, "", m~, w=720.0, h=340.0)
+  t.set_a11y(true)
+  let undo = sp_offscreen(1600, 100, 1000)
+  t.tap_by_name(msg("remote_screen_ask_comma"))
+  t.run_for(200.0)
+  debug_assert(t.find(msg("remote_screen_inspect_hint")).is_some(), "held")
+  st_press(t)
+  debug_assert(t.find(msg("remote_screen_inspect_hint")).is_none() && sc.mounts.length() == 2, "put away, the other shown")
+  sc.facts.set(ScreenFacts::{ ..screen_facts_none(), showing: Some(ScreenTarget::{ apps: ["Safari"], windows: 1 }) })
+  t.run_for(100.0)
+  t.tap_by_name(msg("remote_screen_ask_comma"))
+  t.run_for(200.0)
+  t.tap(200.0, 190.0)
+  t.draw()
+  t.type_text("why so red")
+  t.key(ui::key_enter)
+  let notes = m.more.screen_notes.get()
+  debug_assert(notes.length() == 1 && notes[0].name == "Safari" && notes[0].screen == "display", "asked about as Safari: \{notes.length()}")
+  undo()
+  t.dispose()
+  set_screen_view(None)
+}
+
+test "P-640 what Desktop chose goes with the screen: its tab shown again, its own window (named by it); not other apps or another workspace" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  m.ui.workspace_id.set("ws-one")
+  let sc = scripted_screen()
+  let t = sac_rig(sc, "app", apps=["Safari"], m~)
+  st_press(t)
+  t.dispose()
+  let tab = comma_app_state::ScreenTab::{ host: "", device: "dev_1", task: "", screen: "app", apps: ["Safari"] }
+  let key = screen_window_key(m, tab)
+  let names : Array[String] = []
+  let w = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    follow_device_prefs(root, m)
+    desktop_screen_page(root, m, tab, fn() { () }, titled=fn(n : String) { names.push(n) })
+  }, w=720.0, h=480.0)
+  w.set_a11y(true)
+  w.run_for(200.0)
+  debug_assert(st_pressed(w) && names == [msg("remote_screen_desktop")], "its window: the whole display, named so: \{names.join("|")}")
+  st_press(w)
+  debug_assert(names == [msg("remote_screen_desktop"), "Safari"] && screen_window_key(m, tab) == key, "named by the app again; the same screen's window")
+  st_press(w)
+  w.dispose()
+  let show = fn(apps : Array[String]) { signals::untracked(fn() { screen_shown(m, comma_app_state::ScreenTab::{ ..tab, apps }).screen }) }
+  debug_assert(show(["Safari"]) == "display" && show(["Notes"]) == "app" && show([]) == "app", "this app's alone")
+  m.ui.workspace_id.set("ws-two")
+  debug_assert(show(["Safari"]) == "app", "this workspace's alone")
+  set_screen_view(None)
+}
+
+test "P-640 Desktop over all of the display: it stays full as the other is shown; Control let go of, Escape leaves at once" {
+  let r = sf_app()
+  let t = r.t
+  let d = sf_display()
+  let desktop = fn() {
+    t.click(view::Role::Button, label=msg("remote_screen_desktop"))
+    t.run_for(300.0)
+  }
+  sf_enter(t)
+  desktop()
+  debug_assert(r.mounts.v == 2 && r.sc.unmounts == 1 && !st_pressed(t), "the app's view")
+  debug_assert(d.full && d.asked == [true] && sf_is_full(t) && sf_panel(t) == (0.0, 0.0, 1440.0, 900.0), "over all of it still")
+  let x = fn(name : String) { t.get(view::Role::Button, label=msg(name)).rect.0 }
+  debug_assert(x("remote_screen_desktop") < x("remote_screen_exit_fullscreen"), "Full screen last")
+  t.key(ui::key_escape)
+  t.run_for(300.0)
+  debug_assert(!d.full && !sf_is_full(t) && r.mounts.v == 2, "out, the app's view the same one")
+  r.sc.control.set(true)
+  sf_enter(t)
+  desktop()
+  debug_assert(r.sc.chosen == [false] && r.mounts.v == 3 && d.full, "Control let go of, full still")
+  r.sc.control.set(false)
+  t.key(ui::key_escape)
+  t.run_for(300.0)
+  debug_assert(!d.full && !sf_is_full(t) && st_pressed(t), "watched: Escape leaves")
+  r.end()
+}

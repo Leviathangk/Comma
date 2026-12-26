@@ -193,4 +193,67 @@ describe("SettingsPanel", () => {
     expect(triggerRect.left).toBeGreaterThanOrEqual(clipRect.left);
     expect(triggerRect.right).toBeLessThanOrEqual(clipRect.right);
   });
+
+  it("aligns dropdown, button, and segmented controls at 28px height and 6px radius", async () => {
+    await page.viewport(960, 600);
+    render(
+      <SettingsPanel
+        className="h-[520px] w-[720px]"
+        title="Appearance"
+        sections={[
+          {
+            id: "controls",
+            title: "Controls",
+            items: [
+              {
+                id: "row-dropdown",
+                title: "Language",
+                control: {
+                  type: "dropdown",
+                  ariaLabel: "Language",
+                  value: "en",
+                  items: [
+                    { id: "en", label: "English" },
+                    { id: "zh", label: "Chinese" },
+                  ],
+                },
+              },
+              {
+                id: "row-button",
+                title: "Reset preferences",
+                control: {
+                  type: "button",
+                  label: "Reset",
+                  onPress: () => {},
+                },
+              },
+              {
+                id: "row-segmented",
+                title: "Theme",
+                control: {
+                  type: "segmented",
+                  value: "light",
+                  items: [
+                    { id: "light", label: "Light" },
+                    { id: "dark", label: "Dark" },
+                  ],
+                },
+              },
+            ],
+          },
+        ]}
+      />
+    );
+
+    const dropdownTrigger = page.getByRole("button", { name: "Language" }).element();
+    const actionButton = page.getByRole("button", { name: "Reset" }).element();
+    const segmentedButton = page.getByRole("button", { name: "Light" }).element();
+
+    for (const control of [dropdownTrigger, actionButton, segmentedButton]) {
+      expect(control.getBoundingClientRect().height).toBeCloseTo(28, 1);
+      expect(
+        Number.parseFloat(getComputedStyle(control).borderTopLeftRadius)
+      ).toBeCloseTo(6, 1);
+    }
+  });
 });

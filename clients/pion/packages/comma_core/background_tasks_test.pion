@@ -1,0 +1,301 @@
+// The other workspaces' Task lists on the desktop (background_tasks.pion) and the Notch's rows of them all: a list shown
+// as kept and read, its event stream, its waits, the workspace worked in changed, one gone, the lease and the account.
+
+import "comma_protocol"
+
+let BG_LIST_1 : String = "/v1/comma/groups/g_1/conversations?archive=include"
+let BG_LIST_2 : String = "/v1/comma/groups/g_2/conversations?archive=include"
+let BG_LIST_3 : String = "/v1/comma/groups/g_3/conversations?archive=include"
+let BG_STREAM_1 : String = "/v1/comma/groups/g_1/conversations/events?with="
+let BG_STREAM_2 : String = "/v1/comma/groups/g_2/conversations/events?with="
+let BG_STREAM_3 : String = "/v1/comma/groups/g_3/conversations/events?with="
+
+fn bg_ws(n : String, kind~ : String = "standard") -> String {
+  "{\"group_id\":\"g_" + n + "\",\"id\":\"ws_" + n + "\",\"name\":\"W" + n + "\",\"kind\":\"" + kind + "\",\"status\":\"ready\"}"
+}
+
+fn bg_data(rows : Array[String]) -> String {
+  "{\"data\":[" + rows.join(",") + "]}"
+}
+
+fn bg_task(group : String, id : String, at : Int, status~ : String = "active", more~ : String = "") -> String {
+  "{\"group_id\":\"" + group + "\",\"id\":\"" + id + "\",\"kind\":\"agent_task\",\"status\":\"" + status + "\",\"title\":\"Task " + id + "\",\"updated_at\":" + at.to_string() + more + "}"
+}
+
+// (signed in and working in ws_1, whose own list is answered with `own`)
+fn bg_sign_in(h : FakeHost, workspaces : Array[String], own~ : Array[String] = []) -> FakeHost {
+  h.start()
+  h.cmd(CoreCmd::RequestEmailCode("lin@example.com"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\"}"), "login asked")
+  h.cmd(CoreCmd::VerifyEmailCode("123456"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/verify", 200, session_json("s_1", "bearer-1")), "verify asked")
+  debug_assert(h.respond("GET", "/v1/comma/me/profile", 200, PROFILE), "profile asked")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, bg_data(workspaces)), "workspaces asked")
+  debug_assert(h.respond("POST", "/v1/comma/me/bootstrap", 200, "{\"status\":\"ready\",\"workspace\":{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"W1\"}}"), "bootstrap asked")
+  debug_assert(h.respond("GET", BG_LIST_1, 200, bg_data(own)), "ws_1's own list read")
+  h
+}
+
+// (two workspaces, the second's list read and its stream accepted)
+fn bg_two(rows~ : Array[String] = []) -> FakeHost {
+  let h = bg_sign_in(FakeHost::new(test_host_info()), [bg_ws("1"), bg_ws("2")])
+  debug_assert(h.respond("GET", BG_LIST_2, 200, bg_data(rows)), "ws_2's list read")
+  debug_assert(h.stream_accept(BG_STREAM_2, 200, ""), "ws_2's stream opened after it")
+  h
+}
+
+fn bg_event(kind : String, group : String, version : String) -> String {
+  "data: {\"type\":\"conversation_list_" + kind + "\",\"group_id\":\"" + group + "\",\"kind\":\"agent_task\",\"version\":\"" + version + "\"}\n\n"
+}
+
+// (the Notch's rows, each `workspace/task`)
+fn bg_rows(h : FakeHost) -> Array[String] {
+  let out : Array[String] = []
+  for t in h.core.notch_tasks(fn(ws : String, text : String) { ws + " · " + text }) {
+    out.push(t.workspace_id + "/" + t.id)
+  }
+  out
+}
+
+fn bg_sent(h : FakeHost, prefix : String) -> Int {
+  let mut n = 0
+  for r in h.sent {
+    if r.req.path.starts_with(prefix) {
+      n = n + 1
+    }
+  }
+  n
+}
+
+// (nothing asked just before `ms`, asked at it)
+fn bg_at(h : FakeHost, ms : Int64, asked : () -> Bool, what : String) -> Unit {
+  h.advance(ms - 1L)
+  debug_assert(!asked(), what + ": not before " + ms.to_string() + " ms")
+  h.advance(1L)
+  debug_assert(asked(), what + ": at " + ms.to_string() + " ms")
+}
+
+test "background tasks: each other workspace's list is read once and then streamed; the Notch lists the running one-shot Tasks of all, the newest first" {
+  let h = bg_sign_in(FakeHost::new(test_host_info()), [bg_ws("1"), bg_ws("2"), bg_ws("3", kind="team")], own=[bg_task("g_1", "a", 100)])
+  debug_assert(bg_rows(h) == ["ws_1/a"], "its own alone while the others are read")
+  debug_assert(!h.stream_open(BG_STREAM_2) && !h.stream_open(BG_STREAM_3), "no stream before its list")
+  let sig = CoreSignals::new(h.core)
+  let ver = sig.background_tasks_version.untracked()
+  let loops = ",\"loop\":{\"state\":\"active\"},\"loop_state\":\"active\""
+  debug_assert(h.respond("GET", BG_LIST_2, 200, bg_data([bg_task("g_2", "b", 300, more=",\"run_started_at\":250"), bg_task("g_2", "c", 50), bg_task("g_2", "done", 400, status="completed"), bg_task("g_2", "loop", 500, more=loops), bg_task("g_2", "both", 600, more=",\"together\":[\"u_2\"],\"together_count\":2")])), "ws_2 read")
+  let _ = sig.apply(h.core)
+  debug_assert(sig.background_tasks_version.untracked() != ver, "the signals say so")
+  debug_assert(h.stream_open(BG_STREAM_2) && !h.stream_open(BG_STREAM_3), "ws_2 streamed now, ws_3 still read")
+  debug_assert(h.respond("GET", BG_LIST_3, 200, bg_data([bg_task("g_3", "d", 200)])), "ws_3 read")
+  debug_assert(bg_rows(h) == ["ws_2/b", "ws_3/d", "ws_1/a", "ws_2/c"], "all, by when they changed: " + bg_rows(h).join(","))
+  let shown = h.core.notch_tasks(fn(ws : String, text : String) { ws + " · " + text })
+  let first = shown[0]
+  debug_assert(first.group_id == "g_2" && first.conversation_id == "b" && first.run_started_at == Some(250L), "its group and its run's start")
+  debug_assert(first.subtitle == "" && shown[1].subtitle == "W3", "a team's named: " + shown[1].subtitle)
+  debug_assert(h.core.background_tasks().length() == 6, "every Task of theirs known, running or not")
+  // (each read once, one stream each)
+  h.advance(60000L)
+  debug_assert(bg_sent(h, BG_LIST_2) == 1 && bg_sent(h, BG_LIST_3) == 1, "nothing polled")
+}
+
+test "background tasks: the Notch keeps the newest 20 of all the workspaces" {
+  let own : Array[String] = []
+  let theirs : Array[String] = []
+  for i in 0..<15 {
+    own.push(bg_task("g_1", "a" + i.to_string(), 1000 + i * 2))
+    theirs.push(bg_task("g_2", "b" + i.to_string(), 1001 + i * 2))
+  }
+  let h = bg_sign_in(FakeHost::new(test_host_info()), [bg_ws("1"), bg_ws("2")], own~)
+  debug_assert(h.respond("GET", BG_LIST_2, 200, bg_data(theirs)), "ws_2 read")
+  let rows = bg_rows(h)
+  debug_assert(rows.length() == 20 && rows[0] == "ws_2/b14" && rows[1] == "ws_1/a14" && rows[19] == "ws_1/a5", "20, by time across both: " + rows.join(","))
+}
+
+test "background tasks: a page of another group's Tasks, or one cut short with no cursor, is refused; a Task together of another group is taken" {
+  let h = bg_sign_in(FakeHost::new(test_host_info()), [bg_ws("1"), bg_ws("2")])
+  debug_assert(h.respond("GET", BG_LIST_2, 200, bg_data([bg_task("g_9", "x", 100)])), "another group's")
+  debug_assert(bg_rows(h) == [] && !h.stream_open(BG_STREAM_2), "not shown, not streamed")
+  bg_at(h, 1000L, fn() { h.has_request("GET", BG_LIST_2) }, "read again")
+  debug_assert(h.respond("GET", BG_LIST_2, 200, "{\"data\":[" + bg_task("g_2", "x", 100) + "],\"has_more\":true}"), "more, with no cursor")
+  debug_assert(bg_rows(h) == [], "not shown")
+  bg_at(h, 2000L, fn() { h.has_request("GET", BG_LIST_2) }, "read again")
+  debug_assert(h.respond("GET", BG_LIST_2, 200, bg_data([bg_task("g_2", "y", 100), bg_task("g_9", "z", 90, more=",\"together\":[\"u_2\"],\"together_count\":2")])), "a Task shared from another group")
+  debug_assert(bg_rows(h) == ["ws_2/y"] && h.core.background_tasks().length() == 2, "taken")
+}
+
+test "background tasks: a read that fails waits 1, 2, 4, 8 then 15 s, one unanswered given up after 5 s; an answer starts the waits again" {
+  let h = bg_sign_in(FakeHost::new(test_host_info()), [bg_ws("1"), bg_ws("2")])
+  let asked = fn() { h.has_request("GET", BG_LIST_2) }
+  debug_assert(h.fail("GET", BG_LIST_2, "connection reset"), "not reached")
+  bg_at(h, 1000L, asked, "1st")
+  debug_assert(h.respond("GET", BG_LIST_2, 503, "{\"error\":\"unavailable\"}"), "503")
+  bg_at(h, 2000L, asked, "2nd")
+  // (no answer: given up at 5 s, its wait from then)
+  let before = bg_sent(h, BG_LIST_2)
+  h.advance(5000L)
+  h.advance(3999L)
+  debug_assert(bg_sent(h, BG_LIST_2) == before, "waiting 4 s after the 5 s")
+  h.advance(1L)
+  debug_assert(bg_sent(h, BG_LIST_2) == before + 1, "3rd at 4 s")
+  for ms in [8000L, 15000L, 15000L] {
+    let _ = h.fail("GET", BG_LIST_2, "eof")
+    while h.fail("GET", BG_LIST_2, "eof") {
+    }
+    bg_at(h, ms, asked, "later")
+  }
+  debug_assert(h.respond("GET", BG_LIST_2, 200, bg_data([])), "answered")
+  // (its stream asks, ends, and the read fails: nothing to start again but the read, from 1 s)
+  debug_assert(h.stream_accept(BG_STREAM_2, 200, "") && h.stream_push(BG_STREAM_2, bg_event("invalidated", "g_2", "v1")), "changed")
+  debug_assert(h.stream_end(BG_STREAM_2, None), "the stream ends")
+  debug_assert(h.fail("GET", BG_LIST_2, "eof"), "the read fails")
+  bg_at(h, 1000L, asked, "from 1 s again")
+}
+
+test "background tasks: a workspace still being set up is read again after the server's wait, 1 to 10 s" {
+  let h = bg_sign_in(FakeHost::new(test_host_info()), [bg_ws("1"), bg_ws("2")])
+  for x in [(",\"retry_after_seconds\":3", 3000L), (",\"retry_after_seconds\":2.5", 2500L), ("", 1000L), (",\"retry_after_seconds\":0", 1000L), (",\"retry_after_seconds\":60", 10000L)] {
+    debug_assert(h.respond("GET", BG_LIST_2, 202, "{\"error\":\"workspace_provisioning\"" + x.0 + "}"), "being set up")
+    bg_at(h, x.1, fn() { h.has_request("GET", BG_LIST_2) }, "said" + x.0)
+  }
+  debug_assert(h.respond("GET", BG_LIST_2, 200, bg_data([bg_task("g_2", "b", 1)])) && bg_rows(h) == ["ws_2/b"], "ready")
+}
+
+test "background tasks: the stream's changes read the list again: a version once, a resync always, one read after what moved while reading" {
+  let h = bg_two()
+  let push = fn(kind : String, v : String) { debug_assert(h.stream_push(BG_STREAM_2, bg_event(kind, "g_2", v)), kind) }
+  let reads = fn() { bg_sent(h, BG_LIST_2) }
+  let first = reads()
+  push("invalidated", "v1")
+  debug_assert(reads() == first + 1, "read again")
+  debug_assert(h.respond("GET", BG_LIST_2, 200, bg_data([bg_task("g_2", "b", 5)])) && bg_rows(h) == ["ws_2/b"], "its new Task shows")
+  push("invalidated", "v1")
+  debug_assert(reads() == first + 1, "the same version: nothing to read")
+  push("resync_required", "v1")
+  debug_assert(reads() == first + 2, "a resync reads")
+  push("invalidated", "v2")
+  push("invalidated", "v3")
+  debug_assert(reads() == first + 2, "one read at a time")
+  debug_assert(h.respond("GET", BG_LIST_2, 200, bg_data([bg_task("g_2", "b", 5)])), "answered")
+  debug_assert(reads() == first + 3, "read once more for both")
+  debug_assert(h.respond("GET", BG_LIST_2, 200, bg_data([bg_task("g_2", "c", 6)])) && bg_rows(h) == ["ws_2/c"], "the newest")
+  debug_assert(reads() == first + 3, "then no more")
+  // (what the stream says of the Tasks' participants, and of the stations' Tasks, is no change of the list)
+  debug_assert(h.stream_push(BG_STREAM_2, "event: task_participant_statuses\ndata: {\"type\":\"task_participant_statuses\"}\n\ndata: {\"type\":\"station_tasks_invalidated\",\"group_id\":\"g_2\"}\n\n"), "said")
+  debug_assert(reads() == first + 3 && h.stream_open(BG_STREAM_2), "nothing read, the stream stays")
+}
+
+test "background tasks: a read its stream asked for that fails starts the stream again, not the read; the version is said again" {
+  let h = bg_two()
+  debug_assert(h.stream_push(BG_STREAM_2, bg_event("invalidated", "g_2", "v1")), "changed")
+  let reads = bg_sent(h, BG_LIST_2)
+  debug_assert(h.fail("GET", BG_LIST_2, "eof") && !h.stream_open(BG_STREAM_2), "the stream let go")
+  bg_at(h, 1000L, fn() { h.stream_open(BG_STREAM_2) }, "opened again")
+  debug_assert(bg_sent(h, BG_LIST_2) == reads, "the list waits for it")
+  debug_assert(h.stream_accept(BG_STREAM_2, 200, "") && h.stream_push(BG_STREAM_2, bg_event("invalidated", "g_2", "v1")), "the same version")
+  debug_assert(bg_sent(h, BG_LIST_2) == reads + 1, "read, as it never was")
+}
+
+test "background tasks: a stream that ends, is refused or says what it may not opens again after 1, 2, 4 s; from 1 s after 30 s up" {
+  let h = bg_two()
+  let open = fn() { h.stream_open(BG_STREAM_2) }
+  debug_assert(h.stream_end(BG_STREAM_2, None) && !open(), "ended")
+  bg_at(h, 1000L, open, "ended")
+  debug_assert(h.stream_accept(BG_STREAM_2, 503, "{}") && !open(), "refused")
+  bg_at(h, 2000L, open, "refused")
+  let mut wait = 4000L
+  for said in [bg_event("invalidated", "g_9", "v1"), "data: {\"type\":\"team_org_invalidated\",\"group_id\":\"g_2\"}\n\n", "data: not json\n\n"] {
+    debug_assert(h.stream_accept(BG_STREAM_2, 200, "") && h.stream_push(BG_STREAM_2, said), "said")
+    debug_assert(!open(), "let go at " + said)
+    bg_at(h, wait, open, "after " + said)
+    wait = if wait == 4000L { 8000L } else { 15000L }
+  }
+  debug_assert(h.stream_accept(BG_STREAM_2, 200, ""), "up")
+  h.advance(29999L)
+  debug_assert(h.stream_end(BG_STREAM_2, None), "ended just short of 30 s")
+  bg_at(h, 15000L, open, "still the long wait")
+  debug_assert(h.stream_accept(BG_STREAM_2, 200, ""), "up")
+  h.advance(30000L)
+  debug_assert(h.stream_end(BG_STREAM_2, None), "ended after 30 s")
+  bg_at(h, 1000L, open, "from 1 s again")
+  // (a session no longer taken is the session's to settle)
+  debug_assert(phase(h) == "signed_in", "signed in till then")
+  debug_assert(h.stream_accept(BG_STREAM_2, 401, "{\"error\":\"unauthorized\"}"), "401")
+  debug_assert(phase(h) != "signed_in", "the session over")
+}
+
+test "background tasks: working in another workspace swaps what is followed; the one left shows at once as kept" {
+  let h = bg_sign_in(FakeHost::new(test_host_info()), [bg_ws("1"), bg_ws("2")], own=[bg_task("g_1", "a", 100)])
+  debug_assert(h.respond("GET", BG_LIST_2, 200, bg_data([bg_task("g_2", "b", 200)])) && h.stream_accept(BG_STREAM_2, 200, ""), "ws_2 followed")
+  let own = match h.stream_id(BG_STREAM_2) { Some(id) => id; None => -1 }
+  h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  debug_assert(h.closed_streams.contains(own), "its background stream let go, its own opens")
+  debug_assert(bg_rows(h) == ["ws_2/b", "ws_1/a"], "both still listed, each once: " + bg_rows(h).join(","))
+  debug_assert(h.respond("GET", BG_LIST_1, 200, bg_data([bg_task("g_1", "a2", 300)])), "ws_1 read in the background now")
+  debug_assert(h.stream_open(BG_STREAM_1) && bg_rows(h) == ["ws_1/a2", "ws_2/b"], "and followed")
+}
+
+test "background tasks: a workspace the account no longer has is let go; its answer coming later is nobody's" {
+  let h = bg_sign_in(FakeHost::new(test_host_info()), [bg_ws("1"), bg_ws("2"), bg_ws("3")])
+  debug_assert(h.respond("GET", BG_LIST_2, 200, bg_data([bg_task("g_2", "b", 200)])) && h.stream_accept(BG_STREAM_2, 200, ""), "ws_2 followed")
+  reread(h, bg_data([bg_ws("1")]))
+  debug_assert(!h.stream_open(BG_STREAM_2) && bg_rows(h) == [], "gone")
+  debug_assert(h.respond("GET", BG_LIST_3, 200, bg_data([bg_task("g_3", "c", 200)])), "ws_3's read answered late")
+  debug_assert(bg_rows(h) == [] && !h.stream_open(BG_STREAM_3), "nobody's")
+}
+
+test "background tasks: one workspace alone, or a client with no Notch, follows none" {
+  let one = bg_sign_in(FakeHost::new(test_host_info()), [bg_ws("1")], own=[bg_task("g_1", "a", 1)])
+  debug_assert(one.core.background_tasks().length() == 0 && bg_rows(one) == ["ws_1/a"], "its own alone")
+  let phone = bg_sign_in(FakeHost::new(HostInfo::{ ..test_host_info(), client_kind: comma_protocol::ClientKind::Ios }), [bg_ws("1"), bg_ws("2")])
+  debug_assert(bg_sent(phone, "/v1/comma/groups/g_2/") == 0, "the phone asks nothing of ws_2")
+}
+
+test "background tasks: a workspace's kind known later opens its stream again with what it may say; what it says reads the workspaces, members and requests" {
+  let h = bg_two()
+  let all = "station_tasks,task_requests,swarm_task_requests,team_colleagues,team_org"
+  debug_assert(!h.stream_open(BG_STREAM_2 + all), "a personal workspace's")
+  reread(h, bg_data([bg_ws("1"), bg_ws("2", kind="team")]))
+  debug_assert(h.stream_open(BG_STREAM_2 + all), "a team's")
+  debug_assert(h.stream_accept(BG_STREAM_2, 200, ""), "accepted")
+  let say = fn(t : String) { debug_assert(h.stream_push(BG_STREAM_2, "data: {\"type\":\"" + t + "\",\"group_id\":\"g_2\"}\n\n") && h.stream_open(BG_STREAM_2), t) }
+  let lists = bg_sent(h, "/v1/comma/workspaces")
+  say("team_org_invalidated")
+  debug_assert(h.has_request("GET", "/v1/comma/workspaces") && bg_sent(h, "/v1/comma/workspaces") > lists, "the workspaces read again")
+  h.cmd(CoreCmd::Team(TeamCmd::ReadTeamMembers("ws_2", 50, 0, "")))
+  let members = bg_sent(h, "/v1/comma/workspaces/ws_2/team")
+  say("team_colleagues_invalidated")
+  debug_assert(bg_sent(h, "/v1/comma/workspaces/ws_2/team") > members, "its members read again")
+  h.core.requests_watch("ws_2")
+  tls_flush(h)
+  let _ = tls_drain_requests_gets(h, "ws_2")
+  let asked = bg_sent(h, "/v1/comma/workspaces/ws_2/task-requests")
+  say("task_requests_invalidated")
+  debug_assert(bg_sent(h, "/v1/comma/workspaces/ws_2/task-requests") > asked, "its requests read again")
+  tls_flush(h)
+  let _ = tls_drain_requests_gets(h, "ws_2")
+  let again = bg_sent(h, "/v1/comma/workspaces/ws_2/task-requests")
+  debug_assert(h.stream_push(BG_STREAM_2, bg_event("resync_required", "g_2", "v1")), "a resync")
+  debug_assert(bg_sent(h, "/v1/comma/workspaces/ws_2/task-requests") > again, "a resync reads them too")
+}
+
+test "background tasks: a new lease of the same account keeps the lists and reads them again; signing out forgets them" {
+  let h = bg_two(rows=[bg_task("g_2", "b", 200)])
+  h.cmd(CoreCmd::RefreshTasks)
+  debug_assert(h.respond("GET", BG_LIST_1, 409, "{\"error\":\"session_changed\"}"), "the session moves")
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_2\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\"}}"), "the same person")
+  debug_assert(bg_rows(h) == ["ws_2/b"], "still listed")
+  debug_assert(!h.stream_open(BG_STREAM_2) && h.has_request("GET", BG_LIST_2), "read under the new lease, its stream after")
+  debug_assert(h.respond("GET", BG_LIST_2, 200, bg_data([bg_task("g_2", "c", 300)])) && h.stream_open(BG_STREAM_2) && bg_rows(h) == ["ws_2/c"], "followed again")
+  let ver = h.core.version_background_tasks()
+  h.cmd(CoreCmd::SignOut)
+  debug_assert(h.core.background_tasks().length() == 0 && h.core.version_background_tasks() != ver && !h.stream_open(BG_STREAM_2), "forgotten")
+  h.advance(60000L)
+  debug_assert(!h.has_request("GET", BG_LIST_2), "and never read again")
+}
+
+test "background tasks: started again, the other workspaces' Tasks show as the device kept them, before any answer" {
+  let h = bg_two(rows=[bg_task("g_2", "b", 200)])
+  let again = lc_again(h, true)
+  debug_assert(bg_rows(again) == ["ws_2/b"], "as kept: " + bg_rows(again).join(","))
+  debug_assert(again.has_request("GET", BG_LIST_2), "and read")
+}

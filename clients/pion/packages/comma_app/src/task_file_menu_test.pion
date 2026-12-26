@@ -1,0 +1,331 @@
+// A Task's file rows and their menu (TaskFilesSection.tsx, TaskFileMenu.tsx): a row is one pill, its menu from a right
+// press; Copy with the file itself where the host puts files on the clipboard, Open in and Reveal in Finder on the macOS
+// app, Download elsewhere.
+
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "hostapi"
+import "signals"
+import "ui"
+import "view"
+
+fn tfm_row(key : String, name : String) -> comma_app_state::TaskFileRow {
+  comma_app_state::TaskFileRow::{ key, message: "m-1", index: 0, name, mime: "", image: false, size: 2048L, at_ms: 0L }
+}
+
+// (Task t-q4 open, its details docked beside it, over a host that puts files on the clipboard or not)
+fn tfm_page(platform~ : comma_app_state::Platform = comma_app_state::Platform::MacOS, copies~ : Bool = true, h~ : Double = 900.0) -> (comma_app_state::AppModel, Array[comma_app_state::Effect], ui::Tester) {
+  let m = comma_app_state::AppModel::new(platform~, route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-q4")), tasks=[tlf_task("t-q4", "Q4 report", comma_app_state::TaskState::InProgress)])
+  let fx = effects_of(m)
+  let t = page(m, w=1920.0, h~)
+  t.clipboard_files_supported(copies)
+  tfd_fed(m, comma_app_state::TaskDetail::{ ..tfd_detail("t-q4"), files: [tfm_row("att:m-1:0", "report.pdf"), tfm_row("att:m-1:1", "notes.md")] })
+  t.run_for(500.0)
+  (m, fx, t)
+}
+
+fn tfm_apps(names : Array[(String, String)], asked~ : signals::Ref[Int] = signals::ref_new(0), icon~ : (String) -> Bytes = fn(_app : String) { Bytes::new(0) }) -> Unit {
+  set_open_with(Some(OpenWith::{ apps: fn(_n : String) { asked.v += 1; names }, open: fn(_f : String, _a : String) { () } }), icon~)
+}
+
+fn tfm_mid(n : ui::SemNode) -> (Double, Double) {
+  let (x, y, w, h) = n.rect
+  (x + w / 2.0, y + h / 2.0)
+}
+
+fn tfm_file(t : ui::Tester, name : String) -> ui::SemNode {
+  t.get(view::Role::Button, label=msg("task_panel_file_open", args=[("name", name)]))
+}
+
+fn tfm_open(t : ui::Tester, name : String) -> Unit {
+  let (x, y) = tfm_mid(tfm_file(t, name))
+  t.right_click(x, y)
+  t.run_for(400.0)
+}
+
+fn tfm_menu(name : String) -> String {
+  msg("task_panel_file_menu", args=[("name", name)])
+}
+
+// (the rows a person reads in the menu named `label`; none where it is not open)
+fn tfm_rows(t : ui::Tester, label : String) -> Array[String] {
+  let out : Array[String] = []
+  match t.query(view::Role::Menu, label~) {
+    Some(menu) => {
+      for r in t.all(view::Role::MenuItem, within=menu) {
+        out.push(r.label)
+      }
+    }
+    None => ()
+  }
+  out
+}
+
+fn tfm_pick(t : ui::Tester, label : String) -> Unit {
+  t.click(view::Role::MenuItem, label~)
+  t.run_for(400.0)
+}
+
+fn tfm_done(t : ui::Tester) -> Unit {
+  t.dispose()
+  set_open_with(None)
+}
+
+test "Task file menu: the macOS app copies any file, opens it in an app and reveals it in Finder" {
+  let asked = signals::ref_new(0)
+  tfm_apps([("app.markup", "Markup"), ("app.words", "Words")], asked~)
+  let (_m, fx, t) = tfm_page()
+  tfm_open(t, "report.pdf")
+  debug_assert(tfm_rows(t, tfm_menu("report.pdf")) == [msg("image_context_add"), msg("common_copy"), msg("ui_file_open_in"), msg("file_download_reveal_in_finder")], tfm_rows(t, tfm_menu("report.pdf")).join(", "))
+  tfm_pick(t, msg("common_copy"))
+  debug_assert(tfm_rows(t, msg("common_copy")) == [msg("session_action_copy"), msg("task_panel_file_copy_name")], "a document is copied as a file too: \{tfm_rows(t, msg("common_copy")).join(", ")}")
+  debug_assert(asked.v == 0, "the system is not asked for its apps before Open in shows")
+  tfm_pick(t, msg("session_action_copy"))
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::CopyTaskFile("att:m-1:0", "report.pdf")), "the file itself")
+  debug_assert(tfm_rows(t, tfm_menu("report.pdf")).length() == 0, "the whole menu closed")
+  tfm_open(t, "notes.md")
+  tfm_pick(t, msg("ui_file_open_in"))
+  debug_assert(tfm_rows(t, msg("ui_file_open_in")) == ["Markup", "Words"] && asked.v == 1, "its apps, asked for once: \{asked.v}")
+  tfm_pick(t, "Words")
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::OpenChatFile("att:m-1:1", "notes.md", "app.words", true)), "handed to the one chosen")
+  debug_assert(tfm_rows(t, tfm_menu("notes.md")).length() == 0, "closed")
+  tfm_open(t, "notes.md")
+  tfm_pick(t, msg("file_download_reveal_in_finder"))
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::OpenChatFile("att:m-1:1", "notes.md", "", true)), "shown in Finder")
+  tfm_done(t)
+}
+
+test "Task file menu: without a clipboard for files, Copy name alone; anywhere but the macOS app, Download and no Open in" {
+  tfm_apps([("app.words", "Words")])
+  // (a browser: no file on the clipboard, no apps)
+  set_open_with(None)
+  let (_m, fx, t) = tfm_page(copies=false)
+  tfm_open(t, "report.pdf")
+  debug_assert(tfm_rows(t, tfm_menu("report.pdf")) == [msg("image_context_add"), msg("task_panel_file_copy_name"), msg("drive_file_menu_download")], "a browser on a Mac: \{tfm_rows(t, tfm_menu("report.pdf")).join(", ")}")
+  tfm_pick(t, msg("drive_file_menu_download"))
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::DownloadChatFile("att:m-1:0", "report.pdf")), "downloaded")
+  t.dispose()
+  // (Windows: files copied, its apps not offered)
+  tfm_apps([("app.words", "Words")])
+  let (_m2, _fx2, w) = tfm_page(platform=comma_app_state::Platform::Windows)
+  tfm_open(w, "report.pdf")
+  debug_assert(tfm_rows(w, tfm_menu("report.pdf")) == [msg("image_context_add"), msg("common_copy"), msg("drive_file_menu_download")], "Windows: \{tfm_rows(w, tfm_menu("report.pdf")).join(", ")}")
+  tfm_done(w)
+}
+
+test "Task file menu: Copy name says the name copied, or that it was not" {
+  let (m, _fx, t) = tfm_page(copies=false)
+  let said = fn() { match m.ui.notice.get() { Some(n) => (n.said, n.detail, n.key); None => ("", "", "") } }
+  tfm_open(t, "report.pdf")
+  tfm_pick(t, msg("task_panel_file_copy_name"))
+  debug_assert(t.clipboard() == "report.pdf" && said() == ("task_panel_file_name_copied", "report.pdf", "task-file-name-copy"), "copied: \{said().0}")
+  t.clipboard_refuses(true)
+  tfm_open(t, "notes.md")
+  tfm_pick(t, msg("task_panel_file_copy_name"))
+  debug_assert(said() == ("task_panel_file_name_copy_failed", "", "task-file-action-failed"), "refused: \{said().0}")
+  t.clipboard_refuses(false)
+  tfm_done(t)
+}
+
+test "Task file menu: the panel gone, what was asked of its files is let go of; the menu closing lets go of nothing" {
+  tfm_apps([("app.words", "Words")])
+  let (m, fx, t) = tfm_page()
+  tfm_open(t, "report.pdf")
+  tfm_pick(t, msg("common_copy"))
+  tfm_pick(t, msg("session_action_copy"))
+  tfm_open(t, "notes.md")
+  tfm_pick(t, msg("file_download_reveal_in_finder"))
+  let stop = fn(k : String) { asked_more(fx, comma_app_state::MoreCmd::StopTaskFile(k)) }
+  debug_assert(!stop("att:m-1:0") && !stop("att:m-1:1"), "going on")
+  m.act(comma_app_state::AppAction::SelectTask(None))
+  t.run_for(500.0)
+  debug_assert(stop("att:m-1:0") && stop("att:m-1:1"), "let go of with the panel")
+  tfm_done(t)
+}
+
+test "Task file menu: an app shows by its own icon over the glyph's place, or a file's glyph; none is said, and its pictures are let go of" {
+  let png = png_of(48, 48, fn(_x : Int, _y : Int) { 0x3366CC })
+  tfm_apps([("/Applications/Markup.app", "Markup"), ("/Applications/Words.app", "Words")], icon=fn(app : String) { if app == "/Applications/Markup.app" { png } else { Bytes::new(0) } })
+  let held = drive_images_held()
+  let (_m, _fx, t) = tfm_page()
+  tfm_open(t, "notes.md")
+  tfm_pick(t, msg("ui_file_open_in"))
+  let mut at = (0.0, 0.0, 0.0, 0.0)
+  let mut n = 0
+  for d in t.drawn() {
+    match d.image {
+      Some((src, _, _)) if src == "mem:comma-open-in//Applications/Markup.app" => { at = (d.x, d.y, d.w, d.h); n += 1 }
+      _ => ()
+    }
+  }
+  debug_assert(drive_images_held() == held + 1, "held while it shows: \{drive_images_held()}")
+  debug_assert(n == 1 && at.2 == comma_tokens::space_3xl && at.3 == comma_tokens::space_3xl, "its icon, 24 a side: \{n} \{at.2}")
+  let words = fn(w : String) { let mut x = -1.0; for d in t.drawn() { if d.words == w { x = d.x } }; x }
+  debug_assert(words("Markup") > 0.0 && words("Markup") == words("Words"), "both names in one column: \{words("Markup")} \{words("Words")}")
+  let row = t.get(view::Role::MenuItem, label="Markup").rect
+  let other = t.get(view::Role::MenuItem, label="Words").rect
+  debug_assert(row.3 == other.3 && (at.1 + at.3 / 2.0 - row.1 - row.3 / 2.0).abs() < 0.6, "no taller for it, centred in the row")
+  debug_assert((at.0 + at.2 / 2.0 - (row.0 + comma_tokens::space_md + comma_ui::tw(3.5) / 2.0)).abs() < 0.6, "centred on the glyph's place")
+  tfm_pick(t, "Markup")
+  t.run_for(400.0)
+  debug_assert(drive_images_held() == held, "let go of: \{drive_images_held()}")
+  tfm_apps([])
+  tfm_open(t, "notes.md")
+  tfm_pick(t, msg("ui_file_open_in"))
+  debug_assert(tfm_rows(t, msg("ui_file_open_in")) == [msg("ui_file_open_in_unavailable")] && t.get(view::Role::MenuItem, label=msg("ui_file_open_in_unavailable")).disabled, "no app for it")
+  tfm_done(t)
+}
+
+test "Task file row: a long name is cut where the panel ends, less what the pill hangs past its start; the rows 30 apart" {
+  let (m, _fx, t) = tfm_page()
+  tfd_fed(m, comma_app_state::TaskDetail::{ ..tfd_detail("t-q4"), files: [tfm_row("att:m-1:0", "report.pdf"), tfm_row("att:m-1:1", "a name much longer than the panel is wide, of a whole quarter.pdf")] })
+  t.run_for(500.0)
+  let a = tfm_file(t, "report.pdf").rect
+  let b = tfm_file(t, "a name much longer than the panel is wide, of a whole quarter.pdf").rect
+  debug_assert(a.0 == b.0 && (b.2 - (comma_tokens::width_xxs - comma_tokens::space_xl)).abs() < 0.6, "as wide as the panel inside its edges: \{b.2}")
+  debug_assert((b.1 - a.1 - 30.0).abs() < 0.6 && (a.3 - 24.0).abs() < 0.6, "30 apart, 24 high: \{b.1 - a.1} \{a.3}")
+  tfm_done(t)
+}
+
+test "Task file row: one pill with nothing beside it, lit while its menu is open" {
+  let (_m, _fx, t) = tfm_page()
+  let pill = tfm_file(t, "report.pdf")
+  let (x, y) = tfm_mid(pill)
+  t.move_to(x, y)
+  t.run_for(200.0)
+  let mut on_line = 0
+  for b in t.all(view::Role::Button) {
+    let mid = tfm_mid(b).1
+    if (mid - y).abs() < 4.0 && b.rect.0 >= pill.rect.0 - 1.0 {
+      on_line += 1
+    }
+  }
+  debug_assert(on_line == 1, "the pill alone on its line, the pointer on it: \{on_line}")
+  let ground = fn(name : String) -> Int64 {
+    let r = tfm_file(t, name).rect
+    let mut g = -1L
+    for d in t.drawn() {
+      if (d.x - r.0).abs() < 1.0 && (d.y - r.1).abs() < 1.0 && (d.w - r.2).abs() < 1.0 && (d.h - r.3).abs() < 1.0 {
+        g = d.ground
+      }
+    }
+    g
+  }
+  t.move_to(5.0, 5.0)
+  t.run_for(600.0)
+  let rest = ground("notes.md")
+  tfm_open(t, "report.pdf")
+  // (the pointer on the menu, off the row)
+  let row = t.get(view::Role::MenuItem, label=msg("image_context_add"))
+  let (mx, my) = tfm_mid(row)
+  t.move_to(mx + 60.0, my)
+  t.run_for(400.0)
+  debug_assert(ground("report.pdf") == comma_ui::colors().bg_quaternary_hover && ground("notes.md") == rest, "lit: \{ground("report.pdf")}, the other as it was: \{rest}")
+  t.key(ui::key_escape)
+  t.run_for(600.0)
+  t.move_to(5.0, 5.0)
+  t.run_for(600.0)
+  debug_assert(ground("report.pdf") == rest, "out with its menu")
+  // (from the keys, as a right press)
+  let name = msg("task_panel_file_open", args=[("name", "report.pdf")])
+  let mut on = false
+  for _i in 0..<120 {
+    t.tab()
+    t.run_for(16.0)
+    if t.focused() is Some(n) && n.label == name {
+      on = true
+      break
+    }
+  }
+  debug_assert(on, "reached by Tab")
+  t.key(ui::key_code_f10, mods=ui::mod_shift_key)
+  t.run_for(400.0)
+  debug_assert(tfm_rows(t, tfm_menu("report.pdf")).length() > 0, "Shift+F10 opens it")
+  tfm_done(t)
+}
+
+test "Task file menu: closed, the focus is the row's again, however it was opened and closed; the keys go on from there" {
+  let name = fn(file : String) { msg("task_panel_file_open", args=[("name", file)]) }
+  let (_m, _fx, t) = tfm_page(copies=false)
+  let on = fn() { match t.focused() { Some(n) => n.label; None => "" } }
+  for _i in 0..<120 {
+    t.tab()
+    t.run_for(16.0)
+    if on() == name("report.pdf") { break }
+  }
+  debug_assert(on() == name("report.pdf"), "reached by Tab: \{on()}")
+  for how in ["Escape", "a press outside", "a row pressed", "opened on another row"] {
+    if how == "opened on another row" {
+      tfm_open(t, "notes.md")
+    } else {
+      t.key(ui::key_code_f10, mods=ui::mod_shift_key)
+      t.run_for(400.0)
+    }
+    let menu = tfm_menu(if how == "opened on another row" { "notes.md" } else { "report.pdf" })
+    debug_assert(tfm_rows(t, menu).length() > 0 && on() == msg("image_context_add"), "\{how}: open, its first row has the keys: \{on()}")
+    match how {
+      "a press outside" => t.tap(5.0, 5.0)
+      "a row pressed" => {
+        t.key(ui::key_code_down)
+        t.key(ui::key_code_enter)
+      }
+      _ => t.key(ui::key_escape)
+    }
+    t.run_for(400.0)
+    debug_assert(tfm_rows(t, menu).length() == 0 && on() == name("report.pdf"), "\{how}: the row's again: \{on()}")
+  }
+  t.tab()
+  t.run_for(100.0)
+  debug_assert(on() == name("notes.md"), "Tab goes on from it: \{on()}")
+  tfm_done(t)
+}
+
+// (the glyph drawn in the menu's row `label`, by what it is a picture of; "" none)
+fn tfm_glyph(t : ui::Tester, label : String) -> String {
+  let (x, y, w, h) = t.get(view::Role::MenuItem, label~).rect
+  for d in t.drawn() {
+    if d.tint != 0L && d.image is Some(_) && d.x >= x - 1.0 && d.y >= y - 1.0 && d.x + d.w <= x + w + 1.0 && d.y + d.h <= y + h + 1.0 {
+      return brt_print(d)
+    }
+  }
+  ""
+}
+
+test "Task file menu: an app without an icon of its own shows a document's glyph (OpenInApplications in TaskFileMenu.tsx)" {
+  let side = comma_ui::tw(3.5)
+  let ref = ui::Tester::tree(fn(root : view::View) {
+    let _ = comma_ui::icon_node(root, ic("FileTextIcon"), side, fn() { comma_ui::colors().text_primary })
+  }, w=60.0, h=60.0, theme=comma_ui::ui_theme)
+  ref.run_for(100.0)
+  let mut document = ""
+  for d in ref.drawn() {
+    if d.tint != 0L && d.image is Some(_) { document = brt_print(d) }
+  }
+  ref.dispose()
+  let png = png_of(48, 48, fn(_x : Int, _y : Int) { 0x3366CC })
+  tfm_apps([("/Applications/Markup.app", "Markup"), ("/Applications/Words.app", "Words")], icon=fn(app : String) { if app == "/Applications/Markup.app" { png } else { Bytes::new(0) } })
+  let (_m, _fx, t) = tfm_page()
+  tfm_open(t, "notes.md")
+  tfm_pick(t, msg("ui_file_open_in"))
+  debug_assert(document != "" && tfm_glyph(t, "Words") == document, "a document's: \{tfm_glyph(t, "Words")}")
+  debug_assert(tfm_glyph(t, "Markup") == "", "its own icon alone, no glyph with it")
+  tfm_done(t)
+}
+
+test "Task file menu: a repository snapshot's row has the same menu beside its own, lit while it is open" {
+  tfm_apps([("app.words", "Words")])
+  let (m, fx, t) = tfm_page()
+  let repo = comma_app_state::RepoSnapshotRow::{ slug: "acme-web", owner: "acme", repo: "web", reference: "main", sha: "abc1234def", size: 4096L, removable: true, file: tfm_row("team:web:0", "acme-web.md") }
+  more_fed(m, comma_app_state::MoreFeed::Work(comma_app_state::WorkFeed::Folders([comma_app_state::TaskFilesView::{ task: "t-q4", status: "ready", files: [], team: true, repos: [repo], docs: [], changes: [], busy: [] }])))
+  t.run_for(400.0)
+  let (x, y) = tfm_mid(t.get(view::Role::Button, label=msg("task_panel_snapshot_open", args=[("name", "acme/web")])))
+  t.right_click(x, y)
+  t.run_for(400.0)
+  debug_assert(tfm_rows(t, tfm_menu("acme-web.md")).length() == 4, "the file's: \{tfm_rows(t, tfm_menu("acme-web.md")).join(", ")}")
+  tfm_pick(t, msg("common_copy"))
+  tfm_pick(t, msg("session_action_copy"))
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::CopyTaskFile("team:web:0", "acme-web.md")), "its file")
+  debug_assert(t.query(view::Role::Button, label=msg("task_panel_snapshot_actions", args=[("name", "acme/web")])) is Some(_), "its own menu still there")
+  tfm_done(t)
+}

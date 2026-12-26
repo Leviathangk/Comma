@@ -149,17 +149,17 @@ test "new task state: a computer chosen asks nothing until its station said its 
     None => debug_assert(false, "open")
   }
   // (another computer's runs are not this one's)
-  let r1 = NewTaskComputerRun::{ key: "default\tsonnet", profile: "default", profile_name: "Default", runtime: "claude", model: "sonnet" }
-  let r2 = NewTaskComputerRun::{ key: "codex\t", profile: "codex", profile_name: "Codex", runtime: "codex", model: "" }
+  let r1 = NewTaskComputerRun::{ key: "default\tsonnet", profile: "default", profile_name: "Default", runtime: "claude", model: "sonnet", efforts: [] }
+  let r2 = NewTaskComputerRun::{ key: "codex\t", profile: "codex", profile_name: "Codex", runtime: "codex", model: "", efforts: [] }
   let _ = m.dispatch(AppAction::NewTaskComputerRunsLoaded(NewTaskComputerRuns::{ station: "st_other", loading: false, failed: "", runs: [r1] }))
   debug_assert(m.dispatch(AppAction::NewTaskSubmit) == [], "another computer's runs make nothing here")
   let _ = m.dispatch(AppAction::NewTaskComputerRunsLoaded(NewTaskComputerRuns::{ station: "st_lab", loading: false, failed: "", runs: [r1, r2] }))
   debug_assert(m.new_task_computer_run_now("st_lab") == Some(r1), "the first run by default")
-  let _ = m.dispatch(AppAction::NewTaskComputerRun("codex\t"))
+  let _ = m.dispatch(AppAction::NewTaskComputerRun("codex\t", ""))
   let made = m.dispatch(AppAction::NewTaskSubmit)
   debug_assert(made.length() == 1, "one Task made on the computer")
   match made[0] {
-    Effect::StartComputerTask(_, words, station, runtime, profile, model) => debug_assert(words == "Run the tests" && station == "st_lab" && runtime == "codex" && profile == "codex" && model == "", "on the run chosen")
+    Effect::StartComputerTask(_, words, station, runtime, profile, model, _) => debug_assert(words == "Run the tests" && station == "st_lab" && runtime == "codex" && profile == "codex" && model == "", "on the run chosen")
     _ => debug_assert(false, "StartComputerTask")
   }
   match m.new_task.get() {
@@ -174,6 +174,56 @@ test "new task state: a computer chosen asks nothing until its station said its 
     Some(d) => debug_assert(d.target == NewTaskTarget::TargetComputer("st_mini"), "put back by its code")
     None => debug_assert(false, "open")
   }
+}
+
+test "new task state: a computer's run keeps its own effort, sent with the Task while the run offers it" {
+  let m = nt_model()
+  let run = fn(model : String, efforts : Array[String]) { NewTaskComputerRun::{ key: "work\t" + model, profile: "work", profile_name: "Work", runtime: "codex", model, efforts } }
+  let said = fn(station : String, runs : Array[NewTaskComputerRun]) { let _ = m.dispatch(AppAction::NewTaskComputerRunsLoaded(NewTaskComputerRuns::{ station, loading: false, failed: "", runs })) }
+  let sent = fn() {
+    let fx = m.dispatch(AppAction::NewTaskSubmit)
+    debug_assert(fx.length() == 1, "one Task")
+    match fx[0] {
+      Effect::StartComputerTask(_, _, station, _, _, model, effort) => station + " " + model + " " + effort
+      _ => "nothing"
+    }
+  }
+  let _ = m.dispatch(AppAction::NewTaskType("Run the tests"))
+  let _ = m.dispatch(AppAction::NewTaskSetTarget(NewTaskTarget::TargetComputer("st_a")))
+  debug_assert(m.dispatch(AppAction::NewTaskComputerRun("work\tgpt-a", "high")) == [] && m.new_task_station_runs.get().length() == 0, "no computer said its runs: nothing to choose")
+  let both = [run("gpt-b", ["low", "high"]), run("gpt-a", ["low", "high"]), run("gpt-c", [])]
+  said("st_a", both)
+  debug_assert(m.new_task_computer_effort_now("st_a") == "", "none chosen: its default")
+  let fx = m.dispatch(AppAction::NewTaskComputerRun("work\tgpt-a", "high"))
+  debug_assert(fx == [Effect::KeepNewTaskChoice("station:st_a", ""), Effect::KeepNewTaskStationRun("st_a", "work\tgpt-a", "high")], "the place, the run and the effort kept")
+  debug_assert(m.new_task_computer_effort_now("st_a") == "high", "chosen")
+  // (another computer has its own, none here)
+  let _ = m.dispatch(AppAction::NewTaskSetTarget(NewTaskTarget::TargetComputer("st_b")))
+  said("st_b", both)
+  debug_assert(m.new_task_computer_run_now("st_b") == Some(both[0]) && m.new_task_computer_effort_now("st_b") == "", "another computer's own choice")
+  let _ = m.dispatch(AppAction::NewTaskComputerRun("work\tgpt-b", "low"))
+  let _ = m.dispatch(AppAction::NewTaskSetTarget(NewTaskTarget::TargetComputer("st_a")))
+  said("st_a", both)
+  debug_assert(m.new_task_computer_run_now("st_a") == Some(both[1]) && m.new_task_computer_effort_now("st_a") == "high", "back on the first: what was chosen there")
+  // (the run no longer offers it: its default)
+  said("st_a", [run("gpt-a", ["low"])])
+  debug_assert(m.new_task_computer_effort_now("st_a") == "", "not offered now")
+  said("st_a", both)
+  debug_assert(sent() == "st_a gpt-a high", "sent with the Task")
+  let m2 = nt_model()
+  let _ = m2.dispatch(AppAction::NewTaskStationRunsRestore([("st_a", "work\tgpt-a", "low")]))
+  let _ = m2.dispatch(AppAction::NewTaskSetTarget(NewTaskTarget::TargetComputer("st_a")))
+  let _ = m2.dispatch(AppAction::NewTaskComputerRunsLoaded(NewTaskComputerRuns::{ station: "st_a", loading: false, failed: "", runs: both }))
+  debug_assert(m2.new_task_computer_run_now("st_a") == Some(both[1]) && m2.new_task_computer_effort_now("st_a") == "low", "put back")
+  let _ = m2.dispatch(AppAction::NewTaskStationRunsRestore([]))
+  debug_assert(m2.new_task_computer_run_now("st_a") == Some(both[0]) && m2.new_task_computer_effort_now("st_a") == "", "a workspace with none")
+  for i in 0..<40 {
+    let _ = m2.dispatch(AppAction::NewTaskComputerRunsLoaded(NewTaskComputerRuns::{ station: "st_" + i.to_string(), loading: false, failed: "", runs: both }))
+    let _ = m2.dispatch(AppAction::NewTaskComputerRun("work\tgpt-a", ""))
+  }
+  debug_assert(m2.new_task_station_runs.get().length() == 32 && m2.new_task_station_runs.get()[31].0 == "st_39", "32 at most, the oldest let go")
+  let _ = m2.dispatch(AppAction::NewTaskComputerRun("work\tgpt-b", "low"))
+  debug_assert(m2.new_task_computer_run_now("st_39") == Some(both[0]) && m2.new_task_computer_effort_now("st_39") == "low" && m2.new_task_station_runs.get()[0].0 == "st_8", "chosen again on one computer: in the place of its last")
 }
 
 test "new task state: empty cloud models blocks TargetCloud submit; still.fail run_now resolves cold-start task_models and user selection" {
@@ -204,7 +254,7 @@ fn review_stale_run(loading : Bool, failed : String) -> Unit {
   let m = nt_model()
   let _ = m.dispatch(AppAction::NewTaskType("Run the tests"))
   let _ = m.dispatch(AppAction::NewTaskSetTarget(NewTaskTarget::TargetComputer("mac")))
-  let run = NewTaskComputerRun::{ key: "p", profile: "p", profile_name: "p", runtime: "codex", model: "" }
+  let run = NewTaskComputerRun::{ key: "p", profile: "p", profile_name: "p", runtime: "codex", model: "", efforts: [] }
   let _ = m.dispatch(AppAction::NewTaskComputerRunsLoaded(NewTaskComputerRuns::{ station: "mac", loading, failed, runs: [run] }))
   debug_assert(m.dispatch(AppAction::NewTaskSubmit) == [], "Create submitted a run its station has not said again")
 }
@@ -273,7 +323,7 @@ test "A removed Swarm cannot be submitted as a personal grant" {
 test "station new task: file alone is accepted without injecting an attachment path into the words" {
   let m = nt_model()
   let _ = m.dispatch(AppAction::NewTaskSetTarget(NewTaskTarget::TargetComputer("st_lab")))
-  let r = NewTaskComputerRun::{ key: "codex", profile: "p", profile_name: "Default", runtime: "codex", model: "" }
+  let r = NewTaskComputerRun::{ key: "codex", profile: "p", profile_name: "Default", runtime: "codex", model: "", efforts: [] }
   let _ = m.dispatch(AppAction::NewTaskComputerRunsLoaded(NewTaskComputerRuns::{ station: "st_lab", loading: false, failed: "", runs: [r] }))
   let (draft, _) = Attachments::new().add([("file", "report.pdf", 50L)], false)
   let feed = fn(a : Attachments) { let _ = m.dispatch(AppAction::More(MoreAct::Fed(MoreFeed::Attachments(ThreadAttachments::new().with(new_task_thread, a))))) }
@@ -281,5 +331,27 @@ test "station new task: file alone is accepted without injecting an attachment p
   debug_assert(m.dispatch(AppAction::NewTaskSubmit) == [], "wait for retry")
   feed(draft.uploaded("file", Ok("file")))
   let fx = m.dispatch(AppAction::NewTaskSubmit)
-  debug_assert(fx.length() == 1 && fx[0] is Effect::StartComputerTask(_, "", "st_lab", _, _, _), "no footer")
+  debug_assert(fx.length() == 1 && fx[0] is Effect::StartComputerTask(_, "", "st_lab", _, _, _, _), "no footer")
+}
+
+test "new task state: a coding sandbox's run and its effort are kept with its place; Edit puts back what the Task was sent with" {
+  let m = nt_model()
+  let repo = NewTaskTarget::TargetRepo("acme", "site", "main")
+  debug_assert(m.dispatch(AppAction::NewTaskSandboxRun("codex\t\t", "low")) == [Effect::KeepNewTaskSandboxRun("", "codex\t\t", "low")], "another place chosen: it stays as kept")
+  let _ = m.dispatch(AppAction::NewTaskSetTarget(repo))
+  debug_assert(m.dispatch(AppAction::NewTaskSandboxRun("claude\tpf\topus", "high")) == [Effect::KeepNewTaskSandboxRun("sandbox:acme/site@main", "claude\tpf\topus", "high")], "with the place")
+  let _ = m.dispatch(AppAction::NewTaskType("Fix the footer"))
+  let key = nt_key(m)
+  let _ = m.dispatch(AppAction::NewTaskSubmit)
+  // (another chosen while it is made)
+  let _ = m.dispatch(AppAction::NewTaskSandboxRun("codex\t\t", ""))
+  let _ = m.dispatch(AppAction::NewTaskFailed(key, "Could not create the task"))
+  debug_assert(m.dispatch(AppAction::NewTaskEdit(key)).contains(Effect::KeepNewTaskSandboxRun("sandbox:acme/site@main", "claude\tpf\topus", "high")), "Edit keeps what it was sent with")
+  debug_assert(m.new_task_sandbox_run.get() == ("claude\tpf\topus", "high"), "and the window is on it")
+  // (one with no effort: a run alone; what the workspace kept, put back without being kept again)
+  let picked = match m.new_task.get() { Some(d) => d.model; None => None }
+  debug_assert(m.dispatch(AppAction::NewTaskModel("codex\t\t")) == [Effect::KeepNewTaskSandboxRun("sandbox:acme/site@main", "codex\t\t", "")], "a run chosen alone is kept too")
+  debug_assert(m.new_task.get() is Some(d) && d.model == picked, "and is not the cloud's model")
+  debug_assert(m.new_task_sandbox_run.get() == ("codex\t\t", "") && m.new_task_cloud_effort.get() == "", "at its default")
+  debug_assert(m.dispatch(AppAction::NewTaskSandboxRunRestore("claude\tpf\topus", "low")) == [] && m.new_task_sandbox_run.get() == ("claude\tpf\topus", "low"), "put back")
 }

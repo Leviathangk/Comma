@@ -5,8 +5,10 @@
 // beside Send with ⌃D, the recording strip, the editing menu.
 
 import "comma_app_state"
+import "comma_board"
 import "comma_i18n"
 import "comma_ui"
+import "pixels"
 import "ui"
 import "view"
 
@@ -315,7 +317,8 @@ test "composer: Enter sends saved Markdown edits with hello on a Station and in 
         _ => ()
       }
     }
-    debug_assert(key != "" && fx.contains(comma_app_state::Effect::SendAfterUploads(conv, "hello", [("plan.md", key)])), "edit sent with text on " + conv)
+    let wire = comma_app_state::compose_with_screen_notes("hello", [], versions=[comma_app_state::DocCarry::{ key: edit, reference: m.passage_reference(conv, f), name: "plan.md", markdown: "", pictures: [] }])
+    debug_assert(key != "" && wire.contains("It replaces the attachment named above") && fx.contains(comma_app_state::Effect::SendAfterUploads(conv, wire, [("plan.md", key)])), "edit sent with text on " + conv)
     debug_assert(cp_value(t) == "" && m.documents_to_carry(conv).length() == 0, "composer cleared")
     t.type_text("next")
     t.key(ui::key_enter)
@@ -358,4 +361,193 @@ test "P-392 dictation errors distinguish capture from transcription" {
   debug_assert(dictation_error_text("empty") == msg("chat_dictation_empty") && dictation_error_text("transcribe:empty") == msg("chat_dictation_empty"), "empty")
   debug_assert(dictation_error_text("failed") == msg("chat_dictation_failed") && dictation_error_text("transcribe:too_large") == msg("chat_dictation_failed"), "failed")
   debug_assert(dictation_error_text("mic-failed") == msg("chat_dictation_mic_failed"), "microphone")
+}
+
+// (a whiteboard's picture staged for `conv`'s next message, as Send to Chat stages it)
+fn cp_board_pick(conv : String, node : String, title : String, crop~ : comma_board::BoardCrop = comma_board::BoardCrop::full()) -> comma_app_state::DraftBoardSelection {
+  let path = "/uploads/aaaaaaaaaaaaaaaaaaaaaa-" + node + ".png"
+  comma_app_state::DraftBoardSelection::{ thread: conv, board_id: "wb1", board_title: "Launch", node_id: node, title, file_path: path, media_key: path, natural_w: 4, natural_h: 2, crop, crop_pending: false }
+}
+
+// (the page at `conv`, a file of its composer's still on its way when `sending`, a document edited when `edited`)
+fn cp_board_chat(conv : String, sending~ : Bool = false, edited~ : Bool = false) -> comma_app_state::AppModel {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some(conv)), threads=[(conv, [agent_msg("a1", "Ready")])])
+  if sending {
+    let (a, _) = comma_app_state::Attachments::new().add([("f1", "notes.txt", 12L)], false)
+    more_fed(m, comma_app_state::MoreFeed::Attachments(comma_app_state::ThreadAttachments::new().with(conv, a.mark_uploading("f1"))))
+  }
+  if edited {
+    let f = comma_app_state::ChatFile::{ message: "a1", index: 0, kind: "file", name: "plan.md", mime: "text/markdown", size: 4L, local: false, path: "", hosted: conv.starts_with("station:") }
+    more_fed(m, comma_app_state::MoreFeed::ChatFiles([f]))
+    m.act(comma_app_state::AppAction::DocEdit(comma_app_state::DocEditAct::DocSave(comma_app_state::doc_edit_key(conv, comma_app_state::chat_file_key(f), "plan.md"), "# Edited")))
+  }
+  m
+}
+
+// (what went after its uploads: the words and the files it names, by name and key; the uploads' keys with their bytes, and
+// the files said to be there with their paths)
+fn cp_board_sent(fx : Array[comma_app_state::Effect]) -> (Array[(String, Array[(String, String)])], Array[(String, String, Bytes)], Array[(String, String)]) {
+  let sends : Array[(String, Array[(String, String)])] = []
+  let ups : Array[(String, String, Bytes)] = []
+  let there : Array[(String, String)] = []
+  for e in fx {
+    match e {
+      comma_app_state::Effect::SendAfterUploads(_, words, files) => sends.push((words, files))
+      comma_app_state::Effect::More(comma_app_state::MoreCmd::UploadCarried(_, files)) => {
+        for f in files { ups.push(f) }
+      }
+      comma_app_state::Effect::More(comma_app_state::MoreCmd::HaveUploaded(files)) => {
+        for f in files { there.push(f) }
+      }
+      _ => ()
+    }
+  }
+  (sends, ups, there)
+}
+
+fn cp_key_of(files : Array[(String, String)], name : String) -> String {
+  for f in files { if f.0 == name { return f.1 } }
+  ""
+}
+
+test "P-711 whiteboard pictures go with a message whose file is still uploading, and with an edited document: after the composer's files, before the document, none sent again" {
+  for sending in [true, false] {
+    let m = cp_board_chat("t-doc", sending~, edited=true)
+    m.stage_board_selection(cp_board_pick("t-doc", "n1", "Logo"))
+    m.stage_board_selection(cp_board_pick("t-doc", "n2", "Poster"))
+    let fx = effects_of(m)
+    let t = cp_page(m)
+    t.type_text("hello")
+    t.key(ui::key_enter)
+    t.run_for(300.0)
+    let (sends, ups, there) = cp_board_sent(fx)
+    debug_assert(sends.length() == 1, "one message, sending=\{sending}")
+    let (words, files) = sends[0]
+    let names : Array[String] = []
+    for f in files { names.push(f.0) }
+    debug_assert(names.join(",") == (if sending { "notes.txt," } else { "" }) + "Logo,Poster,plan.md", "its files in order: " + names.join(","))
+    debug_assert(words.contains("hello") && words.contains("aaaaaaaaaaaaaaaaaaaaaa-n1.png"), "its words, and what the pictures are of")
+    debug_assert(there == [(cp_key_of(files, "Logo"), "/uploads/aaaaaaaaaaaaaaaaaaaaaa-n1.png"), (cp_key_of(files, "Poster"), "/uploads/aaaaaaaaaaaaaaaaaaaaaa-n2.png")], "each picture's key stands for its file in the workspace")
+    debug_assert(ups.length() == 1 && ups[0].1 == "plan.md", "only the document is uploaded")
+    debug_assert(cp_value(t) == "" && m.board_selections_for("t-doc").length() == 0, "the composer cleared")
+    t.dispose()
+  }
+}
+
+test "P-711 whiteboard pictures alone on a Station: their bytes go to it under names of files; one not read yet keeps the draft and is asked for again" {
+  let conv = "station:lab:7"
+  let m = cp_board_chat(conv)
+  let fx = effects_of(m)
+  let png = pixels::png(4, 2, FixedArray::make(32, b'\x80'))
+  let key = fn(node : String) { "file:/uploads/aaaaaaaaaaaaaaaaaaaaaa-" + node + ".png" }
+  m.stage_board_selection(cp_board_pick(conv, "n1", "Q4: launch/plan.v2"))
+  m.stage_board_selection(cp_board_pick(conv, "n2", "Poster", crop=comma_board::BoardCrop::{ ..comma_board::BoardCrop::full(), u1: 0.5 }))
+  more_fed(m, comma_app_state::MoreFeed::Media(key("n1"), comma_app_state::MediaState::MediaHere(png, "image/png")))
+  more_fed(m, comma_app_state::MoreFeed::Media(key("n2"), comma_app_state::MediaState::MediaRefused("offline")))
+  let t = cp_page(m)
+  t.key(ui::key_enter)
+  t.run_for(300.0)
+  debug_assert(cp_board_sent(fx).0.length() == 0 && m.board_selections_for(conv).length() == 2, "a picture not here: nothing goes, both stay")
+  debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::ReadMediaAgain(key("n2")))) && !fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::ReadMediaAgain(key("n1")))), "the one missing asked for again")
+  debug_assert(cp_said(m) == ("Couldn’t read Poster. Remove it to send, or try again.", comma_app_state::NoticeTone::NoticeFailed), "said why: \{cp_said(m).0}")
+  more_fed(m, comma_app_state::MoreFeed::Media(key("n2"), comma_app_state::MediaState::MediaHere(png, "image/png")))
+  t.key(ui::key_enter)
+  t.run_for(300.0)
+  let (sends, ups, there) = cp_board_sent(fx)
+  debug_assert(sends.length() == 1 && ups.length() == 2 && there.length() == 0, "one message, two uploads to the Station")
+  debug_assert(ups[0].1 == "Q4_ launch_plan-1.png" && ups[1].1 == "Poster-2.png", "names a Station takes: " + ups[0].1 + " " + ups[1].1)
+  debug_assert(sends[0].1 == [(ups[0].1, ups[0].0), (ups[1].1, ups[1].0)], "the message names both uploads")
+  debug_assert(ups[0].2 == png, "the whole picture as it is")
+  debug_assert(match pixels::decode_png(ups[1].2) { Some((w, h, _)) => w == 2 && h == 2; None => false }, "the cropped one cropped")
+  debug_assert(m.board_selections_for(conv).length() == 0, "the composer cleared")
+  t.dispose()
+}
+
+test "P-711 a whiteboard video to a Station: its poster goes, never the video under a picture's name; one of no poster goes as words alone" {
+  let conv = "station:lab:7"
+  let png = pixels::png(4, 2, FixedArray::make(32, b'\x80'))
+  for poster in ["/uploads/aaaaaaaaaaaaaaaaaaaaaa-poster.png", ""] {
+    let m = cp_board_chat(conv)
+    let fx = effects_of(m)
+    m.stage_board_selection(comma_app_state::DraftBoardSelection::{ ..cp_board_pick(conv, "n1", "Launch.mov"), file_path: "/uploads/aaaaaaaaaaaaaaaaaaaaaa-n1.mov", media_key: poster })
+    more_fed(m, comma_app_state::MoreFeed::Media("file:/uploads/aaaaaaaaaaaaaaaaaaaaaa-n1.mov", comma_app_state::MediaState::MediaHere("the video".to_bytes(), "video/quicktime")))
+    if poster != "" { more_fed(m, comma_app_state::MoreFeed::Media("file:" + poster, comma_app_state::MediaState::MediaHere(png, "image/png"))) }
+    let t = cp_page(m)
+    t.type_text("hello")
+    t.key(ui::key_enter)
+    t.run_for(300.0)
+    let (sends, ups, _) = cp_board_sent(fx)
+    if poster != "" {
+      debug_assert(ups.length() == 1 && ups[0].1 == "Launch.png" && ups[0].2 == png && sends.length() == 1, "its poster: \{ups.length()}")
+    } else {
+      debug_assert(ups.length() == 0, "no file: \{ups.length()}")
+    }
+    debug_assert(cp_value(t) == "" && m.board_selections_for(conv).length() == 0, "sent, the composer cleared")
+    t.dispose()
+  }
+}
+
+fn cp_said(m : comma_app_state::AppModel) -> (String, comma_app_state::NoticeTone) {
+  match m.ui.notice.get() { Some(n) => (n.title, n.tone); None => ("", comma_app_state::NoticeTone::NoticeInfo) }
+}
+
+test "P-711 a whiteboard picture a Station cannot be sent: named and never waited for, however often Send is pressed; removed, the message goes" {
+  let conv = "station:lab:7"
+  let png = pixels::png(4, 2, FixedArray::make(32, b'\x80'))
+  let half = comma_board::BoardCrop::{ ..comma_board::BoardCrop::full(), u1: 0.5 }
+  let wait = "Wait for the attachments to upload"
+  let cases : Array[(String, comma_app_state::MediaState, comma_board::BoardCrop)] = [
+    ("refused", comma_app_state::MediaState::MediaRefused("not_found"), comma_board::BoardCrop::full()),
+    ("empty", comma_app_state::MediaState::MediaHere(Bytes::new(0), "image/png"), comma_board::BoardCrop::full()),
+    ("not a picture to crop", comma_app_state::MediaState::MediaHere("not a picture".to_bytes(), "image/png"), half),
+  ]
+  for c in cases {
+    let (name, state, crop) = c
+    let m = cp_board_chat(conv)
+    let fx = effects_of(m)
+    let key = fn(node : String) { "file:/uploads/aaaaaaaaaaaaaaaaaaaaaa-" + node + ".png" }
+    m.stage_board_selection(cp_board_pick(conv, "n1", "Logo"))
+    m.stage_board_selection(cp_board_pick(conv, "n2", "Poster", crop~))
+    more_fed(m, comma_app_state::MoreFeed::Media(key("n1"), comma_app_state::MediaState::MediaHere(png, "image/png")))
+    // (still read: waited for)
+    more_fed(m, comma_app_state::MoreFeed::Media(key("n2"), comma_app_state::MediaState::MediaAsked))
+    let t = cp_page(m)
+    t.type_text("hello")
+    t.key(ui::key_enter)
+    t.run_for(200.0)
+    debug_assert(cp_said(m).0 == wait && cp_board_sent(fx).0.length() == 0, "\{name}: still read: waited for: \{cp_said(m).0}")
+    for press in 1..=3 {
+      more_fed(m, comma_app_state::MoreFeed::Media(key("n2"), state))
+      t.key(ui::key_enter)
+      t.run_for(200.0)
+      debug_assert(cp_said(m) == ("Couldn’t read Poster. Remove it to send, or try again.", comma_app_state::NoticeTone::NoticeFailed), "\{name}, press \{press}: named: \{cp_said(m).0}")
+      debug_assert(cp_board_sent(fx).0.length() == 0 && cp_value(t) == "hello" && m.board_selections_for(conv).length() == 2, "\{name}, press \{press}: nothing goes, all of it stays")
+    }
+    m.remove_board_selection(conv, "wb1", "n2")
+    t.key(ui::key_enter)
+    t.run_for(300.0)
+    let (sends, ups, _) = cp_board_sent(fx)
+    debug_assert(sends.length() == 1 && ups.length() == 1 && ups[0].2 == png && cp_value(t) == "", "\{name}: removed, the rest goes: \{sends.length()}")
+    t.dispose()
+  }
+}
+
+test "P-711 whiteboard pictures and the composer's files over what a message takes: nothing goes, all of it stays; a document waits for the next message" {
+  let m = cp_board_chat("t-doc", edited=true)
+  let fx = effects_of(m)
+  for i in 0..<9 { m.stage_board_selection(cp_board_pick("t-doc", "n\{i}", "Logo \{i}")) }
+  let t = cp_page(m)
+  t.type_text("hello")
+  t.key(ui::key_enter)
+  t.run_for(300.0)
+  debug_assert(cp_board_sent(fx).0.length() == 0 && cp_value(t) == "hello" && m.board_selections_for("t-doc").length() == 9, "nine: kept")
+  debug_assert(shows(t, msg("chat_attachments_over")), "said why")
+  m.remove_board_selection("t-doc", "wb1", "n8")
+  t.key(ui::key_enter)
+  t.run_for(300.0)
+  let mut sent = 0
+  for e in fx { if e is comma_app_state::Effect::SendMessage(_, _) { sent += 1 } }
+  debug_assert(sent == 1 && cp_board_sent(fx).0.length() == 0 && m.board_selections_for("t-doc").length() == 0, "eight go")
+  debug_assert(m.documents_to_carry("t-doc").length() == 1, "no room for the document: it waits")
+  t.dispose()
 }

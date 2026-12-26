@@ -91,13 +91,15 @@ pub fn screen_input(event : json::Json) -> Bytes {
 /// What a client asks of a view (`ScreenAsk`, the `x-comma-screen` header): the codecs it decodes, the one it would
 /// rather have first, whether it drives from its start, the device's instance it showed before ("" none yet: the
 /// core asks for the one its station lists), and the apps an `app` view shows (none: the frontmost; the station takes
-/// at most 8).
-pub fn screen_ask(codecs : Array[String], control : Bool, instance~ : String = "", apps~ : Array[String] = [], quality~ : String = "auto", side~ : Int = 0, audio~ : Bool = false) -> String {
+/// at most 8). `peek`: a preview (it only looks, wakes nothing, and comes about twice a second), at most `side` across
+/// and down.
+pub fn screen_ask(codecs : Array[String], control : Bool, instance~ : String = "", apps~ : Array[String] = [], quality~ : String = "auto", side~ : Int = 0, audio~ : Bool = false, peek~ : Bool = false) -> String {
   let cs : Array[json::Json] = []
   for c in codecs {
     cs.push(json::Json::Str(c))
   }
   let fields = [("codecs", json::Json::Array(cs)), ("control", json::Json::Bool(control))]
+  if peek { fields.push(("peek", json::Json::Bool(true))) }
   if audio { fields.push(("audio", json::Json::Str("pcm_s16le"))) }
   let (w, h) = screen_quality_bounds(quality, side)
   if w > 0 {
@@ -229,6 +231,8 @@ pub struct ScreenState {
   pub orientation : Option[Int]
   pub hinge : Option[Int]
   pub agent : Option[Bool]
+  // Where that agent's finger is as it presses, moves and lifts: x, y as 0..1 of the picture, whether it is down.
+  pub agent_pointer : Option[(Double, Double, Bool)]
 }
 
 ///|
@@ -290,10 +294,25 @@ fn s_bool(v : json::Json, key : String) -> Option[Bool] {
 // (a station's word is not trusted to be in range: a pointer off the picture, or not one, is none)
 fn s_cursor(v : json::Json) -> Option[(Double, Double, String)] {
   let c = match v.get("cursor") { Some(c) => c; None => return None }
-  match (c.get("x"), c.get("y"), c.get("shape")) {
-    (Some(x), Some(y), Some(json::Json::Str(shape))) =>
+  match (s_place(c), c.get("shape")) {
+    (Some((x, y)), Some(json::Json::Str(shape))) if shape.length() <= 64 => Some((x, y, shape))
+    _ => None
+  }
+}
+
+fn s_agent_pointer(v : json::Json) -> Option[(Double, Double, Bool)] {
+  let p = match v.get("agentPointer") { Some(p) => p; None => return None }
+  match (s_place(p), s_bool(p, "down")) {
+    (Some((x, y)), Some(down)) => Some((x, y, down))
+    _ => None
+  }
+}
+
+fn s_place(p : json::Json) -> Option[(Double, Double)] {
+  match (p.get("x"), p.get("y")) {
+    (Some(x), Some(y)) =>
     match (x.as_f64(), y.as_f64()) {
-      (Some(x), Some(y)) if x >= 0.0 && x <= 1.0 && y >= 0.0 && y <= 1.0 && shape.length() <= 64 => Some((x, y, shape))
+      (Some(x), Some(y)) if x >= 0.0 && x <= 1.0 && y >= 0.0 && y <= 1.0 => Some((x, y))
       _ => None
     }
     _ => None
@@ -337,6 +356,7 @@ pub fn screen_event(kind : Int, payload : Bytes) -> Option[ScreenEvent] {
       ended_code: s_str(v, "endedCode"),
       pose: s_str(v, "pose"), orientation: s_int(v, "orientation"), hinge: s_int(v, "hinge"),
       agent: s_bool(v, "agent"),
+      agent_pointer: s_agent_pointer(v),
     }))
   }
   match (v.get("codec"), s_int(v, "width"), s_int(v, "height"), v.get("description")) {

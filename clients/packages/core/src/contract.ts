@@ -9374,6 +9374,102 @@ export interface Calls {
     };
     result: { threadsReadAllSeq: number; unreadThreadCount: number };
   };
+  /** Reads a Task's whiteboard document and its ETag revision. */
+  "whiteboard.get": {
+    params: { groupId: string; boardId: string };
+    result: WhiteboardCoreGetResult;
+  };
+  /** Saves a Task's whiteboard document with ETag CAS (`If-Match`). */
+  "whiteboard.put": {
+    params: { groupId: string; boardId: string; board: unknown; ifMatch: string };
+    result: WhiteboardCorePutResult;
+  };
+  /** Pins a message attachment into the group's workspace files for a whiteboard node. */
+  "whiteboard.pinAttachment": {
+    params: {
+      groupId: string;
+      conversationId: string;
+      messageId: string;
+      attachmentIndex: number;
+    };
+    result: WhiteboardPinnedFile;
+  };
+  /** Uploads an image file to the group's files for a whiteboard node. */
+  "whiteboard.uploadFile": {
+    params: {
+      groupId: string;
+      fileName: string;
+      bytes: Uint8Array;
+      mimeType?: string;
+    };
+    result: WhiteboardPinnedFile;
+  };
+  /** Streams a media file (up to 512 MiB, e.g. MOV/M4V/MP4/WebM) via raw PUT. */
+  "whiteboard.uploadFileStream": {
+    params: {
+      groupId: string;
+      fileName: string;
+      bytes: Uint8Array;
+      mimeType?: string;
+    };
+    result: WhiteboardPinnedFile;
+  };
+  /** Transcodes an Apple image (HEIC/HEIF/TIFF) via the host's native tool (e.g. macOS `sips`). */
+  "whiteboard.transcodeImage": {
+    params: { bytes: Uint8Array; name: string; mediaType: string };
+    result: { bytes: Uint8Array; name: string; mediaType: string };
+  };
+  /** Exports a trimmed / muted / speed-adjusted video clip to MP4 via backend ffmpeg. */
+  "whiteboard.exportVideo": {
+    params: {
+      workspaceId: string;
+      boardId: string;
+      task_conversation_id: string;
+      source_file_path: string;
+      source_title?: string;
+      trim_start_ms: number;
+      trim_end_ms: number;
+      muted: boolean;
+      playback_rate: number;
+      format?: "mp4";
+    };
+    result: {
+      file_path: string;
+      mime_type: string;
+      name: string;
+      size: number;
+      duration_ms: number;
+    };
+  };
+  /** Normalizes Apple HEIC/HEIF/TIFF images on the backend when no local host transcoder exists. */
+  "whiteboard.normalizeMedia": {
+    params: {
+      workspaceId: string;
+      boardId: string;
+      taskConversationId: string;
+      fileName: string;
+      bytes: Uint8Array;
+      mimeType: string;
+    };
+    result: {
+      file_path: string;
+      mime_type: string;
+      name: string;
+      size: number;
+      natural_w: number;
+      natural_h: number;
+    };
+  };
+  /** Reads a group file's bytes for a whiteboard node; null when absent or unreadable. */
+  "whiteboard.readFile": {
+    params: { groupId: string; filePath: string };
+    result: FileBytes | null;
+  };
+  /** Runs a direct Task-scoped image operation (`remove_bg` / `upscale`) on a whiteboard node. */
+  "whiteboard.runImageOp": {
+    params: WhiteboardImageOpParams;
+    result: WhiteboardImageOpResult;
+  };
 }
 
 export type CallName = keyof Calls;
@@ -10309,3 +10405,42 @@ export type ImGuestClaimRedeemResult =
   | { status: "forbidden" }
   | { status: "busy" }
   | { status: "unavailable" };
+
+export type WhiteboardCoreGetResult =
+  | { kind: "ok"; board: unknown; revision: string }
+  | { kind: "not_found" }
+  | { kind: "error"; status?: number; message: string };
+
+export type WhiteboardCorePutResult =
+  | { kind: "ok"; board: unknown; revision: string }
+  | { kind: "conflict"; board: unknown; revision: string }
+  | { kind: "error"; status?: number; message: string };
+
+export interface WhiteboardPinnedFile {
+  path: string;
+  name: string;
+  size: number;
+}
+
+export type WhiteboardImageOpAction = "remove_bg" | "upscale";
+
+export interface WhiteboardImageOpParams {
+  workspaceId: string;
+  boardId: string;
+  client_request_id: string;
+  task_conversation_id: string;
+  action: WhiteboardImageOpAction;
+  source_node_id: string;
+  source_file_path: string;
+  source_title: string;
+}
+
+export interface WhiteboardImageOpResult {
+  file_path: string;
+  mime_type: string;
+  name: string;
+  size?: number;
+  action?: WhiteboardImageOpAction;
+  source_node_id?: string;
+  task_conversation_id?: string;
+}

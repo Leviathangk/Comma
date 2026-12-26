@@ -50,6 +50,7 @@ defmodule SalixIM.SlackTaskCard do
         "operation_ref" => rec["operation_ref"],
         "connect_id" => get_in(rec, ["participant_payload", "connect_id"]),
         "block_id" => block_id!(desired),
+        "render_block_id" => render_block_id(desired, version),
         "render_version" => render_version(version)
       }
     }
@@ -70,7 +71,7 @@ defmodule SalixIM.SlackTaskCard do
       {:ok,
        route
        |> Map.take(
-         ~w(group_id conversation_id participant_id delivery_id operation_ref connect_id block_id render_version)
+         ~w(group_id conversation_id participant_id delivery_id operation_ref connect_id block_id render_block_id render_version)
        )
        |> Map.merge(%{
          "kind" => kind,
@@ -260,7 +261,9 @@ defmodule SalixIM.SlackTaskCard do
                 :post
 
               get_in(rec, ["message_metadata", "slack_task_card_repair"]) ==
-                desired["message_ts"] or render_required?(payload, desired, version) ->
+                desired["message_ts"] or
+                is_integer(rec["provider_outcome_ambiguous_at"]) or
+                  render_required?(payload, desired, version) ->
                 :update
 
               true ->
@@ -310,7 +313,7 @@ defmodule SalixIM.SlackTaskCard do
                   quarantine(payload, :task_card_write_address_conflict)
 
                 true ->
-                  {:ok, receipt(receipt_projection(desired, version, event), ts)}
+                  {:ok, receipt(receipt_projection(payload, desired, version, event), ts)}
               end
 
             {:error, reason} ->
@@ -549,13 +552,37 @@ defmodule SalixIM.SlackTaskCard do
     block_id(payload, version)
   end
 
-  defp receipt_projection(payload, @projection_version, %{"render_version" => @render_version}),
-    do: Map.put(payload, "render_repair_required", false)
+  defp receipt_projection(
+         _payload,
+         desired,
+         @projection_version,
+         %{"render_version" => @render_version, "render_block_id" => rendered_id}
+       )
+       when is_binary(rendered_id) and rendered_id != "",
+       do:
+         Map.put(
+           desired,
+           "render_repair_required",
+           rendered_id != render_block_id(desired, @projection_version)
+         )
 
-  defp receipt_projection(payload, @projection_version, _event),
-    do: Map.put(payload, "render_repair_required", true)
+  defp receipt_projection(
+         payload,
+         desired,
+         @projection_version,
+         %{"render_version" => @render_version}
+       ),
+       do:
+         Map.put(
+           desired,
+           "render_repair_required",
+           str(payload["model_label"]) != str(desired["model_label"])
+         )
 
-  defp receipt_projection(payload, 1, _event), do: payload
+  defp receipt_projection(_payload, desired, @projection_version, _event),
+    do: Map.put(desired, "render_repair_required", true)
+
+  defp receipt_projection(_payload, desired, 1, _event), do: desired
 
   defp legacy_status_details("active", _output), do: {"in_progress", "Work in progress"}
   defp legacy_status_details("ready_for_review", _output), do: {"complete", "Ready for review"}

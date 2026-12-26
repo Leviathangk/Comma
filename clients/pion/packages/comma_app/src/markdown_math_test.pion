@@ -1,0 +1,284 @@
+// A message's math as it is drawn: as the Electron client's reply in bubbles draws it (MarkdownStream.tsx
+// `MemoMathInlineNode`, `MemoMathBlockNode`, KaTeX's stylesheet), read at once and streamed in alike.
+
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn mmt_said(t : ui::Tester) -> String {
+  let out : Array[String] = []
+  for w in t.words() { out.push(w.0) }
+  out.join(" ¶ ")
+}
+
+// (what the words `words` are in: x, y, w, h)
+fn mmt_line(t : ui::Tester, words : String) -> (Double, Double, Double, Double) {
+  for w in t.words() {
+    if w.0.contains(words) { return (w.1, w.2, w.3, w.4) }
+  }
+  debug_assert(false, "no words \{words} in \{mmt_said(t)}")
+  (0.0, 0.0, 0.0, 0.0)
+}
+
+// (the shapes drawn on that line of words, in order: x, y, w, h, ink; `y` from the line's top)
+fn mmt_marks(t : ui::Tester, line : (Double, Double, Double, Double)) -> Array[(Double, Double, Double, Double, Int64)] {
+  let out : Array[(Double, Double, Double, Double, Int64)] = []
+  for s in t.drawn_shapes() {
+    if s.1 > line.1 - 4.0 && s.1 + s.3 < line.1 + line.3 + 4.0 { out.push((s.0, s.1 - line.1, s.2, s.3, s.5)) }
+  }
+  out
+}
+
+fn mmt_marks_said(ms : Array[(Double, Double, Double, Double, Int64)]) -> String {
+  let out : Array[String] = []
+  for m in ms { out.push("\{m.0} \{m.1} \{m.2}×\{m.3}") }
+  out.join(", ")
+}
+
+// (measured in the Electron client's build, Chrome at 2x, a reply in bubbles: how tall the line of `Ab … cd` is, and
+// where the equation's baseline is in it)
+let mmt_lines : Array[(String, Double, Double)] = [
+  ("$x$", 21.89, 16.02), ("$x_{a_b}$", 21.89, 16.02), ("$\\frac{a+b}{c}$", 21.66, 16.23), ("$\\sum_{i=1}^{n} x_i$", 22.39, 15.52),
+  ("\\(\\sqrt{x+1}\\)", 21.45, 16.45), ("$\\int_0^1$", 22.81, 15.94), ("$\\dfrac{a}{b}$", 28.20, 17.43), ("$x^{2^{2^2}}$", 24.56, 18.69),
+  ("$\\begin{pmatrix} a & b \\\\ c & d \\end{pmatrix}$", 37.75, 22.81), ("$$x$$", 45.88, 27.0), ("$$\\frac{1}{2}$$", 57.56, 33.78),
+  ("$\\displaystyle\\sum_{i=1}^{n} x_i$", 46.06, 25.97),
+]
+
+test "P-589 math in a line of words is drawn there, its line as tall as the Electron client's" {
+  comma_ui::set_dark(Some(false))
+  for c in mmt_lines {
+    let t = mdc_tree("Ab \{c.0} cd")
+    let line = mmt_line(t, "Ab")
+    debug_assert((line.3 - c.1).abs() < 0.6, "\{c.0}: its line \{line.3}, not \{c.1}")
+    debug_assert(mmt_marks(t, line).length() > 0, "\{c.0}: drawn")
+    t.dispose()
+  }
+  // (`x`'s foot on its baseline: it stands on it)
+  for c in [("$x$", 16.02), ("$$x$$", 27.0)] {
+    let t = mdc_tree("Ab \{c.0} cd")
+    let marks = mmt_marks(t, mmt_line(t, "Ab"))
+    debug_assert(marks.length() == 1 && (marks[0].1 + marks[0].3 - c.1).abs() < 1.05, "\{c.0}: on \{c.1}: \{mmt_marks_said(marks)}")
+    t.dispose()
+  }
+  // (a fraction's rule across its line's middle: its letters over and under it)
+  let t = mdc_tree("Ab $\\dfrac{a}{b}$ cd")
+  let marks = mmt_marks(t, mmt_line(t, "Ab"))
+  let mut rule = -1.0
+  for m in marks { if m.2 > 6.0 && m.3 <= 2.6 { rule = m.1 + m.3 / 2.0 } }
+  let mut over = 0
+  let mut under = 0
+  for m in marks {
+    if m.1 + m.3 < rule { over += 1 }
+    if m.1 > rule { under += 1 }
+  }
+  debug_assert(rule > 0.0 && over == 1 && under == 1, "a over b: \{mmt_marks_said(marks)}")
+  t.dispose()
+  // (`.frac-line { min-height: 1px }`: KaTeX's own 0.04em would be thinner here)
+  let mut thin = 0.0
+  for r in comma_ui::equation_runs("\\dfrac{a}{b}", md_role()) {
+    match r.drawing {
+      Some(d) => { for p in d.paths { for o in p { if o.0.length() == 8 { thin = (o.0[5] - o.0[1]) * md_role().size } } } }
+      None => ()
+    }
+  }
+  debug_assert((thin - 1.0).abs() < 0.01, "the rule is \{thin} high")
+}
+
+test "P-589 a heading's math is as big as its words, and takes their place in every kind of words" {
+  let size = fn(src : String) -> Double {
+    let t = mdc_tree(src)
+    let marks = mmt_marks(t, mmt_line(t, "Ab"))
+    debug_assert(marks.length() == 1, "\{src}: \{mmt_marks_said(marks)}")
+    let h = marks[0].3
+    t.dispose()
+    h
+  }
+  let plain = size("Ab $x$ cd")
+  debug_assert(size("# Ab $x$ cd") > plain * 1.2, "a heading's")
+  // (its line, as measured in the Electron client's build: laid out for the heading's words, not the text's)
+  for c in [("# Ab $x$ cd", 32.16), ("# Ab $\\dfrac{a}{b}$ cd", 43.39), ("## Ab $x$ cd", 29.20), ("## Ab $\\dfrac{a}{b}$ cd", 39.06), ("### Ab $x$ cd", 24.92)] {
+    let t = mdc_tree(c.0)
+    let line = mmt_line(t, "Ab")
+    debug_assert((line.3 - c.1).abs() < 0.6, "\{c.0}: its line \{line.3}, not \{c.1}")
+    t.dispose()
+  }
+  for src in ["Ab **bold $x$** cd", "Ab *leaning $x$* cd", "Ab ~~gone $x$~~ cd", "Ab [to $x$](https://example.com) cd", "- Ab $x$ cd", "| Ab $x$ | b |\n|---|---|\n| c | d |"] {
+    debug_assert((size(src) - plain).abs() < 1.1, src)
+  }
+}
+
+test "P-589 math takes the words' ink, light and dark, or its own; what is no TeX is as written in KaTeX's red" {
+  for dark in [false, true] {
+    comma_ui::set_dark(Some(dark))
+    let inks = fn(src : String) -> Array[Int64] {
+      let t = mdc_tree(src)
+      let out : Array[Int64] = []
+      for m in mmt_marks(t, mmt_line(t, "Ab")) { if !out.contains(m.4) { out.push(m.4) } }
+      t.dispose()
+      out
+    }
+    let words = comma_ui::colors().markdown_text_primary
+    debug_assert(inks("Ab $x$ cd") == [words], "the words'")
+    debug_assert(inks("Ab $a + \\textcolor{#0000ff}{b}$ cd") == [words, 0x0000FFFFL], "its own")
+    // (KaTeX's `errorColor`; `\ce` is a package of its own that Electron does not load here: the words' own ink)
+    for c in [("$\\frac{a$", "\\frac{a", true), ("$\\ce{H2O}$", "\\ce{H2O}", false)] {
+      let t = mdc_tree("Ab \{c.0} cd")
+      debug_assert(mmt_line(t, "Ab").3 == md_role().line && mmt_said(t).contains("Ab \{c.1} cd"), "as written: \{mmt_said(t)}")
+      debug_assert(mmt_marks(t, mmt_line(t, "Ab")).length() == 0, "nothing drawn")
+      let runs = comma_ui::equation_runs(c.1, md_role())
+      debug_assert(runs.length() == 1 && (runs[0].color == 0xCC0000FFL) == c.2, "its ink")
+      t.dispose()
+    }
+  }
+  comma_ui::set_dark(Some(false))
+}
+
+test "P-589 prices, escaped marks and code among words stay words" {
+  let t = mdc_tree("Ab: lunch is $5 and $10 each, [a $5](https://example.com) more. A \\$20 one is `$x$`")
+  let said = mmt_said(t)
+  debug_assert(said.contains("lunch is $5 and $10 each, a $5 more. A $20 one is $x$"), said)
+  debug_assert(mmt_marks(t, mmt_line(t, "Ab")).length() == 0, "nothing drawn")
+  t.dispose()
+}
+
+test "P-589 a long equation in words goes on on the next line after an operator, inside its bubble" {
+  let sum = "a_0 + a_1 x + a_2 x^2 + a_3 x^3 + a_4 x^4 + a_5 x^5 + a_6 x^6 + a_7 x^7 + a_8 x^8 + a_9 x^9 + b_1 y + b_2 y^2 + b_3 y^3 + b_4 y^4 + b_5 y^5"
+  let t = mdc_tree("Ab $\{sum}$ cd")
+  let line = mmt_line(t, "Ab")
+  let bubble = mdc_bubbles(t)[0]
+  debug_assert(line.3 > 40.0 && line.3 < 80.0, "on two lines or three: \{line.3}")
+  for m in mmt_marks(t, line) {
+    debug_assert(m.0 >= bubble.0 + 12.0 && m.0 + m.2 <= bubble.0 + bubble.2 - 12.0, "in its bubble: \{m.0} \{m.2} of \{bubble.0} \{bubble.2}")
+  }
+  t.dispose()
+}
+
+test "P-589 math on lines of its own stands in the middle of a surface in a bubble of its own" {
+  // (each surface as measured in the Electron client's build, KaTeX's own layout: ours is within 1 of its width)
+  for c in [("$$\n\\int_0^\\infty e^{-x^2}\\,dx = \\frac{\\sqrt{\\pi}}{2}\n$$", 156.67, 96.58), ("\\[\n\\begin{pmatrix} a & b \\\\ c & d \\end{pmatrix} \\begin{pmatrix} x \\\\ y \\end{pmatrix} = \\begin{pmatrix} ax+by \\\\ cx+dy \\end{pmatrix}\n\\]", 216.89, 96.75)] {
+    for dark in [false, true] {
+      comma_ui::set_dark(Some(dark))
+      for step in [0, 3] {
+        let t = mdc_tree("Before it\n\n\{c.0}\n\nAfter it", step~)
+        let bubbles = mdc_bubbles(t)
+        let boxes = mdc_boxes(t)
+        debug_assert(bubbles.length() == 3 && boxes.length() == 1, "\{bubbles.length()} bubbles, \{boxes.length()} surfaces")
+        let (bx, by, bw, bh) = bubbles[1]
+        let (x, y, w, h, ground, corner) = boxes[0]
+        debug_assert(mdc_near(x - bx, 13.0) && mdc_near(y - by, 10.0) && mdc_near(bw - w, 26.0) && mdc_near(bh - h, 20.0), "in its bubble")
+        debug_assert((w - c.1).abs() < 1.0 && (h - c.2).abs() < 0.2, "\{w}×\{h}, not \{c.1}×\{c.2}")
+        debug_assert(corner == 20.0 && ground == comma_ui::colors().markdown_bg_tool, "its surface: \{corner}")
+        debug_assert(mdc_near(by - bubbles[0].1 - bubbles[0].3, comma_tokens::space_lg), "apart from what is before it")
+        debug_assert(!mmt_said(t).contains("$") && !mmt_said(t).contains("\\"), "no TeX to read: \{mmt_said(t)}")
+        t.dispose()
+      }
+    }
+  }
+  comma_ui::set_dark(Some(false))
+}
+
+test "P-589 math on lines of its own in a quote and in a list is drawn there; what a container holds stays as written" {
+  let t = mdc_tree("> quote $x^2$\n>\n> $$z^2$$\n\n- item\n\n  $$y^2$$")
+  let boxes = mdc_boxes(t)
+  debug_assert(boxes.length() == 2, "\{boxes.length()} surfaces")
+  for b in boxes { debug_assert(b.5 == comma_tokens::radius_xl, "\{b.5}") }
+  let _ = t.get(view::Role::Image, label="z^2")
+  let _ = t.get(view::Role::Image, label="y^2")
+  t.dispose()
+  for step in [0, 2] {
+    let t = mdc_tree(":::note\nInside $x^2$ and\n\n$$y^2$$\n:::", step~)
+    let said = mmt_said(t)
+    debug_assert(said.contains("Inside $x^2$ and") && said.contains("$$y^2$$"), said)
+    debug_assert(t.query(view::Role::Image, label="y^2") is None, "not drawn")
+    t.dispose()
+  }
+}
+
+test "P-589 an equation wider than its bubble goes sideways in its surface; one that is no TeX is as written" {
+  let tex = "f(x) = a_0 + a_1 x + a_2 x^2 + a_3 x^3 + a_4 x^4 + a_5 x^5 + a_6 x^6 + a_7 x^7 + a_8 x^8 + a_9 x^9 + b_1 y + b_2 y^2 + b_3 y^3 + b_4 y^4"
+  let t = mdc_tree("$$\{tex}$$")
+  let at = fn() { t.get(view::Role::Image, label=tex).rect }
+  let (x, y, w, h) = at()
+  let bubble = mdc_bubbles(t)[0]
+  debug_assert(w > bubble.2 && bubble.2 <= 600.0 && x > bubble.0, "wider than \{bubble.2}: \{w}")
+  t.move_to(bubble.0 + 100.0, y + h / 2.0)
+  t.wheel_with(bubble.0 + 100.0, y + h / 2.0, 100.0, 0.0, 0)
+  t.run_for(600.0)
+  debug_assert(at().0 < x - 50.0, "moved along: \{at().0} from \{x}")
+  t.dispose()
+  let t = mdc_tree("$$\n\\frac{a\n$$")
+  debug_assert(mmt_said(t).contains("\\frac{a") && mdc_boxes(t).length() == 1, mmt_said(t))
+  t.dispose()
+}
+
+test "P-589 a message with math is copied with its TeX" {
+  let said = message_plain_words(mdc_message("Say $x^2$ and\n\n$$\n\\frac{a}{b}\n$$\n\nend"))
+  debug_assert(said == "Say x^2 and\n\n\\frac{a}{b}\n\nend", said)
+}
+
+let mmt_pieces : Array[String] = [
+  "Words $x^2$ and \\(y_1\\) in **bold $z$**.\n", "\n", "\n", "\n", "$$\n", "$$\n", "x = 1\n", "$$a+b$$\n", "\\[\n", "\\]\n", "[\n", "]\n", "$$ open\n",
+  "costs $5 and $10\n", "- item $$q$$\n", "- $$\n", "  $$\n", "  x^2\n", "> $$\n", "> $$\n", "> y\n", "```\n", "```\n", ":::note\n", ":::\n", ":::\n", "# Head $h$\n", "| a | $b$ |\n",
+  "|---|---|\n", "| $c$ | $5 |\n", "half $x", " + y$ done\n", "令 $$x$$\n", "---\n", "\\begin{pmatrix} a & b\n", "\\end{pmatrix}\n", "[r]: /u\n", "text\r\n", "$$\r\n",
+]
+
+test "P-589 a reply with math streaming in: at every chunk its blocks are the whole source's" {
+  let mut seed = 589
+  let next = fn(n : Int) -> Int {
+    seed = (seed * 1103515 + 12345) & 0x3FFFFFFF
+    (seed >> 8) % n
+  }
+  for i in 0..<300 {
+    let sb = StringBuilder()
+    for _ in 0..<(4 + next(16)) {
+      sb.write_string(mmt_pieces[next(mmt_pieces.length())])
+    }
+    mst_follows("math \{i}", sb.to_string(), 1 + next(9))
+  }
+}
+
+test "P-589 math not closed yet is words, and drawn once it closes; what is round it stays where it is" {
+  comma_ui::set_dark(Some(false))
+  let words = signals::signal("Ab $x")
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.box(fn(col : view::View) -> Unit { let _ = message_node(col, mdc_message(""), [], words=fn() { words.get() }) })
+  }, w=600.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_shown(400.0)
+  debug_assert(mmt_said(t).contains("Ab $x") && mmt_marks(t, mmt_line(t, "Ab")).length() == 0, "words: \{mmt_said(t)}")
+  let made = md_blocks_made.v
+  words.set("Ab $x^2$ and")
+  t.run_shown(400.0)
+  debug_assert(mmt_marks(t, mmt_line(t, "Ab")).length() == 2 && !mmt_said(t).contains("$"), "drawn: \{mmt_said(t)}")
+  debug_assert(md_blocks_made.v == made, "in the paragraph it was in")
+  words.set("Ab $x^2$ and\n\n$$\n\\frac{a}{b")
+  t.run_shown(400.0)
+  debug_assert(mmt_said(t).contains("\\frac{a}{b") && mdc_boxes(t).length() == 0, "words: \{mmt_said(t)}")
+  words.set("Ab $x^2$ and\n\n$$\n\\frac{a}{b}\n$$")
+  t.run_shown(400.0)
+  let _ = t.get(view::Role::Image, label="\\frac{a}{b}")
+  debug_assert(mdc_bubbles(t).length() == 2 && mdc_boxes(t).length() == 1, "in a bubble of its own")
+  t.dispose()
+}
+
+test "P-589 a chunk at the foot of a long reply with math reads the last of it alone, one left open waited for over 16 KB, no more" {
+  for open in [false, true] {
+    let sb = StringBuilder()
+    if open { sb.write_string("$$\nx\n\n") }
+    for i in 0..<600 { sb.write_string("Paragraph \{i} with $x_\{i}$ in a reply that goes on.\n\n") }
+    if !open { sb.write_string("$$\nx^2\n$$\n\n") }
+    let mut src = sb.to_string()
+    let s = MarkdownStream::new()
+    let _ = s.blocks(src)
+    src = src + "x\n\ny"
+    let _ = s.blocks(src)
+    let before = s.read
+    for k in 0..<60 {
+      src = src + (if k % 4 == 0 { "\n\n" } else { " $w_\{k}$" })
+      let _ = s.blocks(src)
+    }
+    debug_assert(s.read - before < 60 * 400, "60 chunks read \{s.read - before} bytes")
+  }
+}

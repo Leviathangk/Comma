@@ -1,0 +1,143 @@
+// An archived Task as the core says it to the model (ConversationView.tsx `isArchived`), wherever it is opened: the
+// Tasks page, the Inbox, the Chat Sidebar, a Feed's column. Whichever says its status last is right, its row or its
+// conversation; archived or restored here, the open Task turns at the server's answer; no follow-ups are asked for it.
+
+import "comma_app_state"
+import "comma_core"
+import "signals"
+
+fn atb_open(row_status : String, row_at : Int) -> (comma_core::FakeHost, Bridge, () -> Unit) {
+  let (host, b, settle) = signed_in_host(FC_ONE)
+  debug_assert(host.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 200, fc_page([fc_task("t_1", row_status, row_at), fc_task("t_2", "active", 1720000050)])), "the Tasks")
+  settle()
+  (host, b, settle)
+}
+
+fn atb_detail(host : comma_core::FakeHost, settle : () -> Unit, id : String, status : String, at : Int) -> Unit {
+  let body = "{\"group_id\":\"g_1\",\"id\":\"\{id}\",\"kind\":\"agent_task\",\"status\":\"\{status}\",\"title\":\"Task \{id}\",\"updated_at\":\{at},\"messages\":[" + fc_msg("u1", 1, "user", "Draft it") + "," + fc_msg("a1", 2, "agent", "Done") + "]}"
+  debug_assert(host.respond("GET", "/v1/comma/groups/g_1/conversations/" + id, 200, body), "\{id} read:" + waiting_paths(host))
+  settle()
+}
+
+fn atb_go(b : Bridge, settle : () -> Unit, id : String) -> Unit {
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some(id))))
+  settle()
+}
+
+fn atb_archived(b : Bridge, id : String) -> Bool {
+  signals::untracked(fn() { b.model.task_archived(id) })
+}
+
+let ATB_BASE : String = "/v1/comma/groups/g_1/conversations/"
+
+test "archived task bridge: archived wherever it is opened, nothing sent in it and no follow-ups asked; another Task beside it is not" {
+  for k in 0..<4 {
+    let (host, b, settle) = atb_open("archived", 1720000100)
+    match k {
+      0 => atb_go(b, settle, "t_1")
+      1 => {
+        b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::InboxOpen("t_1")))
+        settle()
+      }
+      2 => {
+        b.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenTask("t_1")))
+        settle()
+      }
+      _ => {
+        b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Feed, None, None)))
+        settle()
+        fc_column(b, settle, "t_1", true)
+      }
+    }
+    atb_detail(host, settle, "t_1", "archived", 1720000100)
+    debug_assert(atb_archived(b, "t_1"), "archived (\{k})")
+    b.act(comma_app_state::AppAction::SendTo("t_1", "Go on"))
+    b.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::SendTask("t_1", "Go on")))
+    settle()
+    debug_assert(fc_posts(host, ATB_BASE + "t_1/messages") == 0, "nothing sent (\{k})")
+    debug_assert(fc_posts(host, ATB_BASE + "t_1/suggestions") == 0, "no follow-ups asked (\{k})")
+    atb_go(b, settle, "t_2")
+    atb_detail(host, settle, "t_2", "ready_for_review", 1720000200)
+    debug_assert(!atb_archived(b, "t_2"), "the other is not (\{k})")
+    debug_assert(fc_posts(host, ATB_BASE + "t_2/suggestions") == 1, "and asks for its follow-ups (\{k})")
+    b.assert_current()
+  }
+}
+
+test "archived task bridge: its row or its conversation, whichever changed last, says whether it is archived" {
+  // (the row's status and time, the conversation's, archived)
+  for c in [("archived", 300, "completed", 200, true), ("completed", 200, "archived", 300, true), ("completed", 300, "archived", 200, false), ("archived", 200, "completed", 300, false), ("archived", 200, "completed", 200, true)] {
+    let (host, b, settle) = atb_open(c.0, 1720000000 + c.1)
+    atb_go(b, settle, "t_1")
+    atb_detail(host, settle, "t_1", c.2, 1720000000 + c.3)
+    debug_assert(atb_archived(b, "t_1") == c.4, "row \{c.0} \{c.1}, conversation \{c.2} \{c.3}")
+  }
+}
+
+test "archived task bridge: restored in Settings, the Task open on the page or in the sidebar is written in again at the answer" {
+  for side in [false, true] {
+    let (host, b, settle) = atb_open("archived", 1720000100)
+    if side {
+      b.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenTask("t_1")))
+      settle()
+    } else {
+      atb_go(b, settle, "t_1")
+    }
+    atb_detail(host, settle, "t_1", "archived", 1720000100)
+    debug_assert(atb_archived(b, "t_1"), "archived")
+    b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::ArchivedTasks))
+    settle()
+    debug_assert(host.respond("GET", ATB_BASE.slice(0, ATB_BASE.length() - 1).to_string() + "?archive=only", 200, fc_page([fc_task("t_1", "archived", 1720000100)])), "the archived list:" + waiting_paths(host))
+    settle()
+    b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::Unarchive("t_1"))))
+    settle()
+    debug_assert(atb_archived(b, "t_1"), "still, till the server says")
+    debug_assert(host.respond("POST", ATB_BASE + "t_1/unarchive", 200, fc_task("t_1", "completed", 1720000400)), "restored")
+    settle()
+    debug_assert(!atb_archived(b, "t_1"), "written in again (side \{side})")
+    b.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::SendTask("t_1", "Go on")))
+    settle()
+    debug_assert(fc_posts(host, ATB_BASE + "t_1/messages") == 1, "and sent (side \{side})")
+  }
+}
+
+test "archived task bridge: archived while it is open, it is only read from the answer on; the read asked after it says so too" {
+  let (host, b, settle) = atb_open("completed", 1720000100)
+  atb_go(b, settle, "t_1")
+  atb_detail(host, settle, "t_1", "completed", 1720000100)
+  debug_assert(!atb_archived(b, "t_1"), "not yet")
+  let reads = fc_reads(host, "t_1")
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::ArchiveTask("t_1"))))
+  settle()
+  debug_assert(host.respond("POST", ATB_BASE + "t_1/archive", 200, fc_task("t_1", "archived", 1720000400)), "archived")
+  settle()
+  debug_assert(atb_archived(b, "t_1"), "read only")
+  debug_assert(fc_reads(host, "t_1") > reads, "and read again")
+  b.act(comma_app_state::AppAction::SendTo("t_1", "Go on"))
+  settle()
+  debug_assert(fc_posts(host, ATB_BASE + "t_1/messages") == 0, "nothing sent")
+}
+
+test "archived task bridge: a conversation that says no status is by its row, however much older the row" {
+  let (host, b, settle) = atb_open("archived", 1720000100)
+  atb_go(b, settle, "t_1")
+  let body = "{\"group_id\":\"g_1\",\"id\":\"t_1\",\"kind\":\"agent_task\",\"status\":\"\",\"title\":\"Task t_1\",\"updated_at\":1720000300,\"messages\":[" + fc_msg("u1", 1, "user", "Draft it") + "]}"
+  debug_assert(host.respond("GET", ATB_BASE + "t_1", 200, body), "read:" + waiting_paths(host))
+  settle()
+  debug_assert(atb_archived(b, "t_1"), "archived, by its row")
+}
+
+test "archived task bridge: an answer older than the conversation held does not turn it" {
+  let (host, b, settle) = atb_open("completed", 1720000100)
+  atb_go(b, settle, "t_1")
+  atb_detail(host, settle, "t_1", "completed", 1720000500)
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::ArchiveTask("t_1"))))
+  settle()
+  debug_assert(host.respond("POST", ATB_BASE + "t_1/archive", 200, fc_task("t_1", "archived", 1720000400)), "archived, before the conversation's last change")
+  settle()
+  debug_assert(!atb_archived(b, "t_1"), "as the conversation says, till it is read again")
+  // (the read asked after it, not the stream still open)
+  debug_assert(host.respond("GET", ATB_BASE + "t_1?after_seq=", 200, "{\"group_id\":\"g_1\",\"id\":\"t_1\",\"kind\":\"agent_task\",\"status\":\"archived\",\"title\":\"Task t_1\",\"updated_at\":1720000600,\"after_seq\":2,\"messages\":[]}"), "asked again:" + waiting_paths(host))
+  settle()
+  debug_assert(atb_archived(b, "t_1"), "read again: archived")
+}

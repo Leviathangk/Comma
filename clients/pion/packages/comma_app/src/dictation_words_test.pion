@@ -1,0 +1,128 @@
+// The words a dictation hears live, in the composer that dictates (AiInputShell.tsx `ai-input-voice-preview`): in the
+// empty prompt's place, or under the words already there; there while it listens and while it transcribes; once it ends,
+// in the prompt. A composer let go takes its dictation with it, unless the same thread's is made again.
+// Old behavior: none were shown before it was over, and another thread's composer took the dictation over.
+
+import "comma_app_state"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn lwt_do(m : comma_app_state::AppModel, e : comma_app_state::DictationEvent) -> Unit {
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Dictate(e)))
+}
+
+fn lwt_shown(t : ui::Tester, words : String) -> Option[(Double, Double, Double, Double)] {
+  match t.query(view::Role::Status, label=words) { Some(n) => Some(n.rect); None => None }
+}
+
+fn lwt_drawn(t : ui::Tester, words : String) -> Int {
+  let mut n = 0
+  for s in drawn_words(t) { if s == words { n += 1 } }
+  n
+}
+
+test "live words: in the empty prompt's place as they are spoken, over the strip, then in the prompt" {
+  let m = comma_app_state::AppModel::new(chat=[said_msg("m1", "hello")], tasks=[])
+  let _fx = effects_of(m)
+  let t = cp_page(m)
+  t.click(view::Role::TextField, label=msg("chat_composer_placeholder"))
+  let mic = t.get(view::Role::Button, label=msg("ui_ai_voice_input")).rect
+  t.key(key_d, mods=ui::mod_ctrl)
+  lwt_do(m, comma_app_state::DictationEvent::Ticket)
+  t.run_for(300.0)
+  let strip = fn() { t.get(view::Role::Button, label=msg("ui_ai_cancel_voice_recording")).rect }
+  let foot = strip().1
+  let done = t.get(view::Role::Button, label=msg("ui_ai_confirm_voice_recording")).rect
+  debug_assert((done.0 + done.2 - mic.0 - mic.2).abs() < 0.6, "the strip ends where the microphone did: \{done.0 + done.2} \{mic.0 + mic.2}")
+  lwt_do(m, comma_app_state::DictationEvent::Heard("ship", false))
+  t.run_for(300.0)
+  let (_, y, _, h) = lwt_shown(t, "ship").unwrap_or((0.0, 0.0, 0.0, 0.0))
+  debug_assert(lwt_drawn(t, "ship") == 1 && h >= 40.0 && y + h <= strip().1, "drawn over the strip, two lines tall: \{y} \{h} \{strip().1}")
+  debug_assert((strip().1 - foot).abs() < 0.6 && !shows(t, msg("chat_composer_placeholder")), "the strip keeps its place, the empty prompt has none: \{foot} \{strip().1}")
+  debug_assert(t.query(view::Role::TextField, label=msg("chat_composer_placeholder")) is None, "nor room for it over the words")
+  lwt_do(m, comma_app_state::DictationEvent::Heard("ship it now", false))
+  t.run_for(100.0)
+  debug_assert(lwt_drawn(t, "ship it now") == 1 && lwt_shown(t, "ship") is None, "they change as they are heard")
+  t.key(ui::key_enter)
+  t.run_for(100.0)
+  debug_assert(m.more.dictation.get() == comma_app_state::Dictation::Finishing("ship it now") && lwt_drawn(t, "ship it now") == 1 && shows(t, msg("ui_ai_transcribing")), "Enter confirms; there while it transcribes")
+  lwt_do(m, comma_app_state::DictationEvent::Transcribed("Ship it now."))
+  t.run_for(400.0)
+  debug_assert(cp_value(t) == "Ship it now." && lwt_shown(t, "ship it now") is None, "in the prompt, once: " + cp_value(t))
+  t.type_text("!")
+  debug_assert(cp_value(t) == "Ship it now.!", "typed on: " + cp_value(t))
+  t.dispose()
+}
+
+test "live words: under words already there; Escape takes them away and leaves those" {
+  let m = comma_app_state::AppModel::new(chat=[said_msg("m1", "hello")], tasks=[])
+  let _fx = effects_of(m)
+  let t = cp_page(m)
+  t.type_text("draft")
+  t.key(key_d, mods=ui::mod_ctrl)
+  lwt_do(m, comma_app_state::DictationEvent::Ticket)
+  lwt_do(m, comma_app_state::DictationEvent::Heard("spoken", false))
+  t.run_for(300.0)
+  let (_, fy, _, fh) = t.get(view::Role::TextField, label=msg("chat_composer_placeholder")).rect
+  let (_, y, _, h) = lwt_shown(t, "spoken").unwrap_or((0.0, 0.0, 0.0, 0.0))
+  let foot = t.get(view::Role::Button, label=msg("ui_ai_cancel_voice_recording")).rect.1
+  debug_assert(cp_value(t) == "draft" && y >= fy + fh && y + h <= foot, "the draft, the words, the strip: \{fy} \{fh} \{y} \{h} \{foot}")
+  t.key(ui::key_escape)
+  t.run_for(400.0)
+  debug_assert(m.more.dictation.get() == comma_app_state::Dictation::DictationIdle && cp_value(t) == "draft" && lwt_shown(t, "spoken") is None, "given up")
+  // (cut short: what was heard goes in after the draft, and it is said)
+  t.key(key_d, mods=ui::mod_ctrl)
+  lwt_do(m, comma_app_state::DictationEvent::Ticket)
+  lwt_do(m, comma_app_state::DictationEvent::Heard("words", false))
+  lwt_do(m, comma_app_state::DictationEvent::Stop)
+  lwt_do(m, comma_app_state::DictationEvent::TranscribeFailed("timeout"))
+  t.run_for(300.0)
+  debug_assert(cp_value(t) == "draft words" && (match m.ui.notice.get() { Some(n) => n.title; None => "" }) == msg("chat_dictation_interrupted"), "kept, and said: " + cp_value(t))
+  t.dispose()
+}
+
+test "a composer let go takes its dictation with it; the same thread's made again goes on with it" {
+  // (`both`: the new one is there before the old one goes)
+  for how in 0..<3 {
+    let same = how != 1
+    let both = how == 2
+    let m = comma_app_state::AppModel::new(chat=[said_msg("m1", "hello")], tasks=[])
+    let fx = effects_of(m)
+    let at = signals::signal(0)
+    let field = [ui::Field::new(), ui::Field::new()]
+    let t = ui::Tester::tree(fn(root : view::View) {
+      let layer = comma_ui::Layer::new()
+      comma_ui::layer_node(root, layer)
+      let composer = fn(b : view::View, i : Int) -> Unit {
+        let _ = compact_composer(b, field[i], fn(_w : String) { () }, placeholder="Words", model=m, thread=if same || i == 0 { "t-1" } else { "t-2" }, keeps_draft=false)
+      }
+      if both {
+        root.show(fn() { at.get() < 2 }, fn(b : view::View) -> Unit { composer(b, 0) })
+        root.show(fn() { at.get() > 0 }, fn(b : view::View) -> Unit { composer(b, 1) })
+      } else {
+        root.switch_by(fn() { at.get() }, composer)
+      }
+      let _ = root.box(fn(b : view::View) -> Unit {
+        let _ = b.width(view::Live::Is(Some(20.0))).height(view::Live::Is(Some(20.0))).says(view::Live::Is(Some(view::said(view::Role::Button, label="Go")))).on_press(fn() { at.set(at.untracked() + 1) })
+      })
+    }, w=720.0, h=300.0, theme=comma_ui::ui_theme, platform=0)
+    t.run_for(300.0)
+    t.click(view::Role::TextField, label="Words")
+    t.key(key_d, mods=ui::mod_ctrl)
+    lwt_do(m, comma_app_state::DictationEvent::Ticket)
+    lwt_do(m, comma_app_state::DictationEvent::Heard("mine", false))
+    t.run_for(100.0)
+    t.click(view::Role::Button, label="Go")
+    t.run_for(600.0)
+    if both {
+      debug_assert(dictation_face(m) == 1 && lwt_drawn(t, "mine") == 1, "the old one's still, both there")
+      t.click(view::Role::Button, label="Go")
+      t.run_for(600.0)
+    }
+    let gone = fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::CancelDictation))
+    debug_assert(gone != same && (dictation_face(m) == 1) == same && (lwt_drawn(t, "mine") == 1) == same, "same thread \{same}, both \{both}: given up \{gone}")
+    t.dispose()
+  }
+}

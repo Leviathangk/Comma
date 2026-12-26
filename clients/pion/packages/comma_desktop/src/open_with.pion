@@ -5,7 +5,9 @@
 // still lists it for the saved file, never another one in its place.
 
 extern "C" fn comma_open_with_apps(name : Ptr, is_path : Int, out_len : Ptr) -> Ptr
-extern "C" fn comma_open_with_open(path : Ptr, app : Ptr) -> Int
+extern "C" fn comma_open_with_start(id : Int, path : Ptr, app : Ptr) -> Int
+extern "C" fn comma_open_with_answer(id : Ptr) -> Int
+extern "C" fn comma_open_with_icon(app : Ptr, out_len : Ptr) -> Ptr
 extern "C" fn comma_open_with_free(p : Ptr) -> Unit
 
 ///|
@@ -21,13 +23,30 @@ pub struct OpenWithApp {
 /// The applications the system lists for a file named `name` (`saved`: a file on disk at `name`, read for what it is),
 /// the default first, at most 32 (native/open_with.c `COMMA_OPEN_WITH_MAX`).
 pub fn system_open_with_apps(name : String, saved~ : Bool = false) -> Array[OpenWithApp] {
-  let lb = ptr_alloc(8L)
-  ptr_write_i64(lb, 0L, 0L)
-  let p = comma_open_with_apps(name.as_cstr(), if saved { 1 } else { 0 }, lb)
-  let n = ptr_read_i64(lb, 0L)
-  ptr_free(lb)
-  let text = if ptr_is_null(p) { "" } else { let t = if n > 0L { bytes_from_ptr(p, n.to_int()).to_string() } else { "" }; comma_open_with_free(p); t }
+  let lb = unsafe { ptr_alloc(8L) }
+  unsafe { ptr_write_i64(lb, 0L, 0L) }
+  let p = unsafe { comma_open_with_apps(name.as_cstr(), if saved { 1 } else { 0 }, lb) }
+  let n = unsafe { ptr_read_i64(lb, 0L) }
+  unsafe { ptr_free(lb) }
+  let text = if ptr_is_null(p) { "" } else { let t = if n > 0L { unsafe { bytes_from_ptr(p, n.to_int()) }.to_string() } else { "" }; unsafe { comma_open_with_free(p) }; t }
   open_with_lines(text)
+}
+
+///|
+/// Application `app`'s own icon (an id `system_open_with_apps` gave) as a PNG 48 pixels a side, as Finder shows it;
+/// empty where the system has none to give (every system but macOS). On the main thread only: empty on any other.
+pub fn system_open_with_icon(app : String) -> Bytes {
+  let lb = unsafe { ptr_alloc(8L) }
+  unsafe { ptr_write_i64(lb, 0L, 0L) }
+  let p = unsafe { comma_open_with_icon(app.as_cstr(), lb) }
+  let n = unsafe { ptr_read_i64(lb, 0L) }
+  unsafe { ptr_free(lb) }
+  if ptr_is_null(p) {
+    return Bytes::new(0)
+  }
+  let png = if n > 0L { unsafe { bytes_from_ptr(p, n.to_int()) } } else { Bytes::new(0) }
+  unsafe { comma_open_with_free(p) }
+  png
 }
 
 ///|
@@ -53,18 +72,126 @@ pub fn open_with_lines(text : String) -> Array[OpenWithApp] {
 }
 
 ///|
-/// The saved file at `path` handed to application `app` (an id `system_open_with_apps` gave) while the system lists it
-/// for that file: whether the system took it.
-pub fn system_open_with(path : String, app : String) -> Bool {
-  comma_open_with_open(path.as_cstr(), app.as_cstr()) != 0
+/// What the system made of a file handed to an application (native/open_with.c `OW_*`): taken; refused, or listed for the
+/// file no more; no application listed for it at all (its default asked for).
+#derive(Eq)
+pub enum OpenAnswer {
+  OpenTaken
+  OpenRefused
+  OpenNoneListed
 }
 
 ///|
-/// The saved file at `path` opened by the system's default application for it (fileDownloads.ts `openDownload`): where
-/// the system lists none, its `file:` address handed to the system. Whether the system took it.
-pub fn system_open_default(path : String) -> Bool {
-  let apps = system_open_with_apps(path, saved=true)
-  if apps.length() > 0 && system_open_with(path, apps[0].id) { true } else { hostapi::open_url(file_url(path)) }
+/// A saved file to hand to an application: this open's number, the file's path, the application's id ("": the system's
+/// default for it).
+pub enum OpenFileCmd {
+  OpenFile(Int, String, String)
+}
+
+///|
+/// How the open with that number ended.
+pub enum OpenFileEv {
+  OpenedFile(Int, OpenAnswer)
+}
+
+// How long an open is waited for: past it the file is said not opened, so nothing stays "Opening…". An application is
+// up well within it; what the system answers later is let go.
+let OPEN_FILE_WAIT_MS : Int64 = 60000L
+
+// How often the answers are looked for while an open is under way.
+let OPEN_FILE_LOOK_MS : Int64 = 50L
+
+///|
+/// The system's side of the opens: `start` one (its number, the path, the application), never waiting for it: whether an
+/// answer is to come; `answer` the next that came; `now_ms` a monotonic clock.
+pub struct OpenFilePorts {
+  start : (Int, String, String) -> Bool
+  answer : () -> Option[(Int, OpenAnswer)]
+  now_ms : () -> Int64
+}
+
+///|
+/// This system's (native/open_with.c).
+pub fn system_open_file_ports() -> OpenFilePorts {
+  OpenFilePorts::{
+    start: fn(id : Int, path : String, app : String) { unsafe { comma_open_with_start(id, path.as_cstr(), app.as_cstr()) } != 0 },
+    answer: fn() {
+      let at = unsafe { ptr_alloc(8L) }
+      unsafe { ptr_write_i64(at, 0L, 0L) }
+      let a = unsafe { comma_open_with_answer(at) }
+      // (an int32 at its start, the rest nought: every system Comma runs on is little-endian)
+      let id = unsafe { ptr_read_i64(at, 0L) }.to_int()
+      unsafe { ptr_free(at) }
+      match a {
+        0 => None
+        1 => Some((id, OpenAnswer::OpenTaken))
+        3 => Some((id, OpenAnswer::OpenNoneListed))
+        _ => Some((id, OpenAnswer::OpenRefused))
+      }
+    },
+    now_ms: qc_mono_ms,
+  }
+}
+
+///|
+/// The opens under way (a worker thread's; `openFileWithApplication`'s promises in the Electron client): each started at
+/// once whatever the others are at, and told once, by the system's answer or as refused after `OPEN_FILE_WAIT_MS`.
+pub struct OpenFiles {
+  ports : OpenFilePorts
+  emit : (OpenFileEv) -> Unit
+  // (each open's number, and when it is waited for no more)
+  waiting : Array[(Int, Int64)]
+}
+
+pub fn OpenFiles::new(ports : OpenFilePorts, emit : (OpenFileEv) -> Unit) -> OpenFiles {
+  OpenFiles::{ ports, emit, waiting: [] }
+}
+
+pub fn OpenFiles::open(self : OpenFiles, cmd : OpenFileCmd) -> Unit {
+  match cmd {
+    OpenFileCmd::OpenFile(id, path, app) => {
+      self.waiting.push((id, (self.ports.now_ms)() + OPEN_FILE_WAIT_MS))
+      if !(self.ports.start)(id, path, app) {
+        self.over(id, OpenAnswer::OpenRefused)
+      }
+    }
+  }
+}
+
+fn OpenFiles::over(self : OpenFiles, id : Int, answer : OpenAnswer) -> Unit {
+  for i, o in self.waiting {
+    if o.0 == id {
+      let _ = self.waiting.remove(i)
+      (self.emit)(OpenFileEv::OpenedFile(id, answer))
+      return
+    }
+  }
+}
+
+///|
+/// What came since told, then what is waited for no more; how long until the next look is due (ms).
+pub fn OpenFiles::look(self : OpenFiles) -> Int64 {
+  while (self.ports.answer)() is Some((id, answer)) {
+    self.over(id, answer)
+  }
+  let now = (self.ports.now_ms)()
+  while self.waiting.length() > 0 && self.waiting[0].1 <= now {
+    self.over(self.waiting[0].0, OpenAnswer::OpenRefused)
+  }
+  if self.waiting.length() > 0 { OPEN_FILE_LOOK_MS } else { 3600000L }
+}
+
+///|
+/// The opens' thread, until its worker is closed: it waits for no application then, so neither does the app's exit.
+pub fn open_files_loop(ctx : ui::WorkerCtx[OpenFileCmd, OpenFileEv], ports : OpenFilePorts) -> Unit {
+  let o = OpenFiles::new(ports, fn(ev : OpenFileEv) { ctx.emit(ev) })
+  while true {
+    match ctx.cmds.recv_timeout(o.look()) {
+      Ok(Some(asked)) => o.open(asked.1)
+      Ok(None) => return
+      Err(_) => ()
+    }
+  }
 }
 
 ///|

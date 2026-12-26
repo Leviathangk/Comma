@@ -193,7 +193,11 @@ test "quick chat: the host's double tap on invar.hotkey opens Quick Chat through
 struct FakeOs {
   granted : Array[Int]
   denied : Array[Int]
-  mut notices : String
+  // (the system has no answer for these yet, or cannot give one)
+  unread : Array[Int]
+  mut opens : Bool
+  // (notifications: whether not answered yet, and the word)
+  notices : signals::Signal[(Bool, String)]
   mut loc_status : hostapi::PermissionStatus
   mut cal_status : hostapi::PermissionStatus
   mut loc_asked : Int
@@ -208,7 +212,9 @@ fn fake_os() -> FakeOs {
   FakeOs::{
     granted: [],
     denied: [],
-    notices: "default",
+    unread: [],
+    opens: true,
+    notices: signals::signal((false, "default")),
     loc_status: hostapi::PermissionStatus::NotDetermined,
     cal_status: hostapi::PermissionStatus::NotDetermined,
     loc_asked: 0,
@@ -223,7 +229,9 @@ fn fake_os() -> FakeOs {
 fn FakeOs::ports(self : FakeOs) -> OsPorts {
   OsPorts::{
     status: fn(k : hostapi::SystemPermission) {
-      if self.granted.contains(k.to_int()) {
+      if self.unread.contains(k.to_int()) {
+        hostapi::PermissionStatus::Unsupported
+      } else if self.granted.contains(k.to_int()) {
         hostapi::PermissionStatus::Granted
       } else if self.denied.contains(k.to_int()) {
         hostapi::PermissionStatus::Denied
@@ -233,13 +241,13 @@ fn FakeOs::ports(self : FakeOs) -> OsPorts {
     },
     request: fn(k : hostapi::SystemPermission) {
       self.prompted.push(k.to_int())
-      true
+      self.opens
     },
     open_settings: fn(k : hostapi::SystemPermission) {
       self.panes.push(k.to_int())
-      true
+      self.opens
     },
-    notices: fn() { self.notices },
+    notices: fn() { self.notices.get() },
     notices_ask: fn() { true },
     notices_settings: fn() { true },
     location_status: fn() { self.loc_status },
@@ -263,29 +271,28 @@ fn FakeOs::ports(self : FakeOs) -> OsPorts {
 test "grants: read from the system into the onboarding's step and Settings › Permissions, never made up" {
   let b = signed_in_bridge()
   let sys = fake_os()
-  sys.granted.push(hostapi::SystemPermission::Accessibility.to_int())
-  sys.denied.push(hostapi::SystemPermission::ScreenRecording.to_int())
+  sys.granted.push(hostapi::SystemPermission::Microphone.to_int())
+  sys.denied.push(hostapi::SystemPermission::Camera.to_int())
   let o = install_os_system(b, ports=sys.ports(), mac=true)
   let hp = signals::untracked(fn() { b.model.host_permissions.get() })
-  debug_assert(hp.available && hp.accessibility == comma_app_state::PermStatus::PermGranted && hp.screen_recording == comma_app_state::PermStatus::PermDenied && hp.notifications == comma_app_state::PermStatus::PermUnknown, "the TCC answers as the system gives them (#6866's two PermUnknown rows)")
+  debug_assert(hp.available && hp.microphone == comma_app_state::PermStatus::PermGranted && hp.camera == comma_app_state::PermStatus::PermDenied && hp.notifications == comma_app_state::PermStatus::PermUnknown, "the TCC answers as the system gives them (#6866's two PermUnknown rows)")
   let pref = fn(id : String) { signals::untracked(fn() { b.model.pref("permission." + id, "") }) }
-  debug_assert(pref("computerUse") == "" && pref("microphone") == "" && pref("notifications") == "", "a row says granted only where the system grants all of it")
-  // (Screen Recording granted in System Settings, then Comma back in front)
-  sys.granted.push(hostapi::SystemPermission::ScreenRecording.to_int())
+  debug_assert(pref("microphone") == "true" && pref("camera") == "" && pref("notifications") == "" && pref("computerUse") == "", "a row says granted only where the system grants it")
+  // (the camera granted in System Settings, then Comma back in front)
+  sys.granted.push(hostapi::SystemPermission::Camera.to_int())
   sys.denied.clear()
-  sys.notices = "granted"
+  sys.notices.set((false, "granted"))
   o.refresh()
-  debug_assert(pref("computerUse") == "true" && pref("notifications") == "true" && o.reads == 2, "read again: both rows granted")
+  debug_assert(pref("camera") == "true" && pref("notifications") == "true" && o.reads == 2, "read again: both rows granted")
 }
 
 test "grants: Allow asks the system's own prompt where never asked, its settings pane once refused" {
   let b = signed_in_bridge()
   let sys = fake_os()
-  sys.denied.push(hostapi::SystemPermission::Accessibility.to_int())
+  sys.denied.push(hostapi::SystemPermission::Camera.to_int())
   let o = install_os_system(b, ports=sys.ports(), mac=true)
-  // (the onboarding's grant step)
-  debug_assert(o.effect(comma_app_state::Effect::RequestHostPermission("accessibility")) && sys.panes == [hostapi::SystemPermission::Accessibility.to_int()] && sys.prompted.length() == 0, "refused before: its pane")
-  debug_assert(o.request("screenRecording") && sys.prompted == [hostapi::SystemPermission::ScreenRecording.to_int()], "never asked: the system's prompt")
+  debug_assert(o.effect(comma_app_state::Effect::RequestHostPermission("camera")) && sys.panes == [hostapi::SystemPermission::Camera.to_int()] && sys.prompted.length() == 0, "refused before: its pane")
+  debug_assert(o.request("microphone") && sys.prompted == [hostapi::SystemPermission::Microphone.to_int()], "never asked: the system's prompt")
   debug_assert(o.request("location") && sys.loc_asked == 1 && sys.urls.length() == 0, "location NotDetermined: asks the system's own prompt")
   sys.loc_status = hostapi::PermissionStatus::Denied
   debug_assert(o.request("location") && sys.urls.length() == 1, "location Denied: opens its System Settings pane")
@@ -330,14 +337,103 @@ test "grants: async permission_changed system event refreshes permissions withou
   t.frame(ms=16.0)
   debug_assert(oss[0].reads == 1 && oss[0].microphone == comma_app_state::PermStatus::PermUnknown, "initial read")
   sys.granted.push(hostapi::SystemPermission::Microphone.to_int())
-  sys.granted.push(hostapi::SystemPermission::Accessibility.to_int())
   t.post(hostapi::system_channel, "{\"permission_changed\":0}")
   t.frame(ms=16.0)
   debug_assert(oss[0].reads >= 2, "permission_changed triggered refresh")
   debug_assert(oss[0].microphone == comma_app_state::PermStatus::PermGranted, "microphone updated asynchronously")
   debug_assert(signals::untracked(fn() { b.model.pref("permission.microphone", "") }) == "true", "Settings › Permissions row refreshed")
-  debug_assert(signals::untracked(fn() { b.model.host_permissions.get() }).accessibility == comma_app_state::PermStatus::PermGranted, "host_permissions updated")
+  debug_assert(signals::untracked(fn() { b.model.host_permissions.get() }).microphone == comma_app_state::PermStatus::PermGranted, "host_permissions updated")
   t.dispose()
+}
+
+test "P-607 grants: not answered yet is being read, then not readable; an answer is kept over a read that fails" {
+  let b = signed_in_bridge()
+  let sys = fake_os()
+  let (mic, cam) = (hostapi::SystemPermission::Microphone.to_int(), hostapi::SystemPermission::Camera.to_int())
+  for k in [mic, cam] {
+    sys.unread.push(k)
+  }
+  sys.notices.set((true, "unknown"))
+  let t = ui::Tester::tree(fn(root : view::View) { install_os_system(b, ports=sys.ports(), mac=true).follow(root) })
+  t.frame(ms=16.0)
+  let hp = fn() { signals::untracked(fn() { b.model.host_permissions.get() }) }
+  let all = fn(s : comma_app_state::PermStatus) { let h = hp(); h.notifications == s && h.microphone == s && h.camera == s }
+  debug_assert(all(comma_app_state::PermStatus::PermChecking), "before the first answer")
+  t.run_for(4000.0)
+  debug_assert(all(comma_app_state::PermStatus::PermChecking), "still waited for")
+  t.run_for(1500.0)
+  debug_assert(all(comma_app_state::PermStatus::PermUnreadable), "no answer came: not readable")
+  sys.unread.clear()
+  sys.granted.push(mic)
+  t.post(hostapi::system_channel, "{\"permission_changed\":0}")
+  t.frame(ms=16.0)
+  debug_assert(hp().microphone == comma_app_state::PermStatus::PermGranted && hp().camera == comma_app_state::PermStatus::PermUnknown, "a late answer is still taken")
+  sys.unread.push(mic)
+  sys.unread.push(cam)
+  t.post(hostapi::system_channel, "{\"permission_changed\":0}")
+  t.frame(ms=16.0)
+  debug_assert(hp().microphone == comma_app_state::PermStatus::PermGranted && hp().camera == comma_app_state::PermStatus::PermUnknown, "a read that fails keeps the last answer")
+  sys.notices.set((false, "unknown"))
+  t.frame(ms=16.0)
+  debug_assert(hp().notifications == comma_app_state::PermStatus::PermUnreadable, "the system cannot say")
+  t.dispose()
+}
+
+test "P-607 grants: the notifications prompt answered with Comma in front all along is seen at once" {
+  let b = signed_in_bridge()
+  let sys = fake_os()
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let o = install_os_system(b, ports=sys.ports(), mac=true)
+    b.on_shell(fn(e : comma_app_state::Effect) { let _ = o.effect(e) })
+    o.follow(root)
+  })
+  t.frame(ms=16.0)
+  let pending = fn() { signals::untracked(fn() { b.model.pref("permissionPending", "") }) }
+  let hp = fn() { signals::untracked(fn() { b.model.host_permissions.get() }) }
+  b.act(comma_app_state::AppAction::RequestHostPermission("notifications"))
+  t.frame(ms=16.0)
+  debug_assert(pending() == "notifications" && hp().notifications == comma_app_state::PermStatus::PermUnknown, "asked")
+  sys.notices.set((false, "denied"))
+  t.frame(ms=16.0)
+  debug_assert(pending() == "" && hp().notifications == comma_app_state::PermStatus::PermDenied, "refused: told")
+  sys.notices.set((false, "granted"))
+  t.frame(ms=16.0)
+  debug_assert(hp().notifications == comma_app_state::PermStatus::PermGranted && signals::untracked(fn() { b.model.pref("permission.notifications", "") }) == "true", "allowed: told")
+  // (another grant's wait is not theirs to end)
+  b.act(comma_app_state::AppAction::RequestHostPermission("camera"))
+  sys.notices.set((false, "denied"))
+  t.frame(ms=16.0)
+  debug_assert(pending() == "camera", "the other still waits")
+  // (read on demand, through the bridge)
+  sys.granted.push(hostapi::SystemPermission::Camera.to_int())
+  b.act(comma_app_state::AppAction::ReadHostPermissions)
+  t.frame(ms=16.0)
+  debug_assert(pending() == "" && hp().camera == comma_app_state::PermStatus::PermGranted, "read again as asked")
+  t.dispose()
+}
+
+test "P-607 grants: whether a grant's prompt or settings opened is told, each time" {
+  let b = signed_in_bridge()
+  let sys = fake_os()
+  sys.denied.push(hostapi::SystemPermission::Camera.to_int())
+  let o = install_os_system(b, ports=sys.ports(), mac=true)
+  b.on_shell(fn(e : comma_app_state::Effect) { let _ = o.effect(e) })
+  let told = fn(id : String) {
+    let mut out = (0, true)
+    for a in signals::untracked(fn() { b.model.host_permission_asked.get() }) {
+      if a.id == id {
+        out = (a.times, a.opened)
+      }
+    }
+    out
+  }
+  b.act(comma_app_state::AppAction::RequestHostPermission("microphone"))
+  debug_assert(told("microphone") == (1, true), "opened")
+  sys.opens = false
+  b.act(comma_app_state::AppAction::RequestHostPermission("microphone"))
+  b.act(comma_app_state::AppAction::RequestHostPermission("microphone"))
+  b.act(comma_app_state::AppAction::RequestHostPermission("camera"))
+  debug_assert(told("microphone") == (3, false) && told("camera") == (1, false), "not opened: each time told")
 }
 
 test "dock: shown or hidden as Show in Dock says, set only when it changes" {
@@ -2473,7 +2569,7 @@ test "R4: LocateCard Always preserves native CLLocation.timestamp in next POST, 
     _ => panic("expected CardResult with native sample timestamp")
   }
 
-  // 2. Helper worker failure: DeskHost MUST NOT mark active before worker confirmation, and MUST revert on failure!
+  // 2. Helper worker failure: DeskHost MUST NOT mark active before worker confirmation; what the person chose stays on failure.
   let b = signed_in_bridge()
   let (worker, ctx) : (ui::Worker[DeskCmd, DeskEv], ui::WorkerCtx[DeskCmd, DeskEv]) = ui::Worker::pair()
   let book = script_book([], [])
@@ -2487,20 +2583,20 @@ test "R4: LocateCard Always preserves native CLLocation.timestamp in next POST, 
   desk.set_show_in_notch(true)
   // Before worker replies, neither helper is falsely marked active!
   debug_assert(desk.airdrop_active_key == "" && desk.notch_active_prog == "", "never falsely active before worker confirmation")
-  // Worker reports startup failure -> toggles revert honestly to false!
+  // Worker reports startup failure -> neither is active, both choices stay.
   ctx.emit(DeskEv::AirDropResult("", false))
   ctx.emit(DeskEv::NotchResult("", false))
   let t = ui::Tester::tree(fn(_r : view::View) { () })
   t.frame(ms=16.0)
   debug_assert(signals::untracked(fn() { desk.prefs.get().show_in_airdrop }), "AirDrop start failure leaves Show in AirDrop as set: it also keeps the local network receiver")
-  debug_assert(!signals::untracked(fn() { desk.prefs.get().show_in_notch }), "Notch start failure reverts show_in_notch to false")
+  debug_assert(signals::untracked(fn() { desk.prefs.get().show_in_notch }), "Notch start failure leaves Show in Notch as set")
   debug_assert(desk.airdrop_active_key == "" && desk.notch_active_prog == "", "failed helpers stay inactive")
   worker.close()
   t.dispose()
 }
 
-test "P1-148 R5: missing helper after probe and nonexistent/early-exit helper fail closed (never active, toggles revert)" {
-  // 1. Probed helpers missing -> toggling AirDrop / Notch on fails closed immediately without entering active.
+test "P1-148 R5: missing helper after probe and nonexistent/early-exit helper are never active, and leave the choices as set" {
+  // 1. Probed helpers missing -> toggling AirDrop / Notch on never enters active.
   let b = signed_in_bridge()
   let (worker, ctx) : (ui::Worker[DeskCmd, DeskEv], ui::WorkerCtx[DeskCmd, DeskEv]) = ui::Worker::pair()
   let book = script_book([], [])
@@ -2517,9 +2613,9 @@ test "P1-148 R5: missing helper after probe and nonexistent/early-exit helper fa
   debug_assert(desk.airdrop_active_key == "" && desk.airdrop_pending_key == "", "missing opendropkit must never enter active/pending")
   debug_assert(desk.notch_active_prog == "" && desk.notch_pending_prog == "", "missing NotchHost must never enter active/pending")
   debug_assert(signals::untracked(fn() { desk.prefs.get().show_in_airdrop }), "missing opendropkit leaves show_in_airdrop as set")
-  debug_assert(!signals::untracked(fn() { desk.prefs.get().show_in_notch }), "missing NotchHost reverts show_in_notch pref")
+  debug_assert(signals::untracked(fn() { desk.prefs.get().show_in_notch }), "missing NotchHost leaves show_in_notch as set")
   debug_assert(signals::untracked(fn() { b.model.pref_on("showInAirDrop", false) }), "missing opendropkit leaves model showInAirDrop as set")
-  debug_assert(!signals::untracked(fn() { b.model.pref_on("showInNotch", false) }), "missing NotchHost reverts model showInNotch")
+  debug_assert(signals::untracked(fn() { b.model.pref_on("showInNotch", false) }), "missing NotchHost leaves model showInNotch as set")
   worker.close()
   let mut saw_launch = false
   while true {
@@ -2533,7 +2629,7 @@ test "P1-148 R5: missing helper after probe and nonexistent/early-exit helper fa
   }
   debug_assert(!saw_launch, "missing helpers must not spawn")
 
-  // 2. Real desk_step with nonexistent helper paths -> returns false, emits AirDropResult/NotchResult(_, false), reverts toggles.
+  // 2. Real desk_step with nonexistent helper paths -> returns false, emits AirDropResult/NotchResult(_, false), toggles as set.
   let b2 = signed_in_bridge()
   let (w2, ctx2) : (ui::Worker[DeskCmd, DeskEv], ui::WorkerCtx[DeskCmd, DeskEv]) = ui::Worker::pair()
   let book2 = script_book([], [])
@@ -2569,7 +2665,7 @@ test "P1-148 R5: missing helper after probe and nonexistent/early-exit helper fa
   t.frame(ms=16.0)
   debug_assert(desk2.airdrop_active_key == "" && desk2.notch_active_prog == "", "nonexistent helper exec failure never marks active")
   debug_assert(signals::untracked(fn() { desk2.prefs.get().show_in_airdrop }), "nonexistent opendropkit leaves show_in_airdrop as set")
-  debug_assert(!signals::untracked(fn() { desk2.prefs.get().show_in_notch }), "nonexistent NotchHost reverts show_in_notch")
+  debug_assert(signals::untracked(fn() { desk2.prefs.get().show_in_notch }), "nonexistent NotchHost leaves show_in_notch as set")
 
   // 3. Real readiness ack -> enters active and stays on.
   let ok_probe = comma_protocol::encode(json::Json::Array([
@@ -2598,8 +2694,8 @@ test "Windows sound playback uses native WinMM PlaySoundW instead of spawning Po
   debug_assert(mac_cmd.length() == 3 && mac_cmd[0] == "/bin/sh" && mac_cmd[2].contains("afplay"), "macOS play_command uses afplay")
   let linux_cmd = play_command(DesktopOs::Linux, "/tmp/notification.wav")
   debug_assert(linux_cmd.length() == 3 && linux_cmd[0] == "/bin/sh" && linux_cmd[2].contains("paplay"), "Linux play_command uses paplay")
-  debug_assert(comma_audio_play_wav("".as_cstr()) == 0, "empty path returns 0 safely")
-  debug_assert(comma_audio_play_wav("C:\\nonexistent\\comma_missing_sound.wav".as_cstr()) == 0, "missing WAV returns 0 without default beep or crash")
+  debug_assert(unsafe { comma_audio_play_wav("".as_cstr()) } == 0, "empty path returns 0 safely")
+  debug_assert(unsafe { comma_audio_play_wav("C:\\nonexistent\\comma_missing_sound.wav".as_cstr()) } == 0, "missing WAV returns 0 without default beep or crash")
 }
 
 test "Location worker distinguishes permission denial from transient failures" {

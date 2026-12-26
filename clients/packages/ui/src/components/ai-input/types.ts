@@ -19,7 +19,8 @@ export type AiInputAttachmentType =
   | "file"
   | "quote"
   | "snippet"
-  | "selection";
+  | "selection"
+  | "whiteboard";
 
 /**
  * Where an attachment is in its upload. Image and video tiles show this on

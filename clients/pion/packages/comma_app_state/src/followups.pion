@@ -114,10 +114,16 @@ pub struct ReplyTarget {
 /// not held then, itself a reply to one before it). Open from the reply chosen (`SetReplyTarget`) till it is closed (`ClearReplyTarget`): the
 /// first send in it answers the message picked (`reply_target`), which that send takes; where the conversation shows
 /// the thread, it stays open and later sends answer its newest committed message (`AppModel::take_reply_to`).
+/// `advance`: opened in place of the thread before it, the two sliding past each other; `progress`: which of how many
+/// cards waiting for the person this one is, answered one after another; `touched`: the person pressed, typed or sent
+/// in it since it opened (replyThread.ts `ReplyThreadSelection`).
 #derive(Eq)
 pub struct ReplyThread {
-  thread : String
-  anchor : String
+  pub thread : String
+  pub anchor : String
+  pub advance : Bool
+  pub progress : Option[(Int, Int)]
+  pub touched : Bool
 }
 
 ///|
@@ -452,7 +458,8 @@ pub struct NewTaskDevice {
 
 ///|
 /// What can run a new Task on one of the account's own computers (`runsOf`, NewStationTaskDialog.tsx): each of its
-/// station's profiles with each model it offers (its own default when it lists none), keyed `<profile>\t<model>`.
+/// station's profiles with each model it offers (its own default when it lists none), keyed `<profile>\t<model>`, and
+/// the reasoning efforts it can be run with (`stationRunEfforts`; none: its default alone).
 #derive(Eq)
 pub struct NewTaskComputerRun {
   key : String
@@ -460,6 +467,7 @@ pub struct NewTaskComputerRun {
   profile_name : String
   runtime : String
   model : String
+  efforts : Array[String]
 }
 
 ///|
@@ -673,9 +681,24 @@ fn AppModel::followups(self : AppModel, a : AppAction) -> Array[Effect] {
         // `{ rootId: threadRootOf(message), targetId }`)
         signals::batch(fn() {
           self.reply_target.set(Some(t))
-          self.reply_thread.set(Some(ReplyThread::{ thread: t.thread, anchor: t.message_id }))
+          self.reply_thread.set(Some(ReplyThread::{ thread: t.thread, anchor: t.message_id, advance: false, progress: None, touched: false }))
         })
       }
+      none
+    }
+    AppAction::OpenCardThread(t, progress, advance) => {
+      // (a card waiting for the person, answered in its message's thread over the conversation: ChatTaskDock.tsx
+      // `openReplyThread`)
+      if t.thread != "" && self.can_reply_to(t.thread, t.message_id) {
+        signals::batch(fn() {
+          self.reply_target.set(Some(t))
+          self.reply_thread.set(Some(ReplyThread::{ thread: t.thread, anchor: t.message_id, advance, progress, touched: false }))
+        })
+      }
+      none
+    }
+    AppAction::ReplyThreadTouched(thread) => {
+      self.reply_touched(thread)
       none
     }
     AppAction::ClearReplyTarget => {
@@ -840,8 +863,18 @@ fn AppModel::followups(self : AppModel, a : AppAction) -> Array[Effect] {
       self.maybe_fallback_auto_computer()
       none
     }
-    AppAction::NewTaskComputerRun(key) => {
-      self.new_task_computer_pick.set(key)
+    AppAction::NewTaskComputerRun(key, effort) => self.choose_computer_run(key, effort)
+    AppAction::NewTaskStationRunsRestore(runs) => {
+      if signals::untracked(fn() { self.new_task_station_runs.get() }) != runs {
+        self.new_task_station_runs.set(runs)
+      }
+      none
+    }
+    AppAction::NewTaskSandboxRun(key, effort) => self.choose_sandbox_run(key, effort)
+    AppAction::NewTaskSandboxRunRestore(key, effort) => {
+      if signals::untracked(fn() { self.new_task_sandbox_run.get() }) != (key, effort) {
+        self.new_task_sandbox_run.set((key, effort))
+      }
       none
     }
     AppAction::NewTaskComputerDevices(ds) => {
@@ -934,7 +967,7 @@ fn AppModel::forget_followups(self : AppModel) -> Unit {
   self.new_task_auto_computer = ""
   self.new_task_exhausted_auto.clear()
   self.new_task_computer.set(new_task_computer_none)
-  self.new_task_computer_pick.set("")
+  self.new_task_station_runs.set([])
   self.new_task_computer_devices.set([])
 }
 
@@ -2655,6 +2688,8 @@ pub fn AppModel::take_reply_to(self : AppModel, thread : String) -> Option[Strin
         // (where no layer shows the thread, nothing would say it is still open, nor close it: the reply is one send's)
         if self.reply_layers.untracked().get(thread).unwrap_or(0) == 0 {
           self.reply_thread.set(None)
+        } else {
+          self.reply_touched(thread)
         }
       })
       return Some(t.message_id)
@@ -2675,6 +2710,30 @@ pub fn AppModel::reply_thread_open(self : AppModel, thread : String) -> Option[(
       Some((rt.anchor, match roots.get(rt.anchor) { Some(r) => r; None => rt.anchor }))
     }
     _ => None
+  }
+}
+
+///|
+/// The root of the thread message `id` is in, as the conversation says it now: itself where none is said (tracked).
+pub fn AppModel::reply_root_of(self : AppModel, id : String) -> String {
+  reply_roots(self.more.chat_replies.get(), self.more.chat_senders.get()).get(id).unwrap_or(id)
+}
+
+///|
+/// The reply thread open on `thread` as it was opened, none where none is (read where it is called: tracked).
+pub fn AppModel::reply_thread_said(self : AppModel, thread : String) -> Option[ReplyThread] {
+  match self.reply_thread.get() {
+    Some(rt) if rt.thread == thread => Some(rt)
+    _ => None
+  }
+}
+
+// (the person acted in `thread`'s reply thread: what is open there is theirs from here on, no more the one that took
+// over from another)
+fn AppModel::reply_touched(self : AppModel, thread : String) -> Unit {
+  match signals::untracked(fn() { self.reply_thread_said(thread) }) {
+    Some(rt) if !rt.touched => self.reply_thread.set(Some(ReplyThread::{ ..rt, touched: true }))
+    _ => ()
   }
 }
 
@@ -2708,14 +2767,25 @@ fn AppModel::reply_of_thread(self : AppModel, thread : String) -> Bool {
 }
 
 ///|
+/// The message that stands at a conversation's end for its Agent's requests whose reply has not come: no message of the
+/// server's.
+pub let requests_tail : String = "card:requests"
+
+///|
 /// Whether message `id` of `thread` is one to reply to (replyThread.ts `canReplyTo`: a committed message, one the owner
 /// has an id for): never the reply streaming in, a send not yet taken (its row under its own `client_request_id`,
 /// or joined to its thread by what it answers alone) nor one that failed. Read where it is called (untracked).
 pub fn AppModel::can_reply_to(self : AppModel, thread : String, id : String) -> Bool {
-  if id == "" || id.starts_with("draft:") {
+  if id == "" || id.starts_with("draft:") || id == requests_tail {
     return false
   }
   signals::untracked(fn() {
+    // (nor any in an archived Task (`canReply`))
+    if self.task_archived(thread) {
+      return false
+    }
+    // (nor what the Task was delegated for: said in Home, no message of the Task's (`state.messages`))
+    for x in self.task_origin(thread) { if x.id == id { return false } }
     for r in self.sent_rows_of(thread) {
       if r.0 == id && r.1 == id {
         return false

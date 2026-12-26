@@ -1,0 +1,278 @@
+// Who drives a computer's screen an Agent uses, in its panel (ScreenStreamPanel.tsx `showAgentControlBar`,
+// `humanTakeover`, `returnToAgent`; DeviceScreenPanel.tsx `useScreenAgentControlReturn`): the strip under the toolbar in
+// place of Watch and Control, Take control and Return to agent, what the conversation it belongs to is told, and the
+// same in a window of its own.
+
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn sac_facts(agent : Option[Bool], takeover~ : Bool = false, phone~ : Bool = false, can~ : Bool = true) -> ScreenFacts {
+  ScreenFacts::{ ..screen_facts_none(), agent, takeover, phone, can_control: can }
+}
+
+fn sac_button(t : ui::Tester, name : String) -> Bool {
+  t.query(view::Role::Button, label=msg(name)) is Some(_)
+}
+
+fn sac_bar(t : ui::Tester, name : String) -> Bool {
+  t.query(view::Role::Toolbar, label=msg(name)) is Some(_)
+}
+
+// (a live screen's panel, its place in the sidebar of `m`)
+fn sac_rig(sc : ScriptedScreen, screen : String, task~ : String = "", host~ : String = "", apps~ : Array[String] = no_apps(), m~ : comma_app_state::AppModel = comma_app_state::AppModel::new(tasks=[])) -> ui::Tester {
+  sc.now.set(ScreenNow::ScreenLive)
+  let t = screen_rig(sc, task, screen~, host~, apps~, m~, w=720.0, h=480.0)
+  t.set_a11y(true)
+  t.run_for(200.0)
+  t
+}
+
+// (what each conversation was told, and how many Watch or Control had been said to the host by then)
+fn sac_told(sc : ScriptedScreen, m : comma_app_state::AppModel) -> Array[(String, String, Int)] {
+  let told : Array[(String, String, Int)] = []
+  m.on_effect(fn(e : comma_app_state::Effect) {
+    if e is comma_app_state::Effect::SendDirect(thread, words, _, _) { told.push((thread, words, sc.chosen.length())) }
+  })
+  told
+}
+
+test "screen agent strip: shown while an Agent uses a computer's screen or a person's phone, or the person took it over, in place of Watch and Control" {
+  for screen in ["display", "app", "android:R5CT"] {
+    let sc = scripted_screen()
+    let phone = screen == "android:R5CT"
+    sc.facts.set(sac_facts(None, phone~))
+    let t = sac_rig(sc, screen)
+    debug_assert(sac_button(t, "remote_screen_watch") && !sac_bar(t, "chat_browser_status_agent"), "no Agent: Watch and Control, no strip: " + screen)
+    sc.facts.set(sac_facts(Some(true), phone~))
+    t.run_for(200.0)
+    let bar = t.get(view::Role::Toolbar, label=msg("chat_browser_status_agent")).rect
+    debug_assert(bar.0 == 0.0 && bar.1 == 40.0 && bar.2 == 720.0 && bar.3 == 40.0, "across the panel, under the toolbar: \{bar.1} \{bar.2} \{bar.3}")
+    debug_assert(sac_button(t, "chat_browser_take_control") && !sac_button(t, "remote_screen_watch") && !sac_button(t, "remote_screen_control"), "Take control in place of Watch and Control: " + screen)
+    debug_assert(t.find(msg("remote_screen_agent_using")).is_none(), "not said twice: " + screen)
+    let mut seen = false
+    let inks : Array[Int64] = []
+    for i in 0..<16 {
+      ignore(i)
+      for d in t.drawn() {
+        if d.words == msg("chat_browser_status_agent") {
+          seen = d.words_look.weight == comma_tokens::weight_medium
+          if !inks.contains(d.ink) { inks.push(d.ink) }
+        }
+      }
+      t.run_for(100.0)
+    }
+    debug_assert(seen && inks.contains(comma_ui::colors().text_quaternary) && inks.length() > 1, "said medium, shining over text-quaternary: \{seen} \{inks.length()}")
+    sc.facts.set(sac_facts(Some(false), takeover=true, phone~))
+    t.run_for(200.0)
+    debug_assert(sac_bar(t, "chat_browser_status_human") && sac_button(t, "chat_browser_return_control") && !sac_button(t, "remote_screen_watch"), "taken over, the lease ended: Return to agent stays: " + screen)
+    sc.facts.set(sac_facts(Some(false), phone~))
+    t.run_for(200.0)
+    debug_assert(!sac_bar(t, "chat_browser_status_human") && sac_button(t, "remote_screen_watch"), "neither: Watch and Control again: " + screen)
+    t.dispose()
+  }
+  // A simulator has them on its stage; a Task's sandbox is only looked at: the line under the name says it instead.
+  for one in [("simulator:A", ""), ("android:emu-5554", ""), ("display", "task_1")] {
+    let sc = scripted_screen()
+    sc.facts.set(sac_facts(Some(true)))
+    let t = sac_rig(sc, one.0, task=one.1)
+    debug_assert(!sac_bar(t, "chat_browser_status_agent") && !sac_button(t, "chat_browser_take_control"), "no strip: " + one.0 + one.1)
+    debug_assert(t.find(msg("remote_screen_agent_using")).is_some(), "said under its name: " + one.0 + one.1)
+    t.dispose()
+  }
+  set_screen_view(None)
+}
+
+test "screen agent strip: Take control asks for Control; where the screen may not be driven it is off, Return to agent never" {
+  let sc = scripted_screen()
+  sc.facts.set(sac_facts(Some(true), can=false))
+  let t = sac_rig(sc, "display")
+  debug_assert(t.query(view::Role::Button, label=msg("chat_browser_take_control"), disabled=true) is Some(_), "off where it may not drive")
+  sc.facts.set(sac_facts(Some(true)))
+  t.run_for(100.0)
+  t.click(view::Role::Button, label=msg("chat_browser_take_control"))
+  debug_assert(sc.chosen == [true], "Control asked")
+  sc.facts.set(sac_facts(Some(true), takeover=true, can=false))
+  t.run_for(100.0)
+  debug_assert(sac_button(t, "chat_browser_return_control") && t.query(view::Role::Button, label=msg("chat_browser_return_control"), disabled=true) is None, "it can always be handed back")
+  t.dispose()
+  set_screen_view(None)
+}
+
+test "screen agent strip: Return to agent lets go of Control, then tells the conversation once; its draft stays" {
+  let sc = scripted_screen()
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let told = sac_told(sc, m)
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::SetDraft("home", "half a thought"))))
+  sc.facts.set(sac_facts(Some(true), takeover=true))
+  sc.control.set(true)
+  let t = sac_rig(sc, "display", m~)
+  t.click(view::Role::Button, label=msg("chat_browser_return_control"))
+  debug_assert(sc.chosen == [false], "Control let go of")
+  debug_assert(told == [("home", msg("remote_screen_returned_computer", args=[("name", msg("remote_screen_desktop"))]), 1)], "then the conversation told, once: \{told.length()}")
+  debug_assert(m.draft_for("home") == "half a thought", "the draft as it was")
+  sc.facts.set(sac_facts(Some(true)))
+  t.run_for(200.0)
+  debug_assert(sac_button(t, "chat_browser_take_control"), "the Agent's again")
+  t.dispose()
+  // An app's screen by its name, told to the conversation its tab was opened beside, not the one shown now.
+  let app = scripted_screen()
+  app.facts.set(sac_facts(Some(true), takeover=true))
+  let am = comma_app_state::AppModel::new(tasks=[])
+  let heard = sac_told(app, am)
+  let at = sac_rig(app, "app", host="t-main", apps=["Notes"], m=am)
+  at.click(view::Role::Button, label=msg("chat_browser_return_control"))
+  debug_assert(heard == [("t-main", msg("remote_screen_returned_computer", args=[("name", "Notes")]), 1)], "the app, to the conversation it stands beside: \{heard.length()}")
+  at.dispose()
+  // A phone, by its name.
+  let ph = scripted_screen()
+  let row = comma_app_state::ScreenChoice::{ id: "android:R5CT", title: "Pixel 9 · Android 16", instance: "one", buttons: [], poses: [], agent: true, closable: false, phone: true }
+  ph.facts.set(ScreenFacts::{ ..sac_facts(Some(true), takeover=true, phone=true), choices: [row] })
+  let pm = comma_app_state::AppModel::new(tasks=[])
+  let said = sac_told(ph, pm)
+  let pt = sac_rig(ph, "android:R5CT", m=pm)
+  pt.click(view::Role::Button, label=msg("chat_browser_return_control"))
+  debug_assert(said == [("home", msg("remote_screen_returned_device", args=[("name", "Pixel 9")]), 1)], "a device by its name: \{said.length()}")
+  pt.dispose()
+  set_screen_view(None)
+}
+
+test "screen agent strip: with no conversation beside it the screen is let go of and the person is told so" {
+  let sc = scripted_screen()
+  let m = comma_app_state::AppModel::new(tasks=[], route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None))
+  let told = sac_told(sc, m)
+  sc.facts.set(sac_facts(Some(true), takeover=true))
+  let t = sac_rig(sc, "display", m~)
+  t.click(view::Role::Button, label=msg("chat_browser_return_control"))
+  let q = m.ui.notice_queue.untracked()
+  debug_assert(sc.chosen == [false] && told.length() == 0 && q.length() == 1 && q[0].said == "remote_screen_control_released", "let go of, nobody told, said here")
+  t.dispose()
+  set_screen_view(None)
+}
+
+test "screen agent strip: a simulator driven under an Agent's lease is handed back by Watch, and the Agent is told; without a lease Watch only watches" {
+  for agent in [true, false] {
+    let sc = scripted_screen()
+    let m = comma_app_state::AppModel::new(tasks=[])
+    let told = sac_told(sc, m)
+    // (a lease that starts puts it on Watch)
+    sc.control.set(true)
+    let t = sac_rig(sc, "simulator:A", m~)
+    sc.facts.set(sac_facts(Some(agent)))
+    t.run_for(400.0)
+    debug_assert(sc.control.get() == !agent, "Watch while an Agent has it")
+    if !agent {
+      // (driven and no lease: Watch and Control are away, back as it is watched)
+      debug_assert(told.length() == 0 && !sac_button(t, "remote_screen_watch"), "no lease, nothing to hand back")
+      t.dispose()
+      continue
+    }
+    debug_assert(told.length() == 0, "a lease that starts tells nobody")
+    t.click(view::Role::Button, label=msg("remote_screen_control"))
+    t.run_for(200.0)
+    debug_assert(sc.control.get() && told.length() == 0, "the person drives")
+    let n = sc.chosen.length()
+    t.click(view::Role::Button, label=msg("remote_screen_watch"))
+    debug_assert(!sc.control.get() && told.length() == 1 && told[0].0 == "home" && told[0].2 == n + 1, "Watch: handed back, then told")
+    t.click(view::Role::Button, label=msg("remote_screen_watch"))
+    debug_assert(told.length() == 1, "watching already: nothing more told")
+    t.dispose()
+  }
+  // (a station that says nothing of leases: Watch and Control stay on the stage, and nobody is told)
+  let sc = scripted_screen()
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let told = sac_told(sc, m)
+  sc.control.set(true)
+  let t = sac_rig(sc, "simulator:A", m~)
+  t.click(view::Role::Button, label=msg("remote_screen_watch"))
+  debug_assert(sc.chosen == [false] && told.length() == 0, "no Agent: only watching: \{sc.chosen.length()} \{told.length()}")
+  t.dispose()
+  set_screen_view(None)
+}
+
+test "screen agent strip: a takeover goes with the screen to its own window and back; a tab shown anew starts watching" {
+  let host = sw_host()
+  set_screen_windows(Some(host.windows()))
+  let sc = scripted_screen()
+  let m = comma_app_state::AppModel::new(tasks=[])
+  m.ui.workspace_id.set("ws-one")
+  let t = sw_rig(sc, m)
+  debug_assert(sc.carried.length() == 0, "opened from the chat: watching")
+  sc.control.set(true)
+  sc.facts.set(sac_facts(Some(true), takeover=true))
+  t.run_for(200.0)
+  t.click(view::Role::Button, label=msg("remote_screen_open_window"))
+  t.run_for(300.0)
+  let tab = comma_app_state::ScreenTab::{ host: "", device: "dev_1", task: "", screen: "display", apps: [] }
+  let w = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    follow_device_prefs(root, m)
+    desktop_screen_page(root, m, tab, fn() { () })
+  }, w=480.0, h=360.0)
+  w.set_a11y(true)
+  w.run_for(200.0)
+  debug_assert(sc.carried == [true] && sac_button(w, "chat_browser_return_control"), "its window goes on in the takeover: \{sc.carried.length()}")
+  // (handed back there: the tab it comes back to watches)
+  sc.control.set(false)
+  sc.facts.set(sac_facts(Some(true)))
+  w.run_for(200.0)
+  w.dispose()
+  let t2 = sw_rig(sc, m)
+  host.open.set([])
+  t2.run_for(300.0)
+  debug_assert(sc.carried == [true] && sac_button(t2, "chat_browser_take_control"), "handed back in the window: back in the tab, watching")
+  t2.dispose()
+  // (Control alone, no Agent, comes back with it)
+  sc.facts.set(screen_facts_none())
+  let t3 = sw_rig(sc, m)
+  sc.control.set(true)
+  t3.run_for(100.0)
+  t3.click(view::Role::Button, label=msg("remote_screen_open_window"))
+  t3.run_for(300.0)
+  host.open.set([])
+  t3.run_for(300.0)
+  debug_assert(sc.carried == [true, false], "back in Control, no takeover")
+  t3.dispose()
+  // (shown anew: what it was before is not taken up)
+  let t4 = sw_rig(sc, m)
+  debug_assert(sc.carried == [true, false], "a tab shown anew: nothing carried")
+  t4.dispose()
+  set_screen_windows(None)
+  set_screen_view(None)
+}
+
+test "screen agent strip: a simulator moved to its own window in Control stays so as its lease is first told; the next lease puts it on Watch" {
+  let host = sw_host()
+  set_screen_windows(Some(host.windows()))
+  let sc = scripted_screen()
+  let m = comma_app_state::AppModel::new(tasks=[])
+  m.ui.workspace_id.set("ws-one")
+  let t = sw_rig(sc, m, screen="simulator:A")
+  sc.control.set(true)
+  t.run_for(100.0)
+  t.click(view::Role::Button, label=msg("remote_screen_open_window"))
+  t.run_for(300.0)
+  let tab = comma_app_state::ScreenTab::{ host: "", device: "dev_1", task: "", screen: "simulator:A", apps: [] }
+  let w = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    follow_device_prefs(root, m)
+    desktop_screen_page(root, m, tab, fn() { () })
+  }, w=480.0, h=360.0)
+  w.run_for(200.0)
+  debug_assert(sc.carried == [false], "its Control goes with it")
+  sc.facts.set(sac_facts(Some(true)))
+  w.run_for(200.0)
+  debug_assert(sc.control.get() && sc.chosen.length() == 0, "still the person's")
+  sc.facts.set(sac_facts(Some(false)))
+  w.run_for(200.0)
+  sc.facts.set(sac_facts(Some(true)))
+  w.run_for(200.0)
+  debug_assert(!sc.control.get(), "a new lease: Watch")
+  w.dispose()
+  t.dispose()
+  set_screen_windows(None)
+  set_screen_view(None)
+}

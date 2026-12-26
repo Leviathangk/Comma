@@ -964,7 +964,7 @@ defmodule CommaWeb.RouterTest do
     assert get_resp_header(conn, "access-control-allow-origin") == ["http://localhost:5173"]
 
     assert get_resp_header(conn, "access-control-allow-headers") == [
-             "authorization,content-type,if-none-match,range,x-comma-session-transport,x-comma-session-lifecycle-version,x-comma-expected-auth-session-id,x-comma-client,x-comma-client-capabilities,x-comma-app-via,x-comma-app-method,x-comma-app-version"
+             "authorization,content-type,if-match,if-none-match,range,x-comma-session-transport,x-comma-session-lifecycle-version,x-comma-expected-auth-session-id,x-comma-client,x-comma-client-capabilities,x-comma-app-via,x-comma-app-method,x-comma-app-version,x-whiteboard-conn-id"
            ]
 
     assert get_resp_header(conn, "access-control-allow-credentials") == ["true"]

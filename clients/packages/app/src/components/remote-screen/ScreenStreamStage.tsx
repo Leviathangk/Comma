@@ -139,7 +139,13 @@ export function ScreenStreamStage({
   quality,
   watching,
   choice,
+  room,
 }: {
+  /**
+   * The most room this stage grows to, where it may start smaller: a device's picture is asked at the side that fits it
+   * from the start, so growing opens no new view. A constant.
+   */
+  room?: { readonly width: number; readonly height: number } | undefined;
   /**
    * Watch or Control, chosen on the stage beside the device and not in a toolbar (a simulator's): whether there is a
    * choice to show now, and what a choice does.
@@ -391,13 +397,14 @@ export function ScreenStreamStage({
     if (!stage || longest === undefined) return undefined;
     const measure = () => {
       const { width, height } = stage.getBoundingClientRect();
-      setSide((was) => Math.max(was ?? 0, deviceSide(width, height, longest)));
+      const most = room ? deviceSide(room.width, room.height, longest) : 0;
+      setSide((was) => Math.max(was ?? 0, most, deviceSide(width, height, longest)));
     };
     measure();
     const watch = new (viewOf(stage).ResizeObserver)(measure);
     watch.observe(stage);
     return () => watch.disconnect();
-  }, [longest]);
+  }, [longest, room]);
   const { handlers: touchHandlers, cancel: cancelTouch } = useScreenTouchInput({
     enabled: control && device,
     point: (event) =>

@@ -1,0 +1,153 @@
+// An area of a PDF page asked about (pdfRegionEdit.ts): what the agent is sent for it. The person's words, then the
+// page, the area on it in points, the PDF's own text there and a picture of it as a file of the message. The text and
+// the picture are read by the host (`set_pdf_region_reader`): the native apps read the text with folio and cut the
+// picture from the page the system drew (comma_host pdf_region.pion), the browser asks pdf.js for both (comma_web).
+// Where the host reads neither, a PDF is read only (no Request edits).
+
+import "collections"
+import "comma_protocol"
+import "json"
+import "pixels"
+import "png"
+import "signals"
+import "utf16"
+import "view"
+
+///|
+/// The longest edge of an area's picture, as for an inspected browser element (`screenshotMaxEdge`).
+pub let pdf_shot_most : Double = 1568.0
+
+// (past this a small area only grows blurrier glyph edges, not more detail: `screenshotMaxScale`)
+let pdf_shot_scale_most : Double = 4.0
+
+let pdf_prompt_most : Int = 4000
+
+let pdf_text_most : Int = 2000
+
+///|
+/// An area asked about, as the host reads it: the document's pages and its bytes, the page (from 0) and the area on it
+/// in points from its top-left corner as it shows.
+pub struct PdfRegionAsk {
+  doc : PdfDoc
+  bytes : Bytes
+  page : Int
+  region : (Double, Double, Double, Double)
+}
+
+///|
+/// What the host read of an area: the PDF's own text in it, and its picture (a PNG; None: none could be made).
+#derive(Eq)
+pub struct PdfRegionRead {
+  text : String
+  png : Option[Bytes]
+}
+
+let pdf_region_reader : signals::Ref[Option[(view::View, PdfRegionAsk, (Option[PdfRegionRead]) -> Unit) -> Unit]] = signals::ref_new(None)
+
+///|
+/// How the host reads an area of a PDF page, for a node whose going ends it: told once, None where it could not. None:
+/// it reads none, and no PDF offers Request edits.
+pub fn set_pdf_region_reader(read : Option[(view::View, PdfRegionAsk, (Option[PdfRegionRead]) -> Unit) -> Unit]) -> Unit {
+  pdf_region_reader.v = read
+}
+
+///|
+/// What a person asked about one area of a page (`PdfRegionEdit`): the request, the page (from 1) of how many, the
+/// page's size and the area on it in points from its top-left corner as it shows, the text there and its picture.
+#derive(Eq)
+pub struct PdfRegionEdit {
+  prompt : String
+  page : Int
+  page_count : Int
+  page_size : (Double, Double)
+  region : (Double, Double, Double, Double)
+  text : String
+  png : Option[Bytes]
+}
+
+///|
+/// The picture of an area `w` × `h` points: pixels a point, and its size in pixels.
+pub fn pdf_shot_size(w : Double, h : Double) -> (Double, Int, Int) {
+  let most = pdf_shot_most / (if w > h { w } else { h })
+  let k = if most < pdf_shot_scale_most { most } else { pdf_shot_scale_most }
+  let px = fn(v : Double) -> Int { let n = (v * k).round().to_int(); if n < 1 { 1 } else { n } }
+  (k, px(w), px(h))
+}
+
+///|
+/// The picture of `region` cut from a page `size` points large drawn `w` × `h` pixels (`rgba`, premultiplied, rows from
+/// the top), over the page's white, as a PNG at `pdf_shot_size`.
+pub fn pdf_region_png(w : Int, h : Int, rgba : FixedArray[Byte], size : (Double, Double), region : (Double, Double, Double, Double)) -> Option[Bytes] {
+  if w <= 0 || h <= 0 || rgba.length() < w * h * 4 || size.0 <= 0.0 || size.1 <= 0.0 {
+    return None
+  }
+  let (x, y, rw, rh) = region
+  let (k, cw, ch) = pdf_shot_size(rw, rh)
+  let c = pixels::Canvas::new(cw, ch)
+  c.fill(0xFFFFFFFFL)
+  c.draw(w, h, rgba, (0, 0, w, h), (-x * k, -y * k, (size.0 - x) * k, (size.1 - y) * k))
+  let px = c.pixels()
+  match png::encode_rgba(cw, ch, collections::bytes_from_fixed_array(px)) {
+    Ok(b) => Some(b)
+    Err(_) => None
+  }
+}
+
+///|
+/// The message an area's request sends (`pdfRegionEditMessage`): the person's words, then the area for the agent, which
+/// the chat does not show, and the files it carries. `reference`: how the agent finds the file (the attachment it was
+/// sent as); "" where it is none.
+pub fn pdf_region_message(edit : PdfRegionEdit, file_name : String, reference~ : String = "") -> (String, Array[(String, Bytes)]) {
+  let prompt = pdf_clipped(edit.prompt.trim(" \t\r\n").to_string(), pdf_prompt_most)
+  let (x, y, w, h) = edit.region
+  let lines = [
+    if prompt == "" { "Edit this area of the PDF." } else { prompt },
+    "",
+    "<user-reminder>",
+    "<pdf_region_context>",
+    "File: " + file_name,
+  ]
+  if reference != "" {
+    lines.push("Attachment: " + reference)
+  }
+  lines.push("Page: \{edit.page} of \{edit.page_count}")
+  lines.push("Page size: " + pdf_point(edit.page_size.0) + " x " + pdf_point(edit.page_size.1) + " pt")
+  lines.push("Selected area (pt, from the page's top-left corner): x=" + pdf_point(x) + ", y=" + pdf_point(y) + ", width=" + pdf_point(w) + ", height=" + pdf_point(h))
+  let files : Array[(String, Bytes)] = []
+  match edit.png {
+    Some(b) => {
+      let name = "pdf-page-\{edit.page}-area.png"
+      lines.push("Screenshot: attached as " + name)
+      files.push((name, b))
+    }
+    None => ()
+  }
+  lines.push("")
+  lines.push(if edit.text != "" { "Text in the area:\n" + pdf_clipped(edit.text, pdf_text_most) } else { "Text in the area: none (the area holds only images or drawings)." })
+  lines.push("</pdf_region_context>")
+  lines.push("</user-reminder>")
+  (lines.join("\n"), files)
+}
+
+///|
+/// How the agent finds a file of a message (`conversationFileSourceKey`): its Group, conversation, message, its place
+/// among the message's files, its name and, for one in the Group's uploads, its path there.
+pub fn conversation_file_key(group : String, conversation : String, message : String, index : Int, name : String, path~ : String = "") -> String {
+  let parts : Array[json::Json] = [json::Json::Str(group), json::Json::Str(conversation), json::Json::Str(message), json::Json::Int(index.to_int64()), json::Json::Str(name)]
+  if path != "" {
+    parts.push(json::Json::Str(path))
+  }
+  comma_protocol::encode(json::Json::Array(parts))
+}
+
+// (`String(Math.round(value * 10) / 10)`)
+fn pdf_point(v : Double) -> String {
+  let tenths = (v * 10.0 + 0.5).floor().to_int()
+  let sign = if tenths < 0 { "-" } else { "" }
+  let n = if tenths < 0 { -tenths } else { tenths }
+  if n % 10 == 0 { sign + "\{n / 10}" } else { sign + "\{n / 10}.\{n % 10}" }
+}
+
+fn pdf_clipped(s : String, most : Int) -> String {
+  if utf16::len(s) <= most { s } else { utf16::substr(s, start=0, end=most) + "\n...[truncated]" }
+}

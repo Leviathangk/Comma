@@ -1,0 +1,289 @@
+// The New task window's models while the workspace is still being set up (202 `workspace_provisioning`, models.ts
+// `#load`): read again after the server's hint for as long as the page is open, and every way that ends; and what runs a
+// coding session, back at once after a restart. Made-up data.
+
+let mw_setup : String = "{\"error\":\"workspace_provisioning\",\"retry_after_seconds\":2}"
+let mw_refused : String = "{\"error\":\"internal_error\"}"
+
+fn mw_paths(ws : String) -> Array[String] {
+  ["/v1/comma/model-catalog", "/v1/comma/workspaces/" + ws + "/subscription-accounts?view=profiles&after=", "/v1/comma/workspaces/" + ws + "/agent-models"]
+}
+
+///| Answers the read under way: the catalog, the profiles, the Agents.
+fn mw_answer(h : FakeHost, answers : Array[(Int, String)], ws~ : String = "ws_1") -> Unit {
+  for i, p in mw_paths(ws) {
+    debug_assert(h.respond("GET", p, answers[i].0, answers[i].1), p + " asked")
+  }
+}
+
+///| How many times each of the three was asked for.
+fn mw_asked(h : FakeHost, ws~ : String = "ws_1") -> Array[Int] {
+  let out : Array[Int] = []
+  for p in mw_paths(ws) {
+    let mut n = 0
+    for r in h.sent {
+      if r.req.method == "GET" && r.req.path == p { n = n + 1 }
+    }
+    out.push(n)
+  }
+  out
+}
+
+fn mw_ready() -> Array[(Int, String)] {
+  [(200, np_catalog), (200, np_profiles), (200, np_agents)]
+}
+
+///| The window open in ws_1, its models answered that the workspace is being set up.
+fn mw_waiting() -> FakeHost {
+  let h = nw_host()
+  h.cmd(CoreCmd::HoldTaskModels("ws_1"))
+  h.cmd(CoreCmd::ReadTaskModels)
+  mw_answer(h, [(200, np_catalog), (202, mw_setup), (202, mw_setup)])
+  debug_assert(h.core.task_models_loading(), "still loading, no failure")
+  h
+}
+
+///| Holds that nothing is asked for again and nothing spins, however long it is left.
+fn mw_over(h : FakeHost, asked : Array[Int], why : String) -> Unit {
+  debug_assert(!h.core.task_models_loading(), why + ": nothing spins")
+  h.advance(60000L)
+  debug_assert(mw_asked(h) == asked, why + ": asked no more")
+}
+
+test "New task models: a workspace being set up is read again after the server's hint until it is ready, then no more" {
+  let h = mw_waiting()
+  h.advance(1999L)
+  debug_assert(mw_asked(h) == [1, 1, 1], "not before the hint")
+  h.advance(1L)
+  debug_assert(mw_asked(h) == [2, 2, 2] && h.core.task_models_loading(), "all three read again at 2 s, still loading")
+  // (the longest of the two hints, no longer than 10 s)
+  mw_answer(h, [(200, np_catalog), (202, mw_setup), (202, "{\"error\":\"workspace_provisioning\",\"retry_after_seconds\":60}")])
+  h.advance(9999L)
+  debug_assert(mw_asked(h) == [2, 2, 2], "not before 10 s")
+  h.advance(1L)
+  debug_assert(mw_asked(h) == [3, 3, 3], "read again at 10 s")
+  mw_answer(h, mw_ready())
+  debug_assert(h.core.task_models().length() == 1 && h.core.sandbox_runs().known && h.core.sandbox_runs().runs.length() == 2, "ready: its models")
+  mw_over(h, [3, 3, 3], "ready")
+}
+
+test "New task models: any other answer ends the wait, whichever of the three it is" {
+  for i in 0..<3 {
+    let h = mw_waiting()
+    h.advance(2000L)
+    let answers = [(202, mw_setup), (202, mw_setup), (202, mw_setup)]
+    answers[i] = (500, mw_refused)
+    mw_answer(h, answers)
+    mw_over(h, [2, 2, 2], "refused \{i}")
+  }
+  let h = mw_waiting()
+  h.advance(2000L)
+  debug_assert(h.fail("GET", "/v1/comma/model-catalog", "offline"), "no network")
+  debug_assert(h.respond("GET", mw_paths("ws_1")[1], 202, mw_setup) && h.respond("GET", mw_paths("ws_1")[2], 202, mw_setup), "the others")
+  mw_over(h, [2, 2, 2], "no network")
+}
+
+test "New task models: the window closed ends the wait, before its next read and during it; opened again it reads at once" {
+  let h = mw_waiting()
+  h.cmd(CoreCmd::HoldTaskModels(""))
+  mw_over(h, [1, 1, 1], "closed while it waits")
+  h.cmd(CoreCmd::HoldTaskModels("ws_1"))
+  h.cmd(CoreCmd::ReadTaskModels)
+  debug_assert(mw_asked(h) == [2, 2, 2] && h.core.task_models_loading(), "opened again: read, and it spins")
+  h.cmd(CoreCmd::HoldTaskModels(""))
+  mw_answer(h, [(202, mw_setup), (202, mw_setup), (202, mw_setup)])
+  mw_over(h, [2, 2, 2], "closed while it is read")
+}
+
+test "New task models: asked for again while it waits, it is read now and waits once" {
+  let h = mw_waiting()
+  h.advance(1000L)
+  h.cmd(CoreCmd::ReadTaskModels)
+  debug_assert(mw_asked(h) == [2, 2, 2], "read now")
+  mw_answer(h, [(202, mw_setup), (202, mw_setup), (202, mw_setup)])
+  h.advance(1999L)
+  debug_assert(mw_asked(h) == [2, 2, 2], "the wait before asks nothing")
+  h.advance(1L)
+  debug_assert(mw_asked(h) == [3, 3, 3], "one read")
+}
+
+test "New task models: read with no page to show them, a workspace being set up is not asked again" {
+  let h = nw_host()
+  h.cmd(CoreCmd::ReadTaskModels)
+  mw_answer(h, [(200, np_catalog), (202, mw_setup), (202, mw_setup)])
+  mw_over(h, [1, 1, 1], "no page")
+}
+
+///| Signed in with two workspaces, ws_1 open.
+fn mw_two() -> FakeHost {
+  let h = FakeHost::new(test_host_info())
+  h.start()
+  mw_sign_in(h)
+  h
+}
+
+fn mw_sign_in(h : FakeHost) -> Unit {
+  h.cmd(CoreCmd::RequestEmailCode("lin@example.com"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\"}"), "login asked")
+  h.cmd(CoreCmd::VerifyEmailCode("123456"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_1\",\"token\":\"bearer-1\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}"), "verify asked")
+  debug_assert(h.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"en\"}"), "profile asked")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Lab\",\"status\":\"ready\"},{\"group_id\":\"g_2\",\"id\":\"ws_2\",\"name\":\"Studio\",\"status\":\"ready\"}]}"), "workspaces asked")
+  debug_assert(h.respond("POST", "/v1/comma/me/bootstrap", 200, "{\"status\":\"ready\",\"workspace\":{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Lab\"}}"), "bootstrap asked")
+  debug_assert(h.core.current_workspace() == Some("ws_1"), "ws_1 open")
+}
+
+test "New task models: another workspace or the session's end ends the wait" {
+  let h = mw_two()
+  h.cmd(CoreCmd::HoldTaskModels("ws_1"))
+  h.cmd(CoreCmd::ReadTaskModels)
+  mw_answer(h, [(200, np_catalog), (202, mw_setup), (202, mw_setup)])
+  h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  h.advance(60000L)
+  debug_assert(mw_asked(h) == [1, 1, 1] && mw_asked(h, ws="ws_2") == [1, 0, 0], "another workspace: neither is asked for")
+  let out = mw_waiting()
+  out.cmd(CoreCmd::SignOut)
+  out.advance(60000L)
+  debug_assert(mw_asked(out) == [1, 1, 1], "signed out: asked no more")
+  // (no session: nothing can be asked, and nothing spins for an answer that will not come)
+  out.core.current_workspace = Some("ws_1")
+  out.cmd(CoreCmd::ReadTaskModels)
+  debug_assert(mw_asked(out) == [1, 1, 1] && !out.core.task_models_loading(), "nothing sent: nothing spins")
+}
+
+test "New task models: signed out and in again, the wait of the session before asks nothing" {
+  let h = mw_two()
+  let setup = [(202, mw_setup), (202, mw_setup), (202, mw_setup)]
+  h.cmd(CoreCmd::HoldTaskModels("ws_1"))
+  h.cmd(CoreCmd::ReadTaskModels)
+  mw_answer(h, setup)
+  h.advance(1000L)
+  h.cmd(CoreCmd::SignOut)
+  mw_sign_in(h)
+  h.cmd(CoreCmd::ReadTaskModels)
+  mw_answer(h, setup)
+  let asked = mw_asked(h)
+  h.advance(1999L)
+  debug_assert(mw_asked(h) == asked, "nothing at the first session's 2 s")
+  h.advance(1L)
+  debug_assert(mw_asked(h) == [asked[0] + 1, asked[1] + 1, asked[2] + 1], "this session's own wait")
+}
+
+test "New task models: an answer to a read before does not speak for the one after" {
+  let h = mw_two()
+  h.cmd(CoreCmd::ReadTaskModels)
+  let late : Array[Int] = []
+  for r in h.waiting() {
+    if mw_paths("ws_1").contains(r.req.path) { late.push(r.id) }
+  }
+  h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  h.cmd(CoreCmd::ReadTaskModels)
+  h.cmd(CoreCmd::SelectWorkspace("ws_1"))
+  h.cmd(CoreCmd::ReadTaskModels)
+  for id in late {
+    h.answer_id(id, 500, [], mw_refused.to_bytes())
+  }
+  debug_assert(h.core.task_models_loading(), "the read after is still out")
+  let mut n = 0
+  for r in h.waiting() {
+    let at = mw_paths("ws_1").index_of(r.req.path)
+    match at {
+      Some(i) => { h.answer_id(r.id, 200, [], mw_ready()[i].1.to_bytes()); n = n + 1 }
+      None => ()
+    }
+  }
+  debug_assert(n >= 3 && h.core.task_models().length() == 1, "its own answers are taken: \{n}")
+}
+
+test "New task places: what runs a coding session comes back at once after a restart, each workspace's own" {
+  let h = mw_two()
+  h.cmd(CoreCmd::ReadTaskModels)
+  mw_answer(h, mw_ready())
+  let runs = h.core.sandbox_runs().runs
+  debug_assert(runs.length() == 2 && runs[1].account_id == "pf_cl" && runs[1].model_family == "Opus" && runs[1].efforts == ["low", "high"], "read")
+  let again = lc_again(h, true)
+  again.core.current_workspace = Some("ws_1")
+  again.cmd(CoreCmd::ReadTaskModels)
+  let v = again.core.sandbox_runs()
+  debug_assert(v.known && v.runs == runs, "shown before any answer: \{v.runs.length()}")
+  mw_answer(again, [(500, mw_refused), (500, mw_refused), (500, mw_refused)])
+  debug_assert(again.core.sandbox_runs().runs == runs, "a refused read keeps them")
+  h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  let other = h.core.sandbox_runs()
+  debug_assert(!other.known && other.runs.length() == 2 && other.runs[0].account_id == "" && other.runs[1].account_id == "", "ws_2 was never read: each runtime alone")
+  h.cmd(CoreCmd::SelectWorkspace("ws_1"))
+  debug_assert(h.core.sandbox_runs().known && h.core.sandbox_runs().runs == runs, "back in ws_1: its own")
+}
+
+test "New task places: a workspace that lends no runtime is known to after a restart" {
+  let h = nw_host()
+  h.cmd(CoreCmd::ReadTaskModels)
+  mw_answer(h, [(200, np_catalog), (200, "{\"accounts\":[],\"next\":\"\"}"), (200, np_agents.replace("[\"claude\"]", "[]"))])
+  debug_assert(h.core.sandbox_runs().known && h.core.sandbox_runs().runs.length() == 0, "read: none")
+  let again = lc_again(h, true)
+  again.core.current_workspace = Some("ws_1")
+  again.cmd(CoreCmd::ReadTaskModels)
+  debug_assert(again.core.sandbox_runs().known && again.core.sandbox_runs().runs.length() == 0, "none, as last read")
+}
+
+test "New task models: the longest hint is waited for, whichever answer came last" {
+  let long = "{\"error\":\"workspace_provisioning\",\"retry_after_seconds\":5}"
+  for answers in [[(200, np_catalog), (202, long), (202, mw_setup)], [(200, np_catalog), (202, mw_setup), (202, long)]] {
+    let h = nw_host()
+    h.cmd(CoreCmd::HoldTaskModels("ws_1"))
+    h.cmd(CoreCmd::ReadTaskModels)
+    mw_answer(h, answers)
+    h.advance(4999L)
+    debug_assert(mw_asked(h) == [1, 1, 1], "not before 5 s")
+    h.advance(1L)
+    debug_assert(mw_asked(h) == [2, 2, 2], "at 5 s")
+  }
+}
+
+test "New task models: the workspace's other choices restored while they are read, the read goes on to its end" {
+  let h = nw_host()
+  h.cmd(CoreCmd::ReadTaskModels)
+  h.cmd(CoreCmd::ReadTaskMachines)
+  h.core.restore_tasks("ws_1")
+  mw_answer(h, mw_ready())
+  debug_assert(h.core.task_models().length() == 1 && !h.core.task_models_loading(), "its answers are taken")
+  let bad = nw_host()
+  bad.cmd(CoreCmd::ReadTaskModels)
+  bad.core.restore_tasks("ws_1")
+  mw_answer(bad, [(500, mw_refused), (500, mw_refused), (500, mw_refused)])
+  debug_assert(!bad.core.task_models_loading(), "refused: nothing spins")
+}
+
+test "New task models: an answer to the session before does not end the read of the one after" {
+  let h = mw_two()
+  h.cmd(CoreCmd::ReadTaskModels)
+  let late : Array[SentRequest] = []
+  for r in h.waiting() {
+    if mw_paths("ws_1").contains(r.req.path) { late.push(r) }
+  }
+  debug_assert(late.length() == 3, "read")
+  h.cmd(CoreCmd::SignOut)
+  // (still on their way: held back, so that signing in is not answered with them)
+  for r in late {
+    h.take(r.id)
+  }
+  mw_sign_in(h)
+  h.cmd(CoreCmd::ReadTaskModels)
+  for r in late {
+    h.answer_id(r.id, 500, [], mw_refused.to_bytes())
+  }
+  debug_assert(h.core.task_models_loading(), "the read after is still out")
+  mw_answer(h, mw_ready())
+  debug_assert(h.core.task_models().length() == 1, "and its answers are taken")
+}
+
+test "New task models: another workspace's wait does not end this one's loading before it is read" {
+  let h = mw_two()
+  h.cmd(CoreCmd::HoldTaskModels("ws_1"))
+  h.cmd(CoreCmd::ReadTaskModels)
+  mw_answer(h, [(200, np_catalog), (202, mw_setup), (202, mw_setup)])
+  h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  h.cmd(CoreCmd::HoldTaskModels("ws_2"))
+  h.advance(2000L)
+  debug_assert(h.core.task_models_loading(), "ws_2 has not been read")
+}

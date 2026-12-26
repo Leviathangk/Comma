@@ -1375,6 +1375,146 @@ describe("chat task panel", () => {
     expect(screen.queryByTestId("chat-dock-attention-dismiss-all")).toBeNull();
     expect(screen.queryByTestId("chat-dock-focus-dismiss-all")).toBeNull();
   });
+
+  it("supports dismissing dismissible question cards from the focus bar, popover rows, and Dismiss all while keeping decide questions untouched", async () => {
+    const user = userEvent.setup();
+    const onDismiss = vi.fn();
+    const onDismissAll = vi.fn();
+    const onDismissCard = vi.fn();
+    const onDismissAllCards = vi.fn();
+    const onRevealCard = vi.fn();
+
+    const dismissibleA: ChatAttentionCard = {
+      actionLabel: "Answer",
+      dismissible: true,
+      expiresAt: null,
+      id: "question:msg_q1",
+      kind: "question",
+      kindLabel: "Question",
+      messageId: "msg_q1",
+      priority: 2,
+      questionMessageId: "msg_q1",
+      title: "How should I follow up?",
+      turnKey: "msg_u1",
+    };
+    const dismissibleB: ChatAttentionCard = {
+      ...dismissibleA,
+      id: "question:msg_q2",
+      messageId: "msg_q2",
+      questionMessageId: "msg_q2",
+      title: "Is this yours to handle?",
+    };
+    const decideQuestion: ChatAttentionCard = {
+      ...dismissibleA,
+      dismissible: false,
+      id: "question:msg_q3",
+      messageId: "msg_q3",
+      questionMessageId: "msg_q3",
+      title: "Choose deployment target",
+    };
+    const reviewTask: ChatCreatedTask = {
+      archiveVersion: undefined,
+      conversationId: "cnv_review_1",
+      groupId: "grp_1",
+      loopStop: undefined,
+      messageId: "msg_a1",
+      needsAttention: true,
+      needsInput: false,
+      statusBucket: "needs_review",
+      title: "Review PR #1",
+      turnKey: "msg_u1",
+      version: 11,
+    };
+
+    const { rerender } = render(
+      <ChatTaskPanel
+        attentionCards={[dismissibleA, dismissibleB, decideQuestion]}
+        items={[]}
+        onArchive={vi.fn()}
+        onDismiss={onDismiss}
+        onDismissAll={onDismissAll}
+        onDismissAllCards={onDismissAllCards}
+        onDismissCard={onDismissCard}
+        onOpen={vi.fn()}
+        onReveal={vi.fn()}
+        onRevealCard={onRevealCard}
+      />
+    );
+
+    // Focus bar exposes Dismiss beside Answer without triggering reveal.
+    const focusDismiss = screen.getByTestId("chat-dock-card-dismiss-question:msg_q1");
+    expect(focusDismiss).toHaveTextContent("Dismiss");
+    expect(focusDismiss).toHaveAccessibleName("Dismiss: How should I follow up?");
+    await user.click(focusDismiss);
+    expect(onDismissCard).toHaveBeenCalledExactlyOnceWith(dismissibleA);
+    expect(onRevealCard).not.toHaveBeenCalled();
+    onDismissCard.mockClear();
+
+    // Open attention popover: dismissible rows expose Dismiss; non-dismissible decide question does not.
+    await user.click(screen.getByTestId("chat-dock-attention-toggle"));
+    expect(screen.getByTestId("chat-dock-attention-popover")).toBeVisible();
+    const rowDismiss = screen.getByTestId("chat-dock-card-row-dismiss-question:msg_q2");
+    expect(rowDismiss).toHaveAccessibleName("Dismiss: Is this yours to handle?");
+    expect(
+      screen.queryByTestId("chat-dock-card-row-dismiss-question:msg_q3")
+    ).toBeNull();
+    await user.click(rowDismiss);
+    expect(onDismissCard).toHaveBeenCalledExactlyOnceWith(dismissibleB);
+    expect(onRevealCard).not.toHaveBeenCalled();
+    expect(screen.getByTestId("chat-dock-attention-popover")).toBeVisible();
+    onDismissCard.mockClear();
+
+    // Popover header Dismiss all covers only dismissible questions and closes popover when <=1 item remains.
+    const dismissAllQuestions = screen.getByTestId("chat-dock-attention-dismiss-all");
+    expect(dismissAllQuestions).toHaveTextContent("Dismiss all");
+    expect(dismissAllQuestions).toHaveAccessibleName("Dismiss all 2 questions");
+    await user.click(dismissAllQuestions);
+    expect(onDismissAllCards).toHaveBeenCalledExactlyOnceWith([
+      dismissibleA,
+      dismissibleB,
+    ]);
+    expect(onDismissAll).not.toHaveBeenCalled();
+    expect(screen.queryByTestId("chat-dock-attention-popover")).toBeNull();
+    onDismissAllCards.mockClear();
+
+    // Mixed dismissible questions + settled tasks: Dismiss all clears both and keeps non-dismissible cards.
+    rerender(
+      <ChatTaskPanel
+        attentionCards={[dismissibleA, decideQuestion]}
+        items={[reviewTask]}
+        onArchive={vi.fn()}
+        onDismiss={onDismiss}
+        onDismissAll={onDismissAll}
+        onDismissAllCards={onDismissAllCards}
+        onDismissCard={onDismissCard}
+        onOpen={vi.fn()}
+        onReveal={vi.fn()}
+        onRevealCard={onRevealCard}
+      />
+    );
+    await user.click(screen.getByTestId("chat-dock-attention-toggle"));
+    const dismissAllMixed = screen.getByTestId("chat-dock-attention-dismiss-all");
+    expect(dismissAllMixed).toHaveAccessibleName("Dismiss all 2 items");
+    await user.click(dismissAllMixed);
+    expect(onDismissAllCards).toHaveBeenCalledExactlyOnceWith([dismissibleA]);
+    expect(onDismissAll).toHaveBeenCalledExactlyOnceWith([reviewTask]);
+    expect(screen.queryByTestId("chat-dock-attention-popover")).toBeNull();
+
+    // Non-dismissible decide question alone exposes no Dismiss button.
+    rerender(
+      <ChatTaskPanel
+        attentionCards={[decideQuestion]}
+        items={[]}
+        onArchive={vi.fn()}
+        onDismiss={onDismiss}
+        onDismissCard={onDismissCard}
+        onOpen={vi.fn()}
+        onReveal={vi.fn()}
+        onRevealCard={onRevealCard}
+      />
+    );
+    expect(screen.queryByTestId("chat-dock-card-dismiss-question:msg_q3")).toBeNull();
+  });
 });
 
 function inlineTaskPart(conversationId: string, title: string) {

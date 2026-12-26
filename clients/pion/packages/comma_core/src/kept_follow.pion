@@ -1,0 +1,540 @@
+// The conversations this device keeps and no window shows, kept current (chat/persist.ts `#follow`, `#refresh`,
+// `#forget`): each of the account's own Groups with one kept has a change feed (`?changes=1`); a change reads that
+// conversation again from its newest message kept, a deletion lets go of what was kept of it. One shown keeps itself
+// current (read_loop.pion).
+//
+// Bounds, for each signed-in client: `KEPT_FEEDS_MAX` feeds; `KEPT_READS_MAX` reads at once, one conversation's at
+// least `KEPT_READ_GAP_MS` apart however often it changes; `snapshot_limit` Tasks and `KEPT_CHATS_MAX` chats kept (with
+// the Tasks, persist.ts `MAX_KEPT`). All of it ends with the lease (`kept_stop`).
+import "json"
+import "comma_protocol"
+
+pub let KEPT_FEEDS_MAX : Int = 8
+
+pub let KEPT_READS_MAX : Int = 2
+
+pub let KEPT_READ_GAP_MS : Int64 = 5000L
+
+pub let KEPT_CHATS_MAX : Int = 48
+
+// The chats kept that are no Task: [Group, conversation], the last kept first.
+let kept_chats_key : String = "chats:v1"
+
+struct KeptFeed {
+  group : String
+  mut stream_id : Option[Int]
+  mut reader : comma_protocol::SseReader
+  mut opened_at : Option[Int64]
+  mut retry : Int
+  // The wait till it is opened again; -1: none.
+  mut timer : Int
+}
+
+struct KeptFollow {
+  feeds : Map[String, KeptFeed]
+  // The conversations to be read, in order, and those being read, by request.
+  mut queue : Array[String]
+  flights : Map[Int, String]
+  // When each was read last, for as long as the next has to wait on it.
+  read_at : Map[String, Int64]
+  mut timer : Int
+}
+
+fn new_kept_follow() -> KeptFollow {
+  KeptFollow::{ feeds: Map::new(), queue: [], flights: Map::new(), read_at: Map::new(), timer: -1 }
+}
+
+// A conversation kept: a Task by its snapshot's key, a chat with none.
+struct KeptItem {
+  group : String
+  conv : String
+  key : String
+}
+
+fn Core::kept_chats(self : Core) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  if self.kept_json(kept_chats_key) is Some(json::Json::Array(xs)) {
+    for x in xs {
+      if x is json::Json::Array(pair) && pair.length() == 2 && pair[0] is json::Json::Str(g) && pair[1] is json::Json::Str(c) {
+        out.push((g, c))
+      }
+    }
+  }
+  out
+}
+
+fn Core::save_kept_chats(self : Core, chats : Array[(String, String)]) -> Unit {
+  let rows : Array[json::Json] = []
+  for c in chats {
+    rows.push(json::Json::Array([comma_protocol::jstr(c.0), comma_protocol::jstr(c.1)]))
+  }
+  self.put_kept(kept_chats_key, json::Json::Array(rows))
+}
+
+// (`#remember`: the last kept first; past the bound the one kept longest ago goes, never one shown)
+fn Core::remember_kept_chat(self : Core, group : String, conv : String) -> Unit {
+  let chats = self.kept_chats()
+  if chats.length() > 0 && chats[0] == (group, conv) {
+    return
+  }
+  let next = [(group, conv)]
+  for c in chats {
+    if c.1 == conv {
+      continue
+    }
+    if next.length() >= KEPT_CHATS_MAX && !self.chat_shown(c.1) {
+      self.drop_kept_rows(c.1)
+    } else {
+      next.push(c)
+    }
+  }
+  self.save_kept_chats(next)
+}
+
+fn Core::drop_kept_rows(self : Core, conv : String) -> Unit {
+  for prefix in kept_row_prefixes {
+    self.kept_drop(prefix + conv)
+  }
+}
+
+fn Core::chat_shown(self : Core, conv : String) -> Bool {
+  match self.chats.get(conv) {
+    Some(c) => chat_held(c)
+    None => false
+  }
+}
+
+// Everything kept, the workspace worked in first, then the last kept first.
+fn Core::kept_items(self : Core) -> Array[KeptItem] {
+  let all : Array[KeptItem] = []
+  for c in self.kept_chats() {
+    all.push(KeptItem::{ group: c.0, conv: c.1, key: "" })
+  }
+  let slots = self.snapshot_slots()
+  let mut i = slots.length() - 1
+  while i >= 0 {
+    let parts = slots[i].0.split("\u{0}")
+    if parts.length() == 3 && parts[1].starts_with("task:") {
+      all.push(KeptItem::{ group: parts[1].replace("task:", ""), conv: parts[2], key: slots[i].0 })
+    }
+    i = i - 1
+  }
+  let here = self.current_group()
+  let out : Array[KeptItem] = []
+  for x in all { if x.group == here { out.push(x) } }
+  for x in all { if x.group != here { out.push(x) } }
+  out
+}
+
+fn Core::kept_item(self : Core, group : String, conv : String) -> Option[KeptItem] {
+  for x in self.kept_items() {
+    if x.conv == conv && (group == "" || x.group == group) {
+      return Some(x)
+    }
+  }
+  None
+}
+
+// --- The feeds ---------------------------------------------------------------------------------------------------
+
+// The feeds there should be: one for each Group of the account's own with a conversation kept (the server refuses
+// another's: `Workspaces.authorize_group`). The others end.
+fn Core::kept_sync(self : Core) -> Unit {
+  let k = self.kept_follow
+  let want : Array[String] = []
+  if self.lease().is_some() && !self.is_guest() && self.account_key != "" {
+    for x in self.kept_items() {
+      if want.length() < KEPT_FEEDS_MAX && !want.contains(x.group) && self.own_group(x.group) {
+        want.push(x.group)
+      }
+    }
+  }
+  for g in k.feeds.keys() {
+    if !want.contains(g) {
+      self.kept_unfollow(g)
+    }
+  }
+  for g in want {
+    if !k.feeds.contains(g) {
+      let f = KeptFeed::{ group: g, stream_id: None, reader: comma_protocol::SseReader::new(), opened_at: None, retry: 0, timer: -1 }
+      k.feeds.set(g, f)
+      self.kept_open(f)
+    }
+  }
+}
+
+fn Core::kept_open(self : Core, f : KeptFeed) -> Unit {
+  f.reader = comma_protocol::SseReader::new()
+  f.opened_at = None
+  f.stream_id = self.open_stream(comma_protocol::conversation_changes_path(f.group))
+}
+
+fn Core::kept_close(self : Core, f : KeptFeed) -> Unit {
+  match f.stream_id {
+    Some(id) => self.emit(Effect::CloseStream(id))
+    None => ()
+  }
+  f.stream_id = None
+  if f.timer >= 0 {
+    self.cancel_timer(f.timer)
+    f.timer = -1
+  }
+}
+
+fn Core::kept_unfollow(self : Core, group : String) -> Unit {
+  match self.kept_follow.feeds.get(group) {
+    Some(f) => {
+      self.kept_close(f)
+      self.kept_follow.feeds.remove(group)
+    }
+    None => ()
+  }
+}
+
+/// The lease closed or moved: every feed, read and wait of these ends.
+fn Core::kept_stop(self : Core) -> Unit {
+  let k = self.kept_follow
+  for g in k.feeds.keys() {
+    self.kept_unfollow(g)
+  }
+  for id in k.flights.keys() {
+    k.flights.remove(id)
+    self.cancel_request(id)
+  }
+  k.queue = []
+  k.read_at.clear()
+  if k.timer >= 0 {
+    self.cancel_timer(k.timer)
+    k.timer = -1
+  }
+}
+
+fn Core::kept_streaming(self : Core, id : Int) -> Option[KeptFeed] {
+  for g in self.kept_follow.feeds.keys() {
+    match self.kept_follow.feeds.get(g) {
+      Some(f) if f.stream_id == Some(id) => return Some(f)
+      _ => ()
+    }
+  }
+  None
+}
+
+// A feed over: opened again after its wait, which starts over once one stayed open a while.
+fn Core::kept_over(self : Core, f : KeptFeed) -> Unit {
+  self.kept_close(f)
+  match f.opened_at {
+    Some(t) if self.now - t >= STREAM_STEADY_MS => f.retry = 0
+    _ => ()
+  }
+  f.opened_at = None
+  let idx = if f.retry < RECONNECT_MS.length() { f.retry } else { RECONNECT_MS.length() - 1 }
+  f.retry = f.retry + 1
+  f.timer = self.set_timer(Timer::KeptFollow, RECONNECT_MS[idx])
+}
+
+// (each answers whether the stream is one of these)
+fn Core::kept_opened(self : Core, id : Int, status : Int, body : Bytes) -> Bool {
+  let f = match self.kept_streaming(id) {
+    Some(f) => f
+    None => return false
+  }
+  if status >= 200 && status < 300 {
+    f.opened_at = Some(self.now)
+    return true
+  }
+  if status == 403 || status == 404 {
+    self.kept_forget_group(f.group)
+    return true
+  }
+  self.kept_over(f)
+  match comma_protocol::session_refusal(status, comma_protocol::parse_body(body)) {
+    comma_protocol::SessionRefusal::Unauthorized => self.product_unauthorized()
+    comma_protocol::SessionRefusal::SessionChanged => self.product_session_changed()
+    comma_protocol::SessionRefusal::NotSession => ()
+  }
+  true
+}
+
+fn Core::kept_ended(self : Core, id : Int) -> Bool {
+  match self.kept_streaming(id) {
+    Some(f) => {
+      f.reader.finish()
+      self.kept_over(f)
+      true
+    }
+    None => false
+  }
+}
+
+fn Core::kept_chunk(self : Core, id : Int, bytes : Bytes) -> Bool {
+  let f = match self.kept_streaming(id) {
+    Some(f) => f
+    None => return false
+  }
+  let events : Array[comma_protocol::SseEvent] = []
+  let r = f.reader.feed(bytes, fn(e : comma_protocol::SseEvent) { events.push(e) }, fn(_id : String) { () })
+  let mut bad = r is Err(_)
+  for e in events {
+    // (let go by what the last one said: nothing more of it is anyone's)
+    if f.stream_id != Some(id) {
+      break
+    }
+    match comma_protocol::decode_conversation_change(e.value, "$") {
+      // What changed while no feed was open is unknown: the Group's kept ones are read again.
+      Ok(comma_protocol::ConversationChange::Resync(_)) => {
+        for x in self.kept_items() {
+          if x.group == f.group {
+            self.kept_wants(x.conv)
+          }
+        }
+      }
+      // (a hosted Task's says the Group it is hosted in: `source_group_id`)
+      Ok(comma_protocol::ConversationChange::Changed(group, conv, deleted)) =>
+        match self.kept_item(group, conv) {
+          Some(x) => if deleted { self.kept_forget(x, deleted=true) } else { self.kept_wants(conv) }
+          None => ()
+        }
+      Err(_) => {
+        bad = true
+        break
+      }
+    }
+  }
+  self.pump_kept()
+  // (nothing kept of it any more, let go here or elsewhere: it ends)
+  self.kept_sync()
+  if bad && f.stream_id == Some(id) {
+    self.kept_over(f)
+  }
+  true
+}
+
+fn Core::on_kept_timer(self : Core, id : Int) -> Unit {
+  let k = self.kept_follow
+  if k.timer == id {
+    k.timer = -1
+    self.pump_kept()
+    return
+  }
+  for g in k.feeds.keys() {
+    match k.feeds.get(g) {
+      Some(f) if f.timer == id => {
+        f.timer = -1
+        self.kept_open(f)
+      }
+      _ => ()
+    }
+  }
+}
+
+// --- What is let go ----------------------------------------------------------------------------------------------
+
+// A kept conversation is let go: deleted, with its draft and unsent messages too; refused, only what the server said of
+// it (what the person wrote is theirs). One shown is its own read's to clear.
+fn Core::kept_forget(self : Core, x : KeptItem, deleted~ : Bool) -> Unit {
+  self.kept_let_go(x, deleted~)
+  self.kept_sync()
+}
+
+fn Core::kept_let_go(self : Core, x : KeptItem, deleted~ : Bool) -> Unit {
+  let k = self.kept_follow
+  if x.key != "" {
+    self.save_snapshot(x.key, None)
+  } else {
+    self.drop_kept_rows(x.conv)
+    let left : Array[(String, String)] = []
+    for c in self.kept_chats() { if c.1 != x.conv { left.push(c) } }
+    self.save_kept_chats(left)
+  }
+  let waiting : Array[String] = []
+  for c in k.queue { if c != x.conv { waiting.push(c) } }
+  k.queue = waiting
+  for id in k.flights.keys() {
+    if k.flights.get(id) == Some(x.conv) {
+      k.flights.remove(id)
+      self.cancel_request(id)
+    }
+  }
+  if !self.chat_shown(x.conv) {
+    self.drop_idle_task(x.conv)
+    if deleted && !self.chats.contains(x.conv) {
+      self.kept_drop("draft:" + x.conv)
+      self.kept_drop("sends:" + x.conv)
+    }
+  }
+}
+
+// The Group is gone or no longer the account's: nothing of it is kept.
+fn Core::kept_forget_group(self : Core, group : String) -> Unit {
+  self.kept_unfollow(group)
+  for x in self.kept_items() {
+    if x.group == group { self.kept_let_go(x, deleted=false) }
+  }
+  self.kept_sync()
+}
+
+// --- The reads ---------------------------------------------------------------------------------------------------
+
+fn Core::kept_wants(self : Core, conv : String) -> Unit {
+  if !self.kept_follow.queue.contains(conv) {
+    self.kept_follow.queue.push(conv)
+  }
+}
+
+fn Core::pump_kept(self : Core) -> Unit {
+  let k = self.kept_follow
+  for c in k.read_at.keys() {
+    if k.read_at.get(c).unwrap_or(0L) + KEPT_READ_GAP_MS <= self.now {
+      k.read_at.remove(c)
+    }
+  }
+  let queue = k.queue
+  let later : Array[String] = []
+  let mut due = -1L
+  for conv in queue {
+    let mut busy = k.flights.length() >= KEPT_READS_MAX
+    for id in k.flights.keys() { if k.flights.get(id) == Some(conv) { busy = true } }
+    if busy {
+      // (looked at again as a read ends)
+      later.push(conv)
+      continue
+    }
+    match k.read_at.get(conv) {
+      Some(t) => {
+        later.push(conv)
+        if due < 0L || t + KEPT_READ_GAP_MS < due { due = t + KEPT_READ_GAP_MS }
+        continue
+      }
+      None => ()
+    }
+    if self.kept_item("", conv) is Some(x) && self.kept_base(x) is Some(c) {
+      let headers = if c.etag != "" { [("if-none-match", c.etag)] } else { [] }
+      let path = self.chat_path(x.group, conv, comma_protocol::conversation_detail_path(x.group, conv, cov_tail_end(c.coverage)))
+      if self.api_request("GET", path, None, Pending::KeptRead(self.lease_gen(), x.group), headers~) is Some(id) {
+        k.flights.set(id, conv)
+        k.read_at.set(conv, self.now)
+      }
+    }
+  }
+  k.queue = later
+  if k.timer >= 0 {
+    self.cancel_timer(k.timer)
+    k.timer = -1
+  }
+  if due >= 0L {
+    k.timer = self.set_timer(Timer::KeptFollow, due - self.now)
+  }
+}
+
+// The conversation as held, for a read to go on from: the one let go but still in memory, else what the store keeps.
+// None: it is shown, has messages on their way (its own answers say what became of them), or what is kept is not to be
+// gone on from (a chat kept before its scope or its questions' deciders were: read whole when it opens, `restore_chat`).
+fn Core::kept_base(self : Core, x : KeptItem) -> Option[ChatState] {
+  match self.chats.get(x.conv) {
+    Some(c) => {
+      if chat_held(c) || c.sends.length() > 0 || self.has_held_for_conv(x.conv) || self.live.inflight_sends.contains(x.conv) {
+        return None
+      }
+      if c.history_known && c.canonical {
+        return Some(c)
+      }
+    }
+    None => ()
+  }
+  let c = new_chat(x.group, x.conv)
+  if x.key != "" {
+    let v = match self.snapshot(x.key, touch=false) { Some(v) => v; None => return None }
+    c.messages = kept_messages(v.get("messages"))
+    c.coverage = kept_ranges(v.get("ranges"))
+    task_metadata(c, v)
+  } else {
+    let kept_scope = match self.kept_json("chat_scope:" + x.conv) {
+      Some(json::Json::Str(s)) => s
+      _ => return None
+    }
+    c.kind = "user_chat"
+    c.message_scope = if kept_scope == "main" { Some(comma_protocol::ThreadScope::Main) } else { None }
+    c.messages = kept_messages(self.kept_json("chat:" + x.conv))
+    c.coverage = kept_ranges(self.kept_json("chat_ranges:" + x.conv))
+    match self.kept_json("chat_qd:" + x.conv) {
+      Some(rows) => self.restore_deciders(c, rows)
+      None if kept_scope == "main" => {
+        for m in c.messages { if question_of(m) is Some(_) { return None } }
+      }
+      None => ()
+    }
+  }
+  if c.messages.length() == 0 { None } else { Some(c) }
+}
+
+fn Core::kept_read_done(self : Core, id : Int, gen : Int, group : String, r : HttpResult, timed_out : Bool) -> Unit {
+  let k = self.kept_follow
+  let conv = match k.flights.get(id) {
+    Some(c) => c
+    None => return
+  }
+  k.flights.remove(id)
+  if gen != self.lease_gen() {
+    return
+  }
+  // (304: as kept)
+  if !(r is HttpResult::Answered(304, _, _)) {
+    let etag = match r {
+      HttpResult::Answered(_, headers, _) => comma_protocol::header_value(headers, "etag").unwrap_or("")
+      _ => ""
+    }
+    self.on_product(gen, r, timed_out, fn(v : json::Json) {
+      if self.kept_item(group, conv) is Some(x) && self.kept_base(x) is Some(c) {
+        self.kept_take(x, c, v, etag)
+      }
+    }, fn(e : comma_protocol::ApiError) {
+      // (gone or no longer the account's; anything else is read again at the next change)
+      if e.status == Some(403) || e.status == Some(404) {
+        if self.kept_item(group, conv) is Some(x) { self.kept_forget(x, deleted=false) }
+      }
+    })
+  }
+  self.pump_kept()
+}
+
+fn Core::kept_take(self : Core, x : KeptItem, c : ChatState, v : json::Json, etag : String) -> Unit {
+  let d = match comma_protocol::decode_conversation(v, "$") {
+    Ok(d) if d.id == x.conv && d.group_id == x.group && (d.kind == "agent_task") == (x.key != "") => d
+    _ => return
+  }
+  if d.archived_at.is_some() {
+    self.kept_forget(x, deleted=false)
+    return
+  }
+  let ms = match d.messages {
+    // (an empty whole read is no transcript: `suspect-empty`)
+    Some(ms) if ms.length() > 0 || d.after_seq.is_some() => ms
+    _ => return
+  }
+  record_detail(c, d, v, etag)
+  let seqs : Array[Int64] = []
+  for m in ms { if m.seq is Some(s) { seqs.push(s) } }
+  // (on from the newest kept with nothing missed between: what decides its questions is known, not yet confirmed)
+  let tail = cov_tail_end(c.coverage).unwrap_or(0L)
+  let mut follows = false
+  for s in seqs { if s <= tail + 1L { follows = c.coverage.length() == 1 } }
+  let visible = filter_visible_thread_messages(c, ms)
+  record_root_summaries(c, visible)
+  merge_messages(c, visible)
+  if follows && should_fold_thread_replies(c) {
+    let replies : Array[comma_protocol::SalixMessage] = []
+    for m in ms { if is_folded_thread_reply(m) { replies.push(m) } }
+    rec_qd(c, replies, accept_unseen=false, verified=false)
+  }
+  c.coverage = cov_add_runs(c.coverage, seqs)
+  self.update_has_older(c)
+  if x.key != "" {
+    let (rows, ranges) = kept_rows(c)
+    self.rewrite_snapshot(x.key, task_snapshot(c, rows, ranges))
+  } else {
+    self.keep_chat_rows(c)
+  }
+  if self.chats.contains(x.conv) {
+    self.ver_chats = self.ver_chats + 1
+  }
+}

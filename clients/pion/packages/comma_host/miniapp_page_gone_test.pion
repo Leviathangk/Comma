@@ -1,0 +1,249 @@
+// A Mini App's page let go of by the native host (miniapp_host.pion; MiniAppFrame.tsx's unmount): what it asked for is
+// taken back however its place goes, and nothing answered later reaches the page after it. Over comma_bridge's demo app.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_bridge"
+import "comma_core"
+import "comma_protocol"
+import "comma_ui"
+import "json"
+import "signals"
+import "ui"
+import "view"
+
+struct PageRun {
+  b : comma_bridge::Bridge
+  h : MiniAppHost
+  // (whether the app's place is there)
+  place : signals::Signal[Bool]
+  // (whether another place for it is there, made after it)
+  second : signals::Signal[Bool]
+  t : ui::Tester
+}
+
+let PG_APP : String = "a-standup"
+
+// (signed in, the demo's app running)
+fn page_bridge() -> comma_bridge::Bridge {
+  let info = comma_core::HostInfo::{
+    channel: comma_protocol::CommaChannel::Staging,
+    client: comma_protocol::ClientIdentity::{ kind: "electron", platform: "linux", version: Some("0.1.0-test") },
+    client_kind: comma_protocol::ClientKind::Electron,
+    seed: 7L,
+    google: true,
+    timezone: None,
+  }
+  let app = comma_bridge::DemoApp::new(info, fn(_s : comma_core::Settings) { () })
+  let b = comma_bridge::Bridge::new(app.ports(fn(_u : String) { () }, comma_app_state::Platform::Linux, false))
+  app.on_step(fn() { b.sync() })
+  app.start()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Apps)))
+  b.act(comma_app_state::AppAction::RunApp(Some(PG_APP)))
+  b
+}
+
+fn page_run() -> PageRun {
+  let b = page_bridge()
+  let h = install_mini_app_host(b, windows=false)
+  let place = signals::signal(true)
+  let second = signals::signal(false)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    // (each over the whole of it: one going moves nothing of the other)
+    for on in [place, second] {
+      let _ = root.box(fn(at : view::View) -> Unit {
+        let _ = at.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+        at.show(fn() { on.get() }, fn(s : view::View) -> Unit { let _ = h.mount(s, PG_APP) })
+      })
+    }
+  }, w=900.0, h=700.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  t.frame(ms=16.0)
+  PageRun::{ b, h, place, second, t }
+}
+
+fn PageRun::says(self : PageRun, text : String) -> Unit {
+  match self.h.page_of(PG_APP) {
+    Some(p) => self.t.site_say(p.view.id(), text)
+    None => debug_assert(false, "no page")
+  }
+  // (told in one frame, its answer or its ask in the next)
+  self.t.frame(ms=16.0)
+  self.t.frame(ms=16.0)
+}
+
+// (the page asks to notify, which waits for the viewer)
+fn PageRun::asks(self : PageRun, id : String) -> Unit {
+  self.says("{\"t\":\"call\",\"id\":\"" + id + "\",\"op\":\"notify\",\"args\":{\"title\":\"Hi\"}}")
+  debug_assert(self.b.mini_app_prompt() is Some(_), "asked")
+}
+
+fn PageRun::end(self : PageRun) -> Unit {
+  self.t.dispose()
+}
+
+test "P-620: an app's place gone while its page asks for something: taken back, its page let go of; shown again, a page of its own that asks anew" {
+  let r = page_run()
+  r.asks("1")
+  r.place.set(false)
+  r.t.frame(ms=16.0)
+  debug_assert(r.b.mini_app_prompt() is None && r.h.pages.length() == 0, "nothing asked, no page")
+  r.place.set(true)
+  r.t.frame(ms=16.0)
+  debug_assert(r.h.pages.length() == 1 && r.b.mini_app_prompt() is None, "a new page, nothing asked by it")
+  r.asks("1")
+  r.end()
+}
+
+test "P-620: what the system answers for a page that is gone is not told to the page after it" {
+  let r = page_run()
+  let key = r.b.mini_app_key(PG_APP).unwrap_or("")
+  let late : signals::Ref[Option[json::Json]] = signals::ref_new(None)
+  r.h.asks.push(HostAsk::{ app: PG_APP, key, call: "1", wait: HostWait::LaterWait(late) })
+  r.place.set(false)
+  r.t.frame(ms=16.0)
+  debug_assert(r.h.asks.length() == 0, "let go of with its page")
+  r.end()
+}
+
+test "P-620: a page mounted over an earlier one of the same app takes its asks back; the earlier place going later leaves the new page's alone" {
+  let r = page_run()
+  r.asks("1")
+  r.second.set(true)
+  r.t.frame(ms=16.0)
+  debug_assert(r.b.mini_app_prompt() is None && r.h.pages.length() == 1, "one page, its own asks")
+  let page = r.h.pages[0].view.id()
+  r.asks("1")
+  r.place.set(false)
+  r.t.frame(ms=16.0)
+  debug_assert(r.h.pages.length() == 1 && r.h.pages[0].view.id() == page && r.b.mini_app_prompt() is Some(_), "the old place went: the new page and its ask stay")
+  r.second.set(false)
+  r.t.frame(ms=16.0)
+  debug_assert(r.b.mini_app_prompt() is None && r.h.pages.length() == 0, "gone with its own place")
+  r.end()
+}
+
+test "P-620: a page that stalls or never starts takes its asks with it" {
+  let r = page_run()
+  r.asks("1")
+  r.says("{\"t\":\"error\",\"reason\":\"boom\"}")
+  r.t.frame(ms=16.0)
+  r.t.frame(ms=16.0)
+  debug_assert(r.h.page_phase(PG_APP) == PagePhase::StartFailed("The app failed to start: boom"), "failed")
+  debug_assert(r.b.mini_app_prompt() is None && r.b.mini_app_key(PG_APP) is Some(_), "taken back, its session kept")
+  r.end()
+}
+
+test "P-620: Escape in the page answers what it asks for, not allowed; with nothing asked it does nothing to it" {
+  let r = page_run()
+  r.says("{\"t\":\"escape\"}")
+  r.asks("1")
+  r.says("{\"t\":\"escape\"}")
+  debug_assert(r.b.mini_app_prompt() is None && r.h.pages.length() == 1, "not allowed, its page still there")
+  r.end()
+}
+
+test "P-620: an app over all of the window asks over itself, and in the window again once it is out" {
+  let r = page_run()
+  r.asks("1")
+  let at = fn() {
+    match comma_app::app_prompt_shown() {
+      Some(p) => Some(p.place)
+      None => None
+    }
+  }
+  debug_assert(at() == Some(comma_app::AppPromptPlace::InMainWindow), "in the window")
+  let c = r.h.cover_of(0)
+  // (its place lets the page go a frame before the cover takes it, as FullCover steps)
+  c.away.set(PG_APP)
+  r.t.frame(ms=16.0)
+  c.shown.set(PG_APP)
+  r.t.frame(ms=16.0)
+  debug_assert(at() == Some(comma_app::AppPromptPlace::OverApp), "over the app")
+  r.t.run_shown(400.0)
+  debug_assert(r.t.all(view::Role::Dialog).length() == 1, "its dialog over it")
+  c.shown.set("")
+  r.t.frame(ms=16.0)
+  c.away.set("")
+  r.t.frame(ms=16.0)
+  debug_assert(at() == Some(comma_app::AppPromptPlace::InMainWindow), "in the window again, not answered")
+  r.end()
+}
+
+test "P-620: an app loaded again: what the system still answers for the page before is not told to the one after" {
+  let r = page_run()
+  let key = r.b.mini_app_key(PG_APP).unwrap_or("")
+  let late : signals::Ref[Option[json::Json]] = signals::ref_new(None)
+  r.h.asks.push(HostAsk::{ app: PG_APP, key, call: "1", wait: HostWait::LaterWait(late) })
+  r.b.mini_app_reload(PG_APP)
+  r.t.frame(ms=16.0)
+  r.t.frame(ms=16.0)
+  debug_assert(r.b.mini_app_key(PG_APP) != Some(key) && r.h.pages.length() == 1, "a new session in the same place")
+  debug_assert(r.h.asks.length() == 0, "let go of as it is loaded again")
+  r.end()
+}
+
+test "P-620: two apps, each in a window of its own: one asks in its own window alone, not the other's or the main one" {
+  let b = page_bridge()
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    let layer = comma_app::own_layer(root, None)
+    comma_app::app_prompt_node(root, layer, fn(p : comma_app::AppPrompt) { p.place == comma_app::AppPromptPlace::InMainWindow })
+  }, w=900.0, h=700.0, dark=false, theme=comma_ui::ui_theme, platform=0, windows_beside=true)
+  let h = install_mini_app_host(b)
+  t.frame(ms=16.0)
+  let other = "a-release"
+  h.open_window(PG_APP)
+  b.act(comma_app_state::AppAction::RunApp(Some(other)))
+  h.open_window(other)
+  t.run_for(64.0)
+  let one = h.window_of(PG_APP)
+  let two = h.window_of(other)
+  debug_assert(one > 0 && two > 0 && one != two && h.page_of(PG_APP) is Some(_) && h.page_of(other) is Some(_), "each its window and its page")
+  let dialogs = fn(wid : Int) {
+    let n = [0]
+    t.in_window(wid, fn() { n[0] = t.all(view::Role::Dialog).length() })
+    n[0]
+  }
+  debug_assert(dialogs(0) == 0 && dialogs(one) == 0 && dialogs(two) == 0, "nothing asked")
+  b.mini_app_invoke(b.mini_app_key(PG_APP).unwrap_or(""), "1", "notify", "{\"title\":\"Hi\"}")
+  t.run_for(400.0)
+  debug_assert(b.mini_app_prompt() is Some(_), "asked")
+  debug_assert(dialogs(one) == 1, "in its own window: \{dialogs(one)}")
+  debug_assert(dialogs(two) == 0 && dialogs(0) == 0, "in no other: \{dialogs(two)} \{dialogs(0)}")
+  b.mini_app_answer_prompt(false)
+  t.run_for(400.0)
+  debug_assert(dialogs(one) == 0, "answered")
+  t.dispose()
+}
+
+test "P-620: an app's own window closed while it covers all of it: asked in the main window from then on" {
+  let b = page_bridge()
+  let t = ui::Tester::tree(fn(root : view::View) { let _ = root.fill() }, w=900.0, h=700.0, dark=false, theme=comma_ui::ui_theme, platform=0, windows_beside=true)
+  let h = install_mini_app_host(b)
+  t.frame(ms=16.0)
+  h.open_window(PG_APP)
+  t.run_for(64.0)
+  let wid = h.window_of(PG_APP)
+  // (its place lets the page go a frame before the cover takes it, as FullCover steps)
+  h.cover_of(wid).away.set(PG_APP)
+  t.run_for(32.0)
+  h.cover_of(wid).shown.set(PG_APP)
+  t.run_for(32.0)
+  let ask = fn() {
+    b.mini_app_invoke(b.mini_app_key(PG_APP).unwrap_or(""), "1", "notify", "{\"title\":\"Hi\"}")
+    let _ = b.mini_app_take(b.mini_app_key(PG_APP).unwrap_or(""))
+    match comma_app::app_prompt_shown() {
+      Some(p) => Some(p.place)
+      None => None
+    }
+  }
+  debug_assert(ask() == Some(comma_app::AppPromptPlace::OverApp), "over the app in its window")
+  t.close_window_beside(wid)
+  t.run_for(64.0)
+  debug_assert(b.mini_app_prompt() is None && h.windows_open() == 0 && !b.app_windowed(PG_APP), "its window gone, what it asked with it")
+  debug_assert(ask() == Some(comma_app::AppPromptPlace::InMainWindow), "in the main window")
+  t.dispose()
+}

@@ -6,6 +6,7 @@ import "comma_bridge"
 import "comma_core"
 import "comma_ui"
 import "hostapi"
+import "signals"
 import "ui"
 import "view"
 
@@ -277,4 +278,144 @@ test "R3 P1: async DocumentSlot ReadDriveFile settles via live WebApp on_step wi
   set_web_views_step_hook(None)
   comma_app::set_web_views(None)
   t.dispose()
+}
+
+// (the demo's first app mounted in a place that `there` keeps, its page asking to notify; `second`: another place for it)
+fn asking_page(there : signals::Signal[Bool], second : signals::Signal[Bool]) -> (comma_bridge::Bridge, WebViewsHost, ui::Tester, String, String) {
+  let b = start_app("apps", Some(false), false)
+  let host = install_web_views(b)
+  let app_id = b.model.apps.get()[0].id
+  b.act(comma_app_state::AppAction::RunApp(Some(app_id)))
+  b.sync()
+  let key = b.mini_app_key(app_id).unwrap_or("")
+  let t = ui::Tester::tree(fn(root : view::View) {
+    root.show(fn() { there.get() }, fn(s : view::View) -> Unit { let _ = host.mount(s, comma_app::WebSlot::MiniAppSlot(app_id)) })
+    root.show(fn() { second.get() }, fn(s : view::View) -> Unit { let _ = host.mount(s, comma_app::WebSlot::MiniAppSlot(app_id)) })
+  }, w=1200.0, h=800.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  t.frame()
+  debug_assert(host.handle_miniapp_message(asking_call(app_id, key)) && b.mini_app_prompt() is Some(_), "asked")
+  (b, host, t, app_id, key)
+}
+
+fn asking_call(app_id : String, key : String) -> String {
+  "{\"t\":\"call\",\"appId\":\"" + app_id + "\",\"sessionKey\":\"" + key + "\",\"id\":1,\"op\":\"notify\",\"args\":{\"title\":\"Hi\"}}"
+}
+
+fn asking_end(t : ui::Tester) -> Unit {
+  set_web_views_step_hook(None)
+  comma_app::set_web_views(None)
+  t.dispose()
+}
+
+test "P-620: a Mini App's place gone in the browser takes back what its page asked for; an earlier place going leaves the new page's ask" {
+  let there = signals::signal(true)
+  let second = signals::signal(false)
+  let (b, host, t, app_id, key) = asking_page(there, second)
+  there.set(false)
+  t.frame()
+  debug_assert(b.mini_app_prompt() is None && host.mini_pages.length() == 0 && b.mini_app_key(app_id) == Some(key), "taken back, its session kept")
+  there.set(true)
+  t.frame()
+  debug_assert(b.mini_app_prompt() is None, "the new page asked for nothing yet")
+  second.set(true)
+  t.frame()
+  debug_assert(host.handle_miniapp_message(asking_call(app_id, key)) && b.mini_app_prompt() is Some(_), "the second page asks")
+  there.set(false)
+  t.frame()
+  debug_assert(b.mini_app_prompt() is Some(_) && host.mini_pages.length() == 1, "the first place went: the second's ask stays")
+  asking_end(t)
+}
+
+test "P-620: a Mini App that fails or stalls in the browser takes its ask with it" {
+  for how in ["error", "stalled"] {
+    let (b, host, t, app_id, key) = asking_page(signals::signal(true), signals::signal(false))
+    debug_assert(host.handle_miniapp_message("{\"t\":\"" + how + "\",\"appId\":\"" + app_id + "\",\"sessionKey\":\"" + key + "\"}"), how)
+    debug_assert(b.mini_app_prompt() is None, how + ": nothing asked")
+    asking_end(t)
+  }
+}
+
+test "P-620: the page of a Mini App's session before is closed late and leaves what the session after it asks" {
+  let (b, host, t, app_id, key) = asking_page(signals::signal(true), signals::signal(false))
+  // (loaded again with the host not told in between: its page is still the session's before)
+  set_web_views_step_hook(None)
+  b.mini_app_reload(app_id)
+  let next = b.mini_app_key(app_id).unwrap_or("")
+  debug_assert(next != "" && next != key && host.mini_pages.length() == 1 && b.mini_app_prompt() is None, "a new session, the page before still there")
+  b.mini_app_invoke(next, "1", "notify", "{\"title\":\"Hi\"}")
+  let _ = b.mini_app_take(next)
+  debug_assert(b.mini_app_prompt() is Some(_), "the new session asks")
+  let closed = "close " + host.mini_pages[0].page.id().to_string()
+  debug_assert(!t.views().contains(closed), "its page still open")
+  host.pump()
+  debug_assert(host.mini_pages.length() == 0 && t.views().contains(closed), "the page before closed")
+  debug_assert(b.mini_app_prompt() is Some(_), "the ask stays")
+  asking_end(t)
+}
+
+// (an area of page 2 of the PDF numbered 3 asked for, as the reader asks it (`comma_app::PdfRegionAsk`), its answers in
+// `heard`)
+fn wvt_area(owner : view::View, src : String, heard : Array[Option[comma_app::PdfRegionRead]]) -> Unit {
+  let doc = comma_app::PdfDoc::new(2, [(600.0, 800.0), (600.0, 800.0)], fn(i : Int) { src + "/\{i}" })
+  let read = install_pdf_regions()
+  read(owner, comma_app::PdfRegionAsk::{ doc, bytes: "%PDF-".to_bytes(), page: 1, region: (80.0, 100.5, 300.0, 80.0) }, fn(got : Option[comma_app::PdfRegionRead]) { heard.push(got) })
+}
+
+test "P-627 web: an area of a PDF is asked of the page by the PDF's number, and heard once with its text and picture" {
+  let ask = "__pdf_region:{\"id\":1,\"doc\":31,\"page\":1,\"region\":{\"x\":80.0,\"y\":100.5,\"width\":300.0,\"height\":80.0}}"
+  let heard : Array[Option[comma_app::PdfRegionRead]] = []
+  let on = signals::signal(true)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    root.show(fn() { on.get() }, fn(v : view::View) -> Unit { wvt_area(v, "pdf:31", heard) })
+  }, env=[(ask, "1")])
+  t.frame()
+  debug_assert(heard.length() == 0, "asked, not heard yet: \{heard.length()}")
+  t.post("comma.pdf_region", "{\"id\":2,\"ok\":true,\"text\":\"another's\"}")
+  t.frame()
+  debug_assert(heard.length() == 0, "another's answer is not its")
+  t.post("comma.pdf_region", "{\"id\":1,\"ok\":true,\"text\":\"Total 12\"}", bytes="PNG".to_bytes())
+  t.post("comma.pdf_region", "{\"id\":1,\"ok\":false}")
+  t.frame()
+  debug_assert(heard == [Some(comma_app::PdfRegionRead::{ text: "Total 12", png: Some("PNG".to_bytes()) })], "heard once")
+  comma_app::set_pdf_region_reader(None)
+  t.dispose()
+}
+
+test "P-627 web: an area the page cannot read, or does not know the PDF of, is told as none; one let go of is not told" {
+  let ask = "__pdf_region:{\"id\":1,\"doc\":3,\"page\":1,\"region\":{\"x\":80.0,\"y\":100.5,\"width\":300.0,\"height\":80.0}}"
+  let heard : Array[Option[comma_app::PdfRegionRead]] = []
+  let on = signals::signal(true)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    root.show(fn() { on.get() }, fn(v : view::View) -> Unit { wvt_area(v, "pdf:3", heard) })
+  }, env=[(ask, "1")])
+  t.frame()
+  t.post("comma.pdf_region", "{\"id\":1,\"ok\":false}")
+  t.frame()
+  debug_assert(heard == [None], "not read")
+  on.set(false)
+  t.frame()
+  on.set(true)
+  t.frame()
+  debug_assert(heard.length() == 1, "asked again")
+  on.set(false)
+  t.frame()
+  t.post("comma.pdf_region", "{\"id\":1,\"ok\":true,\"text\":\"late\"}")
+  t.frame()
+  debug_assert(heard.length() == 1, "nobody is left to tell")
+  t.dispose()
+  let t = ui::Tester::tree(fn(root : view::View) { wvt_area(root, "pdf:3", heard) })
+  t.frame()
+  debug_assert(heard == [None, None], "a PDF the page does not know")
+  t.dispose()
+  // (an answer that does not say whether it was read; one with no bytes for its picture)
+  for x in [("{\"id\":1,\"text\":\"unsaid\"}", None, None), ("{\"id\":1,\"ok\":true,\"text\":\"words\"}", Some(comma_app::PdfRegionRead::{ text: "words", png: None }), Some(Bytes::new(0)))] {
+    let told : Array[Option[comma_app::PdfRegionRead]] = []
+    let t = ui::Tester::tree(fn(root : view::View) { wvt_area(root, "pdf:3", told) }, env=[(ask, "1")])
+    t.frame()
+    t.post("comma.pdf_region", x.0, bytes?=x.2)
+    t.frame()
+    debug_assert(told == [x.1], "told of " + x.0)
+    t.dispose()
+  }
+  comma_app::set_pdf_region_reader(None)
 }

@@ -262,9 +262,10 @@ fn status_badge_node(
 // (a row: `min-h-[calc(7xl+lg)] items-center gap-xl px-xl py-xl`, a 0.5px border-primary rule under all but the last;
 // its title text-primary and description `line-clamp-2 text-quaternary` on the text-sm line; optional leading mark; its control at its end)
 // (`dense`: SettingsPanel's `density: "dense"` row, `items-center gap-xl px-xl py-md` with no least height)
+// (`title_press`: SettingsPanel's `onPressTitle`, its title a button of its own, `w-fit max-w-full`)
 // (`whole`: the panel's `wholeDescription` row, its description shown whole however long it is)
-fn row(card : view::View, title : String, description : String, control : (view::View) -> Unit, last~ : Bool = false, dim~ : Bool = false, dense~ : Bool = false, whole~ : Bool = false, leading? : (view::View) -> Unit, error_text~ : String = "", warning_by? : () -> String, error_under? : () -> String, title_status? : (view::View) -> Unit, fixed~ : Bool = false) -> Unit {
-  row_with(card, title, if description == "" { None } else { Some(fn() { description }) }, control, last~, dim~, dense~, whole~, leading?=leading, error_text~, warning_by?=warning_by, error_under?=error_under, title_status?=title_status, fixed~)
+fn row(card : view::View, title : String, description : String, control : (view::View) -> Unit, last~ : Bool = false, dim~ : Bool = false, dense~ : Bool = false, whole~ : Bool = false, leading? : (view::View) -> Unit, error_text~ : String = "", warning_by? : () -> String, error_under? : () -> String, title_status? : (view::View) -> Unit, title_press? : () -> Unit, fixed~ : Bool = false) -> Unit {
+  row_with(card, title, if description == "" { None } else { Some(fn() { description }) }, control, last~, dim~, dense~, whole~, leading?=leading, error_text~, warning_by?=warning_by, error_under?=error_under, title_status?=title_status, title_press?=title_press, fixed~)
 }
 
 // (a stacked row (SettingsPanel's `layout: "stack"`): `flex-col items-stretch gap-md px-lg py-lg`, its control the
@@ -312,7 +313,7 @@ fn settings_dropdown_width(b : view::View, width : Option[Double]) -> Unit {
 // (on a narrow card (sidebar.css `[data-layout="tabs"]`) a row stands its control under its words, `gap-md`, as wide as
 // the row, and its description is never cut; `fixed`: its control a dropdown of a fixed width, which comes under the
 // words sooner, its section 500 wide)
-fn row_with(card : view::View, title : String, description : Option[() -> String], control : (view::View) -> Unit, last~ : Bool, dim~ : Bool, live~ : Bool = false, dense~ : Bool = false, whole~ : Bool = false, leading? : (view::View) -> Unit, error_text~ : String = "", warning_by? : () -> String, error_by? : () -> String, error_under? : () -> String, title_status? : (view::View) -> Unit, fixed~ : Bool = false) -> Unit {
+fn row_with(card : view::View, title : String, description : Option[() -> String], control : (view::View) -> Unit, last~ : Bool, dim~ : Bool, live~ : Bool = false, dense~ : Bool = false, whole~ : Bool = false, leading? : (view::View) -> Unit, error_text~ : String = "", warning_by? : () -> String, error_by? : () -> String, error_under? : () -> String, title_status? : (view::View) -> Unit, title_press? : () -> Unit, fixed~ : Bool = false) -> Unit {
   let _ = card.box(fn(r : view::View) -> Unit {
     // (jumped to, it is read out by its title)
     settings_row_found(title, r)
@@ -354,10 +355,26 @@ fn row_with(card : view::View, title : String, description : Option[() -> String
             draw(line)
           })
         }
-        None =>
-          copy.switch_by(tabs, fn(w : view::View, whole_words : Bool) -> Unit {
-            let _ = words_node(w, fn() { title }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, wrap=whole_words, max_lines=if whole_words { 0 } else { 1 })
-          })
+        None => {
+          let named = fn(at : view::View) {
+            at.switch_by(tabs, fn(w : view::View, whole_words : Bool) -> Unit {
+              let _ = words_node(w, fn() { title }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, wrap=whole_words, max_lines=if whole_words { 0 } else { 1 })
+            })
+          }
+          match title_press {
+            Some(press) => {
+              let _ = copy.box(fn(line : view::View) -> Unit {
+                let _ = line.row(view::Live::Is(true))
+                let _ = headless::button(line, fn() { title }, fn(_v : view::View) { press() }, fn(v : view::View, _b : headless::Button) -> Unit {
+                  let _ = v.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+                  named(v)
+                  comma_ui::ring_node(v)
+                })
+              })
+            }
+            None => named(copy)
+          }
+        }
       }
       match description {
         Some(d) => {
@@ -945,11 +962,11 @@ fn general_category(c : view::View, f : Frame) -> Unit {
     section(c, msg("settings_notch"), fn(card : view::View) {
       let _ = card.box(fn(group : view::View) -> Unit {
         row(group, msg("settings_show_in_notch"), msg("settings_show_in_notch_description"), fn(x : view::View) {
-          pref_toggle(x, m, "showInNotch", false, msg("settings_show_in_notch"))
+          pref_toggle(x, m, "showInNotch", comma_app_state::show_in_notch_default, msg("settings_show_in_notch"))
         }, last=true)
         // (AppSettingsRoute.tsx `app.notch`'s content: while the Notch is shown, its width's preview and slider under
         // the row (NotchWidthSetting), opening and closing its way down the card as SettingsRowContent's Collapse does)
-        let shown = fn() { m.pref_on("showInNotch", false) }
+        let shown = fn() { m.pref_on("showInNotch", comma_app_state::show_in_notch_default) }
         group.show(shown, fn(sub : view::View) -> Unit {
           comma_ui::fold_look(sub, shown)
           notch_width_setting(sub, m)
@@ -1245,18 +1262,28 @@ fn profile_ok(p : comma_app_state::ProfileRow) -> Bool {
   p.status == "active" || p.status == "connected"
 }
 
-// (the two windows a row shows, then the weeks one Claude model has to itself (model-view.ts `quotaMeters`))
+// (the two windows a row shows, then the weeks one Claude model has to itself, each once: of two a provider reports under
+// names of one window, the first whose rest is known (model-view.ts `quotaMeters`))
 fn profile_meters(p : comma_app_state::ProfileRow) -> Array[comma_app_state::QuotaRow] {
   let out : Array[comma_app_state::QuotaRow] = []
   for kind in ["5h", "week", "model"] {
     for w in p.windows {
       let one = w.model != ""
-      if w.percent >= 0 && w.period == (if kind == "model" { "week" } else { kind }) && one == (kind == "model") && (!one || p.source == "claude") {
+      if w.percent >= 0 && w.period == (if kind == "model" { "week" } else { kind }) && one == (kind == "model") && (!one || p.source == "claude") && !has_meter(out, w) {
         out.push(w)
       }
     }
   }
   out
+}
+
+fn has_meter(ws : Array[comma_app_state::QuotaRow], w : comma_app_state::QuotaRow) -> Bool {
+  for x in ws {
+    if x.period == w.period && ascii_upper_first(x.model) == ascii_upper_first(w.model) {
+      return true
+    }
+  }
+  false
 }
 
 fn meters_at_most(ws : Array[comma_app_state::QuotaRow], n : Int) -> Bool {
@@ -1270,13 +1297,13 @@ fn meters_at_most(ws : Array[comma_app_state::QuotaRow], n : Int) -> Bool {
 
 // (a window as people know it (`windowLabel`): 5-hour or Weekly, after the model a one-model window is of)
 fn window_label(w : comma_app_state::QuotaRow) -> String {
-  let base = if w.period == "5h" { msg("settings_providers_window_5h") } else if w.period == "week" { msg("settings_providers_quota_week") } else { model_words(w.period) }
-  if w.model == "" { base } else { model_words(w.model) + " · " + base }
+  let base = if w.period == "5h" { msg("settings_providers_window_5h") } else if w.period == "week" { msg("settings_providers_quota_week") } else { ascii_upper_first(w.period) }
+  if w.model == "" { base } else { ascii_upper_first(w.model) + " · " + base }
 }
 
 // (a meter's window in a word: 5h, the model a one-model week is of, or Weekly)
 fn meter_label(w : comma_app_state::QuotaRow) -> String {
-  if w.period == "5h" { msg("settings_providers_quota_5h") } else if w.model != "" { model_words(w.model) } else { msg("settings_providers_quota_week") }
+  if w.period == "5h" { msg("settings_providers_quota_5h") } else if w.model != "" { ascii_upper_first(w.model) } else { msg("settings_providers_quota_week") }
 }
 
 ///|
@@ -1326,11 +1353,42 @@ fn meter_words(p : comma_app_state::ProfileRow) -> String {
   parts.join(" · ")
 }
 
+// (a plan's name as the provider has it, its first letter a capital (`titleCase`; the tray's `capitalized`); "" none)
+fn plan_title(p : comma_app_state::ProfileRow) -> String {
+  ascii_upper_first(comma_protocol::trim_es_whitespace(p.plan))
+}
+
+// (who provides a profile (`providerName`))
+fn provider_title(p : comma_app_state::ProfileRow) -> String {
+  if p.provider != "" { p.provider } else if p.preset == "custom" { msg("settings_providers_custom") } else { p.source }
+}
+
+///|
+/// What a profile is called (`profileName`): its name, its email, else who provides it.
+pub fn profile_title(p : comma_app_state::ProfileRow) -> String {
+  if p.name != "" { p.name } else { provider_title(p) }
+}
+
+// (what a profile's source is called (`sourceName`))
+fn source_title(p : comma_app_state::ProfileRow) -> String {
+  if p.source_name != "" { p.source_name } else { p.source }
+}
+
+// (a profile in a picker, where no window of it is metered (`profileSummary`): "Anthropic · Claude Max subscription")
+fn profile_summary(p : comma_app_state::ProfileRow) -> String {
+  if !p.subscription {
+    return profile_line(p, true)
+  }
+  let plan = plan_title(p)
+  msg("settings_providers_row_sub", args=[("provider", provider_title(p)), ("plan", source_title(p) + (if plan != "" { " " + plan } else { "" }))])
+}
+
 // (what a profile is, in a line (`profileLine`): its provider and plan, or an API key (with its last characters))
 fn profile_line(p : comma_app_state::ProfileRow, hint : Bool) -> String {
-  let a = [("provider", p.provider)]
+  let a = [("provider", provider_title(p))]
   if p.subscription {
-    a.push(("plan", if p.plan.trim(" ").to_string() != "" { model_words(p.plan.trim(" ").to_string()) } else { p.provider }))
+    let plan = plan_title(p)
+    a.push(("plan", if plan != "" { plan } else { source_title(p) }))
     msg("settings_providers_row_plan", args=a)
   } else if hint {
     a.push(("hint", if p.key_hint == "" { "—" } else { p.key_hint }))
@@ -1366,29 +1424,9 @@ fn agent_picker(x : view::View, f : Frame, mv : signals::Signal[Option[comma_app
     let _ = slot.grow(view::Live::By(fn() { if whole() { 1.0 } else { 0.0 } })).min_width(view::Live::By(fn() { if whole() { Some(0.0) } else { None } }))
     let (all, profiles) = k
     let now = signals::untracked(chosen)
-    let served : Array[comma_app_state::PickModel] = []
-    // (`pickerModels`: the one chosen, else a listed model some usable profile serves)
-    for pm in all {
-      if pm.id == now.0 || (pm.serving.length() > 0 && pm.listed) {
-        served.push(pm)
-      }
-    }
-    let families : Array[String] = []
-    for pm in served {
-      let fam = if pm.family == "" { pm.name } else { pm.family }
-      if !families.contains(fam) {
-        families.push(fam)
-      }
-    }
     let models : Array[comma_ui::PickerModel] = []
-    for fam in families {
-      let i = served.length()
-      for j in 0..<i {
-        let pm = served[i - 1 - j]
-        if (if pm.family == "" { pm.name } else { pm.family }) == fam {
-          models.push(comma_ui::picker_model(pm.id, pm.name, family=pm.family, vendor=pm.vendor, efforts=pm.efforts))
-        }
-      }
+    for pm in comma_app_state::picker_models(all, now.0) {
+      models.push(comma_ui::picker_model(pm.id, pm.name, family=pm.family, vendor=pm.vendor, efforts=pm.efforts))
     }
     let serving = fn(id : String) { model_serving(all, profiles, id) }
     let accounts = fn(id : String) -> Array[comma_ui::PickerAccount] {
@@ -1399,7 +1437,7 @@ fn agent_picker(x : view::View, f : Frame, mv : signals::Signal[Option[comma_app
       let mut name = msg("settings_providers_pinned_removed")
       for p in profiles {
         if p.id == c.1 {
-          name = p.name
+          name = profile_title(p)
           kept = on.contains(p)
         }
       }
@@ -1409,8 +1447,8 @@ fn agent_picker(x : view::View, f : Frame, mv : signals::Signal[Option[comma_app
       for p in on {
         let meters = if p.subscription { profile_meters(p) } else { [] }
         let brand = match preset_by_id(m, p.preset) { Some(e) => e.brand; None => p.source }
-        let provider = p.provider
-        out.push(comma_ui::picker_account(p.id, p.name, mark=fn(v : view::View) { provider_mark(v, brand, provider, side=comma_ui::tw(4.0), tile=false) }, note=if meters.length() > 0 { meter_words(p) } else { profile_line(p, true) }, warning=meters_at_most(meters, 10)))
+        let provider = provider_title(p)
+        out.push(comma_ui::picker_account(p.id, profile_title(p), mark=fn(v : view::View) { provider_mark(v, brand, provider, side=comma_ui::tw(4.0), tile=false) }, note=if meters.length() > 0 { meter_words(p) } else { profile_summary(p) }, warning=meters_at_most(meters, 10)))
       }
       out
     }
@@ -1528,7 +1566,7 @@ fn model_run_warning(mv : Option[comma_app_state::ModelsView], router : Bool) ->
   let names : Array[String] = []
   for p in serving {
     if p.subscription { return "" }
-    names.push(p.name)
+    names.push(profile_title(p))
   }
   msg("settings_providers_allow_paid_none", args=[("names", names.join(", "))])
 }
@@ -1622,7 +1660,7 @@ fn models_page(c : view::View, f : Frame) -> Unit {
           let id = p.id
           let is_last = pi + 1 == profiles.length() && !more && locals.length() == 0
           let brand = signals::untracked(fn() { profile_brand(m, p) })
-          let pname = p.name
+          let provider = provider_title(p)
           card.switch_by(fn() { p.status == "checking" || checking.get().contains(id) }, fn(slot : view::View, busy : Bool) -> Unit {
             let state = match profile_problem_detail(p, busy) {
               Some((title, _, _)) => (title, "warning", false)
@@ -1631,7 +1669,7 @@ fn models_page(c : view::View, f : Frame) -> Unit {
             // (`!expiredSignIn`: a plan being checked keeps its meters)
             let meters = if p.subscription && !p.disabled && (busy || profile_ok(p)) { profile_meters(p) } else { [] }
             let end = if meters.length() > 0 { Some(fn(x : view::View) { quota_meters(x, f.layer, meters) }) } else { None }
-            profile_list_row(slot, p.name, profile_line(p, false), msg("settings_providers_open_named", args=[("name", p.name)]), fn(t : view::View) { provider_mark(t, brand, pname) }, fn() {
+            profile_list_row(slot, profile_title(p), profile_line(p, false), msg("settings_providers_open_named", args=[("name", profile_title(p))]), fn(t : view::View) { provider_mark(t, brand, provider) }, fn() {
               models_go(m, comma_app_state::ModelsPage::ModelsProfile(id))
             }, state~, end?=end, last=is_last)
           })

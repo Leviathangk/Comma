@@ -194,15 +194,62 @@ test "P-523: a kept Home chat this account may not have is shown no more: 403 an
   }
 }
 
-test "P-523: a chat the server confirmed stays through a later answer that cannot" {
+test "P-523: a chat the server confirmed stays through a later answer that says nothing against it" {
   let h = lv_host()
   h.cmd(CoreCmd::OpenHomeChat)
   debug_assert(h.respond("POST", LV_CHAT_ASK, 200, LV_ROUTER), "confirmed")
-  for answer in [(202, "{\"error\":\"workspace_provisioning\",\"retry_after_seconds\":9}"), (404, "{\"error\":{\"code\":\"not_found\"}}")] {
+  for answer in [(202, "{\"error\":\"workspace_provisioning\",\"retry_after_seconds\":9}"), (500, "{\"error\":{\"code\":\"internal\"}}")] {
     h.cmd(CoreCmd::OpenHomeChat)
     debug_assert(h.respond("POST", LV_CHAT_ASK, answer.0, answer.1), "asked again")
     debug_assert(h.core.home_chat().status == "ready" && h.core.home_chat().conversation_id == Some("r_1"), "still shown after \{answer.0}")
   }
+}
+
+// Old: the chat stayed on screen, its refusal only in `error`, though the account was out of the workspace.
+test "P-538: a confirmed Home chat this account may not have any more is shown no more, and nothing is left loading; Retry finds it again" {
+  // (a 401 ends the session itself: the person is asked to sign in again)
+  for refusal in [(403, "no_workspace"), (404, "no_workspace")] {
+    let h = lv_host()
+    h.cmd(CoreCmd::OpenHomeChat)
+    debug_assert(h.respond("POST", LV_CHAT_ASK, 200, LV_ROUTER), "confirmed")
+    debug_assert(h.core.chat_open("r_1"), "its chat open")
+    h.cmd(CoreCmd::OpenHomeChat)
+    debug_assert(h.respond("POST", LV_CHAT_ASK, refusal.0, "{\"error\":{\"code\":\"forbidden\"}}"), "refused")
+    let v = h.core.home_chat()
+    debug_assert(v.status == "failed" && v.error == Some(refusal.1) && v.conversation_id is None && v.chat is None && !v.kept, "\{refusal.0}: \{v.status} \{v.error.unwrap_or("-")}")
+    debug_assert(!h.core.chat_open("r_1"), "its chat closed")
+    // (settled: nothing asks again by itself)
+    let asked = lv_count(h, "POST", LV_CHAT_ASK)
+    h.advance(120000L)
+    debug_assert(h.core.home_chat().status == "failed" && lv_count(h, "POST", LV_CHAT_ASK) == asked, "stays said")
+    debug_assert(!h.stream_open("/v1/comma/groups/g_1/conversations/r_1/events"), "its stream let go")
+    h.cmd(CoreCmd::OpenHomeChat)
+    debug_assert(h.core.home_chat().status == "loading", "Retry asks")
+    debug_assert(h.respond("POST", LV_CHAT_ASK, 200, LV_ROUTER), "found")
+    debug_assert(h.core.home_chat().status == "ready" && h.core.home_chat().conversation_id == Some("r_1") && h.core.chat_open("r_1"), "back")
+  }
+}
+
+// Old: Home said it was idle, which reads as still being resolved, till another workspace was chosen.
+test "P-538: the Team workspace lost, Home has no chat and says so; Retry asks nothing; another workspace has its own" {
+  let both = "{\"data\":[{\"group_id\":\"g_t\",\"id\":\"ws_t\",\"name\":\"Team\",\"kind\":\"team\",\"org_name\":\"Acme\",\"status\":\"ready\"},{\"group_id\":\"g_b\",\"id\":\"ws_b\",\"name\":\"Mine\",\"kind\":\"standard\",\"status\":\"ready\"}]}"
+  let h = ib_host(both, "g_t", "ws_t")
+  h.cmd(CoreCmd::OpenHomeChat)
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_t/assistant-chat", 200, "{\"group_id\":\"g_t\",\"id\":\"r_t\",\"title\":\"Comma\",\"status\":\"active\",\"kind\":\"user_chat\"}"), "resolved")
+  ib_push_workspaces(h, "{\"data\":[{\"group_id\":\"g_b\",\"id\":\"ws_b\",\"name\":\"Mine\",\"kind\":\"standard\",\"status\":\"ready\"}]}")
+  debug_assert(h.core.lost_workspace() is Some(_), "lost")
+  let asked = h.sent.length()
+  for _ in 0..<2 {
+    let v = h.core.home_chat()
+    debug_assert(v.status == "failed" && v.error == Some("no_workspace") && v.conversation_id is None && v.chat is None, "\{v.status}")
+    h.cmd(CoreCmd::OpenHomeChat)
+  }
+  debug_assert(h.sent.length() == asked, "nothing asked for it")
+  h.cmd(CoreCmd::SelectWorkspace("ws_b"))
+  h.cmd(CoreCmd::OpenHomeChat)
+  debug_assert(h.core.home_chat().status == "loading" && h.core.home_chat().error is None, "its own, being resolved")
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_b/assistant-chat", 200, "{\"group_id\":\"g_b\",\"id\":\"r_b\",\"title\":\"Comma\",\"status\":\"active\",\"kind\":\"user_chat\"}"), "asked")
+  debug_assert(h.core.home_chat().status == "ready" && h.core.home_chat().conversation_id == Some("r_b"), "ready")
 }
 
 // --- Inbox -----------------------------------------------------------------------------------------------------------

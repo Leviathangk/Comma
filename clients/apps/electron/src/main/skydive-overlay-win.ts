@@ -20,6 +20,18 @@ const OVERLAY_HEIGHT = 540;
 const BOTTOM_MARGIN = 18;
 const MAX_VISIBLE_STEPS = 3;
 
+// Invar's arrow-up, mic, mic-off and keyboard at 20px (https://afk-surf.github.io/invar-ui/#/icons).
+const glyphs = {
+  send: '<path d="M10 15.41V5.74M5.86 8.73L10 4.59L14.14 8.73"/>',
+  mic: '<path d="M7.97 3.15A2.668 2.668 0 0 1 9.4 2.16A2.401 2.401 0 0 1 11.63 2.71L12.03 3.15A2.948 2.948 0 0 1 12.6 4.93V7.26A3.05 3.05 0 0 1 12.03 9.03A2.668 2.668 0 0 1 10.6 10.02A2.401 2.401 0 0 1 8.37 9.47L7.97 9.03A2.948 2.948 0 0 1 7.4 7.26V4.93A3.05 3.05 0 0 1 7.97 3.15ZM15.72 7.81A5.724 5.724 0 0 1 10 13.54A5.724 5.724 0 0 1 4.28 7.81M10 14.06V17.91M7.5 17.91H12.5"/>',
+  micOff:
+    '<path d="M7.4 5.84V4.93A3.05 3.05 0 0 1 7.97 3.15A2.668 2.668 0 0 1 9.4 2.16A2.401 2.401 0 0 1 11.63 2.71L12.03 3.15A2.948 2.948 0 0 1 12.6 4.93V7.26A3.05 3.05 0 0 1 12.03 9.03L11.63 9.47L11.28 9.72M4.38 7.81L4.47 8.82L4.73 9.77L5.14 10.65L5.7 11.44L6.38 12.11L7.16 12.67L8.04 13.09L8.99 13.35L10 13.44M10 13.44V17.91M15.72 7.81L15.64 8.81L15.38 9.77L14.96 10.67L14.38 11.49L13.72 12.16M7.5 17.91H12.5M3.75 2.19L17.19 15.63"/>',
+  keyboard:
+    '<path d="M6.25 7.81A.937 .937 0 0 1 5.31 8.75A.937 .937 0 0 1 4.38 7.81A.937 .937 0 0 1 5.31 6.88A.937 .937 0 0 1 6.25 7.81ZM9.38 7.81A.937 .937 0 0 1 8.44 8.75A.937 .937 0 0 1 7.5 7.81A.937 .937 0 0 1 8.44 6.88A.937 .937 0 0 1 9.38 7.81ZM12.5 7.81A.937 .937 0 0 1 11.56 8.75A.937 .937 0 0 1 10.63 7.81A.937 .937 0 0 1 11.56 6.88A.937 .937 0 0 1 12.5 7.81ZM15.63 7.81A.937 .937 0 0 1 14.69 8.75A.937 .937 0 0 1 13.75 7.81A.937 .937 0 0 1 14.69 6.88A.937 .937 0 0 1 15.63 7.81Z" fill="currentColor" stroke="none"/><path d="M4.38 4.59H15.63A2.286 2.286 0 0 1 17.91 6.88V13.13A2.286 2.286 0 0 1 15.63 15.41H4.38A2.286 2.286 0 0 1 2.09 13.13V6.88A2.286 2.286 0 0 1 4.38 4.59ZM6.56 12.19H13.44"/>',
+};
+const glyph = (paths: string) =>
+  `<svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.67" stroke-linecap="round" stroke-linejoin="round">${paths}</svg>`;
+
 export function skydivePillLimit(windowWidth: number) {
   return Math.min(440, windowWidth - 2 * 20);
 }
@@ -407,7 +419,7 @@ export function buildSkydiveOverlayHtml(): string {
     <div class="speech-card" id="speech" role="status"></div>
     <div id="confirm-slot"></div>
     <div id="well" hidden><input id="composer" autocomplete="off" />
-      <button id="send" disabled><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2"><path d="M12 20V4M4 12l8-8 8 8"/></svg></button>
+      <button id="send" disabled>${glyph(glyphs.send)}</button>
     </div>
     <div class="pill">
       <div class="pill-label" id="pill-label"></div>
@@ -497,6 +509,7 @@ export function buildSkydiveOverlayHtml(): string {
     signature="";
     current=previousSteps=lastConfirmId=undefined;
   }
+  const glyphs=${JSON.stringify({ mic: glyph(glyphs.mic), micOff: glyph(glyphs.micOff), keyboard: glyph(glyphs.keyboard) })};
   function drawControls(state) {
     if(current?.epoch!==state.epoch || (current?.draftSession!=null && current.draftSession!==state.draftSession)) resetComposer();
     current=state;
@@ -516,15 +529,15 @@ export function buildSkydiveOverlayHtml(): string {
     controls.replaceChildren();
     composer.placeholder=labels.type;
     submit.setAttribute("aria-label", labels.send || "Send");
-    function button(name,path,click){
+    function button(name,icon,click){
       const b=document.createElement("button");
       b.title=name;b.setAttribute("aria-label",name);b.onclick=click;
-      if(path) b.innerHTML='<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="'+path+'"/></svg>';
+      if(icon) b.innerHTML=glyphs[icon];
       else { b.textContent=name;b.className="resume"; }
       controls.append(b);
     }
-    button(c.micOn?labels.mute:labels.unmute,"M9 5a3 3 0 0 1 6 0v6a3 3 0 0 1-6 0zM5 10v1a7 7 0 0 0 14 0v-1M12 18v4"+(c.micOn?"":"M3 3l18 18"),()=>control("set_mic",c.micOn?"0":"1"));
-    button(labels.type,"M2 5h20v14H2zM6 9h.5M10 9h.5M14 9h.5M18 9h.5M7 15h10",()=>{well.hidden=!well.hidden;if(!well.hidden)composer.focus()});
+    button(c.micOn?labels.mute:labels.unmute,c.micOn?"mic":"micOff",()=>control("set_mic",c.micOn?"0":"1"));
+    button(labels.type,"keyboard",()=>{well.hidden=!well.hidden;if(!well.hidden)composer.focus()});
     if(c.paused) button(labels.resume,null,()=>control("resume"));
     const span=document.createElement("span");span.textContent=title;label.replaceChildren(span);
     const pill=label.parentElement;

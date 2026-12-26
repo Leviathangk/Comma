@@ -327,6 +327,7 @@ fn make_test_task(id : String, updated_at : Option[Double]) -> comma_protocol::T
     together: [],
     together_count: None,
     task_loop: None,
+    model: None,
     pull_request: None,
     runs_on: None,
     station_host: None,
@@ -416,21 +417,280 @@ test "session_history: signing out closes the card's history stream with the pan
   debug_assert(!h.stream_open(a_path) && h.core.computer_use_history() is None, "closed, not opened again")
 }
 
-test "session_history: the card's history refused for good (403) keeps saying so; a page still on its way does not clear it" {
+fn sh_host() -> FakeHost {
   let h = FakeHost::new(test_host_info())
   h.seed_credential("tok_1", "s1", "u1", "lin@example.com")
   h.start()
-  let a_path = "/v1/comma/groups/g1/conversations/c1/participants/pa/history/events"
-  let page = "/v1/comma/groups/g1/conversations/c1/participants/pa/history?limit=50"
-  h.cmd(CoreCmd::ChatMore(ChatMoreCmd::LoadComputerUseHistory("g1", "c1", "pa")))
-  debug_assert(h.stream_accept(a_path, 403, "{}"), "refused")
-  debug_assert(h.respond("GET", page, 200, "{\"conversation_id\":\"c1\",\"participant_id\":\"pa\",\"records\":[{\"id\":\"9\",\"kind\":\"user\",\"input_text\":\"x\",\"timestamp_ms\":1720000009000,\"content\":\"x\"}],\"has_more\":false,\"next_before\":null}"), "the page, late")
-  match h.core.computer_use_history() {
-    Some(v) => debug_assert(v.stream_status == "closed" && !v.loading && v.error == "forbidden" && v.records.length() == 0, "still refused: \{v.stream_status} \{v.loading} \{v.error} \{v.records.length()}")
-    None => debug_assert(false, "view")
+  h
+}
+
+let SH_BASE : String = "/v1/comma/groups/g1/conversations/c1/participants/"
+
+fn sh_rows(ids : Array[Int]) -> String {
+  let sb = StringBuilder::new()
+  for i, id in ids {
+    if i > 0 {
+      sb.write_string(",")
+    }
+    let at = 1720000000000L + id.to_int64() * 1000L
+    sb.write_string("{\"id\":\"\{id}\",\"kind\":\"user\",\"input_text\":\"r\{id}\",\"timestamp_ms\":\{at},\"content\":\"r\{id}\"}")
   }
-  h.advance(30000L)
-  debug_assert(!h.stream_open(a_path), "not opened again")
+  sb.to_string()
+}
+
+fn sh_page(who : String, ids : Array[Int], before : String) -> String {
+  "{\"conversation_id\":\"c1\",\"participant_id\":\"" + who + "\",\"records\":[" + sh_rows(ids) + "],\"has_more\":" + (if before == "" { "false,\"next_before\":null}" } else { "true,\"next_before\":\"" + before + "\"}" })
+}
+
+fn sh_frame(who : String, ids : Array[Int], checkpoint~ : String = "") -> String {
+  "event: history\ndata: {\"conversation_id\":\"c1\",\"participant_id\":\"" + who + "\",\"records\":[" + sh_rows(ids) + "],\"live_records\":[],\"server_time_ms\":1720000060000,\"phase\":" +
+    (if checkpoint == "" { "\"update\",\"checkpoint\":null}" } else { "\"checkpoint\",\"checkpoint\":\"" + checkpoint + "\"}" }) + "\n\n"
+}
+
+fn sh_ids(v : Option[SessionHistoryCoreView]) -> String {
+  match v {
+    Some(h) => {
+      let out : Array[String] = []
+      for r in h.records {
+        out.push(r.id)
+      }
+      out.join(",")
+    }
+    None => "none"
+  }
+}
+
+fn sh_status(v : Option[SessionHistoryCoreView]) -> String {
+  match v { Some(h) => h.stream_status + "/" + h.error; None => "none" }
+}
+
+fn sh_load(h : FakeHost, who : String, before~ : Option[String] = None) -> Unit {
+  h.cmd(CoreCmd::ChatMore(ChatMoreCmd::LoadSessionHistory("g1", "c1", who, before)))
+}
+
+fn sh_clear(h : FakeHost) -> Unit {
+  h.cmd(CoreCmd::ChatMore(ChatMoreCmd::ClearSessionHistory))
+}
+
+fn sh_asks(h : FakeHost, path : String) -> Int {
+  let mut n = 0
+  for s in h.sent {
+    if s.req.path == path {
+      n = n + 1
+    }
+  }
+  n
+}
+
+// history.test.ts "waits 1, 2, 4, 8 then 10 s between connections that fail, and 1 s again after one that gave a
+// frame": a 403 is no other (`#stream`), whoever shows the history; what a page answered stands.
+test "session_history: a stream refused with 403 is asked again after 1, 2, 4, 8, 10 and 10 s, then 1 s after a frame; its pages stand" {
+  for card in [false, true] {
+    let h = sh_host()
+    let events = SH_BASE + "pa/history/events"
+    let view = fn() { if card { h.core.computer_use_history() } else { h.core.session_history() } }
+    if card {
+      h.cmd(CoreCmd::ChatMore(ChatMoreCmd::LoadComputerUseHistory("g1", "c1", "pa")))
+    } else {
+      sh_load(h, "pa")
+    }
+    for i, wait in [1000L, 2000L, 4000L, 8000L, 10000L, 10000L] {
+      debug_assert(h.stream_accept(events, 403, "{\"error\":\"forbidden\"}"), "refused \{i}")
+      if i == 0 {
+        debug_assert(h.respond("GET", SH_BASE + "pa/history?limit=50", 200, sh_page("pa", [9], "")), "its page")
+      }
+      debug_assert(sh_status(view()) == "reconnecting/" && sh_ids(view()) == "9", "waits, its page shown: " + sh_status(view()))
+      h.advance(wait - 1L)
+      debug_assert(!h.stream_open(events), "no sooner \{i}")
+      h.advance(1L)
+      debug_assert(h.stream_open(events), "asked again \{i}")
+    }
+    debug_assert(h.stream_accept(events, 200, "") && h.stream_push(events, sh_frame("pa", [10])), "taken")
+    debug_assert(sh_status(view()) == "live/" && sh_ids(view()) == "9,10", "live")
+    debug_assert(h.stream_end(events, None), "ended")
+    h.advance(999L)
+    debug_assert(!h.stream_open(events), "1 s again")
+    h.advance(1L)
+    debug_assert(h.stream_open(events), "after a frame")
+  }
+}
+
+test "session_history: a page refused with 403 says forbidden and leaves the stream to its own waits" {
+  let h = sh_host()
+  let events = SH_BASE + "pa/history/events"
+  sh_load(h, "pa")
+  debug_assert(h.stream_accept(events, 200, ""), "open")
+  debug_assert(h.respond("GET", SH_BASE + "pa/history?limit=50", 403, "{\"error\":\"forbidden\"}"), "refused")
+  debug_assert(h.stream_open(events) && sh_status(h.core.session_history()) == "connecting/forbidden", "said: " + sh_status(h.core.session_history()))
+}
+
+test "session_history: a connection open 65 s ends whatever it carries, and the next goes on from the last checkpoint" {
+  let h = sh_host()
+  let events = SH_BASE + "pa/history/events"
+  sh_load(h, "pa")
+  debug_assert(h.stream_accept(events, 200, ""), "open")
+  h.advance(60000L)
+  debug_assert(h.stream_push(events, sh_frame("pa", [], checkpoint="7") + sh_frame("pa", [8])), "still heard")
+  h.advance(4999L)
+  debug_assert(h.stream_open(events) && sh_status(h.core.session_history()).starts_with("live"), "up to 65 s")
+  h.advance(1L)
+  debug_assert(!h.stream_open(events) && sh_status(h.core.session_history()).starts_with("reconnecting"), "ended at 65 s")
+  h.advance(1000L)
+  debug_assert(h.stream_open(events + "?after=7"), "after the checkpoint")
+  // (one that ended by itself leaves no such end behind for the next)
+  debug_assert(h.stream_accept(events, 200, "") && h.stream_end(events, None), "ended early")
+  h.advance(1000L)
+  h.advance(64999L)
+  debug_assert(h.stream_open(events), "its own 65 s")
+  let timers = h.timer_count()
+  sh_clear(h)
+  debug_assert(!h.stream_open(events) && h.timer_count() == timers - 1, "its 65 s let go with it")
+}
+
+test "session_history: a frame of another history or outside the contract ends the connection; what came before it stands" {
+  for bad in [sh_frame("pz", [99]), "event: history\ndata: {\"records\":1}\n\n", "event: history\ndata: {no json\n\n"] {
+    let h = sh_host()
+    let events = SH_BASE + "pa/history/events"
+    sh_load(h, "pa")
+    debug_assert(h.stream_accept(events, 200, ""), "open")
+    debug_assert(h.stream_push(events, sh_frame("pa", [5]) + bad + sh_frame("pa", [6])), "pushed")
+    debug_assert(!h.stream_open(events) && sh_status(h.core.session_history()).starts_with("reconnecting"), "ended")
+    debug_assert(sh_ids(h.core.session_history()) == "5", "kept: " + sh_ids(h.core.session_history()))
+    h.advance(1000L)
+    debug_assert(h.stream_open(events), "and again after 1 s")
+  }
+}
+
+test "session_history: one opened again shows what was read at once, keeps its older pages' cursor, and goes on from its checkpoint" {
+  let h = sh_host()
+  let events = SH_BASE + "pa/history/events"
+  let latest = SH_BASE + "pa/history?limit=50"
+  sh_load(h, "pa")
+  debug_assert(h.respond("GET", latest, 200, sh_page("pa", [30, 31], "30")), "latest")
+  sh_load(h, "pa", before=Some("30"))
+  debug_assert(h.respond("GET", latest + "&before=30", 200, sh_page("pa", [20, 21], "20")), "older")
+  debug_assert(h.stream_accept(events, 200, "") && h.stream_push(events, sh_frame("pa", [32]) + sh_frame("pa", [], checkpoint="32")), "live")
+  sh_clear(h)
+  debug_assert(h.core.session_history() is None && !h.stream_open(events), "let go")
+  sh_load(h, "pb")
+  debug_assert(sh_ids(h.core.session_history()) == "", "another's shows nothing of it")
+  h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  sh_load(h, "pa")
+  match h.core.session_history() {
+    Some(v) => debug_assert(sh_ids(Some(v)) == "20,21,30,31,32" && v.loading && v.next_before == Some("20"), "at once, read again")
+    None => debug_assert(false, "shown")
+  }
+  debug_assert(h.stream_open(events + "?after=32"), "from its checkpoint")
+  debug_assert(h.respond("GET", latest, 200, sh_page("pa", [32, 33], "32")), "the latest again")
+  match h.core.session_history() {
+    Some(v) => debug_assert(sh_ids(Some(v)) == "20,21,30,31,32,33" && v.has_more && v.next_before == Some("20"), "older ones still before 20")
+    None => debug_assert(false, "shown")
+  }
+  // (a failed read keeps both)
+  sh_load(h, "pa")
+  debug_assert(h.respond("GET", latest, 500, "{}"), "failed")
+  match h.core.session_history() {
+    Some(v) => debug_assert(sh_ids(Some(v)) == "20,21,30,31,32,33" && v.next_before == Some("20") && v.error == "unavailable", "kept")
+    None => debug_assert(false, "shown")
+  }
+  // (signed out: nothing of it for whoever comes next)
+  h.cmd(CoreCmd::SignOut)
+  pb_signed_in_as_kai(h)
+  sh_load(h, "pa")
+  debug_assert(sh_ids(h.core.session_history()) == "", "nothing of the account before")
+}
+
+fn pb_signed_in_as_kai(h : FakeHost) -> Unit {
+  h.cmd(CoreCmd::RequestEmailCode("kai@example.com"))
+  let _ = h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_2\"}")
+  h.cmd(CoreCmd::VerifyEmailCode("123456"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_2\",\"token\":\"bearer-2\",\"user\":{\"id\":\"u2\",\"email\":\"kai@example.com\",\"name\":\"Kai\"}}"), "Kai signed in")
+}
+
+test "session_history: 24 are kept; past them the one opened first gives its place up, never one shown or being read" {
+  let h = sh_host()
+  let read = fn(i : Int) {
+    sh_load(h, "p\{i}")
+    debug_assert(h.respond("GET", SH_BASE + "p\{i}/history?limit=50", 200, sh_page("p\{i}", [i], "")), "read \{i}")
+  }
+  // (p1's stays shown by the card; p2's page is still on its way)
+  h.cmd(CoreCmd::ChatMore(ChatMoreCmd::LoadComputerUseHistory("g1", "c1", "p1")))
+  debug_assert(h.respond("GET", SH_BASE + "p1/history?limit=50", 200, sh_page("p1", [1], "")), "read 1")
+  sh_load(h, "p2")
+  for i in 3..<25 {
+    read(i)
+  }
+  read(25)
+  sh_load(h, "p4")
+  debug_assert(sh_ids(h.core.session_history()) == "4", "the 24 newest kept")
+  debug_assert(sh_ids(h.core.computer_use_history()) == "1", "the one shown kept")
+  debug_assert(h.respond("GET", SH_BASE + "p2/history?limit=50", 200, sh_page("p2", [2], "")), "p2's page, late")
+  sh_load(h, "p2")
+  debug_assert(sh_ids(h.core.session_history()) == "2", "taken while not shown")
+  sh_load(h, "p3")
+  debug_assert(sh_ids(h.core.session_history()) == "", "p3's place was given up")
+}
+
+test "session_history: with 24 pages on their way a 25th history is not opened, only said; asked again once one gives its place up" {
+  let h = sh_host()
+  let preview = fn(i : Int) { h.cmd(CoreCmd::ChatMore(ChatMoreCmd::LoadSessionHistoryPreview("g1", "c1", "p\{i}"))) }
+  for i in 1..<31 {
+    preview(i)
+  }
+  debug_assert(h.core.chatx.histories.length() == 24, "24 kept: \{h.core.chatx.histories.length()}")
+  debug_assert(sh_status(h.core.session_history_preview()) == "closed/unavailable", "said: " + sh_status(h.core.session_history_preview()))
+  debug_assert(sh_asks(h, SH_BASE + "p30/history?limit=3") == 0 && sh_asks(h, SH_BASE + "p30/history/events") == 0, "nothing asked for it")
+  for i in 1..<25 {
+    debug_assert(h.respond("GET", SH_BASE + "p\{i}/history?limit=3", 200, sh_page("p\{i}", [i], "")), "read \{i}")
+  }
+  preview(30)
+  debug_assert(h.respond("GET", SH_BASE + "p30/history?limit=3", 200, sh_page("p30", [30], "")), "asked now")
+  debug_assert(sh_ids(h.core.session_history_preview()) == "30" && h.core.chatx.histories.length() == 24, "shown, in another's place")
+}
+
+test "session_history: shown again while its stream waits, it opens no second one; let go of and shown again, its waits start over at 1 s" {
+  let h = sh_host()
+  let events = SH_BASE + "pa/history/events"
+  sh_load(h, "pa")
+  debug_assert(h.stream_accept(events, 503, "{}"), "refused")
+  sh_load(h, "pa")
+  debug_assert(!h.stream_open(events), "its wait stands")
+  h.advance(1000L)
+  debug_assert(h.stream_accept(events, 503, "{}"), "refused again: 2 s next")
+  sh_clear(h)
+  sh_load(h, "pa")
+  debug_assert(h.stream_accept(events, 503, "{}"), "opened at once, refused")
+  h.advance(1000L)
+  debug_assert(h.stream_open(events), "from 1 s again")
+}
+
+test "session_history: a page that names another participant or conversation is not taken" {
+  for page in [sh_page("pz", [7], ""), sh_page("pa", [7], "").replace("\"c1\"", "\"c9\"")] {
+    let h = sh_host()
+    sh_load(h, "pa")
+    debug_assert(h.respond("GET", SH_BASE + "pa/history?limit=50", 200, page), "answered")
+    debug_assert(sh_ids(h.core.session_history()) == "" && sh_status(h.core.session_history()) == "connecting/unavailable", "refused: " + sh_ids(h.core.session_history()) + " " + sh_status(h.core.session_history()))
+  }
+}
+
+test "session_history: the preview and the panel show one history: one stream, the detail page after the preview's, none read twice" {
+  let h = sh_host()
+  let events = SH_BASE + "pa/history/events"
+  let preview = SH_BASE + "pa/history?limit=3"
+  let latest = SH_BASE + "pa/history?limit=50"
+  h.cmd(CoreCmd::ChatMore(ChatMoreCmd::LoadSessionHistoryPreview("g1", "c1", "pa")))
+  sh_load(h, "pa")
+  sh_load(h, "pa")
+  debug_assert(sh_asks(h, preview) == 1 && sh_asks(h, latest) == 0 && sh_asks(h, events) == 1, "one page at a time, one stream")
+  debug_assert(h.respond("GET", preview, 200, sh_page("pa", [3, 4, 5], "3")), "the preview's")
+  debug_assert(sh_ids(h.core.session_history()) == "3,4,5" && sh_asks(h, latest) == 1, "shown in the panel, its own page asked once")
+  h.cmd(CoreCmd::ChatMore(ChatMoreCmd::ClearSessionHistoryPreview))
+  debug_assert(h.stream_open(events), "the panel still shows it")
+  debug_assert(h.respond("GET", latest, 200, sh_page("pa", [1, 2, 3, 4, 5], "")), "the detail")
+  sh_clear(h)
+  debug_assert(!h.stream_open(events), "nobody shows it")
+  h.cmd(CoreCmd::ChatMore(ChatMoreCmd::LoadSessionHistoryPreview("g1", "c1", "pa")))
+  debug_assert(sh_ids(h.core.session_history_preview()) == "1,2,3,4,5" && sh_asks(h, preview) == 1, "a preview of one read reads nothing")
 }
 
 test "session_history: beside the panel's, the card's stream that failed opens again on its own and goes live" {
@@ -493,13 +753,12 @@ test "session_history: preview slot is independent from panel and computer-use c
   debug_assert(!h.stream_open(prev_path) && h.core.session_history_preview() is None, "sign-out cleared preview")
 }
 
-test "session_history: preview slot reconnects via encoded timer gen and 403 ignores late pages" {
+test "session_history: the preview's stream reconnects beside the panel's, and not once let go" {
   let h = FakeHost::new(test_host_info())
   h.seed_credential("tok_1", "s1", "u1", "lin@example.com")
   h.start()
   let panel_path = "/v1/comma/groups/g1/conversations/c1/participants/pb/history/events"
   let prev_path = "/v1/comma/groups/g1/conversations/c1/participants/pc/history/events"
-  let prev_page = "/v1/comma/groups/g1/conversations/c1/participants/pc/history?limit=3"
   h.cmd(CoreCmd::ChatMore(ChatMoreCmd::LoadSessionHistory("g1", "c1", "pb", None)))
   h.cmd(CoreCmd::ChatMore(ChatMoreCmd::LoadSessionHistoryPreview("g1", "c1", "pc")))
   debug_assert(h.stream_accept(panel_path, 200, "") && h.stream_accept(prev_path, 503, "{}"), "panel live, preview failed")
@@ -509,42 +768,9 @@ test "session_history: preview slot reconnects via encoded timer gen and 403 ign
   }
   h.advance(1000L)
   debug_assert(h.stream_open(prev_path) && h.stream_open(panel_path), "preview reconnected without disturbing panel")
-  // Refused with 403: late 200 page must not overwrite forbidden status or records.
-  debug_assert(h.stream_accept(prev_path, 403, "{}"), "preview refused")
-  debug_assert(h.respond("GET", prev_page, 200, "{\"conversation_id\":\"c1\",\"participant_id\":\"pc\",\"records\":[{\"id\":\"9\",\"kind\":\"user\",\"input_text\":\"x\",\"timestamp_ms\":1720000009000,\"content\":\"x\"}],\"has_more\":false,\"next_before\":null}"), "late page")
-  match h.core.session_history_preview() {
-    Some(v) => debug_assert(v.stream_status == "closed" && !v.loading && v.error == "forbidden" && v.records.length() == 0, "forbidden kept and not loading: \{v.stream_status} \{v.loading} \{v.error}")
-    None => debug_assert(false, "preview view")
-  }
   h.cmd(CoreCmd::ChatMore(ChatMoreCmd::ClearSessionHistoryPreview))
   h.advance(30000L)
   debug_assert(!h.stream_open(prev_path) && h.core.session_history_preview() is None, "no reconnect timer after clear")
-}
-
-test "session_history: GET 403 closes active SSE stream, cancels reconnect timer, and sets closed/forbidden" {
-  let h = FakeHost::new(test_host_info())
-  h.seed_credential("tok_1", "s1", "u1", "lin@example.com")
-  h.start()
-  let prev_path = "/v1/comma/groups/g1/conversations/c1/participants/pc/history/events"
-  let prev_page = "/v1/comma/groups/g1/conversations/c1/participants/pc/history?limit=3"
-  h.cmd(CoreCmd::ChatMore(ChatMoreCmd::LoadSessionHistoryPreview("g1", "c1", "pc")))
-  debug_assert(h.stream_accept(prev_path, 200, ""), "stream accepted")
-  debug_assert(h.respond("GET", prev_page, 403, "{}"), "GET 403")
-  match h.core.session_history_preview() {
-    Some(v) => debug_assert(v.stream_status == "closed" && !v.loading && v.error == "forbidden", "GET 403 closed stream and set forbidden: \{v.stream_status} \{v.loading} \{v.error}")
-    None => debug_assert(false, "preview view")
-  }
-  debug_assert(!h.stream_open(prev_path), "SSE stream closed on GET 403")
-  h.advance(30000L)
-  debug_assert(!h.stream_open(prev_path), "SSE stream stays closed after GET 403")
-  // Also cover GET 403 while SSE is waiting on reconnect backoff.
-  h.cmd(CoreCmd::ChatMore(ChatMoreCmd::ClearSessionHistoryPreview))
-  h.cmd(CoreCmd::ChatMore(ChatMoreCmd::LoadSessionHistoryPreview("g1", "c1", "pc")))
-  debug_assert(h.stream_accept(prev_path, 503, "{}"), "stream 503 starts backoff")
-  debug_assert(h.respond("GET", prev_page, 403, "{}"), "GET 403 during backoff")
-  debug_assert(!h.stream_open(prev_path), "stream closed during backoff")
-  h.advance(30000L)
-  debug_assert(!h.stream_open(prev_path), "backoff timer cancelled by GET 403")
 }
 
 test "session_history: preview slot fetches limit=3 and keeps trailing 180s snapshot in recent_records" {

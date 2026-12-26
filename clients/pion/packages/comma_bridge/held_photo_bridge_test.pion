@@ -1,0 +1,96 @@
+// A camera's photo (HEIC) on a question's card, end to end over the demo core, as Electron has it (conversationChannel.ts
+// `attachFiles`, `upload`, `enqueueAnswer`): on the card as an upload under way from the first, its answer held till the
+// photo is made a JPEG and uploaded; one that cannot be made one stays there, failed, and is tried again from the photo.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_core"
+
+fn hpb_paste(r : Run, files : Array[(String, String, Bytes)]) -> Unit {
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::Attach(comma_app_state::card_thread("m-hq"), files, true))))
+}
+
+// (Home's question, and the photos its host is asked to make JPEGs)
+fn hpb_question() -> (Run, Array[HeldPhoto], comma_app_state::Card) {
+  let r = held_question(Hold::{ on: false })
+  let asked : Array[HeldPhoto] = []
+  r.b.on_camera_photos(Some(fn(_t : String, _p : Array[(String, Bytes)]) { debug_assert(false, "a card's photos are held by the card") }))
+  r.b.on_held_photos(Some(fn(p : HeldPhoto) { asked.push(p) }))
+  (r, asked, must_card(r.b.model.chat.get(), "m-hq"))
+}
+
+fn hpb_files(r : Run) -> Int { asked(r, "POST", "/v1/comma/groups/g_demo/files") }
+
+test "P-720: a camera photo on a question's card holds its answer till it is made a JPEG and uploaded, then goes with it" {
+  let (r, made, card) = hpb_question()
+  let m = r.b.model
+  hpb_paste(r, [("p-1", "IMG_1.HEIC", "PHOTO".to_bytes())])
+  let held = m.card_images("m-hq").items
+  debug_assert(held.length() == 1 && held[0].status == comma_app_state::AttachmentStatus::Uploading && made.length() == 1 && made[0].bytes == "PHOTO".to_bytes(), "on the card at once, handed to the host")
+  r.b.act(comma_app_state::AppAction::CardPick("m-hq", comma_app_state::card_other))
+  r.b.act(comma_app_state::AppAction::CardSubmit(card))
+  debug_assert(posted(r, "r-demo").length() == 0 && hpb_files(r) == 0, "nothing sent without it, nor the photo as it is")
+  r.b.photo_made("p-1", "IMG_1.jpg", "JPEG".to_bytes(), "g_demo", comma_app_state::card_thread("m-hq"))
+  debug_assert(!r.b.wants_photo("p-1"), "made: waited for no more")
+  let up = m.card_images("m-hq").items
+  debug_assert(hpb_files(r) == 1 && up.length() == 1 && up[0].name == "IMG_1.jpg" && up[0].size == 4L && up[0].status is comma_app_state::AttachmentStatus::Uploaded(_), "the JPEG uploaded in its place")
+  debug_assert(m.attach_picture("p-1") == Some("JPEG".to_bytes()), "its picture is the JPEG")
+  r.b.act(comma_app_state::AppAction::CardSubmit(card))
+  let bodies = posted(r, "r-demo")
+  debug_assert(bodies.length() == 1 && bodies[0].contains("- IMG_1.jpg (workspace file: "), "the answer lists it: " + bodies.join(";"))
+  debug_assert(!r.b.wants_photo("p-1"), "nothing left to make")
+  r.b.assert_current()
+}
+
+test "P-720: a camera photo that cannot be made a JPEG stays on the card, failed, and is tried again from the photo" {
+  let (r, made, card) = hpb_question()
+  let m = r.b.model
+  hpb_paste(r, [("p-1", "IMG_1.HEIC", "PHOTO".to_bytes())])
+  r.b.act(comma_app_state::AppAction::CardPick("m-hq", comma_app_state::card_other))
+  r.b.photo_unmade("p-1", "why")
+  debug_assert(m.card_images("m-hq").items[0].status == comma_app_state::AttachmentStatus::AttachFailed("why"), "failed on the card")
+  r.b.act(comma_app_state::AppAction::CardSubmit(card))
+  debug_assert(posted(r, "r-demo").length() == 0, "no answer without it")
+  let retry = comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::RetryAttachment("p-1")))
+  r.b.act(retry)
+  debug_assert(made.length() == 2 && made[1].name == "IMG_1.HEIC" && made[1].bytes == "PHOTO".to_bytes() && hpb_files(r) == 0, "made anew from the photo, never uploaded as it is")
+  debug_assert(m.card_images("m-hq").items[0].status == comma_app_state::AttachmentStatus::Uploading, "under way again")
+  r.b.act(retry)
+  debug_assert(made.length() == 2, "once")
+  // (no host makes any by now: failed again, not left waiting)
+  r.b.photo_unmade("p-1", "why")
+  r.b.on_held_photos(None)
+  r.b.act(retry)
+  debug_assert(m.card_images("m-hq").items[0].status == comma_app_state::AttachmentStatus::AttachFailed(comma_app::msg("chat_upload_failed")), "failed at once")
+  r.b.assert_current()
+}
+
+test "P-720: a camera photo past 10 MB on a card fails unmade, retried too (conversationChannel.ts validateAttachment)" {
+  let (r, made, _card) = hpb_question()
+  let m = r.b.model
+  hpb_paste(r, [("edge", "a.heic", Bytes::new(10000000)), ("big", "b.heic", Bytes::new(10000001))])
+  let want = comma_app_state::AttachmentStatus::AttachFailed(comma_app::msg("chat_attachment_too_large", args=[("limit", "10 MB")]))
+  debug_assert(made.length() == 1 && made[0].key == "edge", "the one within it alone")
+  debug_assert(m.card_images("m-hq").items[1].status == want, "said on the card")
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::RetryAttachment("big"))))
+  debug_assert(made.length() == 1 && m.card_images("m-hq").items[1].status == want, "as before")
+}
+
+test "P-720: a held camera photo is waited for no more once it is taken away, its card is closed, or the workspace or the account goes" {
+  for way in ["remove", "close", "clear", "sign out"] {
+    let (r, _made, card) = hpb_question()
+    hpb_paste(r, [("p-1", "IMG_1.HEIC", "PHOTO".to_bytes())])
+    debug_assert(r.b.wants_photo("p-1"), way + ": waited for")
+    match way {
+      "remove" => r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::RemoveAttachment("p-1"))))
+      // (answered by its choice, without the Other's images)
+      "close" => r.b.act(comma_app_state::AppAction::CardSubmit(card))
+      "clear" => r.b.clear_attachments()
+      _ => r.b.sign_out()
+    }
+    debug_assert(!r.b.wants_photo("p-1"), way + ": no more")
+    r.b.photo_made("p-1", "IMG_1.jpg", "JPEG".to_bytes(), "g_demo", comma_app_state::card_thread("m-hq"))
+    r.b.photo_unmade("p-1", "why")
+    debug_assert(hpb_files(r) == 0 && r.b.model.card_images("m-hq").items.length() == 0, way + ": what comes after is left")
+  }
+}

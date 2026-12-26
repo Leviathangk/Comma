@@ -599,13 +599,15 @@ fn task_with_menu_on_dyn(wrap : view::View, target : view::View, f : Frame, read
       false
     }
   })
+  // (the More button is there for the keyboard's focus alone (`data-[focus-visible]`): not for the focus a menu closed by
+  // the pointer gives back)
   let btn_mounted = signals::ref_new(false)
-  let want_btn = fn() { has_menu() && !dragged() && (wrap.pointed_in() || wrap.focus_within() || ui::pointing() == ui::Pointing::Finger) }
+  let want_btn = fn() { has_menu() && !dragged() && (wrap.pointed_in() || wrap.focus_shown_within() || ui::pointing() == ui::Pointing::Finger) }
   let mount_btn = fn() -> Unit {
     if !btn_mounted.v {
       btn_mounted.v = true
       let cm = ensure_cm()
-      let show_btn = fn() { has_menu() && !dragged() && (cm.is_open() || wrap.pointed_in() || wrap.focus_within() || ui::pointing() == ui::Pointing::Finger) }
+      let show_btn = fn() { has_menu() && !dragged() && (cm.is_open() || wrap.pointed_in() || wrap.focus_shown_within() || ui::pointing() == ui::Pointing::Finger) }
       let _ = wrap.box(fn(o : view::View) -> Unit {
         let _ = o.over(view::Live::Is(true), edges=(None, Some(top), Some(right), None))
         let _ = o
@@ -2691,7 +2693,8 @@ fn task_conversation(slot : view::View, f : Frame, id : String, chat : Option[Ar
         // thread, made once, following its foot as replies stream in. Opened at a palette hit's Message, loading too
         // while what is held lacks it and the history is still read: never its foot first and moved to the Message once
         // it is read)
-        conv.switch_by(fn() { !chat.is_some() && m.chat_loading.get() && (thread().length() == 0 || reveal_missing(m, id, thread())) }, fn(tv : view::View, loading : Bool) -> Unit {
+        let waits = fn() { !chat.is_some() && m.chat_loading.get() && (thread().length() == 0 || reveal_missing(m, id, thread())) }
+        conv.switch_by(waits, fn(tv : view::View, loading : Bool) -> Unit {
           let _ = tv.fill()
           if loading {
             let _ = thread_loading(tv)
@@ -2699,6 +2702,7 @@ fn task_conversation(slot : view::View, f : Frame, id : String, chat : Option[Ar
             followed_thread_node(tv, thread, m, id, ts, sender=true, tails=false)
           }
         })
+        coding_screen_inline(conv, page, f, id, thread, waits)
       })
       docked_details(th, f, id, fn() { wide() && m.pref(comma_app_state::task_details_collapsed_pref, "") != "1" }, sw)
     })
@@ -2709,6 +2713,7 @@ fn task_conversation(slot : view::View, f : Frame, id : String, chat : Option[Ar
       follow_send(ts)
       m.act(comma_app_state::AppAction::SendTo(id, s))
     }, above=fn(v : view::View) {
+      chat_dock_node(v, m, id, thread, f.layer)
       coding_pull_prompt(v, f, id)
       doc_import_prompt(v, f, id)
     }, model=m, thread=id)
@@ -2720,8 +2725,9 @@ fn task_conversation(slot : view::View, f : Frame, id : String, chat : Option[Ar
   })
 }
 
-// (a message's first words for the outline: its first heading or line)
-pub fn outline_words(msg_ : comma_app_state::Message) -> String {
+// (a message's first words for the outline: its first heading or line; not `screens`: each screen link as its words,
+// screenLinks.ts `withoutScreenLinks`)
+pub fn outline_words(msg_ : comma_app_state::Message, screens~ : Bool = true) -> String {
   for p in msg_.parts {
     let (t, is_md) = match p {
       comma_app_state::Part::Said(w) => (w, false)
@@ -2731,7 +2737,7 @@ pub fn outline_words(msg_ : comma_app_state::Message) -> String {
       comma_app_state::Part::TaskMention(b, _, a) => (b + a, false)
       _ => ("", false)
     }
-    for line in t.split("\n") {
+    for line in (if screens { t } else { without_screen_links(t) }).split("\n") {
       let l = line.to_string().trim(" ").to_string()
       let w = if is_md {
         let mut i = 0
@@ -2845,9 +2851,15 @@ fn run_model_words(r : comma_app_state::TaskRunView) -> String {
   match r.model_kind {
     "platform" => msg("task_panel_run_model_platform")
     "catalog" => r.model_name
-    "runtime" => if r.model_name != "" { r.model_name } else if r.model_provider != "" { msg("task_panel_run_model_runtime_default", args=[("runtime", r.model_provider)]) } else { "" }
+    "runtime" => if r.model_name != "" { r.model_name } else if r.model_provider != "" { msg("task_panel_run_model_runtime_default", args=[("runtime", run_runtime_name(r.model_provider))]) } else { "" }
     _ => ""
   }
+}
+
+// (taskRunLabel.ts `RUNTIME_NAMES[provider] ?? provider`)
+fn run_runtime_name(runtime : String) -> String {
+  let name = station_runtime_name(runtime)
+  if name != "" { name } else { runtime }
 }
 
 // (a task run's resolved vendor key: explicit vendor, else runtime maker, else model prefix)
@@ -2864,8 +2876,8 @@ fn run_vendor(r : comma_app_state::TaskRunView) -> String {
 // (WorkerModelMark.tsx:23 + chat-task-activity.css:87: circular disc `size-4` with `main_panel_item_bg`,
 // `0.5px border_primary`, inner glyph at 85% of the content box (its border as thick as the screen lays it out, taken
 // off each side, matching CSS border-box);
-// built-in/comma renders `comma_product_mark` in `palette_gray_true_500` `#737373`, non-comma renders `model_vendor_icon_node`)
-fn model_mark(g : view::View, vendor : String, side~ : Double = comma_tokens::space_xl) -> Unit {
+// built-in/comma renders `comma_product_mark` in `palette_gray_true_500` `#737373` (`ink`: the Router's in text-primary), non-comma renders `model_vendor_icon_node`)
+fn model_mark(g : view::View, vendor : String, side~ : Double = comma_tokens::space_xl, ink~ : () -> Int64 = fn() { comma_tokens::palette_gray_true_500 }) -> Unit {
   let _ = g.box(fn(disc : view::View) -> Unit {
     let _ = disc.width(view::Live::Is(Some(side))).height(view::Live::Is(Some(side))).shrink(view::Live::Is(0.0)).clips(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
     comma_ui::face(disc, fn() { comma_tokens::radius_full }, fn() { comma_ui::colors().main_panel_item_bg }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) })
@@ -2874,7 +2886,7 @@ fn model_mark(g : view::View, vendor : String, side~ : Double = comma_tokens::sp
       if vendor != "" && vendor != "comma" {
         let _ = comma_ui::model_vendor_icon_node(mark, vendor, side=inner)
       } else {
-        let _ = comma_ui::product_mark_node(mark, side=inner, ink=fn() { comma_tokens::palette_gray_true_500 }, label="")
+        let _ = comma_ui::product_mark_node(mark, side=inner, ink~, label="")
       }
     })
   })
@@ -2886,10 +2898,14 @@ fn model_mark(g : view::View, vendor : String, side~ : Double = comma_tokens::sp
 fn properties_section(p : view::View, f : Frame, id : String) -> Unit {
   let m = f.model
   panel_section(p, fn() { msg("task_panel_properties") }, first=true, fn(sec : view::View) {
-    sec.switch_by(fn() { (comma_app_state::find_task(m.tasks.get(), id), meta_of(m, id), locale()) }, fn(rows : view::View, k : (Option[comma_app_state::TaskItem], Option[comma_app_state::TaskMeta], comma_i18n::Locale)) -> Unit {
+    sec.switch_by(fn() { (comma_app_state::find_task(m.tasks.get(), id), meta_of(m, id), m.task_archived(id), locale()) }, fn(rows : view::View, k : (Option[comma_app_state::TaskItem], Option[comma_app_state::TaskMeta], Bool, comma_i18n::Locale)) -> Unit {
       let _ = rows.gap(view::Live::Is(comma_tokens::space_xs))
-      let (task, meta, _) = k
+      let (task, meta, archived, _) = k
       match task {
+        // (archived: said so, and not ended by hand (ConversationView.tsx `canSetTaskStatus`))
+        Some(_) if archived => {
+          let _ = panel_pill(rows, fn(g : view::View) { let _ = comma_ui::icon_node(g, ic("ArchiveIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().text_primary }) }, fn() { msg("tasks_archived") })
+        }
         Some(t) => {
           let targets = comma_app_state::task_status_targets(t.state)
           let pending = fn() { match detail_of(m, id) { Some(d) => d.status == "pending"; None => false } }
@@ -3188,8 +3204,8 @@ fn environment_section(p : view::View, f : Frame, id : String, switching : signa
     }
   }
   let ask = task_keepalive_dialog(p, f, id)
-  p.switch_by(fn() { (match detail_of(m, id) { Some(d) => d.run; None => None }, box_of(), sessions(), stillfail(), has_browser(), locale()) }, fn(v : view::View, k : (Option[comma_app_state::TaskRunView], Option[comma_app_state::SandboxView], Int, Bool, Bool, comma_i18n::Locale)) -> Unit {
-    let (run_opt, sandbox, workers, on_stillfail, browser_on, _) = k
+  p.switch_by(fn() { (match detail_of(m, id) { Some(d) => d.run; None => None }, box_of(), sessions(), stillfail(), has_browser(), task_run_switchable(Some(m), id), locale()) }, fn(v : view::View, k : (Option[comma_app_state::TaskRunView], Option[comma_app_state::SandboxView], Int, Bool, Bool, Bool, comma_i18n::Locale)) -> Unit {
+    let (run_opt, sandbox, workers, on_stillfail, browser_on, can_switch, _) = k
     if run_opt is None && !browser_on {
       return
     }
@@ -3211,7 +3227,6 @@ fn environment_section(p : view::View, f : Frame, id : String, switching : signa
           }
           let model = run_model_words(r)
           let shown = if model != "" { model } else { msg("task_run_default_model") }
-          let can_switch = !id.starts_with("station:") && !(r.place == "sandbox" && r.repo != "") && workers <= 1
           if workers <= 1 {
             if can_switch {
               let _ = panel_pill(sec, fn(g : view::View) { model_mark(g, run_vendor(r)) }, fn() { shown }, press=fn() {
@@ -3347,7 +3362,7 @@ fn activity_entry_words(t : view::View, title : String, time : String) -> Unit {
     let runs = [text::plain(title)]
     if time != "" {
       let size = comma_tokens::type_mini.size
-      runs.push(text::Run::{ ..activity_time_run(time), bg: activity_clear_ground, ground: Some(text::Ground::{ room: comma_tokens::space_sm / size, height: 0.0, corner: 0.0, after: 0.0 }) })
+      runs.push(text::Run::{ ..activity_time_run(time), bg: activity_clear_ground, ground: Some(text::ground(room=comma_tokens::space_sm / size)) })
     }
     runs
   }), look=comma_ui::words_in(comma_tokens::type_mini, wrap=true)).ink(view::Live::By(fn() { comma_ui::colors().text_secondary }))
@@ -3377,7 +3392,7 @@ fn activity_fold_row(parent : view::View, words : String, press : () -> Unit, st
     let _ = t.words_runs(view::Live::By(fn() {
       let runs = [text::plain(words)]
       if steps != "" {
-        runs.push(text::Run::{ ..activity_time_run(steps), bg: activity_clear_ground, ground: Some(text::Ground::{ room: comma_tokens::space_sm / comma_tokens::type_mini.size, height: 0.0, corner: 0.0, after: 0.0 }) })
+        runs.push(text::Run::{ ..activity_time_run(steps), bg: activity_clear_ground, ground: Some(text::ground(room=comma_tokens::space_sm / comma_tokens::type_mini.size)) })
       }
       runs
     }), look=comma_ui::words_in(comma_tokens::type_mini, wrap=true)).ink(view::Live::By(fn() { comma_ui::colors().text_tertiary }))
@@ -3573,50 +3588,141 @@ pub fn task_details_sections(p : view::View, f : Frame, id : String, switching :
   coding_record_sections(p, f, id, fn(v : view::View) { activity_section(v, m, id, gives_way~) })
 }
 
-// (useTaskRunChoice's Dropdown in `p`: the models a Task may run on, each with its mark, under where it runs; `chosen`
-// the option's id, "" none yet; a row says more are on their way while the models or the devices are not read)
-fn task_run_select(p : view::View, f : Frame, options : () -> Array[comma_app_state::TaskRunOption], chosen : signals::Signal[String], busy : () -> Bool, label_shown : Bool) -> Unit {
-  let m = f.model
+// (useTaskRunChoice, TaskRunDialog.tsx:57: what one surface picks a Task's next model from. The option chosen by its id
+// ("" none yet), and whether a switch was asked from it: only then is why it was refused said there)
+struct RunChoice {
+  m : comma_app_state::AppModel
+  task : () -> String
+  // (what may be chosen, and whether more is on its way)
+  options : () -> Array[comma_app_state::TaskRunOption]
+  loading : () -> Bool
+  chosen : signals::Signal[String]
+  asked : signals::Signal[Bool]
+}
+
+// (`sandboxed`: a sandbox Task's dialog offers its own sandbox alone; the blocked card, any place. A Task a station hosts
+// runs on computers alone (`HOSTED_UNSUPPORTED`))
+fn run_choice(m : comma_app_state::AppModel, task : () -> String, sandboxed~ : Bool) -> RunChoice {
+  let sandbox = fn() {
+    if sandboxed { comma_app_state::task_run_sandbox(match detail_of(m, task()) { Some(d) => d.run; None => None }) } else { None }
+  }
+  RunChoice::{
+    m,
+    task,
+    options: fn() { comma_app_state::task_run_options(m.task_run_models.get(), m.devices.get(), sandbox=sandbox(), computers=task().starts_with("station:")) },
+    loading: fn() { comma_app_state::task_run_options_loading(m.task_run_models.get(), m.devices.get(), sandbox=sandbox()) },
+    chosen: signals::signal(""),
+    asked: signals::signal(false),
+  }
+}
+
+fn RunChoice::busy(self : RunChoice) -> Bool {
+  match detail_of(self.m, (self.task)()) { Some(d) => d.switching; None => false }
+}
+
+// (the option chosen, while it is still one of them)
+fn RunChoice::picked(self : RunChoice) -> Option[comma_app_state::TaskRunOption] {
+  let now = self.chosen.get()
+  for o in (self.options)() {
+    if o.id == now {
+      return Some(o)
+    }
+  }
+  None
+}
+
+// (switches the Task to it)
+fn RunChoice::go(self : RunChoice) -> Unit {
+  if signals::untracked(fn() { self.busy() }) {
+    return
+  }
+  match signals::untracked(fn() { self.picked() }) {
+    Some(o) => {
+      self.asked.set(true)
+      self.m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::SetTaskRun(signals::untracked(self.task), o.pick))))
+    }
+    None => ()
+  }
+}
+
+// (as a surface opens: nothing chosen, nothing refused)
+fn RunChoice::fresh(self : RunChoice) -> Unit {
+  self.chosen.set("")
+  self.asked.set(false)
+}
+
+// (its Dropdown in `p`: the models, each with its mark, under where it runs; a row says more are on their way while they
+// are read)
+fn RunChoice::select(self : RunChoice, p : view::View, f : Frame, label_shown : Bool) -> Unit {
   let _ = comma_ui::select_node(p, f.layer, fn() {
     let out : Array[comma_ui::SelectItem] = []
-    for o in options() {
-      let place = if o.place == "salix" { msg("task_panel_run_place_comma") } else if o.place_name != "" { o.place_name } else { msg("task_panel_run_place_computer") }
-      out.push(comma_ui::select_item(o.id, if o.model != "" { o.model } else { msg("task_run_default_model") }, group=place, leading=fn(v : view::View) { model_mark(v, o.vendor) }))
+    for o in (self.options)() {
+      out.push(comma_ui::select_item(o.id, run_option_words(o), group=run_option_place(o), leading=fn(v : view::View) { model_mark(v, o.vendor) }))
     }
     out
-  }, fn() { chosen.get() }, fn(id : String) { comma_ui::cause(fn() { chosen.set(id) }) }, label=fn() { msg("task_run_model") }, label_shown~, placeholder=fn() { msg("task_run_pick") }, disabled=busy, rows=comma_ui::SelectRows::RowsSm, loading=fn() {
-    if m.new_task_models_loading.get() || !m.new_task_devices_known.get() { Some(msg("common_loading")) } else { None }
+  }, fn() { self.chosen.get() }, fn(id : String) { comma_ui::cause(fn() { self.chosen.set(id) }) }, label=fn() { msg("task_run_model") }, label_shown~, placeholder=fn() { msg("task_run_pick") }, disabled=fn() { self.busy() }, rows=comma_ui::SelectRows::RowsSm, loading=fn() {
+    if (self.loading)() { Some(msg("common_loading")) } else { None }
   })
 }
 
-// (switches Task `id` to the option chosen)
-fn task_run_switch(m : comma_app_state::AppModel, id : String, options : () -> Array[comma_app_state::TaskRunOption], chosen : signals::Signal[String]) -> Unit {
-  let now = signals::untracked(fn() { chosen.get() })
-  for o in signals::untracked(options) {
-    if o.id == now {
-      m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::SetTaskRun(id, o.pick))))
+// (why the switch asked here was refused (`text-pretty text-xs text-error-primary`, said as an alert), while it stands)
+fn RunChoice::refusal(self : RunChoice, parent : view::View) -> Unit {
+  parent.switch_by(fn() {
+    match detail_of(self.m, (self.task)()) {
+      Some(d) if self.asked.get() => (d.refusal, d.refusal_words)
+      _ => ("", "")
     }
+  }, fn(v : view::View, k : (String, String)) -> Unit {
+    if k.0 == "" {
+      // (nothing said: no gap kept for it)
+      let _ = v.laid_nowhere(view::Live::Is(true))
+      return
+    }
+    let (key, why) = comma_app_state::task_run_refusal_key(k.0, k.1)
+    let words = if why != "" { msg(key, args=[("why", why)]) } else { msg(key) }
+    let _ = v.says(view::Live::Is(Some(view::said(view::Role::Alert, label=words))))
+    let _ = words_node(v, fn() { words }, comma_tokens::type_mini, fn() { comma_ui::colors().text_error_primary }, wrap=true)
+  })
+}
+
+// (TaskRunDialog.tsx `optionLabel`)
+fn run_option_words(o : comma_app_state::TaskRunOption) -> String {
+  if o.model != "" {
+    o.model
+  } else if o.runtime != "" {
+    msg("task_panel_run_model_runtime_default", args=[("runtime", run_runtime_name(o.runtime))])
+  } else {
+    msg("task_run_default_model")
   }
 }
 
-// (whether the option chosen is still one of them)
-fn task_run_picked(options : () -> Array[comma_app_state::TaskRunOption], chosen : signals::Signal[String]) -> Bool {
-  let now = chosen.get()
-  for o in options() {
-    if o.id == now {
-      return true
-    }
+fn run_option_place(o : comma_app_state::TaskRunOption) -> String {
+  match o.place {
+    "salix" => msg("task_panel_run_place_comma")
+    "cloud_vm" => msg("task_panel_run_place_cloud_vm")
+    "sandbox" => msg("task_panel_run_place_sandbox_plain")
+    _ => if o.place_name != "" { o.place_name } else { msg("task_panel_run_place_computer") }
   }
-  false
+}
+
+// (what a switch may choose kept read while `shown` and `v`'s page is in front (`useTopic` of `models` and `devices`):
+// the person's computers as Settings › Devices reads them, once whatever number of surfaces ask)
+fn watch_task_runs(v : view::View, m : comma_app_state::AppModel, shown : () -> Bool) -> Unit {
+  watch_while_seen(v, shown, fn(on : Bool) { m.act(comma_app_state::AppAction::WatchTaskRuns(on)) })
 }
 
 // (TaskRunDialog: Run on another model: where it runs now, then the model to run it on, each under where it runs; Switch
-// sends it and closes once the server took it; a refusal is said in the dialog)
+// sends it and closes once the server took it; a refusal is said in the dialog. Each opening is its own)
 fn task_run_dialog(owner : view::View, f : Frame, task : () -> String, open : signals::Signal[Bool]) -> Unit {
   let m = f.model
-  let chosen : signals::Signal[String] = signals::signal("")
-  let options = fn() { comma_app_state::task_run_options(m.new_task_models.get(), m.new_task_devices.get(), match detail_of(m, task()) { Some(d) => d.run; None => None }) }
-  let busy = fn() { match detail_of(m, task()) { Some(d) => d.switching; None => false } }
+  let choice = run_choice(m, task, sandboxed=true)
+  let busy = fn() { choice.busy() }
+  owner.reacts(fn() { open.get() }, fn(on : Bool) -> Unit {
+    if on {
+      choice.fresh()
+    }
+  })
+  watch_task_runs(owner, m, fn() { open.get() })
   // (a switch of this Task taken closes it)
   let switched = fn() { (task(), match detail_of(m, task()) { Some(d) => d.switched; None => 0 }) }
   let seen = signals::ref_new(signals::untracked(switched))
@@ -3625,6 +3731,12 @@ fn task_run_dialog(owner : view::View, f : Frame, task : () -> String, open : si
       comma_ui::cause(fn() { open.set(false) })
     }
     seen.v = k
+  })
+  // (as does a Task that can no longer be switched: ConversationView.tsx `canSwitchRun`)
+  owner.reacts(fn() { open.get() && !task_run_switchable(Some(m), task()) }, fn(gone : Bool) -> Unit {
+    if gone {
+      comma_ui::cause(fn() { open.set(false) })
+    }
   })
   // (gone with its Task's page)
   gone_with_workspace(owner, m, open, fn() { () })
@@ -3651,26 +3763,11 @@ fn task_run_dialog(owner : view::View, f : Frame, task : () -> String, open : si
         None => ()
       }
     })
-    task_run_select(b, f, options, chosen, busy, true)
-    b.switch_by(task, fn(rv : view::View, id : String) -> Unit { task_run_refusal_node(rv, m, id) })
+    choice.select(b, f, true)
+    choice.refusal(b)
   }, actions=fn(a : view::View) {
     let _ = comma_ui::dialog_action_node(a, fn() { msg("task_run_cancel") }, fn() { comma_ui::cause(fn() { open.set(false) }) }, disabled=busy)
-    let _ = comma_ui::dialog_action_node(a, fn() { msg("task_run_confirm") }, fn() {
-      task_run_switch(m, signals::untracked(task), options, chosen)
-    }, hierarchy=comma_ui::Hierarchy::Primary, disabled=fn() { busy() || !task_run_picked(options, chosen) })
-  })
-}
-
-// (why a switch was refused (`text-pretty text-xs text-error-primary`, said as an alert), while it stands)
-fn task_run_refusal_node(parent : view::View, m : comma_app_state::AppModel, id : String) -> Unit {
-  parent.switch_by(fn() { match detail_of(m, id) { Some(d) => (d.refusal, d.refusal_words); None => ("", "") } }, fn(v : view::View, k : (String, String)) -> Unit {
-    if k.0 == "" {
-      return
-    }
-    let (key, why) = comma_app_state::task_run_refusal_key(k.0, k.1)
-    let words = if why != "" { msg(key, args=[("why", why)]) } else { msg(key) }
-    let _ = v.says(view::Live::Is(Some(view::said(view::Role::Alert, label=words))))
-    let _ = words_node(v, fn() { words }, comma_tokens::type_mini, fn() { comma_ui::colors().text_error_primary }, wrap=true)
+    let _ = comma_ui::dialog_action_node(a, fn() { msg("task_run_confirm") }, fn() { choice.go() }, hierarchy=comma_ui::Hierarchy::Primary, disabled=fn() { busy() || choice.picked() is None })
   })
 }
 
@@ -3682,10 +3779,9 @@ fn task_run_refusal_node(parent : view::View, m : comma_app_state::AppModel, id 
 /// over the composer here; the transcript may hold it in its message's place instead.
 pub fn task_run_blocked_card(parent : view::View, f : Frame, id : String) -> Unit {
   let m = f.model
-  let chosen : signals::Signal[String] = signals::signal("")
   parent.switch_by(fn() { match detail_of(m, id) { Some(d) => d.blocked; None => None } }, fn(slot : view::View, blocked : Option[(String, String)]) -> Unit {
     let (_, why) = match blocked { Some(b) => b; None => return }
-    // (what a switch may choose, read as the card shows)
+    // (what a switch may choose, read as the card shows, and kept read while it does)
     let _ = slot.at_moment(0.0, fn() { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::ReadTaskRunChoices))) })
     let _ = slot.padding(view::Live::Is((comma_tokens::space_3xl, comma_tokens::space_md, comma_tokens::space_3xl, 0.0))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle)))
     let _ = slot.box(fn(card : view::View) -> Unit {
@@ -3702,20 +3798,23 @@ pub fn task_run_blocked_card(parent : view::View, f : Frame, id : String) -> Uni
         if why != "" {
           let _ = words_node(body, fn() { why }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, wrap=true)
         }
-        let options = fn() { comma_app_state::task_run_options(m.new_task_models.get(), m.new_task_devices.get(), match detail_of(m, id) { Some(d) => d.run; None => None }) }
-        let busy = fn() { match detail_of(m, id) { Some(d) => d.switching; None => false } }
-        // (`.comma-task-run-blocked-controls`: the dropdown `min-w-0 flex-1`, Switch primary sm, `gap: spacing-md`)
-        let _ = body.box(fn(ctl : view::View) -> Unit {
-          let _ = ctl.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((0.0, comma_tokens::space_sm, 0.0, 0.0)))
-          let _ = ctl.box(fn(dv : view::View) -> Unit {
-            let _ = dv.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-            task_run_select(dv, f, options, chosen, busy, false)
+        // (TaskRunBlockedCard.tsx `standing`: a Task that cannot be switched says only what happened. Any place may be
+        // chosen here, a sandbox Task's too)
+        body.show(fn() { task_run_switchable(Some(m), id) }, at_once=true, fn(row : view::View) -> Unit {
+          let _ = row.gap(view::Live::Is(comma_tokens::space_xs))
+          let choice = run_choice(m, fn() { id }, sandboxed=false)
+          watch_task_runs(row, m, fn() { true })
+          // (`.comma-task-run-blocked-controls`: the dropdown `min-w-0 flex-1`, Switch primary sm, `gap: spacing-md`)
+          let _ = row.box(fn(ctl : view::View) -> Unit {
+            let _ = ctl.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((0.0, comma_tokens::space_sm, 0.0, 0.0)))
+            let _ = ctl.box(fn(dv : view::View) -> Unit {
+              let _ = dv.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+              choice.select(dv, f, false)
+            })
+            let _ = comma_ui::button_node(ctl, fn() { msg("task_run_confirm") }, fn() { choice.go() }, size=comma_ui::Size::Medium, disabled=fn() { choice.busy() || choice.picked() is None })
           })
-          let _ = comma_ui::button_node(ctl, fn() { msg("task_run_confirm") }, fn() {
-            task_run_switch(m, id, options, chosen)
-          }, size=comma_ui::Size::Medium, disabled=fn() { busy() || !task_run_picked(options, chosen) })
+          choice.refusal(row)
         })
-        task_run_refusal_node(body, m, id)
       })
     })
   })
@@ -3861,12 +3960,18 @@ fn drop_on_surface(v : view::View, m : comma_app_state::AppModel, thread : Strin
       }
     }),
     takes_paths=fn() { composer_path_drop.v is Some(_) },
+    // (an archived Task takes none (`canReply`), nor leaves them to the window's own conversation)
+    lights=fn() { !m.task_archived(thread) },
   )
 }
 
 // (files dropped on the Task: read, then sent into the workspace's files as the Task's next message's attachments;
 // the drop's place kept as it is let go, what the host held let go and said too large: dropped.pion)
 fn take_drop(owner : view::View, m : comma_app_state::AppModel, thread : String, pick : ui::Pick) -> Unit {
+  if signals::untracked(fn() { m.task_archived(thread) }) {
+    let_go_when_read(pick)
+    return
+  }
   let place = drop_place(m)
   let taken = signals::signal(false)
   let _ = owner.reacts(fn() { pick.files() is Some(_) }, fn(here : Bool) -> Unit {
@@ -4949,10 +5054,14 @@ fn label_dot_color(color : String) -> Int64 {
   }
 }
 
-// (the catalog's labels `id`'s Task carries: only ids the catalog still knows count, in the Task's order)
+// (the catalog's labels `id`'s Task carries)
 fn chip_labels(m : comma_app_state::AppModel, id : String) -> Array[comma_app_state::LabelRow] {
+  match meta_of(m, id) { Some(x) => labels_of(m, x.labels); None => [] }
+}
+
+// (the catalog's labels `ids` name: only ids the catalog still knows count, in their order)
+fn labels_of(m : comma_app_state::AppModel, ids : Array[String]) -> Array[comma_app_state::LabelRow] {
   let out : Array[comma_app_state::LabelRow] = []
-  let ids = match meta_of(m, id) { Some(x) => x.labels; None => return out }
   let known = match m.settings_feed.get().labels { Some(rows) => rows; None => return out }
   for l in ids {
     for row in known {
@@ -5566,7 +5675,11 @@ fn task_host_chip(bs : view::View, h : comma_app_state::TaskHost) -> Unit {
 /// and the station it runs on; none of them opens anything. None when it carries none (or is not known yet).
 pub fn message_task_chips(m : comma_app_state::AppModel, id : String) -> Option[(view::View) -> Unit] {
   let x = meta_of(m, id)?
-  let labels = chip_labels(m, id)
+  task_meta_chips(x, chip_labels(m, id))
+}
+
+// (`message_task_chips` of a Task that carries `x` and `labels`)
+fn task_meta_chips(x : comma_app_state::TaskMeta, labels : Array[comma_app_state::LabelRow]) -> Option[(view::View) -> Unit] {
   let origin = if ["slack", "telegram", "feishu", "lark", "wechat", "signal", "linear", "monoid", "comma", "task_request"].contains(x.origin) { x.origin } else { "" }
   let monoid = x.runs_on is Some(_)
   let shows_origin = origin != "" && !(monoid && (origin == "comma" || origin == "monoid"))
@@ -6200,16 +6313,17 @@ pub fn tasks_feed(v : view::View, f : Frame) -> Unit {
   let told : signals::Ref[Array[(String, String)]] = signals::ref_new([])
   v.reacts(fn() { (data().accepts, data().replies) }, fn(k : (Array[(String, String)], Array[(String, String)])) -> Unit {
     let (accepts, replies) = k
-    let said = fn(kind : String, xs : Array[(String, String)], words : String) {
+    let said = fn(kind : String, xs : Array[(String, String)], words : String, detail : (String) -> String) {
       for x in xs {
         let key = (kind + ":" + x.0, x.1)
         if x.1 != "sending" && x.1 != "sent" && !told.v.contains(key) {
-          m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(words, "", comma_app_state::NoticeTone::NoticeFailed)))
+          m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(words, detail(x.1), comma_app_state::NoticeTone::NoticeFailed)))
         }
       }
     }
-    said("accept", accepts, msg("task_feed_approve_failed"))
-    said("reply", replies, msg("task_feed_reply_failed"))
+    said("accept", accepts, msg("task_feed_approve_failed"), fn(_why : String) { "" })
+    // (why, where there are words for it: one queued as its workspace was left, or the plan's refusal)
+    said("reply", replies, msg("task_feed_reply_failed"), fn(why : String) { if why == "workspace_switched" { msg("task_feed_reply_failed_switched") } else { send_failure_detail(why) } })
     let now : Array[(String, String)] = []
     for x in accepts {
       now.push(("accept:" + x.0, x.1))
@@ -7291,7 +7405,12 @@ fn FeedSpanHub::stop(self : FeedSpanHub, m : comma_app_state::AppModel, a : Feed
 }
 
 fn FeedDeck::acquire_span_hub(self : FeedDeck, m : comma_app_state::AppModel, key : String) -> FeedSpanHub {
-  match self.span_hubs.get(key) {
+  span_hub_taken(self.span_hubs, m, key)
+}
+
+// (the one reader of the file `key` of those in `hubs`, made for its first asker)
+fn span_hub_taken(hubs : Map[String, FeedSpanHub], m : comma_app_state::AppModel, key : String) -> FeedSpanHub {
+  match hubs.get(key) {
     Some(h) => {
       h.refs = h.refs + 1
       return h
@@ -7299,7 +7418,7 @@ fn FeedDeck::acquire_span_hub(self : FeedDeck, m : comma_app_state::AppModel, ke
     None => ()
   }
   let h = FeedSpanHub::{ key, asks: [], refs: 1, next_id: 0, stop_obs: fn() { () } }
-  self.span_hubs.set(key, h)
+  hubs.set(key, h)
   let w = signals::ref_new(signals::Watch::none())
   let alive = signals::ref_new(true)
   let taking = signals::ref_new(false)
@@ -7324,10 +7443,14 @@ fn FeedDeck::acquire_span_hub(self : FeedDeck, m : comma_app_state::AppModel, ke
 }
 
 fn FeedDeck::release_span_hub(self : FeedDeck, h : FeedSpanHub) -> Unit {
+  span_hub_left(self.span_hubs, h)
+}
+
+fn span_hub_left(hubs : Map[String, FeedSpanHub], h : FeedSpanHub) -> Unit {
   h.refs = h.refs - 1
   if h.refs <= 0 {
     h.refs = 0
-    self.span_hubs.remove(h.key)
+    hubs.remove(h.key)
     (h.stop_obs)()
   }
 }
@@ -7451,7 +7574,7 @@ fn feed_media_strip(parent : view::View, f : Frame, deck : FeedDeck, e : comma_a
   let lb_index = signals::signal(0)
   let lb_title = signals::signal("")
   let dragged = signals::ref_new(false)
-  let lb_images = fn() -> Array[comma_ui::GroupImage] {
+  let lb_images = parent.memo(fn() -> Array[comma_ui::GroupImage] {
     let out : Array[comma_ui::GroupImage] = []
     for i, item in e.media {
       if feed_is_video_media(item) { continue }
@@ -7460,13 +7583,16 @@ fn feed_media_strip(parent : view::View, f : Frame, deck : FeedDeck, e : comma_a
       match m.media_of(k) {
         Some(comma_app_state::MediaState::MediaHere(bytes, _)) if bytes.length() > 0 => {
           let lbl = if item.filename != "" { item.filename } else { item.attachment_id }
-          out.push(comma_ui::GroupImage::{ src: mem_key(k), alt: lbl, width: item.width.to_double(), height: item.height.to_double(), uploading: false, failed: false })
+          // (the picture's own, as React lays it out by its `naturalWidth`; the feed's word for it only where its bytes say none)
+          let own = picture_natural(bytes)
+          let (w, h) = if own.0 > 0.0 { own } else { (item.width.to_double(), item.height.to_double()) }
+          out.push(comma_ui::group_image(mem_key(k), lbl, width=w, height=h))
         }
         _ => ()
       }
     }
     out
-  }
+  })
   let cell = fn(holder : view::View, x : comma_app_state::FeedMedia, idx : Int, single : Bool) {
     let label = if x.filename != "" { x.filename } else { x.attachment_id }
     let is_video = feed_is_video_media(x)

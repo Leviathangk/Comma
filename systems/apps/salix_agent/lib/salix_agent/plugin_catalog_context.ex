@@ -176,7 +176,13 @@ defmodule SalixAgent.PluginCatalogContext do
 
   defp entry_line(entry) do
     summary = if entry["summary"] == "", do: "", else: ": " <> entry["summary"]
-    "- #{entry["id"]} (#{entry["name"]})#{summary}"
+
+    install_when =
+      if entry["device_local"] == true or entry["install_when"] in [nil, ""],
+        do: "",
+        else: " Call plugin.request_install first when #{entry["install_when"]}."
+
+    "- #{entry["id"]} (#{entry["name"]})#{summary}#{install_when}"
   end
 
   defp payload(summary, content) do

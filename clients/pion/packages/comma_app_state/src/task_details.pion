@@ -14,13 +14,30 @@ pub fn task_status_targets(state : TaskState) -> Array[(TaskState, String)] {
 }
 
 ///|
-/// A choice of what a Task runs on next (taskRunOptions.ts TaskRunOption): its key, its model's name ("" the place's
-/// default), the place it stands under (`salix` Comma's cloud, else a device's station named), the model's maker, and
-/// what is sent.
+/// The models a Task already made can be switched to inside Comma, and how it names the workspace's Cloud VM (core
+/// `TaskSwitchChoices`): as the station `cloud_vm_station` ("" as the Cloud VM), no place any more where
+/// `cloud_vm_retired`; `loading`: being read, with none to show yet.
+#derive(Eq)
+pub struct TaskRunModels {
+  pub models : Array[NewTaskModel]
+  pub cloud_vm_station : String
+  pub cloud_vm_retired : Bool
+  pub loading : Bool
+}
+
+///|
+/// Nothing read.
+pub let task_run_models_none : TaskRunModels = TaskRunModels::{ models: [], cloud_vm_station: "", cloud_vm_retired: false, loading: false }
+
+///|
+/// A choice of what a Task runs on next (taskRunOptions.ts TaskRunOption): its key, its model's name ("" a default,
+/// `runtime`'s where it names one), the place it stands under (`salix` Comma, `cloud_vm` the Cloud VM, `station` a
+/// computer named, `sandbox` the Task's own), the model's maker, and what is sent.
 #derive(Eq)
 pub struct TaskRunOption {
   pub id : String
   pub model : String
+  pub runtime : String
   pub place : String
   pub place_name : String
   pub vendor : String
@@ -28,36 +45,103 @@ pub struct TaskRunOption {
 }
 
 ///|
-/// What a Task may run on instead (taskRunOptions.ts `taskRunOptions`): Comma's cloud models (`models`, the New task
-/// window's: Comma's built-in one by its place's default), then each still.fail device's station (`devices`) on its
-/// default model. A sandbox Task stays on its sandbox and offers nothing here (its station's models are not read).
-pub fn task_run_options(models : Array[NewTaskModel], devices : Array[NewTaskDevice], run : Option[TaskRunView]) -> Array[TaskRunOption] {
+/// The models Task run `run` is held to in its dialog (taskRunOptions.ts `within`): a sandbox Task stays on its own
+/// sandbox, with those its station runs by runtime; none held of any other.
+pub fn task_run_sandbox(run : Option[TaskRunView]) -> Option[Array[(String, Array[String])]] {
   match run {
-    Some(r) if r.place == "sandbox" => return []
+    Some(r) if r.place == "sandbox" => Some(r.task_models)
+    _ => None
+  }
+}
+
+// (taskRunOptions.ts RUNTIMES and STATION_RUNTIME_VENDORS, in its order)
+let task_run_runtimes : Array[(String, String)] = [
+  ("claude", "anthropic"),
+  ("codex", "openai"),
+  ("agy", "google"),
+  ("grok", "xai"),
+  ("devin", "cognition"),
+  ("hermes", "hermes"),
+  ("kiro", "kiro"),
+  ("dsh", "deepseek"),
+  ("pi", "pi"),
+  ("cursor", "cursor"),
+  ("copilot", "github-copilot"),
+]
+
+// (`takesTasks`: connected, and its station speaks the Tasks protocol)
+fn takes_tasks(d : DeviceRow) -> Bool {
+  d.connected && (d.tasks_readiness == "" || d.tasks_readiness == "ready")
+}
+
+// (`runtimeOptions`: a place's options by runtime, its default (where `defaults`), then each model its station runs. A
+// runtime it reports no models for runs nothing a Task can name: no account for it there)
+fn push_runtime_options(out : Array[TaskRunOption], key : String, at : (String, String), place : (String, String), models : Array[(String, Array[String])], defaults : Bool) -> Unit {
+  for rt in task_run_runtimes {
+    let (runtime, vendor) = rt
+    for x in models {
+      if x.0 != runtime || x.1.length() == 0 {
+        continue
+      }
+      let option = fn(id : String, model : String) {
+        TaskRunOption::{ id, model, runtime, place: place.0, place_name: place.1, vendor, pick: TaskRunPick::{ place: at.0, device_id: at.1, model_kind: "runtime", model, provider: runtime } }
+      }
+      if defaults {
+        out.push(option(key + ":" + runtime, ""))
+      }
+      for model in x.1 {
+        out.push(option(key + ":" + runtime + ":" + model, model))
+      }
+    }
+  }
+}
+
+///|
+/// What a Task may run on instead (taskRunOptions.ts `taskRunOptions`): Comma's default and its models, then the Cloud
+/// VM's, then each computer's of `devices` that takes a Task now, by runtime; none of a place that cannot take one.
+/// `sandbox`: the Task's own sandbox's alone (`task_run_sandbox`). `computers`: the computers' alone, for a Task a
+/// station hosts, which cannot run inside Comma.
+pub fn task_run_options(models : TaskRunModels, devices : DevicesFeed, sandbox~ : Option[Array[(String, Array[String])]] = None, computers~ : Bool = false) -> Array[TaskRunOption] {
+  let out : Array[TaskRunOption] = []
+  match sandbox {
+    Some(runs) => {
+      push_runtime_options(out, "sandbox", ("sandbox", ""), ("sandbox", ""), runs, true)
+      return out
+    }
+    None => ()
+  }
+  let inside = fn(id : String, model : String, vendor : String, kind : String, sent : String) {
+    TaskRunOption::{ id, model, runtime: "", place: "salix", place_name: "", vendor, pick: TaskRunPick::{ place: "salix", device_id: "", model_kind: kind, model: sent, provider: "" } }
+  }
+  if !computers {
+    out.push(inside("salix", "", "comma", "", ""))
+    for m in models.models {
+      out.push(inside("salix:" + m.id, m.name, m.vendor, "catalog", m.id))
+    }
+  }
+  // (on an Agent VMM Host the Cloud VM is that Host's station, and a Task names it so; elsewhere it is named as the
+  // Cloud VM, which is no place once retired. Its default is Comma's own model)
+  match devices.cloud {
+    Some(c) if !computers && takes_tasks(c) && (models.cloud_vm_station == c.id || !models.cloud_vm_retired) => {
+      let at = if models.cloud_vm_station == c.id { ("station", c.id) } else { ("cloud_vm", "") }
+      out.push(TaskRunOption::{ id: "cloud_vm", model: "", runtime: "", place: "cloud_vm", place_name: "", vendor: "comma", pick: TaskRunPick::{ place: at.0, device_id: at.1, model_kind: "", model: "", provider: "" } })
+      push_runtime_options(out, "cloud_vm", at, ("cloud_vm", ""), c.task_models, false)
+    }
     _ => ()
   }
-  let out : Array[TaskRunOption] = []
-  for m in models {
-    out.push(TaskRunOption::{
-      id: "salix:" + m.id,
-      model: if m.id == "" { "" } else { m.name },
-      place: "salix",
-      place_name: "",
-      vendor: m.vendor,
-      pick: TaskRunPick::{ place: "salix", device_id: "", model_kind: if m.id == "" { "" } else { "catalog" }, model: m.id, provider: "" },
-    })
-  }
-  for d in devices {
-    out.push(TaskRunOption::{
-      id: "station:" + d.id,
-      model: "",
-      place: "station",
-      place_name: d.name,
-      vendor: "",
-      pick: TaskRunPick::{ place: "station", device_id: d.id, model_kind: "", model: "", provider: "" },
-    })
+  for d in devices.rows {
+    if takes_tasks(d) {
+      push_runtime_options(out, "station:" + d.id, ("station", d.id), ("station", d.name), d.task_models, true)
+    }
   }
   out
+}
+
+///|
+/// Whether some of what `task_run_options` lists is still being read, with none of it to show yet. A sandbox's come with
+/// its Task: nothing is waited for.
+pub fn task_run_options_loading(models : TaskRunModels, devices : DevicesFeed, sandbox~ : Option[Array[(String, Array[String])]] = None) -> Bool {
+  sandbox is None && (models.loading || devices.loading)
 }
 
 ///|

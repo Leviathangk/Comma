@@ -1,0 +1,100 @@
+// The pictures of a conversation's document on its page (FilePreviewPanel.tsx's `allImages`, `carries` and `sending`):
+// those the person puts in wait here for the message that carries their version (comma_app_state's
+// document_pictures.pion), the others are the files the conversation's people sent. A Drive document's are the host's
+// (`set_document_pictures`).
+
+import "comma_app_state"
+import "signals"
+
+///|
+/// Whose pictures a chat document's page shows: document `name` of `thread`, at the version whose edits are `key`'s.
+/// `takes`: a picture put in goes with the chat's next message; not where the page has no chat beside it (its own window).
+pub struct ChatPictures {
+  m : comma_app_state::AppModel
+  thread : String
+  name : String
+  key : String
+  takes : Bool
+}
+
+fn ChatPictures::said_too_large(self : ChatPictures) -> Unit {
+  let limit = comma_app_state::attachment_size_label(comma_app_state::attachment_max_bytes)
+  self.m.say("", said="chat_attachment_too_large", said_args=[("limit", limit)], tone=comma_app_state::NoticeTone::NoticeWarning)
+}
+
+// (files put in the page (`add`): each picture kept under a name the document has none by yet; one too large, or past
+// what the message has room for beside the document and the selections, is said and left out)
+fn ChatPictures::add(self : ChatPictures, files : Array[(String, Bytes)]) -> Array[String] {
+  let m = self.m
+  let out : Array[String] = []
+  let selected = signals::untracked(fn() { m.selection_files_count(self.thread) })
+  let room = comma_app_state::ATTACHMENTS_MAX - selected - 1 - m.doc_pictures_count(self.thread, self.name)
+  let mut at = -1
+  for f in files {
+    if !comma_app_state::is_picture_file(f.0) {
+      continue
+    }
+    at += 1
+    if f.1.length().to_int64() > comma_app_state::attachment_max_bytes {
+      self.said_too_large()
+      continue
+    }
+    if at >= room {
+      if at == room {
+        m.say("", said="chat_selections_full", tone=comma_app_state::NoticeTone::NoticeWarning, key="comma-document-full")
+      }
+      continue
+    }
+    let name = comma_app_state::document_picture_name(f.0, fn(n : String) {
+      m.doc_picture_staged(self.thread, self.name, n) is Some(_) || signals::untracked(fn() { m.sent_picture(self.thread, n) }) is Some(_)
+    })
+    m.act(comma_app_state::AppAction::DocEdit(comma_app_state::DocEditAct::DocPicturePut(self.thread, self.name, name, f.1)))
+    out.push(name)
+  }
+  out
+}
+
+fn ChatPictures::sent_media(self : ChatPictures, name : String) -> Option[(String, Option[comma_app_state::MediaState])] {
+  let f = self.m.sent_picture(self.thread, name)?
+  let key = comma_app_state::chat_file_key(f)
+  Some((key, self.m.media_of(key)))
+}
+
+fn ChatPictures::host(self : ChatPictures) -> DocumentPictures {
+  DocumentPictures::{
+    add: fn(_file : String, files : Array[(String, Bytes)]) { self.add(files) },
+    read: fn(_file : String, name : String) {
+      match self.m.doc_picture_staged(self.thread, self.name, name) {
+        Some(b) => Some(b)
+        None => match self.sent_media(name) { Some((_, Some(comma_app_state::MediaState::MediaHere(b, _)))) => Some(b); _ => None }
+      }
+    },
+    ask: fn(_file : String, name : String) {
+      if self.m.doc_picture_staged(self.thread, self.name, name) is None {
+        match signals::untracked(fn() { self.sent_media(name) }) {
+          Some((key, None)) => self.m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::LoadMedia(key))))
+          _ => ()
+        }
+      }
+    },
+    gone: fn(_file : String, name : String) {
+      self.m.doc_picture_staged(self.thread, self.name, name) is None && (match self.sent_media(name) { None | Some((_, Some(comma_app_state::MediaState::MediaRefused(_)))) => true; _ => false })
+    },
+    seen: fn() { 0 },
+  }
+}
+
+// (whether picture `name` is on its way: a message carries the version it is in, and it has not arrived; followed)
+fn ChatPictures::sending(self : ChatPictures, name : String) -> Bool {
+  self.m.doc_edit_sent(self.key) && self.m.doc_picture_staged(self.thread, self.name, name) is Some(_) && self.m.sent_picture(self.thread, name) is None
+}
+
+// (what keeps this page's pictures: the conversation's own, else the host's)
+fn DocEditing::pictures_host(self : DocEditing) -> Option[DocumentPictures] {
+  match self.pictures { Some(c) => Some(c.host()); None => document_pictures.v }
+}
+
+// (whether a picture may be put in this page)
+fn DocEditing::takes_pictures(self : DocEditing) -> Bool {
+  match self.pictures { Some(c) => c.takes; None => document_pictures.v is Some(_) }
+}

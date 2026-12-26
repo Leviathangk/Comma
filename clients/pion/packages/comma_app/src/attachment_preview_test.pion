@@ -1,0 +1,831 @@
+// A file an Agent sent shown as a card with a picture of it (AttachmentPreviewCard.tsx, filePictures.ts): what each kind
+// reads and shows, and that every read ends.
+
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+import "zip"
+
+// (a card of one file, in a page it may leave; what it asks is answered by hand)
+struct ApRig {
+  m : comma_app_state::AppModel
+  fx : Array[comma_app_state::Effect]
+  t : ui::Tester
+  here : signals::Signal[Int]
+  mut heard : Int
+}
+
+let ap_key : String = "att:reply:0"
+
+fn ap_rig(name : String, m : comma_app_state::AppModel, w~ : Double = 480.0, cards~ : Int = 1) -> ApRig {
+  comma_ui::set_dark(Some(false))
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  let fx = effects_of(m)
+  let here = signals::signal(cards)
+  let kind = match comma_app_state::file_card(name, "") { Some(k) => k; None => { debug_assert(false, name + " is shown by a card"); comma_app_state::FileCard::CardPage } }
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let layer = comma_ui::Layer::new()
+    comma_ui::layer_node(root, layer)
+    set_chat_layer(layer)
+    for i in 0..<cards {
+      root.show(fn() { here.get() > i }, fn(p : view::View) { attachment_preview_node(p, m, ap_key, name, "", 2048L, kind) })
+    }
+  }, w~, h=800.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(50.0)
+  ApRig::{ m, fx, t, here, heard: 0 }
+}
+
+fn ap_model() -> comma_app_state::AppModel {
+  comma_app_state::AppModel::new(tasks=[], platform=comma_app_state::Platform::MacOS)
+}
+
+fn ApRig::shown(self : ApRig, n : Int) -> Unit {
+  self.here.set(n)
+  self.t.run_for(50.0)
+}
+
+// (the parts asked and not answered: from where, how many)
+fn ApRig::asked(self : ApRig) -> Array[(Int64, Int)] {
+  let out : Array[(Int64, Int)] = []
+  for i in self.heard..<self.fx.length() {
+    match self.fx[i] {
+      comma_app_state::Effect::More(comma_app_state::MoreCmd::ReadMediaSpan(k, at, n)) if k == ap_key => out.push((at, n))
+      _ => ()
+    }
+  }
+  out
+}
+
+fn ApRig::answer(self : ApRig, at : Int64, r : comma_app_state::SpanRead) -> Unit {
+  more_fed(self.m, comma_app_state::MoreFeed::MediaSpan(ap_key, at, r))
+}
+
+// (each part answered from `file` until no other is asked: how many)
+fn ApRig::serve(self : ApRig, file : Bytes) -> Int {
+  let mut n = 0
+  while n < 40 {
+    let asked = self.asked()
+    if asked.length() == 0 { break }
+    self.heard = self.fx.length()
+    for a in asked {
+      n = n + 1
+      let from = a.0.to_int()
+      let end = if from + a.1 < file.length() { from + a.1 } else { file.length() }
+      self.answer(a.0, comma_app_state::SpanRead::SpanHere(if from < end { file.slice(from, end) } else { Bytes::new(0) }, file.length().to_int64()))
+    }
+    self.t.run_for(20.0)
+  }
+  self.t.run_for(400.0)
+  n
+}
+
+fn ApRig::refuse(self : ApRig) -> Unit {
+  let asked = self.asked()
+  self.heard = self.fx.length()
+  for a in asked { self.answer(a.0, comma_app_state::SpanRead::SpanRefused("network")) }
+  self.t.run_for(400.0)
+}
+
+// (how many parts of any file were asked)
+fn ap_reads(fx : Array[comma_app_state::Effect]) -> Int {
+  let mut n = 0
+  for e in fx { match e { comma_app_state::Effect::More(comma_app_state::MoreCmd::ReadMediaSpan(_, _, _)) => n = n + 1; _ => () } }
+  n
+}
+
+// (the pictures drawn in the card)
+fn ApRig::pictures(self : ApRig) -> Array[String] {
+  let out : Array[String] = []
+  for d in self.t.drawn() {
+    match d.image {
+      Some((src, _, _)) => if (src.starts_with("mem:comma-card/") || src.starts_with("pdf:")) && d.alpha > 0.5 { out.push(src) }
+      None => ()
+    }
+  }
+  out
+}
+
+// (whether the picture's place is there: as wide as the card, 16:9)
+fn ApRig::framed(self : ApRig) -> Bool {
+  for d in self.t.drawn() {
+    if d.w > 100.0 && (d.h - d.w * 9.0 / 16.0).abs() < 0.6 && d.ground == comma_ui::colors().bg_primary { return true }
+  }
+  false
+}
+
+fn ApRig::dump(self : ApRig) -> String {
+  let sb = StringBuilder()
+  for d in self.t.drawn() { sb.write_string("[\{d.image is Some(_)} \{d.alpha} \{d.x},\{d.y} \{d.w}x\{d.h} \{d.words}]") }
+  match card_stores.v {
+    Some(s) => { for f in s.kept { sb.write_string("{" + f.name + (match f.picture { CardPicture::CardUnread => " unread"; CardPicture::CardWords(w) => " words " + w; CardPicture::CardImage(_) => " image"; CardPicture::CardPdfPage(_) => " pdf"; CardPicture::CardCover(_) => " cover"; CardPicture::CardBlank => " blank" }) + "}") } }
+    None => ()
+  }
+  "reading \{self.reading()} views " + joined(self.t.views()) + sb.to_string()
+}
+
+// (whether `words` are in the card: a document's are its canvas's, known by what it is made of)
+fn ApRig::says(self : ApRig, words : String) -> Bool {
+  if shows(self.t, words) { return true }
+  match card_stores.v {
+    Some(s) => {
+      for f in s.kept {
+        if f.held > 0 && f.picture is CardPicture::CardWords(w) && w.contains(words) {
+          for d in self.t.drawn() { if d.alpha > 0.5 && d.h > 20.0 && d.h < 40.0 && d.y > 70.0 && d.w > 300.0 { return true } }
+        }
+      }
+    }
+    None => ()
+  }
+  false
+}
+
+fn ApRig::reading(_self : ApRig) -> Int {
+  match card_stores.v { Some(s) => s.reading; None => -1 }
+}
+
+fn ap_picture(one : Bool) -> Bytes {
+  png_of(8, 6, fn(x : Int, _y : Int) { if one { 0xFFFFFF } else { x * 0x101010 } })
+}
+
+let ap_slide : String = "<p:sld xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:nvPr><p:ph type=\"title\"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>Launch plan</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"
+
+fn ap_deck(picture : Option[Bytes]) -> Bytes {
+  let z = zip::ZipWriter::new()
+  let _ = z.add_file_stored("[Content_Types].xml", ct_head.to_bytes())
+  match picture { Some(p) => { let _ = z.add_file("docProps/thumbnail.jpeg", p) }; None => () }
+  let _ = z.add_file_stored("ppt/presentation.xml", (ct_head + "<p:presentation xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\"><p:sldIdLst><p:sldId id=\"256\" r:id=\"rId2\"/></p:sldIdLst></p:presentation>").to_bytes())
+  let _ = z.add_file_stored("ppt/_rels/presentation.xml.rels", (ct_head + "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId2\" Type=\"slide\" Target=\"slides/slide1.xml\"/></Relationships>").to_bytes())
+  let _ = z.add_file_stored("ppt/slides/slide1.xml", (ct_head + ap_slide).to_bytes())
+  match z.finish() { Ok(b) => b; Err(_) => Bytes::new(0) }
+}
+
+test "attachment card: a document's first lines are read as it is made, without its front matter and its pictures" {
+  let r = ap_rig("notes.md", ap_model())
+  debug_assert(r.asked() == [(0L, 1536)], "its first 1536 bytes, once")
+  debug_assert(shows(r.t, "notes.md") && r.framed(), "its name, and its picture's place")
+  let _ = r.serve("---\nname: x\n---\n# Release notes\n\n![chart](a.png)\n\nShips today.".to_bytes())
+  debug_assert(r.says("Release notes") && r.says("Ships today.") && !r.says("name: x"), r.dump())
+  debug_assert(r.reading() == 0, "read")
+  // (a line of 24 drawn at 0.875 of it, in from the edge by 24 of it)
+  let mut small = false
+  for d in r.t.drawn() { if (d.h - 21.0).abs() < 0.01 && (d.x - 21.0).abs() < 0.01 && d.y + d.h < 60.0 + 270.0 { small = true } }
+  debug_assert(small, "drawn smaller: " + r.dump())
+  r.t.dispose()
+}
+
+test "attachment card: a document cut within a line leaves that line out; its pictures go as writtenPicture says" {
+  debug_assert(document_card_words("One\nTwo is cu".to_bytes(), false) == "One", "whole lines only")
+  debug_assert(document_card_words("One line".to_bytes(), true) == "One line", "all of it")
+  debug_assert(document_card_words("Before ![x](y.png) after\n".to_bytes(), true) == "Before  after\n", "without its pictures: " + document_card_words("Before ![x](y.png) after\n".to_bytes(), true))
+  debug_assert(document_card_words("no line ends here".to_bytes(), false) == "", "none whole")
+  for c in [
+    ("a ![x](y.png) b", "a  b"),
+    ("a [x](y) b", "a [x](y) b"),
+    ("![open", "![open"),
+    ("<p align=\"center\">\n  <img src=\"a.png\" width=\"4\">\n</p>\nText", "\nText"),
+    ("<p><video src=\"a.mp4\"></video></p>", ""),
+    ("<p><img src=\"a\"> words</p>", "<p><img src=\"a\"> words</p>"),
+    ("<p><imgx></p>", "<p><imgx></p>"),
+    ("<p align=\"\"><img></p>", "<p align=\"\"><img></p>"),
+  ] {
+    debug_assert(without_pictures(c.0) == c.1, c.0 + " -> " + without_pictures(c.0))
+  }
+}
+
+test "attachment card: a deck shows the picture it carries; for want of one, or for a blank one, its first slide's words" {
+  let r = ap_rig("plan.pptx", ap_model())
+  let n = r.serve(ap_deck(Some(ap_picture(false))))
+  debug_assert(r.pictures().length() == 1 && !r.says("Launch plan") && n <= 5, "its picture, the file not read whole: \{n} " + r.dump())
+  r.t.dispose()
+  for picture in [None, Some(ap_picture(true)), Some("not a picture".to_bytes())] {
+    let r = ap_rig("plan.pptx", ap_model())
+    let _ = r.serve(ap_deck(picture))
+    debug_assert(r.says("Launch plan") && r.pictures().length() == 0 && r.reading() == 0, "its words: " + joined(drawn_words(r.t)))
+    r.t.dispose()
+  }
+}
+
+test "attachment card: a workbook shows its first cells; one that is none keeps its place blank" {
+  let sheet = ct_head + "<worksheet " + op_ns + "><sheetData><row r=\"1\"><c r=\"A1\" t=\"s\"><v>0</v></c><c r=\"B1\"><v>42</v></c></row></sheetData></worksheet>"
+  let r = ap_rig("sales.xlsx", ap_model())
+  let _ = r.serve(op_workbook(sheet, "<si><t>Region</t></si>"))
+  for w in ["Region", "42", "A", "B", "1"] { debug_assert(shows(r.t, w), w + " in " + joined(drawn_words(r.t))) }
+  r.t.dispose()
+  let r = ap_rig("sales.xlsx", ap_model())
+  let _ = r.serve("not a workbook".to_bytes())
+  debug_assert(r.framed() && r.reading() == 0 && r.pictures().length() == 0 && shows(r.t, "sales.xlsx"), "blank")
+  r.t.dispose()
+}
+
+test "attachment card: a workbook's cells stand as its sheet has them: widths, merges, what is hidden, links and formats" {
+  let sheet = ct_head + "<worksheet " + op_ns + "><dimension ref=\"A1:E4\"/><cols><col min=\"1\" max=\"1\" width=\"20.7109375\" customWidth=\"1\"/><col min=\"3\" max=\"3\" width=\"9\" hidden=\"1\"/></cols><sheetData>" +
+    "<row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>Heading</t></is></c><c r=\"B1\"><v>5150</v></c></row>" +
+    "<row r=\"2\"><c r=\"A2\" t=\"inlineStr\"><is><t>Site</t></is></c><c r=\"B2\"><v>7</v></c><c r=\"C2\"><v>31337</v></c><c r=\"D2\"><v>9</v></c></row>" +
+    "<row r=\"3\" hidden=\"1\"><c r=\"A3\" t=\"inlineStr\"><is><t>Unseen</t></is></c></row>" +
+    "<row r=\"4\"><c r=\"A4\" t=\"inlineStr\"><is><t>Last</t></is></c></row></sheetData><mergeCells count=\"1\"><mergeCell ref=\"A1:D1\"/></mergeCells></worksheet>"
+  let r = ap_rig("sales.xlsx", ap_model())
+  let _ = r.serve(op_workbook(sheet, ""))
+  r.t.run_for(400.0)
+  for w in ["31337", "5150", "Unseen", "C", "3"] { debug_assert(!drawn_words(r.t).contains(w), w + " is hidden: " + joined(drawn_words(r.t))) }
+  for w in ["A", "B", "D", "E", "1", "2", "4", "Heading", "Site", "Last"] { debug_assert(drawn_words(r.t).contains(w), w + " in " + joined(drawn_words(r.t))) }
+  // (`words`' cell: what holds them)
+  let cell = fn(words : String) -> (Double, Double, Double) {
+    let mut at = (0.0, 0.0, 0.0)
+    for d in r.t.drawn() { if d.words == words { at = (d.x, d.y, d.w) } }
+    at
+  }
+  // (20.71 is 20 characters of 7 px and 5 of padding: B begins 145 past A; C left out, D begins 64 past B)
+  let line = comma_tokens::border_width_0_5
+  debug_assert(cell("Site").0 == 40.0 + comma_tokens::space_md && (cell("7").0 + cell("7").2 - (40.0 + 145.0 + 64.0 - comma_tokens::space_md - line)).abs() < 0.6, "the widths, a number to the right: \{cell("Site").0}+\{cell("Site").2} \{cell("7").0}+\{cell("7").2}")
+  debug_assert((cell("9").0 + cell("9").2 - (40.0 + 145.0 + 128.0 - comma_tokens::space_md - line)).abs() < 0.6, "D follows B: \{cell("9").0}+\{cell("9").2}")
+  debug_assert((cell("Last").1 - cell("Site").1 - (cell("Site").1 - cell("Heading").1)).abs() < 0.01, "row 4 follows row 2")
+  r.t.dispose()
+}
+
+test "attachment card: a Word document's first page is drawn as it is laid out, fitted to the card" {
+  let r = ap_rig("report.docx", ap_model())
+  let _ = r.serve(sample_docx())
+  r.t.run_for(400.0)
+  // (Letter's 816 px across the card's 480, an inch of margin inside the page's own edge)
+  let k = 480.0 / 816.0
+  let mut title = 0.0
+  let mut words = 0.0
+  for d in r.t.drawn() {
+    if d.words == "Q4 Report" && d.y > 61.0 {
+      debug_assert((d.x - 96.5 * k).abs() < 0.01, "the title at \{d.x}")
+      title = d.h
+    }
+    if d.words.starts_with("Smoke Workspace") {
+      words = d.h
+    }
+  }
+  // (28 points to 11)
+  debug_assert(words > 0.0 && (title / words - 28.0 / 11.0).abs() < 0.1 && r.reading() == 0, "\{title} to \{words}: " + r.dump())
+  r.t.dispose()
+}
+
+test "attachment card: an Agent's file is a card; the person's own, and a kind with no page, a row" {
+  let m = ap_model()
+  let files : Array[comma_app_state::ChatFile] = []
+  for i, n in ["notes.md", "table.csv"] { files.push(comma_app_state::ChatFile::{ message: "reply", index: i, name: n, mime: "", kind: "file", path: "", size: 2048L, local: false, hosted: false }) }
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatFiles(files))))
+  for mine in [false, true] {
+    let t = ui::Tester::tree(fn(root : view::View) {
+      let layer = comma_ui::Layer::new()
+      comma_ui::layer_node(root, layer)
+      set_chat_layer(layer)
+      message_files_node(root, m, "reply", mine~)
+    }, w=480.0, h=800.0, theme=comma_ui::ui_theme, platform=0)
+    t.run_for(50.0)
+    debug_assert(t.query(view::Role::Button, label=msg("common_open") + " notes.md") is Some(_) == !mine, "notes.md is a card: \{!mine}")
+    debug_assert(t.query(view::Role::Button, label=msg("common_open") + " table.csv") is None, "table.csv is a row")
+    t.dispose()
+  }
+}
+
+test "attachment card: the oldest pictures no card shows are let go of past what is kept, a PDF's by its size" {
+  let m = ap_model()
+  let s = card_store(m)
+  let kept = fn(kind : comma_app_state::FileCard, name : String, picture : CardPicture, bytes : Int) -> CardFile {
+    let f = s.take("att:kept:" + name, name, kind)
+    f.picture = picture
+    f.bytes = bytes
+    s.kept.push(f)
+    f
+  }
+  let files : Array[CardFile] = []
+  for i in 0..<card_pictures_max + 2 { files.push(kept(comma_app_state::FileCard::CardOffice, "p\{i}.key", CardPicture::CardBlank, 0)) }
+  s.trims()
+  debug_assert(s.kept.length() == card_pictures_max + 2, "all are shown")
+  for f in files { s.leave(f) }
+  debug_assert(s.kept.length() == card_pictures_max && physical_equal(s.kept[0], files[2]), "the two oldest went: \{s.kept.length()}")
+  let covers : Array[CardFile] = []
+  for i in 0..<card_covers_max + 1 { covers.push(kept(comma_app_state::FileCard::CardSheet, "c\{i}.xlsx", CardPicture::CardCover(OfficeSaid::UnreadSaid(false)), 0)) }
+  for f in covers { s.leave(f) }
+  debug_assert(s.kept.length() == card_pictures_max + card_covers_max, "covers are counted apart: \{s.kept.length()}")
+  let holds = fn(s : CardStore, f : CardFile) -> Bool { let mut has = false; for k in s.kept { has = has || physical_equal(k, f) }; has }
+  // (a PDF is held whole: three of the largest are more than are kept)
+  let pdfs : Array[CardFile] = []
+  for n in ["a.pdf", "b.pdf", "c.pdf"] {
+    let f = kept(comma_app_state::FileCard::CardPdf, n, CardPicture::CardBlank, card_page_bytes_max)
+    s.sights(f, 1)
+    pdfs.push(f)
+  }
+  s.trims()
+  debug_assert(holds(s, pdfs[0]) && holds(s, pdfs[1]) && holds(s, pdfs[2]), "all in sight stay")
+  s.sights(pdfs[1], -1)
+  debug_assert(holds(s, pdfs[0]) && !holds(s, pdfs[1]) && holds(s, pdfs[2]), "the one out of sight is let go of, its card there still")
+  s.sights(pdfs[0], -1)
+  s.leave(pdfs[0])
+  debug_assert(holds(s, pdfs[0]), "two are kept, though no card shows one of them")
+}
+
+test "attachment card: an office file of another kind is its header alone until its picture is found" {
+  // (its place comes with its picture, at once, as Electron's does)
+  ui::sizes_steady_known([("", 1)])
+  for found in [true, false] {
+    let r = ap_rig("talk.key", ap_model())
+    debug_assert(!r.framed(), "no place kept for a picture it may not have")
+    let _ = r.serve(ap_deck(if found { Some(ap_picture(true)) } else { None }))
+    debug_assert(r.pictures().length() == (if found { 1 } else { 0 }) && r.framed() == found && r.reading() == 0, "found \{found} " + r.dump())
+    r.t.dispose()
+  }
+  let r = ap_rig("page.html", ap_model())
+  debug_assert(r.asked().length() == 0 && !r.framed() && shows(r.t, "page.html"), "a web page's header alone")
+  r.t.dispose()
+}
+
+test "attachment card: a PDF shows its first page; one that does not open keeps its place blank; one let go of is closed" {
+  for ok in [true, false] {
+    let r = ap_rig("plan.pdf", ap_model())
+    r.t.pdfs_by_hand()
+    let _ = r.serve("%PDF-1.7 twelve pages".to_bytes())
+    debug_assert(r.reading() == 1 && r.pictures().length() == 0, "being opened")
+    // (parts of other files come meanwhile)
+    more_fed(r.m, comma_app_state::MoreFeed::MediaSpan("att:reply:9", 0L, comma_app_state::SpanRead::SpanHere("x".to_bytes(), 1L)))
+    r.t.run_for(50.0)
+    r.t.pdf_answer(7, ok)
+    r.t.run_for(400.0)
+    debug_assert(r.pictures().length() == (if ok { 1 } else { 0 }) && r.framed() && r.reading() == 0, "opened \{ok} " + r.dump())
+    r.t.dispose()
+  }
+  let r = ap_rig("plan.pdf", ap_model())
+  r.t.pdfs_by_hand()
+  let _ = r.serve("%PDF-1.7 twelve pages".to_bytes())
+  r.shown(0)
+  debug_assert(r.reading() == 0 && r.t.views().contains("pdf close 7"), "let go of as it opened")
+  r.t.dispose()
+}
+
+test "attachment card: a read refused, or cut short, leaves it blank and pressable; the next card of it asks again" {
+  let m = ap_model()
+  let r = ap_rig("plan.pptx", m)
+  r.refuse()
+  debug_assert(r.reading() == 0 && r.framed() && r.asked().length() == 0, "refused once, asked no more")
+  r.t.click(view::Role::Button, label=msg("common_open") + " plan.pptx")
+  r.t.run_for(200.0)
+  debug_assert(signals::untracked(fn() { m.more.preview_tabs.get() }).active == Some(ap_key), "it opens still")
+  r.shown(0)
+  r.shown(1)
+  debug_assert(r.asked().length() == 1, "asked again")
+  // (fewer bytes than the file has)
+  let a = r.asked()[0]
+  r.heard = r.fx.length()
+  r.answer(a.0, comma_app_state::SpanRead::SpanHere(Bytes::new(0), 9000L))
+  r.t.run_for(200.0)
+  debug_assert(r.reading() == 0 && r.asked().length() == 0, "ended")
+  r.t.dispose()
+}
+
+test "attachment card: a card gone reads no further; one that comes back, or another of the file, shows it at once" {
+  let m = ap_model()
+  let r = ap_rig("notes.md", m, cards=2)
+  debug_assert(r.asked().length() == 1, "one read for both")
+  r.shown(1)
+  debug_assert(r.reading() == 1, "the other still wants it")
+  r.shown(0)
+  debug_assert(r.reading() == 0, "none does")
+  let _ = r.serve("# Late".to_bytes())
+  r.shown(1)
+  let _ = r.serve("# Kept".to_bytes())
+  debug_assert(r.says("Kept"), "read for the new card")
+  r.shown(0)
+  r.shown(1)
+  debug_assert(r.says("Kept") && r.asked().length() == 0, "there at once, not read again")
+  // (another workspace's: nothing kept of it)
+  r.shown(0)
+  m.more.workspace_generation.set(m.more.workspace_generation.untracked() + 1)
+  r.shown(1)
+  debug_assert(r.asked().length() == 1 && !r.says("Kept"), "another workspace reads its own")
+  r.t.dispose()
+}
+
+test "attachment card: the card that began a file's read goes, and the read ends for the one that stays" {
+  for name in ["notes.md", "deck.pptx"] {
+    let m = ap_model()
+    let fx = effects_of(m)
+    let first = signals::signal(true)
+    let kind = match comma_app_state::file_card(name, "") { Some(k) => k; None => comma_app_state::FileCard::CardPage }
+    let t = ui::Tester::tree(fn(root : view::View) {
+      let layer = comma_ui::Layer::new()
+      comma_ui::layer_node(root, layer)
+      set_chat_layer(layer)
+      root.show(fn() { first.get() }, fn(p : view::View) { attachment_preview_node(p, m, ap_key, name, "", 2048L, kind) })
+      attachment_preview_node(root, m, ap_key, name, "", 2048L, kind)
+    }, w=480.0, h=1200.0, theme=comma_ui::ui_theme, platform=0)
+    t.run_for(50.0)
+    let r = ApRig::{ m, fx, t, here: signals::signal(1), heard: 0 }
+    debug_assert(r.asked().length() == 1, name + ": one read for both")
+    first.set(false)
+    t.run_for(50.0)
+    let _ = r.serve(if name == "notes.md" { "# Kept".to_bytes() } else { ap_deck(None) })
+    debug_assert(r.reading() == 0 && r.says(if name == "notes.md" { "Kept" } else { "Launch plan" }), name + ": " + r.dump())
+    t.dispose()
+  }
+}
+
+test "attachment card: a file whose turn comes as another's card goes is read, whatever becomes of that card's place" {
+  let m = ap_model()
+  let fx = effects_of(m)
+  let first = signals::signal(true)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let layer = comma_ui::Layer::new()
+    comma_ui::layer_node(root, layer)
+    set_chat_layer(layer)
+    for i in 0..<5 {
+      root.show(fn() { i > 0 || first.get() }, fn(p : view::View) { attachment_preview_node(p, m, "att:reply:\{i}", "n\{i}.md", "", 2048L, comma_app_state::FileCard::CardDocument) })
+    }
+  }, w=480.0, h=2400.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(50.0)
+  debug_assert(ap_reads(fx) == 4, "the fifth waits")
+  first.set(false)
+  t.run_for(50.0)
+  debug_assert(ap_reads(fx) == 5, "its turn came")
+  first.set(true)
+  t.run_for(50.0)
+  first.set(false)
+  t.run_for(50.0)
+  more_fed(m, comma_app_state::MoreFeed::MediaSpan("att:reply:4", 0L, comma_app_state::SpanRead::SpanHere("# Fifth".to_bytes(), 7L)))
+  let s = card_store(m)
+  debug_assert(s.kept.length() == 1 && s.kept[0].picture is CardPicture::CardWords("# Fifth"), "the fifth is read")
+  t.dispose()
+}
+
+test "attachment card: four files are read at once and the rest in their turn; those shown are kept, of the others the newest" {
+  let m = ap_model()
+  let fx = effects_of(m)
+  let s = card_store(m)
+  let files : Array[CardFile] = []
+  for i in 0..<card_words_max + 6 {
+    let f = s.take("att:many:\{i}", "n\{i}.md", comma_app_state::FileCard::CardDocument)
+    files.push(f)
+    s.wants(f)
+  }
+  let mut answered = 0
+  while answered < files.length() {
+    debug_assert(s.reading == (if files.length() - answered < 4 { files.length() - answered } else { 4 }) && ap_reads(fx) == answered + s.reading, "at most four at once: \{s.reading}, \{ap_reads(fx)}")
+    // (every other one refused: its place given up as well)
+    more_fed(m, comma_app_state::MoreFeed::MediaSpan("att:many:\{answered}", 0L, if answered % 10 == 9 { comma_app_state::SpanRead::SpanRefused("network") } else { comma_app_state::SpanRead::SpanHere("# N".to_bytes(), 3L) }))
+    answered = answered + 1
+  }
+  debug_assert(s.reading == 0 && s.waiting.length() == 0 && s.hubs.length() == 0, "all ended")
+  debug_assert(s.kept.length() == files.length() - 7, "all shown are kept: \{s.kept.length()}")
+}
+
+test "attachment card: a file whose turn comes as another's part is taken is read to its end" {
+  // (two names of one file share its reader, which goes on after the first of them is done)
+  let m = ap_model()
+  let fx = effects_of(m)
+  let s = card_store(m)
+  let files : Array[CardFile] = []
+  for f in [("att:turn:0", "a.md"), ("att:turn:0", "b.pptx"), ("att:turn:2", "c.md"), ("att:turn:3", "d.md"), ("att:turn:4", "e.md")] {
+    let c = s.take(f.0, f.1, if f.1 == "b.pptx" { comma_app_state::FileCard::CardDeck } else { comma_app_state::FileCard::CardDocument })
+    files.push(c)
+    s.wants(c)
+  }
+  let part = fn(key : String, at : Int64, b : Bytes, size : Int64) { more_fed(m, comma_app_state::MoreFeed::MediaSpan(key, at, comma_app_state::SpanRead::SpanHere(b, size))) }
+  debug_assert(s.reading == 4 && files[4].job is None, "the fifth waits")
+  let deck = ap_deck(None)
+  let mut at = 0
+  // (the first's end brings the fifth's turn; the deck asks on through the reader they share)
+  while at < fx.length() && at < 200 {
+    match fx[at] {
+      comma_app_state::Effect::More(comma_app_state::MoreCmd::ReadMediaSpan("att:turn:0", from, n)) => {
+        let f = from.to_int()
+        part("att:turn:0", from, deck.slice(f, if f + n < deck.length() { f + n } else { deck.length() }), deck.length().to_int64())
+      }
+      _ => ()
+    }
+    at = at + 1
+  }
+  debug_assert(files[0].job is None && files[1].job is None && files[4].job is Some(_), "both read, the fifth's turn came")
+  part("att:turn:4", 0L, "# Fifth".to_bytes(), 7L)
+  debug_assert(files[4].picture is CardPicture::CardWords("# Fifth"), "the fifth is read")
+}
+
+// (`name` in a page of its own, under `gap` of nothing: out of sight where that is over the window's height)
+fn ap_far(m : comma_app_state::AppModel, name : String, gap : signals::Signal[Double]) -> ApRig {
+  comma_ui::set_dark(Some(false))
+  let fx = effects_of(m)
+  let kind = match comma_app_state::file_card(name, "") { Some(k) => k; None => comma_app_state::FileCard::CardPage }
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let layer = comma_ui::Layer::new()
+    comma_ui::layer_node(root, layer)
+    set_chat_layer(layer)
+    let _ = root.box(fn(b : view::View) -> Unit { let _ = b.height(view::Live::By(fn() { Some(gap.get()) })).shrink(view::Live::Is(0.0)) })
+    let _ = root.box(fn(b : view::View) -> Unit { let _ = b.shrink(view::Live::Is(0.0)); attachment_preview_node(b, m, ap_key, name, "", 2048L, kind) })
+  }, w=480.0, h=800.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(50.0)
+  ApRig::{ m, fx, t, here: signals::signal(1), heard: 0 }
+}
+
+// (how many bytes were asked for in all)
+fn ap_bytes(fx : Array[comma_app_state::Effect]) -> Int {
+  let mut n = 0
+  for e in fx { match e { comma_app_state::Effect::More(comma_app_state::MoreCmd::ReadMediaSpan(_, _, k)) => n = n + k; _ => () } }
+  n
+}
+
+// (a ZIP of `parts`, stored)
+fn ap_zip(parts : Array[(String, Bytes)]) -> Bytes {
+  let z = zip::ZipWriter::new()
+  for p in parts { let _ = z.add_file_stored(p.0, p.1) }
+  match z.finish() { Ok(b) => b; Err(_) => Bytes::new(0) }
+}
+
+test "attachment card: a PDF past what a card reads is not read, its place blank; one of just that is, whole" {
+  let m = ap_model()
+  let r = ap_rig("plan.pdf", m)
+  let head = fn(size : Int64) {
+    r.heard = r.fx.length()
+    r.answer(0L, comma_app_state::SpanRead::SpanHere("%PDF".to_bytes(), size))
+    r.t.run_for(400.0)
+  }
+  debug_assert(r.asked() == [(0L, 4)], "how long it is")
+  head(16777217L)
+  debug_assert(r.asked().length() == 0 && r.reading() == 0 && r.framed() && r.pictures().length() == 0, "not read: " + r.dump())
+  r.shown(0)
+  r.shown(1)
+  debug_assert(r.asked().length() == 0, "nor asked about again")
+  r.t.click(view::Role::Button, label=msg("common_open") + " plan.pdf")
+  r.t.run_for(100.0)
+  debug_assert(signals::untracked(fn() { m.more.preview_tabs.get() }).active == Some(ap_key), "it opens")
+  r.t.dispose()
+  let r = ap_rig("plan.pdf", ap_model())
+  r.heard = r.fx.length()
+  r.answer(0L, comma_app_state::SpanRead::SpanHere("%PDF".to_bytes(), 16777216L))
+  debug_assert(r.asked().length() == 1 && r.reading() == 1, "one of 16 MB is read")
+  r.t.dispose()
+}
+
+test "attachment card: an office file past what a card reads whole is not; one under it shows its page" {
+  let sheet = ct_head + "<worksheet " + op_ns + "><sheetData><row r=\"1\"><c r=\"A1\"><v>4711</v></c></row></sheetData></worksheet>"
+  let word = ct_head + "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body><w:p><w:r><w:t>Launch plan</w:t></w:r></w:p></w:body></w:document>"
+  for c in [("plan.pptx", 16777216, "Launch plan"), ("plan.docx", 16777216, "Launch plan"), ("plan.xlsx", 8388608, "4711")] {
+    for over in [true, false] {
+      // (what it is made of is under 10,000)
+      let filler = ("media/film.bin", Bytes::new(if over { c.1 } else { c.1 - 10000 }))
+      let file = if c.0 == "plan.pptx" {
+        ap_zip([
+          ("ppt/presentation.xml", (ct_head + "<p:presentation xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\"><p:sldIdLst><p:sldId id=\"256\" r:id=\"rId2\"/></p:sldIdLst></p:presentation>").to_bytes()),
+          ("ppt/_rels/presentation.xml.rels", (ct_head + "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId2\" Type=\"slide\" Target=\"slides/slide1.xml\"/></Relationships>").to_bytes()),
+          ("ppt/slides/slide1.xml", (ct_head + ap_slide).to_bytes()),
+          filler,
+        ])
+      } else if c.0 == "plan.docx" {
+        ap_zip([("word/document.xml", word.to_bytes()), filler])
+      } else {
+        ap_zip([
+          ("xl/workbook.xml", (ct_head + "<workbook " + op_ns + "><sheets><sheet name=\"Big\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>").to_bytes()),
+          ("xl/_rels/workbook.xml.rels", (ct_head + "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/></Relationships>").to_bytes()),
+          ("xl/worksheets/sheet1.xml", sheet.to_bytes()),
+          filler,
+        ])
+      }
+      debug_assert((file.length() > c.1) == over && file.length() < c.1 + 10000, "\{c.0}: \{file.length()}")
+      let r = ap_rig(c.0, ap_model())
+      let _ = r.serve(file)
+      debug_assert(r.reading() == 0 && r.framed() && shows(r.t, c.2) == !over, "\{c.0} over \{over}: " + joined(drawn_words(r.t)))
+      debug_assert((ap_bytes(r.fx) < 1000000) == over, "\{c.0} over \{over}: \{ap_bytes(r.fx)} asked")
+      r.t.dispose()
+    }
+  }
+}
+
+test "attachment card: a picture saved in a file is taken up to 4 MB, from a directory up to 1 MB, and not a locked one" {
+  // (a real picture, more bytes after it than it needs)
+  let padded = fn(n : Int) -> Bytes {
+    let p = ap_picture(false)
+    let out = Bytes::new(n)
+    p.blit_to(out, 0, 0, p.length())
+    out
+  }
+  let shown = fn(what : String, file : Bytes, found : Bool, most : Int) {
+    let r = ap_rig("talk.key", ap_model())
+    let _ = r.serve(file)
+    debug_assert(r.pictures().length() == (if found { 1 } else { 0 }) && r.reading() == 0, "\{what}: found \{!found}")
+    debug_assert(ap_bytes(r.fx) < most, "\{what}: \{ap_bytes(r.fx)} asked")
+    r.t.dispose()
+  }
+  ui::sizes_steady_known([("", 1)])
+  let name = "QuickLook/Thumbnail.jpg"
+  shown("4 MB", ap_zip([(name, padded(4194304))]), true, 4400000)
+  shown("past 4 MB", ap_zip([(name, padded(4194305))]), false, 200000)
+  // (packed small, past it as it unpacks)
+  let z = zip::ZipWriter::new()
+  let _ = z.add_file(name, padded(4194305))
+  let packed = match z.finish() { Ok(b) => b; Err(_) => Bytes::new(0) }
+  debug_assert(packed.length() > 100 && packed.length() < 1000000, "packed: \{packed.length()}")
+  shown("unpacked past 4 MB", packed, false, 1000000)
+  let long = StringBuilder()
+  for _ in 0..<50000 { long.write_string("n") }
+  let listed = fn(n : Int) -> Bytes {
+    let parts = [(name, padded(400))]
+    for i in 0..<n { parts.push(("\{i}" + long.to_string(), Bytes::new(1))) }
+    ap_zip(parts)
+  }
+  shown("a directory under 1 MB", listed(18), true, 1200000)
+  shown("a directory past 1 MB", listed(23), false, 200000)
+  let locked = ap_zip([(name, padded(400))])
+  let mut marked = false
+  for i in 0..<(locked.length() - 46) {
+    if le32(locked, i) == 0x02014B50L {
+      locked[i + 8] = b'\x01'
+      marked = true
+    }
+  }
+  debug_assert(marked, "its directory")
+  shown("locked", locked, false, 200000)
+}
+
+test "attachment card: a workbook that cannot be drawn shows the picture saved in it; one of another make is not read whole for it" {
+  let picture = ("docProps/thumbnail.png", ap_picture(false))
+  for c in [("sales.xlsx", [picture]), ("sales.ods", [picture, ("media/film.bin", Bytes::new(3000000))]), ("sales.xlsb", [picture, ("media/film.bin", Bytes::new(3000000))])] {
+    let r = ap_rig(c.0, ap_model())
+    let _ = r.serve(ap_zip(c.1))
+    debug_assert(r.pictures().length() == 1 && r.reading() == 0 && ap_bytes(r.fx) < 200000, "\{c.0}: \{ap_bytes(r.fx)} asked, " + r.dump())
+    r.t.dispose()
+  }
+}
+
+test "attachment card: a workbook's column of any width is laid out, what is past the card cut" {
+  for width in ["1e308", "1e999", "300", "-5", "NaN", "0.0001"] {
+    let r = ap_rig("sales.xlsx", ap_model())
+    let _ = r.serve(op_workbook(ct_head + "<worksheet " + op_ns + "><cols><col min=\"1\" max=\"1\" width=\"" + width + "\" customWidth=\"1\"/></cols><sheetData><row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>First</t></is></c><c r=\"B1\"><v>7</v></c></row></sheetData></worksheet>", ""))
+    r.t.run_for(400.0)
+    debug_assert(shows(r.t, "First") && r.reading() == 0, "\{width}: " + r.dump())
+    for d in r.t.drawn() { debug_assert(d.x + d.w < 10000.0 && d.w >= 0.0, "\{width}: \{d.words} at \{d.x}, \{d.w} wide") }
+    r.t.dispose()
+  }
+}
+
+test "attachment card: a workbook's cover is its first 30 rows and 12 columns, each number as its cell's style says" {
+  let read = fn(sheet : String, styles : String, from_1904 : Bool) -> SheetCover {
+    let file = op_package([
+      ("xl/workbook.xml", ct_head + "<workbook " + op_ns + "><workbookPr" + (if from_1904 { " date1904=\"1\"" } else { "" }) + "/><sheets><sheet name=\"Big\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>"),
+      ("xl/_rels/workbook.xml.rels", ct_head + "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"worksheet\" Target=\"worksheets/sheet1.xml\"/></Relationships>"),
+      ("xl/styles.xml", ct_head + "<styleSheet " + op_ns + ">" + styles + "</styleSheet>"),
+      ("xl/worksheets/_rels/sheet1.xml.rels", ct_head + "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"hyperlink\" Target=\"https://example.com/a\" TargetMode=\"External\"/><Relationship Id=\"rId2\" Type=\"hyperlink\" Target=\"file:///a.txt\" TargetMode=\"External\"/></Relationships>"),
+      ("xl/worksheets/sheet1.xml", ct_head + "<worksheet " + op_ns + ">" + sheet + "</worksheet>"),
+    ])
+    match OfficeAsk::{ name: "sales.xlsx", data: file.to_string(), gone: AtomicInt::new(0), cover: true }.read() {
+      OfficeSaid::CoverSaid(c) => c
+      _ => { debug_assert(false, "no cover"); SheetCover::{ columns: [].to_imm(), rows: [].to_imm() } }
+    }
+  }
+  let rows = StringBuilder()
+  for i in 1..<41 {
+    // (what is past the 30th row tells nothing of the sheet's width)
+    rows.write_string("<row r=\"\{i}\"><c r=\"A\{i}\"><v>\{i}</v></c>" + (if i == 35 { "<c r=\"H35\"><v>1</v></c>" } else { "" }) + "</row>")
+  }
+  let long = read("<sheetData>" + rows.to_string() + "</sheetData>", "", false)
+  debug_assert(long.rows.length() == 30 && long.rows[29].0 == "30" && long.columns.length() == 1, "\{long.rows.length()} rows of \{long.columns.length()}")
+  let wide = StringBuilder()
+  for i in 0..<20 { wide.write_string("<c><v>\{i}</v></c>") }
+  let broad = read("<sheetData><row r=\"1\">" + wide.to_string() + "</row></sheetData>", "", false)
+  debug_assert(broad.columns.length() == 12 && broad.rows[0].1.length() == 12, "\{broad.columns.length()} columns")
+  let styles = "<numFmts count=\"2\"><numFmt numFmtId=\"164\" formatCode=\"0.0&quot;x&quot;\"/><numFmt numFmtId=\"165\" formatCode=\"yyyy-mm-dd\"/></numFmts><cellXfs count=\"4\"><xf numFmtId=\"0\"/><xf numFmtId=\"164\"/><xf numFmtId=\"10\"/><xf numFmtId=\"165\"/></cellXfs>"
+  let cells = "<sheetData><row r=\"1\"><c r=\"A1\"><v>3.25</v></c><c r=\"B1\" s=\"1\"><v>3.25</v></c><c r=\"C1\" s=\"2\"><v>0.12345</v></c><c r=\"D1\" s=\"3\"><v>43538</v></c></row></sheetData><hyperlinks><hyperlink ref=\"A1\" r:id=\"rId1\"/><hyperlink ref=\"B1\" r:id=\"rId2\"/></hyperlinks>"
+  for c in [(false, "2019-03-14"), (true, "2023-03-15")] {
+    let row = read(cells, styles, c.0).rows[0].1
+    let said : Array[String] = []
+    for x in row { said.push(x.words) }
+    debug_assert(said == ["3.25", "3.3x", "12.35%", c.1], said.join(" | "))
+    debug_assert(row[0].link && !row[1].link && !row[2].link, "a link is one that opens in the browser")
+  }
+}
+
+test "attachment card: of a deck its first slide alone is read, of a Word document its first page" {
+  let ask = fn(file : Bytes) -> OfficeSaid { OfficeAsk::{ name: "a", data: file.to_string(), gone: AtomicInt::new(0), cover: true }.read() }
+  let deck = op_package([
+    ("ppt/presentation.xml", ct_head + "<p:presentation xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\"><p:sldIdLst><p:sldId id=\"256\" r:id=\"rId2\"/><p:sldId id=\"257\" r:id=\"rId3\"/></p:sldIdLst></p:presentation>"),
+    ("ppt/_rels/presentation.xml.rels", ct_head + "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId2\" Type=\"slide\" Target=\"slides/slide1.xml\"/><Relationship Id=\"rId3\" Type=\"slide\" Target=\"slides/slide1.xml\"/></Relationships>"),
+    ("ppt/slides/slide1.xml", ct_head + ap_slide),
+  ])
+  match ask(deck) {
+    OfficeSaid::SlideSaid(xs) => debug_assert(xs.length() == 1 && xs[0].0 == "Launch plan", "\{xs.length()} slides")
+    _ => debug_assert(false, "no slide")
+  }
+  let paras = StringBuilder()
+  for i in 0..<60 { paras.write_string("<w:p><w:r>" + (if i == 40 { "<w:lastRenderedPageBreak/>" } else { "" }) + "<w:t>Line \{i}</w:t></w:r></w:p>") }
+  match ask(op_package([("word/document.xml", ct_head + "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body>" + paras.to_string() + "</w:body></w:document>")])) {
+    OfficeSaid::WordSaid(f) => {
+      let said = docx_said(f)
+      debug_assert(f.pages.length() == 1 && said.length() == 41 && said[39] == "Line 39" && said[40] == "", "\{f.pages.length()} pages, \{said.length()} paragraphs")
+    }
+    _ => debug_assert(false, "no page")
+  }
+}
+
+test "attachment card: a file out of sight is not read until its card is seen; a document is, its card made" {
+  for name in ["plan.pptx", "plan.pdf", "sales.xlsx", "talk.key", "report.docx"] {
+    let gap = signals::signal(2000.0)
+    let r = ap_far(ap_model(), name, gap)
+    r.t.run_for(1000.0)
+    debug_assert(r.asked().length() == 0, name + ": not read out of sight")
+    gap.set(0.0)
+    r.t.run_for(100.0)
+    debug_assert(r.asked() == [(0L, 4)], name + ": read as it is seen")
+    r.t.dispose()
+  }
+  let r = ap_far(ap_model(), "notes.md", signals::signal(2000.0))
+  debug_assert(r.asked().length() == 1, "a document's few lines")
+  r.t.dispose()
+}
+
+test "attachment card: a PDF out of sight is closed where the others fill what is kept, and read again as its card comes back" {
+  let m = ap_model()
+  let gap = signals::signal(0.0)
+  let r = ap_far(m, "plan.pdf", gap)
+  let file = "%PDF-1.7 twelve pages".to_bytes()
+  let _ = r.serve(file)
+  debug_assert(r.pictures().length() == 1, "its first page: " + r.dump())
+  let s = card_store(m)
+  // (two others, of the largest a card reads)
+  let others : Array[CardFile] = []
+  for n in ["b.pdf", "c.pdf"] {
+    let f = s.take("att:kept:" + n, n, comma_app_state::FileCard::CardPdf)
+    f.picture = CardPicture::CardBlank
+    f.bytes = card_page_bytes_max
+    s.kept.push(f)
+    s.sights(f, 1)
+    others.push(f)
+  }
+  s.trims()
+  r.t.run_for(400.0)
+  debug_assert(r.pictures().length() == 1 && r.asked().length() == 0, "in sight it stays")
+  gap.set(2000.0)
+  r.t.run_for(400.0)
+  let mut closed = 0
+  for v in r.t.views() { if v.starts_with("pdf close") { closed += 1 } }
+  debug_assert(closed == 1 && s.kept.length() == 2, "closed out of sight: \{closed}")
+  gap.set(0.0)
+  r.t.run_for(100.0)
+  debug_assert(r.asked() == [(0L, 4)], "read again")
+  let _ = r.serve(file)
+  debug_assert(r.pictures().length() == 1 && r.reading() == 0, "there again: " + r.dump())
+  r.t.dispose()
+}
+
+test "attachment card: a card kept as the workspace changes ends its read, and takes nothing from another's of the same file" {
+  ui::sizes_steady_known([("", 1000000)])
+  for reset in [false, true] {
+    let m = ap_model()
+    let r = ap_rig("notes.md", m, cards=2)
+    r.shown(0)
+    r.shown(1)
+    let first = card_store(m)
+    debug_assert(first.reading == 1, "the first reads")
+    if reset { m.more.workspace_generation.set(m.more.workspace_generation.untracked() + 1) }
+    r.shown(2)
+    let second = card_store(m)
+    debug_assert(physical_equal(first, second) != reset && (!reset || first.reading == 0 && first.hubs.length() == 0), "reset \{reset}: the first's read is over")
+    r.heard = r.fx.length() - 1
+    debug_assert(second.reading == 1 && r.asked().length() == 1, "reset \{reset}: the second's is on")
+    // (the first card asks no more, the one of the new workspace is told)
+    let _ = r.serve("# Kept".to_bytes())
+    let told = second.kept.length() == 1 && second.kept[0].picture is CardPicture::CardWords("# Kept")
+    debug_assert(told && second.reading == 0, "reset \{reset}: told")
+    r.shown(1)
+    r.shown(0)
+    debug_assert(first.reading == 0 && second.reading == 0 && first.hubs.length() == 0 && second.hubs.length() == 0, "reset \{reset}: nothing waits")
+    r.t.dispose()
+  }
+  // (the new workspace's goes before it is told: nothing of either is left waiting)
+  let m = ap_model()
+  let r = ap_rig("notes.md", m, cards=2)
+  r.shown(1)
+  let first = card_store(m)
+  m.more.workspace_generation.set(m.more.workspace_generation.untracked() + 1)
+  r.shown(2)
+  let second = card_store(m)
+  r.shown(1)
+  let _ = r.serve("# Late".to_bytes())
+  debug_assert(first.reading == 0 && second.reading == 0 && first.waiting.length() == 0 && first.files.length() == 1 && second.files.length() == 0, "both over")
+  r.t.dispose()
+}
+
+test "attachment card: a press on its picture opens it; a file of the person's own machine is a row" {
+  let m = ap_model()
+  let r = ap_rig("notes.md", m)
+  let _ = r.serve("# Notes".to_bytes())
+  r.t.tap(240.0, 200.0)
+  r.t.run_for(200.0)
+  debug_assert(signals::untracked(fn() { m.more.preview_tabs.get() }).active == Some(ap_key), "opened by its picture")
+  r.t.dispose()
+  let m = ap_model()
+  more_fed(m, comma_app_state::MoreFeed::ChatFiles([comma_app_state::ChatFile::{ message: "reply", index: 0, name: "notes.md", mime: "", kind: "file", path: "/tmp/notes.md", size: 2048L, local: true, hosted: false }]))
+  let fx = effects_of(m)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let layer = comma_ui::Layer::new()
+    comma_ui::layer_node(root, layer)
+    set_chat_layer(layer)
+    message_files_node(root, m, "reply")
+  }, w=480.0, h=800.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(100.0)
+  debug_assert(shows(t, "notes.md") && ap_reads(fx) == 0, "a row, nothing of it read")
+  t.dispose()
+}

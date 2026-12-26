@@ -126,11 +126,16 @@ defmodule SalixIM.StationTaskWatchTest do
     def unsubscribe(_agent_id, _session_id), do: :ok
   end
 
+  defmodule PresetGate do
+    def wake(_, _), do: {:deliver, "Reflection"}
+  end
+
   setup do
     SalixAgent.TestSupport.stop_all_agents()
     SalixIM.TestSupport.Fleet.stop_all!()
 
     keys = [
+      {:salix_im, :proactive_reflection_wake_gate, PresetGate},
       {:salix_store, :s3_backend, SalixStore.S3.Fake},
       {:salix_agent, :llm, SalixAgent.LLM.Mock},
       {:salix_im, :agent_delivery_mod, SalixIM.TestSupport.AgentDelivery},
@@ -616,6 +621,58 @@ defmodule SalixIM.StationTaskWatchTest do
     settle_until(fn -> :sys.get_state(watch, :infinity).pending == nil end)
     assert_received {:telemetry, @answered, _, _}
     refute_received {:telemetry, @stalled, _, _}
+  end
+
+  for reason <- [:idle_no_reply, :cannot_start, :vm_not_ready, :station_left] do
+    test "preset wake settles without a reminder or Router notice on #{reason}", ctx do
+      reason = unquote(reason)
+      metadata = %{"proactive_reflection" => %{"preset" => true, "cadence" => "2h"}}
+
+      {id, watch, worker} =
+        start_task(ctx, "preset-#{reason}", true, conversation_metadata: metadata)
+
+      {:ok, before_task} = Conversations.get_group_conversation(ctx.group_id, id)
+      Stations.answer({:ok, %{place: :cloud_vm, connected?: true, sent: 2, vm_status: "ready"}})
+
+      case reason do
+        :idle_no_reply ->
+          Stations.session({:ok, %{state: :idle, pending: 0, for_ms: 5000, last_failure: nil}})
+
+        :cannot_start ->
+          Stations.session(
+            {:ok, %{state: :cannot_start, pending: 1, for_ms: 0, last_failure: "runner failed"}}
+          )
+
+        :vm_not_ready ->
+          Stations.answer(
+            {:ok, %{place: :cloud_vm, connected?: false, sent: 0, vm_status: "waking"}}
+          )
+
+        :station_left ->
+          Stations.answer(:not_station)
+      end
+
+      log = capture_log(fn -> settle_after(4000) end)
+      if reason != :idle_no_reply, do: assert(log =~ "preset reflection skipped reason=#{reason}")
+      assert nil == :sys.get_state(watch, :infinity).pending
+      assert {:ok, record} = Conversations.get_group_conversation(ctx.group_id, id)
+      assert record["status"] == "active"
+      assert record["updated_at"] == before_task["updated_at"]
+      assert get_in(record, ["metadata", "task_loop_quiet", worker]) == 2
+
+      assert {:ok, messages} =
+               Conversations.list_group_conversation_messages(ctx.group_id, id, limit: 10)
+
+      assert length(messages) == 2
+      refute SalixIM.TaskWorkerWatch.pending_loop_wake?(record, messages, worker)
+
+      SalixIM.TestSupport.Fleet.stop_all!()
+      assert {:ok, owner} = ConversationPlacement.ensure_started(ctx.group_id, id)
+      assert {:ok, restarted} = ConversationActor.station_task_watch(owner)
+      settle_after(4000)
+      assert nil == :sys.get_state(restarted, :infinity).pending
+      assert watch_messages(ctx, id) == []
+    end
   end
 
   test "a Session idle without a reply is reminded once, then the Router is told once", ctx do
@@ -2323,6 +2380,8 @@ defmodule SalixIM.StationTaskWatchTest do
         end
       end)
 
+    preset? = get_in(attrs, ["conversation_metadata", "proactive_reflection", "preset"]) == true
+
     assert {:ok, conversation_id} =
              ConversationServer.reserve_task_conversation_id(
                ctx.group_id,
@@ -2337,7 +2396,8 @@ defmodule SalixIM.StationTaskWatchTest do
                conversation_id,
                ctx.router_id,
                ctx.worker_id,
-               attrs
+               attrs,
+               initial_delivery: if(preset?, do: :context, else: :command)
              )
 
     assert {:ok, %{"participants" => participants}} =
@@ -2348,6 +2408,19 @@ defmodule SalixIM.StationTaskWatchTest do
 
     assert {:ok, owner} = ConversationPlacement.ensure_started(ctx.group_id, conversation_id)
     assert {:ok, watch} = ConversationActor.station_task_watch(owner)
+
+    if preset? do
+      loop = %{"agent_id" => ctx.worker_id, "session_id" => worker["payload"]["session_id"]}
+
+      assert {:ok, :created} =
+               ConversationServer.task_loop_wake(
+                 ctx.group_id,
+                 conversation_id,
+                 loop,
+                 %{content: "unused"},
+                 "loop:reflection:1"
+               )
+    end
 
     if station?,
       do: settle_until(fn -> :sys.get_state(watch, :infinity).pending != nil end),
@@ -3151,6 +3224,100 @@ defmodule SalixIM.StationTaskWatchTest do
     settle_after(2_000)
     settle_until(fn -> task_status(ctx, conv_legacy) == "ready_for_review" end)
     assert task_status(ctx, conv_legacy) == "ready_for_review"
+  end
+
+  test "proactive reflection station task settles quietly to completed on idle_no_reply without nudging or waking Router",
+       ctx do
+    Stations.answer(@given)
+    Stations.session({:ok, %{state: :idle, pending: 0, for_ms: 2_500, last_failure: nil}})
+
+    {conversation_id, _watch, _worker_pid} =
+      start_task(ctx, "proactive-reflect-idle", true,
+        conversation_metadata: %{
+          "proactive_reflection" => %{
+            "cadence" => "2h",
+            "slot_key" => "cft-proactive-2h:#{ctx.group_id}:1"
+          }
+        }
+      )
+
+    settle_after(2_100)
+    settle_until(fn -> task_status(ctx, conversation_id) == "completed" end)
+    assert task_status(ctx, conversation_id) == "completed"
+
+    {:ok, %{"messages" => messages}} =
+      Conversations.get_group_conversation_with_messages(ctx.group_id, conversation_id)
+
+    types = Enum.map(messages, &get_in(&1, ["metadata", "message_type"]))
+    refute @nudge in types
+    refute @notify in types
+  end
+
+  test "proactive reflection station task settles quietly to failed on blocking cannot_start without waking Router",
+       ctx do
+    Stations.answer(@given)
+
+    Stations.session(
+      {:ok,
+       %{state: :cannot_start, pending: 1, for_ms: 0, last_failure: "invalid_token: expired"}}
+    )
+
+    {conversation_id, _watch, _worker_pid} =
+      start_task(ctx, "proactive-reflect-fail", true,
+        conversation_metadata: %{
+          "proactive_reflection" => %{
+            "cadence" => "2h",
+            "slot_key" => "cft-proactive-2h:#{ctx.group_id}:2"
+          }
+        }
+      )
+
+    log =
+      capture_log(fn ->
+        settle_after(1_100)
+        settle_until(fn -> task_status(ctx, conversation_id) == "failed" end)
+      end)
+
+    assert task_status(ctx, conversation_id) == "failed"
+    assert log =~ "proactive reflection failed quietly"
+
+    {:ok, %{"messages" => messages}} =
+      Conversations.get_group_conversation_with_messages(ctx.group_id, conversation_id)
+
+    types = Enum.map(messages, &get_in(&1, ["metadata", "message_type"]))
+    refute @nudge in types
+    refute @notify in types
+  end
+
+  test "proactive reflection station task with a Worker reply stays active and hands back to Router",
+       ctx do
+    Stations.answer(@given)
+    Stations.session({:ok, %{state: :idle, pending: 0, for_ms: 2_500, last_failure: nil}})
+
+    {conversation_id, _watch, worker_pid} =
+      start_task(ctx, "proactive-reflect-reply", true,
+        conversation_metadata: %{
+          "proactive_reflection" => %{
+            "cadence" => "2h",
+            "slot_key" => "cft-proactive-2h:#{ctx.group_id}:3"
+          }
+        }
+      )
+
+    assert {:ok, %{"seq" => 2}} =
+             ConversationServer.append_group_conversation_agent_message(
+               ctx.group_id,
+               conversation_id,
+               ctx.worker_id,
+               %{
+                 "participant_id" => worker_pid,
+                 "content" => "Found a real regression in nightly billing sync.",
+                 "client_request_id" => "proactive-reply-1"
+               }
+             )
+
+    settle_after(2_500)
+    assert task_status(ctx, conversation_id) == "active"
   end
 end
 

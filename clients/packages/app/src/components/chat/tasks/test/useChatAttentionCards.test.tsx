@@ -278,6 +278,52 @@ describe("useChatAttentionCards", () => {
     expect(result.current.every((card) => card.inFoldedThread === false)).toBe(true);
   });
 
+  it("marks only skipBehavior=dismiss questions as dismissible and preserves questionMessageId", () => {
+    const messages = [
+      chatMessage("u1", "user", "Proactive checks"),
+      chatMessage("a1", "assistant", "Follow up?", {
+        parts: [
+          {
+            ...questionPart("a1", "How should I follow up?", "open"),
+            skipBehavior: "dismiss",
+          },
+        ],
+      }),
+      chatMessage("a2", "assistant", "Pick region", {
+        parts: [
+          {
+            ...questionPart("a2", "Pick region", "open"),
+            skipBehavior: "decide",
+          },
+        ],
+      }),
+      chatMessage("a3", "assistant", "Default skip", {
+        parts: [questionPart("a3", "Default skip", "open")],
+      }),
+    ];
+
+    const { result } = renderHook(() =>
+      useChatAttentionCards({
+        conversationId: "cnv_1",
+        labelCatalog: undefined,
+        messages,
+        requests: [],
+      })
+    );
+
+    expect(
+      result.current.map((card) => ({
+        dismissible: Boolean(card.dismissible),
+        id: card.id,
+        questionMessageId: card.questionMessageId,
+      }))
+    ).toEqual([
+      { dismissible: false, id: "question:a3", questionMessageId: "a3" },
+      { dismissible: false, id: "question:a2", questionMessageId: "a2" },
+      { dismissible: true, id: "question:a1", questionMessageId: "a1" },
+    ]);
+  });
+
   it("keeps array and item references stable across unrelated new messages", () => {
     const initialMessages = [
       chatMessage("u1", "user", "Start"),

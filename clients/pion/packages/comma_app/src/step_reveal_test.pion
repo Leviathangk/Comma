@@ -1,0 +1,416 @@
+// A milestone pressed is one request (useConversationThread.ts `revealMessageHandle`, useReplyHistory.ts
+// `loadReplyTarget`, useStickToBottom.ts `cancelNavigation`): its message is brought once, read from the server at most
+// once, and let go as the read fails, brings none of it, or the reader goes elsewhere first; the thread is never pulled
+// back to it after. The find's match is brought once the same way (ConversationView.tsx `revealMessageId`).
+
+import "comma_app_state"
+import "comma_ui"
+import "ui"
+import "view"
+
+let srv_id : String = "t-q4"
+let srv_late_words : String = "Earlier answer: the plan was drafted."
+let srv_other_words : String = "Oldest question: who writes the plan?"
+
+fn srv_late() -> comma_app_state::Message {
+  comma_app_state::Message::{ id: "late", from: "Worker", at_ms: comma_app_state::fixture_now_ms - 3600000L, parts: [comma_app_state::Part::Markdown(srv_late_words)] }
+}
+
+fn srv_other() -> comma_app_state::Message {
+  comma_app_state::Message::{ id: "other", from: "", at_ms: comma_app_state::fixture_now_ms - 7200000L, parts: [comma_app_state::Part::Said(srv_other_words)] }
+}
+
+// (the thread of 70 messages, `before` them)
+fn srv_loaded(m : comma_app_state::AppModel, before : Array[comma_app_state::Message]) -> Unit {
+  m.act(comma_app_state::AppAction::ChatLoaded(srv_id, cas_join(before, cas_messages(70))))
+}
+
+fn srv_context(m : comma_app_state::AppModel, state : String) -> Unit {
+  ctc_fed(m, comma_app_state::MoreFeed::Change("reply-context:" + srv_id, state))
+}
+
+fn srv_reads(fx : Array[comma_app_state::Effect], message : String) -> Int {
+  tar_count(fx, comma_app_state::MoreCmd::MessageContext(srv_id, message))
+}
+
+// (the thread open at its foot, the server holding more; `link`: the message whose reply names `other`; `pressed`: the
+// milestone's message pressed before the thread is made)
+fn srv_open(link~ : String = "a-7", pressed~ : String = "") -> (comma_app_state::AppModel, Array[comma_app_state::Effect], ui::Tester, view::Scroll) {
+  let m = cas_task_model(srv_id, cas_messages(70))
+  cas_live(m, [comma_app_state::ChatLive::{ thread: srv_id, status: None, activity: None, older: true, older_cursor: "", reply: comma_app_state::ReplyWait::NotAwaited }])
+  ctc_fed(m, comma_app_state::MoreFeed::ChatReplies([rtg_link(link, "other", "other")]))
+  let fx = cas_effects(m)
+  if pressed != "" { mf_step(m, pressed, thread=srv_id) }
+  let (t, made) = cas_tester(m)
+  (m, fx, t, made[made.length() - 1])
+}
+
+fn srv_mid(t : ui::Tester) -> (Double, Double) {
+  let a = t.get(view::Role::ScrollArea, label=msg("chat_region")).rect
+  (a.0 + a.2 * 0.5, a.1 + a.3 * 0.5)
+}
+
+fn srv_wheel(t : ui::Tester, dy : Double) -> Unit {
+  let (x, y) = srv_mid(t)
+  t.wheel(x, y, dy)
+  t.run_for(300.0)
+}
+
+test "Step reveal: jumped to a message, then to a reply's outside the window: the window replaced, it stays at the second and the first is never asked for" {
+  let (m, fx, t, sc) = srv_open()
+  mf_step(m, "a-7", thread=srv_id)
+  t.run_for(1500.0)
+  debug_assert(tar_in_view(t, "Answer 7: the build passed.") && srv_reads(fx, "a-7") == 0, "held: brought, nothing read")
+  t.click(view::Role::Button, label=msg("chat_reply_view", args=[("message", msg("chat_reply_load_earlier"))]))
+  t.run_for(50.0)
+  debug_assert(srv_reads(fx, "other") == 1, "the second read")
+  srv_context(m, "loading:1:other")
+  t.run_for(50.0)
+  // (the messages round the second stand for the window the first was in)
+  let far = cas_messages(20, prefix="Later ", from_ms=comma_app_state::fixture_now_ms + 9000000L)
+  m.act(comma_app_state::AppAction::ChatLoaded(srv_id, cas_join([srv_other()], far)))
+  srv_context(m, "ready:1:other")
+  t.run_for(1500.0)
+  debug_assert(tar_in_view(t, srv_other_words), "at the second")
+  debug_assert(srv_reads(fx, "a-7") == 0 && srv_reads(fx, "other") == 1, "the first not asked for")
+  let at = sc.drawn_now()
+  srv_loaded(m, [srv_other()])
+  t.run_for(1500.0)
+  debug_assert(tar_in_view(t, srv_other_words) && (sc.drawn_now() - at).abs() < 1.0, "still at the second as the first comes back")
+  debug_assert(mf_seen(t).length() == 0 && srv_reads(fx, "a-7") == 0, "nothing lit, nothing read")
+  cas_done(t)
+}
+
+test "Step reveal: a message read from the server is brought once: gone from the window it is not read again, back in it not brought again; pressed again it is" {
+  let (m, fx, t, sc) = srv_open()
+  mf_step(m, "late", thread=srv_id)
+  t.run_for(50.0)
+  srv_context(m, "loading:1:late")
+  t.run_for(200.0)
+  srv_loaded(m, [srv_late()])
+  srv_context(m, "ready:1:late")
+  t.run_for(1500.0)
+  debug_assert(tar_in_view(t, srv_late_words) && srv_reads(fx, "late") == 1, "read once and shown")
+  srv_loaded(m, [])
+  t.run_for(600.0)
+  debug_assert(srv_reads(fx, "late") == 1, "gone: not read again")
+  srv_wheel(t, 100000.0)
+  let at = sc.drawn_now()
+  srv_loaded(m, [srv_late()])
+  t.run_for(600.0)
+  debug_assert(!tar_in_view(t, srv_late_words) && sc.drawn_now() >= at - 1.0, "back: the thread stays at its foot")
+  // (a press anew, held: brought and lit; not held: read anew)
+  mf_step(m, "late", thread=srv_id)
+  t.run_shown(150.0)
+  debug_assert(tar_in_view(t, srv_late_words) && mf_over(t, srv_late_words) > 0.4 && srv_reads(fx, "late") == 1, "pressed again: brought and lit")
+  srv_loaded(m, [])
+  t.run_for(600.0)
+  srv_wheel(t, 100000.0)
+  mf_step(m, "late", thread=srv_id)
+  t.run_for(50.0)
+  debug_assert(srv_reads(fx, "late") == 2, "pressed again: read again")
+  srv_context(m, "loading:2:late")
+  t.run_for(50.0)
+  srv_loaded(m, [srv_late()])
+  t.run_shown(150.0)
+  debug_assert(tar_in_view(t, srv_late_words) && mf_over(t, srv_late_words) > 0.4, "and brought and lit")
+  cas_done(t)
+}
+
+test "Step reveal: a read that fails, brings none of it, gives way to another or is never taken up lets it go, saying nothing" {
+  for how in ["failed", "failed at once", "ready", "replaced", "never"] {
+    let (m, fx, t, _sc) = srv_open()
+    if how == "failed at once" {
+      m.on_effect(fn(e : comma_app_state::Effect) {
+        fx.push(e)
+        if e == comma_app_state::Effect::More(comma_app_state::MoreCmd::MessageContext(srv_id, "late")) {
+          srv_context(m, "loading:1:late")
+          srv_context(m, "failed:1:late")
+        }
+      })
+    }
+    mf_step(m, "late", thread=srv_id)
+    t.run_for(100.0)
+    if how == "never" {
+      t.run_for(15100.0)
+    } else if how != "failed at once" {
+      srv_context(m, "loading:1:late")
+      t.run_for(100.0)
+      srv_context(m, match how { "failed" => "failed:1:late"; "ready" => "ready:1:late"; _ => "loading:2:other" })
+      t.run_for(400.0)
+    }
+    debug_assert(srv_reads(fx, "late") == 1, "\{how}: read once: \{srv_reads(fx, "late")}")
+    debug_assert(m.ui.notice.get() is None, "\{how}: nothing said")
+    srv_loaded(m, [srv_late()])
+    t.run_for(900.0)
+    debug_assert(!tar_in_view(t, srv_late_words) && tar_in_view(t, "Answer 69: the build passed.") && mf_seen(t).length() == 0, "\{how}: come later, it moves nothing")
+    debug_assert(srv_reads(fx, "late") == 1, "\{how}: never read again")
+    cas_done(t)
+  }
+}
+
+test "Step reveal: the read of a message asked for before it ending does not let it go, its own not taken up yet" {
+  for how in ["a read under way as it was pressed", "a step's, taken up"] {
+    let (m, _fx, t, _sc) = srv_open()
+    let (before, id, words, held) = if how == "a step's, taken up" { ("late", "other", srv_other_words, srv_other()) } else { ("other", "late", srv_late_words, srv_late()) }
+    if how == "a step's, taken up" {
+      mf_step(m, before, thread=srv_id)
+      t.run_for(50.0)
+    }
+    srv_context(m, "loading:1:" + before)
+    t.run_for(100.0)
+    mf_step(m, id, thread=srv_id)
+    t.run_for(50.0)
+    srv_context(m, "ready:1:" + before)
+    t.run_for(100.0)
+    srv_context(m, "loading:2:" + id)
+    t.run_for(100.0)
+    srv_loaded(m, [held])
+    srv_context(m, "ready:2:" + id)
+    t.run_for(600.0)
+    debug_assert(tar_in_view(t, words), "\{how}: shown as it comes")
+    cas_done(t)
+  }
+}
+
+test "Step reveal: pressed as a reply's message is read, and never taken up itself, it is let go as any other" {
+  let (m, fx, t, _sc) = srv_open()
+  mf_step(m, "a-7", thread=srv_id)
+  t.run_for(1500.0)
+  t.click(view::Role::Button, label=msg("chat_reply_view", args=[("message", msg("chat_reply_load_earlier"))]))
+  t.run_for(50.0)
+  srv_context(m, "loading:1:other")
+  t.run_for(100.0)
+  mf_step(m, "late", thread=srv_id)
+  t.run_for(15200.0)
+  debug_assert(srv_reads(fx, "other") == 1 && srv_reads(fx, "late") == 1, "each asked for once")
+  srv_loaded(m, [srv_late()])
+  t.run_for(900.0)
+  debug_assert(!tar_in_view(t, srv_late_words), "come later, it moves nothing")
+  cas_done(t)
+}
+
+test "Step reveal: a slow read is waited for as long as it is under way, the thread's standing not told yet too" {
+  for told in [true, false] {
+    let (m, _fx, t, _sc) = srv_open()
+    if !told { cas_live(m, []) }
+    mf_step(m, "late", thread=srv_id)
+    t.run_for(50.0)
+    srv_context(m, "loading:1:late")
+    t.run_for(25000.0)
+    srv_loaded(m, [srv_late()])
+    srv_context(m, "ready:1:late")
+    t.run_for(600.0)
+    debug_assert(tar_in_view(t, srv_late_words), "shown as it comes, told: \{told}")
+    cas_done(t)
+  }
+}
+
+// (the first question in sight whole, where it stands, and how far the next one is from it)
+fn srv_pair(t : ui::Tester) -> (String, Double, Double) {
+  let top = t.get(view::Role::ScrollArea, label=msg("chat_region")).rect.1
+  let at : Array[(String, Double)] = []
+  for i in 0..<35 {
+    let q = "Question \{i * 2}: how is the release going today?"
+    if rect_of_words(t, q) is Some(r) && r.1 >= top { at.push((q, r.1)) }
+  }
+  debug_assert(at.length() >= 2, "two questions in sight: \{at.length()}")
+  (at[0].0, at[0].1, at[1].1 - at[0].1)
+}
+
+test "Step reveal: the reader going elsewhere while it is read lets it go" {
+  for how in ["scrolled up", "scrolled further", "scrolled a little", "scrolled by whole rows", "keys", "back to the foot", "another step", "a step already there", "a reply's message", "a find's match", "a message sent", "another message sent"] {
+    let (m, fx, t, sc) = srv_open()
+    if how == "scrolled further" || how == "scrolled a little" || how == "scrolled by whole rows" || how == "back to the foot" || how == "keys" {
+      srv_wheel(t, -(sc.most() * 0.5))
+    }
+    if how == "a reply's message" || how == "a step already there" {
+      mf_step(m, "a-7", thread=srv_id)
+      t.run_for(1500.0)
+    }
+    let sent = [srv_mine("mine")]
+    if how == "another message sent" {
+      srv_send(m, sent)
+      t.run_for(900.0)
+    }
+    mf_step(m, "late", thread=srv_id)
+    t.run_for(50.0)
+    srv_context(m, "loading:1:late")
+    t.run_for(100.0)
+    debug_assert(srv_reads(fx, "late") == 1, "\{how}: read")
+    match how {
+      "scrolled up" | "scrolled further" => srv_wheel(t, -200.0)
+      "scrolled a little" => srv_wheel(t, -3.0)
+      // (the row at the top another, standing there as the one before it did: a question and its answer are as tall as
+      // the next two)
+      "scrolled by whole rows" => {
+        let (q, y, by) = srv_pair(t)
+        srv_wheel(t, -by)
+        let now = match rect_of_words(t, q) { Some(r) => r.1 - y; None => -1.0 }
+        debug_assert((now - by).abs() < 1.0, "\{how}: by two rows: \{now} of \{by}")
+      }
+      "keys" => {
+        let (x, y) = srv_mid(t)
+        t.move_to(x, y)
+        t.key(15) // (Page Up)
+        t.run_for(300.0)
+      }
+      "back to the foot" => {
+        t.click(view::Role::Button, label=msg("chat_back_to_bottom"))
+        t.run_for(800.0)
+      }
+      "another step" => {
+        mf_step(m, "a-21", thread=srv_id)
+        t.run_for(300.0)
+      }
+      "a step already there" => {
+        mf_step(m, "a-7", thread=srv_id)
+        t.run_for(300.0)
+      }
+      "a reply's message" => {
+        t.click(view::Role::Button, label=msg("chat_reply_view", args=[("message", msg("chat_reply_load_earlier"))]))
+        t.run_for(50.0)
+        debug_assert(srv_reads(fx, "other") == 1, "\{how}: read in its stead")
+      }
+      "a find's match" => {
+        srv_find(m, 0)
+        t.run_for(300.0)
+      }
+      _ => {
+        if how == "another message sent" { sent.push(srv_mine("mine-2")) }
+        srv_send(m, sent)
+        t.run_for(900.0)
+      }
+    }
+    let at = sc.most() - sc.drawn_now()
+    m.act(comma_app_state::AppAction::ChatLoaded(srv_id, cas_join([srv_late()], if how == "a message sent" || how == "another message sent" { cas_join(cas_messages(70), sent) } else { cas_messages(70) })))
+    t.run_for(900.0)
+    debug_assert(!tar_in_view(t, srv_late_words) && (sc.most() - sc.drawn_now() - at).abs() < 2.0, "\{how}: come later, the thread stays where it is: \{at} -> \{sc.most() - sc.drawn_now()}")
+    debug_assert(srv_reads(fx, "late") == 1, "\{how}: read once")
+    cas_done(t)
+  }
+}
+
+// (the thread with `sent` sent here after its messages, in order)
+fn srv_send(m : comma_app_state::AppModel, sent : Array[comma_app_state::Message]) -> Unit {
+  let rows : Array[(String, String, Int)] = []
+  for i, x in sent { rows.push((x.id, "cr-" + x.id, i + 1)) }
+  m.act(comma_app_state::AppAction::SentRows(srv_id, rows))
+  m.act(comma_app_state::AppAction::ChatLoaded(srv_id, cas_join(cas_messages(70), sent)))
+}
+
+fn srv_mine(id : String) -> comma_app_state::Message {
+  comma_app_state::Message::{ id, from: "", at_ms: comma_app_state::fixture_now_ms + 9000000L, parts: [comma_app_state::Part::Said("Please ship it")] }
+}
+
+fn srv_long() -> comma_app_state::Message {
+  let sb = StringBuilder::new()
+  for _ in 0..<150 { sb.write_string("The checks ran on every platform and the notes are drafted for review. ") }
+  comma_app_state::Message::{ id: "long", from: "Worker", at_ms: comma_app_state::fixture_now_ms + 600000L, parts: [comma_app_state::Part::Markdown(sb.to_string())] }
+}
+
+test "Step reveal: what comes by itself while it is read does not let it go: a reply growing, an older page over where the reader is, the rows there gone, the window another width" {
+  for how in ["at the foot", "further up", "rows gone", "narrower", "wider"] {
+    let (m, _fx, t, sc) = srv_open()
+    // (another width: the reader within an answer whose lines it breaks anew)
+    let width = how == "narrower" || how == "wider"
+    let base = if width { cas_join(cas_messages(4), cas_join([srv_long()], cas_messages(6, prefix="Later ", from_ms=comma_app_state::fixture_now_ms + 6000000L))) } else { cas_messages(70) }
+    if width {
+      m.act(comma_app_state::AppAction::ChatLoaded(srv_id, base))
+      t.run_for(600.0)
+    }
+    if how != "at the foot" {
+      srv_wheel(t, -(sc.most() * 0.5))
+    }
+    mf_step(m, "late", thread=srv_id)
+    t.run_for(50.0)
+    srv_context(m, "loading:1:late")
+    t.run_for(100.0)
+    let page = cas_messages(10, prefix="Before ", from_ms=comma_app_state::fixture_now_ms - 900000L)
+    for words in ["Shipping", "Shipping it now.\n\nIt goes out tonight.\n\nThe notes follow."] {
+      let grown = comma_app_state::Message::{ id: "grown", from: "Worker", at_ms: comma_app_state::fixture_now_ms + 9000000L, parts: [comma_app_state::Part::Markdown(words)] }
+      m.act(comma_app_state::AppAction::ChatLoaded(srv_id, cas_join(page, cas_join(base, [grown]))))
+      t.run_for(300.0)
+    }
+    if width {
+      t.resize(if how == "wider" { 1900.0 } else { 700.0 }, 900.0)
+      t.run_for(300.0)
+    }
+    let last = if how == "rows gone" { cas_messages(70, prefix="Anew ") } else { cas_join(page, base) }
+    if how == "rows gone" {
+      m.act(comma_app_state::AppAction::ChatLoaded(srv_id, last))
+      t.run_for(300.0)
+    }
+    m.act(comma_app_state::AppAction::ChatLoaded(srv_id, cas_join([srv_late()], last)))
+    t.run_for(600.0)
+    debug_assert(tar_in_view(t, srv_late_words), "\{how}: still shown as it comes")
+    cas_done(t)
+  }
+}
+
+test "Step reveal: a thread first made after a press, or opened again, does not answer it" {
+  let (_m, fx0, t0, _sc0) = srv_open(pressed="late")
+  t0.run_for(900.0)
+  debug_assert(srv_reads(fx0, "late") == 0 && tar_in_view(t0, "Answer 69: the build passed."), "first made after: neither read nor brought")
+  cas_done(t0)
+  let (m, fx, t, _sc) = srv_open()
+  mf_step(m, "a-7", thread=srv_id)
+  t.run_for(1500.0)
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None)))
+  t.run_for(600.0)
+  m.act(comma_app_state::AppAction::ChatLoaded(srv_id, cas_messages(6, prefix="Later ")))
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some(srv_id))))
+  t.run_for(600.0)
+  srv_loaded(m, [])
+  t.run_for(900.0)
+  debug_assert(srv_reads(fx, "a-7") == 0 && !tar_in_view(t, "Answer 7: the build passed."), "neither read nor brought")
+  cas_done(t)
+}
+
+// (the find's answer: two matches, `at` the one shown)
+fn srv_find(m : comma_app_state::AppModel, at : Int) -> Unit {
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::SearchOpen(srv_id)))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::SearchType("release")))
+  ctc_fed(m, comma_app_state::MoreFeed::Search(Some(comma_app_state::SearchFeed::{ thread: srv_id, query: "release", hits: ["u-10", "u-30"], at, status: "ready" })))
+}
+
+test "Find: a match is brought once, not again as its message leaves the thread and comes back; stepped to again it is" {
+  let (m, _fx, t, _sc) = srv_open()
+  let first = "Question 10: how is the release going today?"
+  srv_find(m, 0)
+  t.run_for(1500.0)
+  debug_assert(tar_in_view(t, first), "its first match shown")
+  srv_wheel(t, 100000.0)
+  m.act(comma_app_state::AppAction::ChatLoaded(srv_id, cas_messages(6, prefix="Later ")))
+  t.run_for(300.0)
+  srv_loaded(m, [])
+  t.run_for(900.0)
+  debug_assert(!tar_in_view(t, first) && mf_seen(t).length() == 0, "back in the thread: not brought again")
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::SearchMove(1)))
+  t.run_for(1500.0)
+  debug_assert(tar_in_view(t, "Question 30: how is the release going today?"), "the next match")
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::SearchMove(-1)))
+  t.run_for(300.0)
+  debug_assert(tar_in_view(t, first), "stepped back to: brought")
+  cas_done(t)
+}
+
+test "Find: a match the thread does not hold yet gives way to a jump asked for after it" {
+  for how in ["a step", "a reply's message"] {
+    let (m, _fx, t, _sc) = srv_open()
+    ctc_fed(m, comma_app_state::MoreFeed::ChatReplies([rtg_link("Later a-1", "Later u-0", "Later u-0"), rtg_link("Later a-3", "Later u-2", "Later u-2"), rtg_link("Later a-5", "Later a-1", "Later u-0")]))
+    m.act(comma_app_state::AppAction::ChatLoaded(srv_id, cas_messages(6, prefix="Later ")))
+    srv_find(m, 0)
+    t.run_for(300.0)
+    if how == "a step" {
+      mf_step(m, "Later a-5", thread=srv_id)
+    } else {
+      t.click(view::Role::Button, label=msg("chat_reply_view", args=[("message", "Later Question 0: how is the release going today?")]))
+    }
+    t.run_for(1500.0)
+    srv_loaded(m, [])
+    t.run_for(900.0)
+    debug_assert(!tar_in_view(t, "Question 10: how is the release going today?"), "\{how}: not brought over it")
+    cas_done(t)
+  }
+}

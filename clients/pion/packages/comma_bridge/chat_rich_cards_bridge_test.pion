@@ -1,6 +1,6 @@
 // End-to-end Bridge + Core + FakeHost round-trip tests for Wave E-22A:
 // - Real wire decoding of `mini_app` ({version:1, app_version:3, sourceAgentId}) + `mac_app_item` (#RRGGBB)
-// - Pinned version launch, pinned cleanup on mini_close / Apps list open, viewport probe (disabled/404 vs 403)
+// - Pinned version launch, kept over a reload, forgotten with its tab, viewport probe (disabled/404 vs 403)
 // - Publish version round-trip with real review_version & non-hanging invalid-request guard
 // - Native macOS openItem URL dispatch via BridgePorts::open_url
 // - Real FakeHost billing summary + plans auto-load via WatchCreditWarning -> credit_warning + persisted dismissal
@@ -96,7 +96,7 @@ test "E-22A bridge: real mini_app wire {version:1, app_version:3}, agent check, 
   let non_agent_msgs = thread_of(Some(non_agent_view))
   debug_assert(non_agent_msgs.length() == 1 && non_agent_msgs[0].parts == [comma_app_state::Part::Markdown("Plain text fallback")], "non-agent mini_app falls back to summary")
 
-  // Pinned open sends x-comma-app-version: 3; closing clears pinned version (P1-7).
+  // Pinned open sends x-comma-app-version: 3; a reload keeps it, its tab closed forgets it (P1-7).
   let r = signed_in()
   r.b.act(comma_app_state::AppAction::Rich(comma_app_state::RichCardAct::OpenMiniAppCard("a1", 3L, "t-1", "", "")))
   r.b.sync()
@@ -111,8 +111,16 @@ test "E-22A bridge: real mini_app wire {version:1, app_version:3}, agent check, 
     }
   }
   debug_assert(pinned_header_sent, "pinned open sent x-comma-app-version: 3")
-  r.b.mini_close("a1")
-  debug_assert(r.b.mini.pinned.get("a1").is_none(), "mini_close cleared pinned version")
+  r.b.mini_app_reload("a1")
+  let mut last = ""
+  for req in r.app.host.sent {
+    if req.req.method == "POST" && req.req.path == "/v1/comma/apps/a1/open" {
+      last = comma_protocol::header_value(req.req.headers, "x-comma-app-version").unwrap_or("none")
+    }
+  }
+  debug_assert(last == "3", "reloaded at the version it shows: \{last}")
+  r.b.mini_close_tab("a1")
+  debug_assert(r.b.mini.pinned.get("a1").is_none(), "its tab closed forgot the version")
   r.b.assert_current()
 }
 

@@ -266,6 +266,34 @@ defmodule BridgeForTeams.Salix.Erpc do
     do: call(@conversations, :get_group_conversation, [group_id, conversation_id], hint: group_id)
 
   @impl true
+  def get_task_loops(group_id, conversation_ids),
+    do: call(SalixIM.TaskLoop, :get_many, [group_id, conversation_ids], hint: group_id)
+
+  @impl true
+  def create_preset_reflection_task(attrs) do
+    Salix.Control
+    |> call(:create_preset_reflection_task, [attrs], hint: attrs["group_id"])
+    |> unknown_before_release(Salix.Control)
+  end
+
+  @impl true
+  def install_reflection_loop(group, task, cadence, attrs),
+    do:
+      call(@loops, :install_preset_task_loop, [group, task, cadence, attrs["name"]],
+        hint: attrs["worker_id"] || group
+      )
+
+  @impl true
+  def lookup_task_create_request(group_id, request_identity),
+    do:
+      call(
+        @conversation_server,
+        :lookup_task_create_request,
+        [group_id, request_identity],
+        hint: group_id
+      )
+
+  @impl true
   def get_group_conversation_with_messages(group_id, conversation_id, opts),
     do:
       call(

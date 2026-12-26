@@ -1,0 +1,540 @@
+// A screen's card in an Agent's message (screen_link.pion), as screenLinks.test.ts, screenLinkMessage.test.tsx and
+// ScreenLink.test.tsx hold the React one: which lines become cards, what a card says and does as its computer's list
+// answers, one list for every card, and nothing asked while none is in view.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_protocol"
+import "comma_tokens"
+import "comma_ui"
+import "markdown"
+import "signals"
+import "ui"
+import "view"
+
+let sl_android : String = "comma:screen/dev_1/android%3Aemulator-5554"
+let sl_simulator : String = "comma:screen/dev_1/simulator%3AFA43E77A"
+let sl_display : String = "comma:screen/dev_1/display"
+
+// What `src`'s blocks are, a paragraph cut around its cards: "words", "<label>=<screen>".
+fn sl_parts(src : String) -> Array[String] {
+  let out : Array[String] = []
+  for b in comma_ui::parse_chat_markdown(src) {
+    match b {
+      comma_protocol::ChatBlock::Plain(markdown::Block::Paragraph(inl)) =>
+        match screen_card_parts(inl) {
+          Some(ps) => {
+            for p in ps {
+              out.push(match p { CardPart::PartWords(xs) => inline_words(xs); CardPart::PartScreen(l) => l.label + "=" + l.screen })
+            }
+          }
+          None => out.push("whole")
+        }
+      _ => out.push("other")
+    }
+  }
+  out
+}
+
+test "screen cards: a link or a bare address alone on its line, the words around it kept" {
+  debug_assert(sl_parts("Please look:\n\n[The phone](" + sl_android + ")\n\nsee [this](" + sl_android + ") now\n\n" + sl_display) == ["whole", "The phone=android:emulator-5554", "whole", "=display"], "each its paragraph")
+  debug_assert(sl_parts("实时画面：\n" + sl_simulator + "\n点开即可操作。") == ["实时画面：", "=simulator:FA43E77A", "点开即可操作。"], "a line of a longer paragraph")
+  debug_assert(sl_parts("Here:  \n[The phone](" + sl_android + ")\n" + sl_display) == ["Here:", "The phone=android:emulator-5554", "=display"], "after a hard break, each its own")
+  debug_assert(sl_parts("one\ntwo\n" + sl_display + "\nthree\nfour") == ["one two", "=display", "three four"], "the lines on each side stay one paragraph")
+}
+
+test "screen cards: with others on its line, or in a list, a quote or code, it stays words" {
+  for src in ["see " + sl_simulator + " now", "first line\nsee [this](" + sl_android + ") now", "[a](" + sl_android + ") [b](" + sl_display + ")", "`" + sl_simulator + "`", "**" + sl_simulator + "**", "[x](https://example.com)", "comma:screen/dev_1/app"] {
+    debug_assert(sl_parts(src) == ["whole"], src)
+  }
+  for src in ["- " + sl_simulator, "> " + sl_simulator, "```\n" + sl_simulator + "\n```", "# " + sl_simulator] {
+    debug_assert(sl_parts(src) == ["other"], src)
+  }
+}
+
+test "screen cards: within a container a link stays words, beside one it is its card" {
+  // (`screenLinkCards` cuts the message's own paragraphs alone)
+  let r = sl_message(":::note Look\n[The phone](" + sl_android + ")\n:::\n\n[The tablet](" + sl_simulator + ")")
+  debug_assert(shows(r.t, "Look") && shows_part(r.t, "The phone") && sl_card(r, "The phone") is None, "words in its box: " + joined(drawn_words(r.t)))
+  debug_assert(sl_card(r, "The tablet") is Some(_), "a card after it")
+  r.done()
+}
+
+test "screen links as one line of words: a link its label, a bare address nothing" {
+  debug_assert(without_screen_links("Have a look:\n\n[The foldable](" + sl_android + ")\n\n" + sl_display + "\n\nand [this](https://example.com).") == "Have a look:\n\nThe foldable\n\n\n\nand [this](https://example.com).", "said")
+  debug_assert(without_screen_links("[a] [b](" + sl_display + ")") == "[a] b", "a bracket before it is no part of it")
+  debug_assert(without_screen_links("no link [x](y)") == "no link [x](y)", "none: as it was")
+  // (a blank ends an address, whichever; other words do not)
+  debug_assert(without_screen_links("看" + sl_display + "\u{3000}好 " + sl_android + "，好\u{A0}[x](" + sl_display + "\u{2003})") == "看\u{3000}好 \u{A0}[x](\u{2003})", "a wide blank: " + without_screen_links("看" + sl_display + "\u{3000}好 " + sl_android + "，好\u{A0}[x](" + sl_display + "\u{2003})"))
+}
+
+test "screen links: an address with a blank in it, written or escaped, names no screen" {
+  debug_assert(parse_screen_link("comma:screen/d%201/android%3A屏幕") == Some(("d 1", "android:屏幕")), "a device's name may have one")
+  for b in [("\t", "%09"), ("\n", "%0A"), (" ", "%20"), ("\u{A0}", "%C2%A0"), ("\u{1680}", "%E1%9A%80"), ("\u{2003}", "%E2%80%83"), ("\u{2028}", "%E2%80%A8"), ("\u{202F}", "%E2%80%AF"), ("\u{205F}", "%E2%81%9F"), ("\u{3000}", "%E3%80%80"), ("\u{FEFF}", "%EF%BB%BF")] {
+    for href in ["comma:screen/d" + b.0 + "1/display", "comma:screen/d/android:a" + b.0 + "b", "comma:screen/d/android%3Aa" + b.1 + "b"] {
+      debug_assert(parse_screen_link(href) is None, "a blank: " + b.1)
+    }
+  }
+  debug_assert(sl_parts("\u{3000}" + sl_display + "\u{A0}") == ["=display"], "around it they are no words")
+}
+
+// A conversation of `words` said by an Agent in a room `h` tall, its computer's lists asked of `asks`.
+struct SlRig {
+  sc : ScriptedScreen
+  asks : SmAsks
+  m : comma_app_state::AppModel
+  t : ui::Tester
+}
+
+fn sl_peeked(id : String, instance : String, title : String) -> comma_app_state::ListedDevice {
+  comma_app_state::ListedDevice::{ ..sm_device(id, instance, title), peek: true, width: 1080.0, height: 2400.0 }
+}
+
+fn sl_model() -> comma_app_state::AppModel {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::DevicesLoaded(sl_devices("dev_1", "Mac"))))
+  m
+}
+
+fn sl_devices(id : String, name : String) -> comma_app_state::DevicesFeed {
+  comma_app_state::DevicesFeed::{ ..comma_app_state::devices_feed_empty, loaded: true, loading: false, rows: [
+    comma_app_state::DeviceRow::{ id, name, kind: "computer", connected: true, access: "full", station_id: "st_1", link: "", screen_view: true, tasks_readiness: "", task_models: [], os: "", source: "", hostname: "", cpu_model: "", memory_gb: 0, os_version: "", disconnected_at: 0L, runtimes: [] },
+  ] }
+}
+
+fn sl_rig(body : (view::View, comma_app_state::AppModel) -> Unit, h~ : Double = 600.0) -> SlRig {
+  set_locale(comma_i18n::Locale::En)
+  let sc = scripted_screen()
+  let asks = sm_asks()
+  sc.asks = Some(asks.port())
+  set_screen_view(Some(sc.port()))
+  let m = sl_model()
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    body(root, m)
+  }, w=640.0, h~, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(50.0)
+  SlRig::{ sc, asks, m, t }
+}
+
+fn sl_said(id : String, words : String) -> comma_app_state::Message {
+  comma_app_state::Message::{ id, from: "Comma", at_ms: 1L, parts: [comma_app_state::Part::Markdown(words)] }
+}
+
+fn sl_message(words : String) -> SlRig {
+  sl_rig(fn(root : view::View, m : comma_app_state::AppModel) { let _ = message_node(root, sl_said("m-1", words), [], tail=false, model=m) })
+}
+
+// (the card's button, by what it is called)
+fn sl_card(r : SlRig, title : String) -> Option[ui::SemNode] {
+  r.t.query(view::Role::Button, label=title + " · " + msg("remote_screen_expand"))
+}
+
+fn SlRig::answer(self : SlRig, screens : Array[comma_app_state::ListedDevice]) -> Unit {
+  (self.asks.lists[self.asks.lists.length() - 1])(Ok(sm_listing(screens)))
+  self.t.run_for(50.0)
+}
+
+fn SlRig::fail(self : SlRig) -> Unit {
+  (self.asks.lists[self.asks.lists.length() - 1])(Err(("unreachable", "station disconnected")))
+  self.t.run_for(50.0)
+}
+
+fn SlRig::done(self : SlRig) -> Unit {
+  self.t.dispose()
+  set_screen_view(None)
+}
+
+test "screen card: a simulator out of reach says so and cannot be opened; listed, its name, version and preview" {
+  for label in ["", "FA43E77A", "simulator:FA43E77A"] {
+    let r = sl_message(if label == "" { sl_simulator } else { "[" + label + "](" + sl_simulator + ")" })
+    r.fail()
+    debug_assert(shows(r.t, msg("remote_screen_simulator")) && shows(r.t, msg("remote_screen_info_unavailable")), "unavailable: " + joined(drawn_words(r.t)))
+    debug_assert(!shows_part(r.t, "FA43E77A") && !shows(r.t, msg("remote_screen_ended")), "neither its id nor ended")
+    debug_assert((match sl_card(r, msg("remote_screen_simulator")) { Some(n) => n.disabled; None => false }), "disabled")
+    debug_assert(r.sc.peeks.length() == 0, "no preview")
+    r.t.run_for(4900.0)
+    debug_assert(r.asks.lists.length() == 1, "not before 5 s")
+    r.t.run_for(200.0)
+    debug_assert(r.asks.lists.length() == 2, "read again")
+    r.answer([sl_peeked("simulator:FA43E77A", "a", "still.fail-try · iOS 27.1")])
+    debug_assert(shows(r.t, "still.fail-try") && shows(r.t, "iOS 27.1") && !shows(r.t, msg("remote_screen_info_unavailable")), "named: " + joined(drawn_words(r.t)))
+    debug_assert((match sl_card(r, "still.fail-try") { Some(n) => !n.disabled; None => false }), "open")
+    debug_assert(r.sc.peeks == [("dev_1", "simulator:FA43E77A", "a")] && r.sc.peeking == 1, "previewed")
+    r.done()
+  }
+}
+
+test "screen card: a device out of reach is a device, never its serial; one its station does not preview is a row" {
+  let r = sl_message(sl_android)
+  r.fail()
+  debug_assert(shows(r.t, msg("remote_screen_device")) && !shows_part(r.t, "emulator-5554"), joined(drawn_words(r.t)))
+  r.t.run_for(5100.0)
+  r.answer([sm_device("android:emulator-5554", "a", "Tablet")])
+  debug_assert(shows(r.t, "Tablet") && shows(r.t, msg("remote_screen_device_running")), "no version: running")
+  let row = match sl_card(r, "Tablet") { Some(n) => n.rect; None => abort("card") }
+  debug_assert(row.3 == comma_tokens::type_small.line + comma_tokens::space_xxs + comma_tokens::type_mini.line + 2.0 * comma_tokens::space_md && r.sc.peeks.length() == 0, "a row: \{row.3}")
+  r.done()
+}
+
+test "screen card: live it is 280 wide, its picture as the station says within bounds, its mark until one is drawn" {
+  for x in [(1080.0, 2400.0, 0.75), (2560.0, 1000.0, 2.0), (1600.0, 1600.0, 1.0), (0.0, 0.0, 1.6)] {
+    let r = sl_message("[The phone](" + sl_android + ")")
+    r.answer([comma_app_state::ListedDevice::{ ..sl_peeked("android:emulator-5554", "a", "Fold · Android 16"), width: x.0, height: x.1 }])
+    let card = match sl_card(r, "The phone") { Some(n) => n.rect; None => abort("card: " + joined(drawn_words(r.t))) }
+    let pic = (280.0 - 2.0 * comma_tokens::space_xs) / x.2
+    let words = comma_tokens::space_md + comma_tokens::space_lg + comma_tokens::space_xxs + comma_tokens::type_small.line + comma_tokens::type_mini.line
+    debug_assert(card.2 == 280.0 && (card.3 - comma_tokens::space_xs - pic - words).abs() < 1.0, "\{x.0}x\{x.1}: \{card.2} x \{card.3}, picture \{pic}, words \{words}")
+    debug_assert(shows(r.t, "Android 16"), "its version")
+    let before = r.t.drawn().length()
+    r.sc.drawn.set(true)
+    r.t.run_for(50.0)
+    debug_assert(r.t.drawn().length() < before, "the mark goes as a picture comes")
+    r.done()
+  }
+}
+
+test "screen card: a press opens the screen in the side panel" {
+  let r = sl_message("[The phone](" + sl_android + ")")
+  r.answer([sl_peeked("android:emulator-5554", "a", "Fold · Android 16")])
+  r.t.click(view::Role::Button, label="The phone · " + msg("remote_screen_expand"))
+  r.t.run_for(50.0)
+  let mut opened = false
+  for tab in r.m.sidebar.tabs.untracked() {
+    match tab { comma_app_state::SideTab::Screen(k) => opened = k.device == "dev_1" && k.screen == "android:emulator-5554"; _ => () }
+  }
+  debug_assert(opened, "its tab")
+  r.done()
+}
+
+test "screen card: a computer's own screen is named by its computer, asks its station nothing, and follows the person's computers while it is there" {
+  let shown = signals::signal(true)
+  let r = sl_rig(fn(root : view::View, m : comma_app_state::AppModel) {
+    root.show(fn() { shown.get() }, fn(v : view::View) { let _ = message_node(v, sl_said("m-1", sl_display), [], tail=false, model=m) })
+  })
+  debug_assert(shows(r.t, "Mac") && shows(r.t, msg("remote_screen_display")), joined(drawn_words(r.t)))
+  debug_assert(r.asks.lists.length() == 0 && r.sc.peeks.length() == 0, "nothing asked")
+  debug_assert(r.m.computers_watched.untracked() == 1, "computers read")
+  r.t.click(view::Role::Button, label="Mac · " + msg("remote_screen_expand"))
+  r.t.run_for(50.0)
+  debug_assert(r.m.screen_in_sidebar("dev_1", []) || r.m.sidebar.tabs.untracked().length() == 1, "opened")
+  // (no more one of theirs)
+  r.m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::DevicesLoaded(sl_devices("dev_2", "Studio"))))
+  r.t.run_for(50.0)
+  debug_assert(shows(r.t, msg("remote_screen_ended")) && sl_card(r, "Mac") is None, "gone")
+  shown.set(false)
+  r.t.run_for(50.0)
+  debug_assert(r.m.computers_watched.untracked() == 0, "no longer read")
+  r.done()
+}
+
+test "screen card: another boot in its place is not the one meant: ended, its preview closed" {
+  let r = sl_message("[The phone](" + sl_android + ")")
+  r.answer([sl_peeked("android:emulator-5554", "a", "Fold · Android 16")])
+  debug_assert(r.sc.peeking == 1, "previewed")
+  r.t.run_for(5100.0)
+  r.answer([sl_peeked("android:emulator-5554", "b", "Pixel")])
+  debug_assert(shows(r.t, msg("remote_screen_ended")) && !shows(r.t, "Pixel") && !shows(r.t, "The phone"), joined(drawn_words(r.t)))
+  debug_assert(r.sc.peeking == 0 && r.t.all(view::Role::Button, label="The phone · " + msg("remote_screen_expand")).length() == 0, "nothing to press")
+  r.done()
+}
+
+test "screen card: a failed read keeps it, a read without it ends it; the words around it stay" {
+  let r = sl_message("The simulator was opened.\n[The phone](" + sl_android + ")\nThe build finished.")
+  r.answer([sl_peeked("android:emulator-5554", "a", "Fold")])
+  r.t.run_for(5100.0)
+  r.fail()
+  debug_assert(shows(r.t, "The phone") && r.sc.peeking == 1, "kept")
+  r.t.run_for(5100.0)
+  r.answer([])
+  debug_assert(shows(r.t, msg("remote_screen_ended")) && !shows(r.t, "The phone"), "ended")
+  debug_assert(shows(r.t, "The simulator was opened.") && shows(r.t, "The build finished."), "the words: " + joined(drawn_words(r.t)))
+  r.done()
+}
+
+test "screen cards: one read of a computer at a time however many show, on time when the first of them goes, none once all are gone" {
+  let first = signals::signal(true)
+  let second = signals::signal(true)
+  let r = sl_rig(fn(root : view::View, m : comma_app_state::AppModel) {
+    for x in [first, second] {
+      root.show(fn() { x.get() }, fn(v : view::View) { let _ = message_node(v, sl_said("m", sl_android + "\n" + sl_simulator), [], tail=false, model=m) })
+    }
+  }, h=1400.0)
+  debug_assert(r.asks.lists.length() == 1, "one read for four: \{r.asks.lists.length()}")
+  r.answer([sl_peeked("android:emulator-5554", "a", "Fold"), sl_peeked("simulator:FA43E77A", "b", "iPad")])
+  debug_assert(r.sc.peeking == 4, "all told: \{r.sc.peeking}")
+  r.t.run_for(3000.0)
+  first.set(false)
+  r.t.run_for(1800.0)
+  debug_assert(r.asks.lists.length() == 1, "no sooner")
+  r.t.run_for(300.0)
+  debug_assert(r.asks.lists.length() == 2, "read on the second's: \{r.asks.lists.length()}")
+  // (one under way is given up with the last)
+  second.set(false)
+  r.t.run_for(6000.0)
+  debug_assert(r.asks.lists.length() == 2 && r.asks.gave_up == 1 && r.sc.peeking == 0, "none after: \{r.asks.lists.length()} \{r.asks.gave_up}")
+  r.done()
+}
+
+test "screen cards: one come later has what was listed at once, with no read more; the last gone, nothing waits, a late answer nobody's" {
+  let first = signals::signal(true)
+  let second = signals::signal(false)
+  let r = sl_rig(fn(root : view::View, m : comma_app_state::AppModel) {
+    for x in [first, second] {
+      root.show(fn() { x.get() }, fn(v : view::View) { let _ = message_node(v, sl_said("m", if physical_equal(x, first) { sl_android } else { sl_simulator }), [], tail=false, model=m) })
+    }
+  }, h=1400.0)
+  r.answer([sl_peeked("android:emulator-5554", "a", "Fold"), sl_peeked("simulator:FA43E77A", "b", "iPad")])
+  r.t.run_for(2000.0)
+  second.set(true)
+  r.t.run_for(50.0)
+  debug_assert(shows(r.t, "iPad") && r.asks.lists.length() == 1, "at once: " + joined(drawn_words(r.t)))
+  first.set(false)
+  second.set(false)
+  r.t.run_for(6000.0)
+  debug_assert(r.asks.lists.length() == 1, "none waited for: \{r.asks.lists.length()}")
+  r.answer([sl_peeked("android:emulator-5554", "a", "Fold")])
+  r.t.run_for(6000.0)
+  debug_assert(r.asks.lists.length() == 1 && r.sc.peeking == 0, "nor after a late answer: \{r.asks.lists.length()}")
+  r.done()
+}
+
+test "screen card: what scrolls it grown shorter, the card not moved, it is out of view" {
+  let tall = signals::signal(500.0)
+  let r = sl_rig(fn(root : view::View, m : comma_app_state::AppModel) {
+    let _ = root.box(fn(room : view::View) {
+      let _ = room.height(view::Live::By(fn() { Some(tall.get()) })).shrink(view::Live::Is(0.0))
+      let _ = room.scrolls(view::Scroll::new(), fn(list : view::View) {
+        let _ = list.box(fn(v : view::View) { let _ = v.height(view::Live::Is(Some(200.0))).shrink(view::Live::Is(0.0)) })
+        let _ = message_node(list, sl_said("m-1", sl_android), [], tail=false, model=m)
+      })
+    })
+  })
+  r.answer([sl_peeked("android:emulator-5554", "a", "Fold")])
+  debug_assert(r.sc.peeking == 1, "in view")
+  tall.set(100.0)
+  r.t.run_for(100.0)
+  debug_assert(r.sc.peeking == 0, "under its end")
+  tall.set(500.0)
+  r.t.run_for(100.0)
+  debug_assert(r.sc.peeking == 1, "and back")
+  r.done()
+}
+
+// The whole app at `route`, `words` said last in Home's chat and in Tasks a's; b's thread says none of it.
+fn sl_app(route : comma_app_state::Route, words : String) -> SlRig {
+  let sc = scripted_screen()
+  let asks = sm_asks()
+  sc.asks = Some(asks.port())
+  set_screen_view(Some(sc.port()))
+  let said = cas_join(cas_messages(4), [comma_app_state::Message::{ ..sl_said("m-9", words), at_ms: comma_app_state::fixture_now_ms + 600000L }])
+  let task = fn(id : String) { comma_app_state::TaskItem::{ id, title: "Task " + id, state: comma_app_state::TaskState::InProgress, assignee: "", priority: 1, updated_ms: comma_app_state::fixture_now_ms, report: "" } }
+  let m = comma_app_state::AppModel::new(route~, tasks=[task("a"), task("b")], chat=said)
+  m.act(comma_app_state::AppAction::ChatLoaded("a", said))
+  m.act(comma_app_state::AppAction::ChatLoaded("b", cas_messages(4)))
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::DevicesLoaded(sl_devices("dev_1", "Mac"))))
+  let (t, _) = cas_tester(m)
+  SlRig::{ sc, asks, m, t }
+}
+
+fn SlRig::go(self : SlRig, route : comma_app_state::Route) -> Unit {
+  self.m.act(comma_app_state::AppAction::Navigate(route))
+  self.t.run_for(50.0)
+}
+
+fn SlRig::app_done(self : SlRig) -> Unit {
+  cas_done(self.t)
+  set_screen_view(None)
+}
+
+test "screen card: its page left, its preview and its reads end at once, one under way given up; back, both go on" {
+  for to in [comma_app_state::Nav::Drive, comma_app_state::Nav::People] {
+    let r = sl_app(comma_app_state::Route::Home, sl_android)
+    r.m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("peopleEnabled", "true"))))
+    r.answer([sl_peeked("android:emulator-5554", "a", "Fold")])
+    debug_assert(r.sc.peeking == 1 && r.asks.lists.length() == 1, "previewed: \{r.sc.peeking} \{r.asks.lists.length()}")
+    // (the wait for the next read ends with the page)
+    r.go(comma_app_state::Route::Place(to))
+    debug_assert(r.m.route.untracked() == comma_app_state::Route::Place(to) && r.sc.peeking == 0, "closed as it leaves")
+    r.t.run_for(12000.0)
+    debug_assert(r.asks.lists.length() == 1 && r.sc.peeking == 0, "nothing read elsewhere: \{r.asks.lists.length()}")
+    r.go(comma_app_state::Route::Home)
+    debug_assert(r.sc.peeking == 1 && r.asks.lists.length() == 2 && shows(r.t, "Fold"), "back: \{r.sc.peeking} \{r.asks.lists.length()}")
+    // (a read under way too)
+    let n = r.asks.gave_up
+    r.go(comma_app_state::Route::Place(to))
+    debug_assert(r.asks.gave_up == n + 1 && r.sc.peeking == 0, "given up: \{r.asks.gave_up - n}")
+    r.t.run_for(12000.0)
+    debug_assert(r.asks.lists.length() == 2, "none after")
+    r.go(comma_app_state::Route::Home)
+    r.answer([])
+    debug_assert(shows(r.t, msg("remote_screen_ended")) && r.sc.peeking == 0, "what became of it meanwhile is told")
+    r.app_done()
+  }
+}
+
+test "screen card: another conversation in front, its preview and its reads end; back, both go on" {
+  let at = fn(id : String) { comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some(id)) }
+  let r = sl_app(at("a"), sl_android)
+  r.answer([sl_peeked("android:emulator-5554", "a", "Fold")])
+  debug_assert(r.sc.peeking == 1, "previewed")
+  r.go(at("b"))
+  debug_assert(r.sc.peeking == 0, "closed")
+  let n = r.asks.lists.length()
+  r.t.run_for(12000.0)
+  debug_assert(r.asks.lists.length() == n && r.sc.peeking == 0, "nothing read: \{r.asks.lists.length() - n}")
+  r.go(at("a"))
+  r.t.run_for(600.0)
+  debug_assert(r.asks.lists.length() == n + 1, "read again: \{r.asks.lists.length() - n}")
+  r.answer([sl_peeked("android:emulator-5554", "a", "Fold")])
+  debug_assert(r.sc.peeking == 1, "and previewed")
+  r.app_done()
+}
+
+test "screen card: the floating Router closed over another page, its preview and its reads end" {
+  let r = sl_app(comma_app_state::Route::Place(comma_app_state::Nav::Drive), sl_android)
+  let router = fn(on : Bool) {
+    r.m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RouterOpen(on)))
+    r.t.run_for(600.0)
+  }
+  debug_assert(r.asks.lists.length() == 0, "none yet")
+  router(true)
+  debug_assert(r.asks.lists.length() == 1, "read: \{r.asks.lists.length()}")
+  r.answer([sl_peeked("android:emulator-5554", "a", "Fold")])
+  debug_assert(r.sc.peeking == 1, "previewed")
+  router(false)
+  debug_assert(r.sc.peeking == 0, "closed")
+  r.t.run_for(12000.0)
+  debug_assert(r.asks.lists.length() == 1, "nothing read: \{r.asks.lists.length()}")
+  router(true)
+  debug_assert(r.asks.lists.length() == 2, "read again")
+  r.app_done()
+}
+
+test "screen card: a computer's own screen reads the person's computers only while its page is in front" {
+  let r = sl_app(comma_app_state::Route::Home, sl_display)
+  debug_assert(r.m.computers_watched.untracked() == 1, "read")
+  r.go(comma_app_state::Route::Place(comma_app_state::Nav::Drive))
+  debug_assert(r.m.computers_watched.untracked() == 0, "its page left")
+  r.go(comma_app_state::Route::Home)
+  debug_assert(r.m.computers_watched.untracked() == 1, "back")
+  r.app_done()
+}
+
+test "screen card: a computer's own screen whose page is left as it comes begins no read" {
+  let page = signals::signal(0)
+  let r = sl_rig(fn(root : view::View, m : comma_app_state::AppModel) {
+    root.each(fn() { [page.get()] }, fn(id : Int) { id }, fn(v : view::View, id : signals::Signal[Int]) {
+      if id.untracked() == 0 { let _ = message_node(v, sl_said("m-1", sl_display), [], tail=false, model=m) }
+    }, at_once=true, keeps=fn() { [1 - page.get()] }, keeps_holds=fn(_id : Int) { true })
+  })
+  debug_assert(r.m.computers_watched.untracked() == 1, "read")
+  page.set(1)
+  page.set(0)
+  page.set(1)
+  r.t.run_for(200.0)
+  debug_assert(r.m.computers_watched.untracked() == 0, "none kept: \{r.m.computers_watched.untracked()}")
+  page.set(0)
+  r.t.run_for(200.0)
+  debug_assert(r.m.computers_watched.untracked() == 1, "back")
+  r.done()
+}
+
+test "screen card: out of view or in a hidden window nothing is read or previewed; back, it is there at once" {
+  let r = sl_rig(fn(root : view::View, m : comma_app_state::AppModel) {
+    let _ = root.scrolls(view::Scroll::new(), fn(list : view::View) {
+      let _ = message_node(list, sl_said("m-1", "[The phone](" + sl_android + ")"), [], tail=false, model=m)
+      let _ = list.box(fn(v : view::View) { let _ = v.height(view::Live::Is(Some(2000.0))).shrink(view::Live::Is(0.0)) })
+    })
+  })
+  r.answer([sl_peeked("android:emulator-5554", "a", "Fold")])
+  debug_assert(r.sc.peeking == 1, "in view")
+  r.t.set_window_state(0, false, false)
+  r.t.run_for(100.0)
+  debug_assert(r.sc.peeking == 0, "the window hidden")
+  r.t.run_for(6000.0)
+  debug_assert(r.asks.lists.length() == 1, "nothing read meanwhile")
+  r.t.set_window_state(0, true, true)
+  r.t.run_for(100.0)
+  debug_assert(r.sc.peeking == 1 && r.asks.lists.length() == 2 && shows(r.t, "The phone"), "back")
+  r.t.wheel(100.0, 100.0, 900.0)
+  r.t.run_for(600.0)
+  debug_assert(r.sc.peeking == 0, "scrolled away")
+  r.t.wheel(100.0, 100.0, -900.0)
+  r.t.run_for(600.0)
+  debug_assert(r.sc.peeking == 1 && r.sc.peeks.length() == 1, "and back, the same card")
+  r.done()
+}
+
+test "screen cards: words where the mesh is off or the host shows no screens, in the person's own words, and while a reply streams in" {
+  let bare = "Look:\n" + sl_simulator
+  for way in ["off", "no host"] {
+    set_locale(comma_i18n::Locale::En)
+    set_screen_view(if way == "off" { Some(scripted_screen().port()) } else { None })
+    let m = sl_model()
+    if way == "off" {
+      m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("computerMesh", "off"))))
+    }
+    let t = ui::Tester::tree(fn(root : view::View) { let _ = message_node(root, sl_said("m-1", bare), [], tail=false, model=m) }, w=640.0, h=300.0, theme=comma_ui::ui_theme, platform=0)
+    t.run_for(50.0)
+    debug_assert(shows_part(t, "FA43E77A") && t.all(view::Role::Button).length() == 0, way + ": " + joined(drawn_words(t)))
+    t.dispose()
+  }
+  let r = sl_rig(fn(root : view::View, m : comma_app_state::AppModel) {
+    let _ = message_node(root, comma_app_state::Message::{ id: "u-1", from: "", at_ms: 1L, parts: [comma_app_state::Part::Said("why red\n\n[Desktop · 09:46:40](" + sl_display + ")")] }, [], tail=false, model=m)
+  })
+  debug_assert(shows_part(r.t, "Desktop · 09:46:40") && !shows_part(r.t, "comma:screen"), "the person's: its name: " + joined(drawn_words(r.t)))
+  debug_assert(r.m.computers_watched.untracked() == 0, "no card")
+  r.done()
+}
+
+test "screen cards: a reply streaming in keeps its words; whole, the same row shows its card" {
+  let sc = scripted_screen()
+  let asks = sm_asks()
+  sc.asks = Some(asks.port())
+  for words in ["Here it is:\n" + sl_simulator, "Here it is:\n\n[The phone](" + sl_simulator + ")"] {
+    set_screen_view(Some(sc.port()))
+    let base = cas_messages(4)
+    let m = comma_app_state::AppModel::new(tasks=[], chat=base)
+    let (t, _) = cas_tester(m)
+    let row = fn(id : String, said : String) { comma_app_state::Message::{ id, from: "Comma", at_ms: comma_app_state::fixture_now_ms + 600000L, parts: [comma_app_state::Part::Markdown(said)] } }
+    let n = asks.lists.length()
+    m.act(comma_app_state::AppAction::ChatLoaded("home", cas_join(base, [row("draft:1", "Here it")])))
+    t.run_for(200.0)
+    m.act(comma_app_state::AppAction::ChatLoaded("home", cas_join(base, [row("draft:1", words)])))
+    t.run_for(600.0)
+    debug_assert(asks.lists.length() == n && !shows(t, msg("remote_screen_info_unavailable")), "streaming: words")
+    m.act(comma_app_state::AppAction::ChatLoaded("home", cas_join(base, [row("m-9", words)])))
+    t.run_for(600.0)
+    debug_assert(asks.lists.length() == n + 1 && shows(t, msg("remote_screen_info_unavailable")) && shows(t, "Here it is:"), "whole: its card (\{asks.lists.length() - n} read): " + joined(drawn_words(t)))
+    cas_done(t)
+    set_screen_view(None)
+  }
+}
+
+test "screen cards: an earlier message's card is there too, its row never taken for a plain one" {
+  let sc = scripted_screen()
+  let asks = sm_asks()
+  sc.asks = Some(asks.port())
+  set_screen_view(Some(sc.port()))
+  let rows = cas_messages(6)
+  rows[3] = comma_app_state::Message::{ ..rows[3], parts: [comma_app_state::Part::Markdown("Look:\n" + sl_simulator)] }
+  rows[4] = comma_app_state::Message::{ ..rows[4], parts: [comma_app_state::Part::Said("about [Desktop · 09:46:40](" + sl_display + ")")] }
+  let m = comma_app_state::AppModel::new(tasks=[], chat=rows)
+  let (t, _) = cas_tester(m)
+  debug_assert(asks.lists.length() == 1 && shows(t, msg("remote_screen_simulator")), "its card (\{asks.lists.length()} read): " + joined(drawn_words(t)))
+  debug_assert(shows_part(t, "about Desktop · 09:46:40") && !shows_part(t, "comma:screen"), "the person's by its name")
+  cas_done(t)
+  set_screen_view(None)
+}
+
+test "a reply's excerpt says a screen link's words, and a bare address not at all" {
+  set_locale(comma_i18n::Locale::En)
+  let m = sl_model()
+  let t = ui::Tester::tree(fn(root : view::View) {
+    message_reply_preview(root, "a", Some(sl_said("a", sl_display + "\n\n[The foldable](" + sl_android + ")")), fn(_) { () }, model=m)
+  }, w=640.0, h=200.0, theme=comma_ui::ui_theme)
+  t.run_for(100.0)
+  debug_assert(shows_part(t, "The foldable") && !shows_part(t, "comma:screen"), joined(drawn_words(t)))
+  t.dispose()
+}

@@ -246,9 +246,10 @@ fn other_row(parent : view::View, m : comma_app_state::AppModel, id : String, mu
             if !open() {
               return
             }
+            // (a camera photo is a picture too, and chooses Other even where it is left out and said: `addFiles`)
             let pictures : Array[(String, Bytes)] = []
             for f in fs {
-              if comma_app_state::kind_of_name(f.0) == comma_app_state::FileKind::KindImage {
+              if comma_app_state::kind_of_name(f.0) == comma_app_state::FileKind::KindImage || comma_app_state::is_camera_photo(f.0) {
                 pictures.push(f)
               }
             }
@@ -329,7 +330,7 @@ fn card_images(parent : view::View, m : comma_app_state::AppModel, id : String, 
           let _ = plain_button(o, fn() { msg("chat_question_retry") }, fn() {
             m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::RetryAttachment(key))))
           }, fn(b : view::View) {
-            let _ = b.fill().lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).radius(view::Live::Is(comma_tokens::radius_md)).ground(view::Live::By(fn() { comma_ui::colors().bg_error_primary }))
+            let _ = b.over(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).radius(view::Live::Is(comma_tokens::radius_md)).ground(view::Live::By(fn() { comma_ui::colors().bg_error_primary }))
             let _ = words_node(b, fn() { msg("chat_question_retry") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_error_primary }, max_lines=1)
           })
         } else {
@@ -1734,7 +1735,34 @@ pub fn card_node(parent : view::View, m : comma_app_state::AppModel, c : comma_a
 
 // --- Mini App message card & Publish App Version dialog (MiniAppMessageCard.tsx, MiniAppChrome.tsx) -------------------
 
-let card_report_opener : signals::Ref[Option[(String, String) -> Unit]] = signals::ref_new(None)
+// (what a card's menu opens over the chat it is in: the Report and the settings of an app, each kept by the thread that
+// shows the card, `frame`; more than one thread is on screen at once beside the Chat Sidebar)
+struct CardDialogs {
+  frame : view::View
+  report : (String, String) -> Unit
+  settings : (String) -> Unit
+}
+
+let card_dialogs : signals::Ref[Array[CardDialogs]] = signals::ref_new([])
+
+// (those of the thread `card` is in)
+fn card_dialogs_of(card : view::View) -> Option[CardDialogs] {
+  let mut at = Some(card)
+  while true {
+    match at {
+      Some(v) => {
+        for d in card_dialogs.v {
+          if physical_equal(d.frame.tree, v.tree) && d.frame.id() == v.id() {
+            return Some(d)
+          }
+        }
+        at = v.parent()
+      }
+      None => return None
+    }
+  }
+  None
+}
 
 ///|
 /// Real review version for `conv_id` when the matching Task is in `NeedsReview` (`miniAppTaskInReview`).
@@ -1768,6 +1796,22 @@ fn mini_app_task_review_version(m : comma_app_state::AppModel, conv_id : String,
   } else {
     feed_rv
   }
+}
+
+// (the review version of the Task whose conversation `conv` is, while it is in review (SidebarMiniApp's `inReview`): as
+// the Task says it, else as its newest app card does)
+fn app_in_review(m : comma_app_state::AppModel, conv : String) -> Option[Int64] {
+  let mut said = 0L
+  for msg_ in (if conv == "" { [] } else { m.thread_messages(conv) }) {
+    for part in msg_.parts {
+      match part {
+        comma_app_state::Part::Card(comma_app_state::Card::MiniApp(c)) => if c.review_version > said { said = c.review_version }
+        _ => ()
+      }
+    }
+  }
+  let v = mini_app_task_review_version(m, conv, said)
+  if v > 0L { Some(v) } else { None }
 }
 
 fn mini_app_gone_card(parent : view::View, kind : String, name : String) -> view::View {
@@ -1805,6 +1849,8 @@ fn mini_app_message_card(parent : view::View, m : comma_app_state::AppModel, car
   let cover_url = "/v1/comma/apps/" + card.app_id + "/cover?v=" + card.version.to_string()
   let open_app = fn() {
     m.act(comma_app_state::AppAction::Rich(comma_app_state::RichCardAct::OpenMiniAppCard(card.app_id, card.version, card.conversation_id, card.collab_group, card.collab_task)))
+    // (`openAppBeside`: its tab in this chat's sidebar)
+    m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenApp(comma_app_state::AppTab::{ app: card.app_id, workspace: "", name: title })))
   }
   let open_publish = fn() {
     let rv = signals::untracked(fn() { mini_app_task_review_version(m, card.conversation_id, card.review_version) })
@@ -1921,20 +1967,22 @@ fn mini_app_message_card(parent : view::View, m : comma_app_state::AppModel, car
               rows.push(comma_ui::menu_item(msg("mini_app_open_in_window"), fn() { open_app_window(card.app_id) }))
             }
             rows.push(comma_ui::menu_item(msg("mini_app_settings"), fn() {
-              open_app_settings(card.app_id)
-              m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Apps)))
+              match card_dialogs_of(box_) {
+                Some(d) => (d.settings)(card.app_id)
+                None => ()
+              }
             }))
             if mini_app_task_review_version(m, card.conversation_id, card.review_version) > 0L {
               rows.push(comma_ui::menu_item(msg("mini_app_publish"), open_publish))
             }
             rows.push(comma_ui::menu_item(msg("mini_app_report"), fn() {
-              match card_report_opener.v {
-                Some(open_rep) => open_rep(card.app_id, title)
+              match card_dialogs_of(box_) {
+                Some(d) => (d.report)(card.app_id, title)
                 None => ()
               }
             }, danger=true))
             rows
-          }, label=msg("mini_app_actions"), width=comma_ui::tw(44.0), foot=fn(f : view::View) {
+          }, label=msg("mini_app_actions"), width=comma_ui::tw(44.0), along=view::Along::End, foot=fn(f : view::View) {
             f.show(fn() { author() != "" }, fn(by : view::View) -> Unit {
               let _ = by.gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((comma_tokens::space_sm + comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md))).says(view::Live::Is(Some(view::said(view::Role::Group, label="mini-app-made-by"))))
               let _ = words_node(by, fn() { msg("mini_app_made_by") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_quaternary })
@@ -1952,11 +2000,32 @@ fn mini_app_message_card(parent : view::View, m : comma_app_state::AppModel, car
 }
 
 ///|
-/// Publish App Version dialog (and chat card Report dialog) mounted in the chat overlay layer (`MiniAppMessageCard.tsx`).
+/// Publish App Version dialog (and an app card's settings and Report dialogs) of the thread `owner` mounted in the chat
+/// overlay layer (`MiniAppMessageCard.tsx`).
 pub fn publish_mini_app_dialog(owner : view::View, layer : comma_ui::Layer, m : comma_app_state::AppModel) -> Unit {
-  let open_rep = report_dialog(layer, m, owner)
-  card_report_opener.v = Some(open_rep)
-  let _ = owner.owns(fn() { card_report_opener.v = None })
+  let settings_open = signals::signal(false)
+  let settings_for = signals::signal("")
+  app_settings_dialog(layer, m, settings_open, settings_for, owner)
+  card_dialogs.v.push(CardDialogs::{
+    frame: owner,
+    report: report_dialog(layer, m, owner),
+    settings: fn(id : String) {
+      open_app_settings(id)
+      comma_ui::cause(fn() {
+        settings_for.set(id)
+        settings_open.set(true)
+      })
+    },
+  })
+  let _ = owner.owns(fn() {
+    let left : Array[CardDialogs] = []
+    for d in card_dialogs.v {
+      if !(physical_equal(d.frame.tree, owner.tree) && d.frame.id() == owner.id()) {
+        left.push(d)
+      }
+    }
+    card_dialogs.v = left
+  })
   let open = signals::signal(false)
   let _ = owner.reacts(fn() { m.publish_dialog_now().is_some() }, fn(on : Bool) -> Unit {
     if signals::untracked(fn() { open.get() }) != on {
@@ -2513,6 +2582,10 @@ pub fn forward_preview_of(m : comma_app_state::AppModel, id : String) -> (String
         for p in msg_.parts {
           match p {
             comma_app_state::Part::Said(w) | comma_app_state::Part::Markdown(w) => if w.trim(" \t\r\n").to_string() != "" { words.push(w.trim(" \t\r\n").to_string()) }
+            comma_app_state::Part::Pieces(alone, _) => {
+              words.clear()
+              words.push(alone)
+            }
             _ => ()
           }
         }
@@ -2771,7 +2844,7 @@ pub fn send_to_dialog(layer : comma_ui::Layer, m : comma_app_state::AppModel) ->
         if first == "" && fs.length() > 0 {
           first = comma_protocol::trim_es_whitespace(fs[0])
         }
-        send_to_title.v = cut_chars(first, 50)
+        send_to_title.v = comma_app_state::cut_chars(first, 50)
         send_to_target.v = ("", "", w.id)
         let k = send_to_dialog_key.v + "_new" + send_to_scope.v.to_string()
         comma_ui::cause(fn() { send_to_key.set(k) })
@@ -2978,22 +3051,6 @@ pub fn send_to_dialog(layer : comma_ui::Layer, m : comma_app_state::AppModel) ->
     let _ = comma_ui::dialog_action_node(a, fn() { msg("collab_forward_cancel") }, close, disabled=sending)
     let _ = comma_ui::dialog_action_node(a, fn() { msg("collab_forward_send") }, send, hierarchy=comma_ui::Hierarchy::Primary, disabled=fn() { !can_send() || sending() })
   })
-}
-
-// (`text` at most `n` characters (`Array.from(…).slice(0, n)`): a pair of surrogates kept whole)
-fn cut_chars(text : String, n : Int) -> String {
-  // (`n` characters, each a UTF-8 lead byte and what follows it)
-  let mut count = 0
-  let mut i = 0
-  while i < text.length() {
-    if count == n {
-      return text.slice(0, i).to_string()
-    }
-    let c = text.code_unit_at(i)
-    i += if c < 0x80 { 1 } else if c < 0xE0 { 2 } else if c < 0xF0 { 3 } else { 4 }
-    count += 1
-  }
-  text
 }
 
 // --- A public link (TaskShareButton / PublicDocumentShare) ------------------------------------------------------------------

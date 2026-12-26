@@ -1,0 +1,349 @@
+// Google Meet in the Chat Sidebar's browser (the Electron app's browser-sidebar/meeting-presence.ts): which of its tabs
+// are in a call, asked of their pages as part of the meeting presence's 2 s look (more_host.pion).
+//
+// - A room's address is the lobby's and the ended call's too, and a call may be silent: only its page can say it is
+//   joined (browser_page_meeting.js, in each Meet document's preload). It is asked through the web view
+//   (`NativeView::script`) and answers on the bridge the preload took: heard from the main frame alone, under this
+//   tab's own nonce, never the agent's.
+// - `BrowserMeetingProbe` is one look: at most 4 pages asked (the one shown, the others in turn), one question at a
+//   time out to a page, and `BROWSER_MEETING_WAIT_MS` waited for them together. A page that does not answer by then, or
+//   says no, is not in a call: nothing else (the microphone in use, what the site may use, a title) ever says it is.
+// - A question a page has not answered is let go of as its document is replaced, its tab closes or its web view's
+//   process ends; till then it is asked nothing more.
+
+import "hostapi"
+import "json"
+import "signals"
+import "ui"
+
+///|
+/// The most sidebar tabs looked at for a call (the Electron app's registry holds as many).
+pub let BROWSER_MEETING_TABS_MAX : Int = 32
+
+///|
+/// The most pages asked in one look.
+pub let BROWSER_MEETING_BATCH_MAX : Int = 4
+
+///|
+/// How long a look waits for the pages it asked.
+pub let BROWSER_MEETING_WAIT_MS : Int64 = 750L
+
+// --- What the pages say -----------------------------------------------------------------------------------------------
+
+let browser_meeting_source : String = include_str("browser_page_meeting.js")
+
+let browser_meeting_word : String = "{\"commaMeeting\":1,"
+
+// (the longest word heard: an address and its few marks)
+let browser_meeting_said_max : Int = 4096
+
+// (a tab's nonce, the document it last said is there ("" none) and that document's last answer: the question's number,
+// the room it was in, whether it is in a call)
+struct BrowserMeetingTab {
+  nonce : String
+  mut doc : String
+  mut answer : Option[(Int, String, Bool)]
+}
+
+let browser_meeting_tabs : Map[Int, BrowserMeetingTab] = Map::new()
+
+fn browser_meeting_tab(tab : Int) -> BrowserMeetingTab {
+  match browser_meeting_tabs.get(tab) {
+    Some(t) => t
+    None => {
+      let t = BrowserMeetingTab::{ nonce: os_random_hex(16), doc: "", answer: None }
+      browser_meeting_tabs.set(tab, t)
+      t
+    }
+  }
+}
+
+///|
+/// The preload part under tab `tab`'s nonce (made with its web view).
+pub fn browser_meeting_preload(tab : Int) -> String {
+  "(" + browser_meeting_source + "\n)(\"" + browser_meeting_tab(tab).nonce + "\");\n"
+}
+
+///|
+/// Tab `tab`'s page said `words`: whether they were these. Each heard asks for one frame more, for the look waiting.
+pub fn browser_meeting_heard(tab : Int, words : String, main_frame : Bool) -> Bool {
+  if !words.starts_with(browser_meeting_word) {
+    return false
+  }
+  if !main_frame || words.length() > browser_meeting_said_max {
+    return true
+  }
+  let (t, v) = match (browser_meeting_tabs.get(tab), json::parse(words)) {
+    (Some(t), Ok(v)) if v.get_str("nonce") == Some(t.nonce) => (t, v)
+    _ => return true
+  }
+  let doc = v.get_str("doc").unwrap_or("")
+  if v.get_bool("here") == Some(true) {
+    t.doc = doc
+    t.answer = None
+    return true
+  }
+  match (v.get_i64("req"), google_meet_room(v.get_str("at").unwrap_or("")), v.get_bool("joined")) {
+    (Some(req), room, Some(joined)) if doc != "" && doc == t.doc && req > 0L && req <= 2147483647L => {
+      t.answer = Some((req.to_int(), room.unwrap_or(""), joined))
+      ui::wake_now()
+    }
+    _ => ()
+  }
+  true
+}
+
+///|
+/// Tab `tab`'s web view closed: nothing it says is heard any more.
+pub fn browser_meeting_forget(tab : Int) -> Unit {
+  let _ = browser_meeting_tabs.remove(tab)
+}
+
+///|
+/// The sidebar's open tabs, as a look needs them.
+pub fn browser_meeting_pages() -> Array[BrowserMeetingPage] {
+  let out : Array[BrowserMeetingPage] = []
+  for v in browser_views {
+    if out.length() >= BROWSER_MEETING_TABS_MAX {
+      break
+    }
+    if !v.view.here() {
+      continue
+    }
+    let (url, kind) = signals::untracked(fn() { (v.view.page_at().0, v.view.page_error_kind()) })
+    let t = browser_meeting_tab(v.tab)
+    out.push(BrowserMeetingPage::{
+      id: "tab:" + v.tab.to_string(),
+      tab_id: v.tab,
+      visible: v.tab == browser_front[0],
+      url,
+      doc: t.doc,
+      ended: kind == hostapi::BrowserErrorKind::RendererExited || kind == hostapi::BrowserErrorKind::BrowserExited,
+      answer: t.answer,
+    })
+  }
+  out
+}
+
+///|
+/// Question `req` put to tab `tab`'s page.
+pub fn browser_meeting_ask(tab : Int, req : Int) -> Unit {
+  match browser_view_of(tab) {
+    Some(v) =>
+      v.view.script("globalThis.__commaMeeting&&globalThis.__commaMeeting.ask(\"" + browser_meeting_tab(tab).nonce + "\"," + req.to_string() + ")")
+    None => ()
+  }
+}
+
+// --- One look ---------------------------------------------------------------------------------------------------------
+
+///|
+/// An open tab of the sidebar's browser: `id` its own while its web view lives, `doc` the document that said it is
+/// there ("" none: another site's, or one not started yet), `ended` its process gone, `answer` that document's last
+/// (the question, the room it was in, whether it is in a call).
+#derive(Eq)
+pub struct BrowserMeetingPage {
+  pub id : String
+  pub tab_id : Int
+  pub visible : Bool
+  pub url : String
+  pub doc : String
+  pub ended : Bool
+  pub answer : Option[(Int, String, Bool)]
+}
+
+// (a question out to a page: its number, and the document it was put to)
+struct BrowserMeetingAsked {
+  req : Int
+  doc : String
+}
+
+// (a look under way: the pages it waits on with the room each was in, what each has said, by when; `late` once that
+// time was seen past, the words come by then heard before it ends on the frame after)
+struct BrowserMeetingLook {
+  batch : Array[(String, String)]
+  said : Map[String, Option[String]]
+  until : Int64
+  mut late : Bool
+}
+
+///|
+/// The looks at the sidebar's tabs, one at a time, and the calls they found: a tab not asked in a look keeps what it was
+/// last found to be, while it stays in its room.
+pub struct BrowserMeetingProbe {
+  mut cursor : Int
+  mut next_req : Int
+  observed : Map[String, String]
+  asked : Map[String, BrowserMeetingAsked]
+  mut look : Option[BrowserMeetingLook]
+}
+
+pub fn BrowserMeetingProbe::new() -> BrowserMeetingProbe {
+  BrowserMeetingProbe::{ cursor: 0, next_req: 1, observed: Map::new(), asked: Map::new(), look: None }
+}
+
+///|
+/// Everything found and asked let go of (another session's). A number once used is never used again.
+pub fn BrowserMeetingProbe::clear(self : BrowserMeetingProbe) -> Unit {
+  self.cursor = 0
+  self.observed.clear()
+  self.asked.clear()
+  self.look = None
+}
+
+///|
+/// Whether the look under way saw its time past: it ends on the next frame.
+pub fn BrowserMeetingProbe::late(self : BrowserMeetingProbe) -> Bool {
+  match self.look {
+    Some(l) => l.late
+    None => false
+  }
+}
+
+fn browser_meeting_page_of(pages : Array[BrowserMeetingPage], id : String) -> Option[BrowserMeetingPage] {
+  for p in pages {
+    if p.id == id {
+      return Some(p)
+    }
+  }
+  None
+}
+
+// (the room `p` is in now)
+fn BrowserMeetingPage::room(self : BrowserMeetingPage) -> Option[String] {
+  if self.ended { None } else { google_meet_room(self.url) }
+}
+
+// (the calls found whose tab closed or left its room let go of)
+fn BrowserMeetingProbe::prune(self : BrowserMeetingProbe, pages : Array[BrowserMeetingPage]) -> Unit {
+  for id in self.observed.keys() {
+    let now = match browser_meeting_page_of(pages, id) {
+      Some(p) => p.room()
+      None => None
+    }
+    if now != self.observed.get(id) {
+      self.observed.remove(id)
+    }
+  }
+}
+
+// (the questions over: answered (the room it said it is in a call in), or its document, process or tab gone (none); the
+// look under way told)
+fn BrowserMeetingProbe::hear(self : BrowserMeetingProbe, pages : Array[BrowserMeetingPage]) -> Unit {
+  for id in self.asked.keys() {
+    let q = match self.asked.get(id) {
+      Some(q) => q
+      None => continue
+    }
+    let over = match browser_meeting_page_of(pages, id) {
+      Some(p) if !p.ended && p.doc == q.doc =>
+        match p.answer {
+          Some((req, room, joined)) if req == q.req => Some(if joined { Some(room) } else { None })
+          _ => None
+        }
+      _ => Some(None)
+    }
+    match over {
+      Some(said) => {
+        self.asked.remove(id)
+        match self.look {
+          Some(l) => l.said.set(id, said)
+          None => ()
+        }
+      }
+      None => ()
+    }
+  }
+}
+
+///|
+/// A look begun at `now_ms`: the pages of this turn asked through `ask` (the tab, the question's number), but one that
+/// has not answered yet. False where no tab is in a Meet room: nothing to wait for, no call.
+pub fn BrowserMeetingProbe::begin(self : BrowserMeetingProbe, pages : Array[BrowserMeetingPage], now_ms : Int64, ask : (Int, Int) -> Unit) -> Bool {
+  self.look = None
+  self.hear(pages)
+  self.prune(pages)
+  let rooms : Array[(BrowserMeetingPage, String)] = []
+  for p in pages {
+    match p.room() {
+      Some(room) if rooms.length() < BROWSER_MEETING_TABS_MAX => rooms.push((p, room))
+      _ => ()
+    }
+  }
+  if rooms.length() == 0 {
+    return false
+  }
+  let batch : Array[(BrowserMeetingPage, String)] = []
+  for r in rooms {
+    if r.0.visible {
+      batch.push(r)
+      break
+    }
+  }
+  for _ in 0..<rooms.length() {
+    if batch.length() >= BROWSER_MEETING_BATCH_MAX {
+      break
+    }
+    let r = rooms[self.cursor % rooms.length()]
+    self.cursor = (self.cursor + 1) % rooms.length()
+    if !(batch.length() > 0 && batch[0].0.id == r.0.id) {
+      batch.push(r)
+    }
+  }
+  let look = BrowserMeetingLook::{ batch: [], said: Map::new(), until: now_ms + BROWSER_MEETING_WAIT_MS, late: false }
+  self.look = Some(look)
+  for r in batch {
+    let (p, room) = r
+    look.batch.push((p.id, room))
+    if p.doc == "" {
+      // (no document of Meet's there to ask)
+      look.said.set(p.id, None)
+    } else if !self.asked.contains(p.id) {
+      let req = self.next_req
+      self.next_req = req + 1
+      self.asked.set(p.id, BrowserMeetingAsked::{ req, doc: p.doc })
+      ask(p.tab_id, req)
+    }
+  }
+  true
+}
+
+///|
+/// The look under way at `now_ms`, the pages as they are now: the calls once it is over (all asked have answered, or
+/// their time is up), each `(<tab's id>:<room>, the platform's name)`; None while it waits.
+pub fn BrowserMeetingProbe::step(self : BrowserMeetingProbe, pages : Array[BrowserMeetingPage], now_ms : Int64) -> Option[Array[(String, String)]] {
+  let look = match self.look {
+    Some(l) => l
+    None => return None
+  }
+  self.hear(pages)
+  let mut waits = false
+  for b in look.batch {
+    if !look.said.contains(b.0) {
+      waits = true
+    }
+  }
+  if waits && (now_ms < look.until || !look.late) {
+    if now_ms >= look.until {
+      look.late = true
+    }
+    return None
+  }
+  self.look = None
+  for b in look.batch {
+    let (id, room) = b
+    match look.said.get(id) {
+      Some(Some(said)) if said == room => self.observed.set(id, room)
+      _ => self.observed.remove(id)
+    }
+  }
+  self.prune(pages)
+  let out : Array[(String, String)] = []
+  for id in self.observed.keys() {
+    match self.observed.get(id) {
+      Some(room) => out.push((id + ":" + room, "Google Meet"))
+      None => ()
+    }
+  }
+  Some(out)
+}

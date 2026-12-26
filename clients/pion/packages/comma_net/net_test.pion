@@ -373,10 +373,10 @@ extern "C" fn comma_net_test_rmdir(path : Ptr) -> Int
 
 fn scratch_dir(prefix : String) -> String {
   let base = comma_store::temp_dir()
-  let pid = comma_net_test_pid().to_string()
+  let pid = unsafe { comma_net_test_pid() }.to_string()
   for i in 0..<10000 {
     let dir = base + "/" + prefix + "_" + pid + "_" + i.to_string()
-    let rc = comma_net_test_mkdir_exclusive(dir.as_cstr())
+    let rc = unsafe { comma_net_test_mkdir_exclusive(dir.as_cstr()) }
     let _ = dir.length()
     if rc == 0 {
       return dir
@@ -389,7 +389,7 @@ fn scratch_dir(prefix : String) -> String {
 }
 
 fn remove_scratch_dir(path : String) -> Bool {
-  let rc = comma_net_test_rmdir(path.as_cstr())
+  let rc = unsafe { comma_net_test_rmdir(path.as_cstr()) }
   let _ = path.length()
   rc == 0
 }
@@ -463,7 +463,8 @@ test "secret: a key no system takes as a file's name is kept in a file of its ow
       _ => debug_assert(false, "on disk: " + k)
     }
     let p = fs.path(k)
-    debug_assert(comma_secret_unlink(p.as_cstr()) == 0, "removed")
+    // Safety: `p` is held past the call by the length read under it
+    debug_assert(unsafe { comma_secret_unlink(p.as_cstr()) } == 0, "removed")
     let _ = p.length()
   }
   debug_assert(remove_scratch_dir(dir), "nothing else was written")
@@ -887,4 +888,17 @@ test "station downloads: write binary parts in order, remove on cancellation or 
     debug_assert(!fs_exists(w, part), "no partial left")
   }
   debug_assert(remove_scratch_dir(dir), "empty scratch directory")
+}
+
+test "P-539 vault: with the revocation queue full a credential to quarantine is said not queued; the active one is off the device's document" {
+  let secrets = MemorySecretStore::new()
+  let book = comma_core::VaultBook::new()
+  let cred = fn(ref_ : String) { comma_core::BookCred::{ ref_, bearer: "bearer-" + ref_, session_id: "s-" + ref_, user_id: "u-" + ref_, email: "lin@example.com", expires_at: 2000000000L, audience: "https://salix.comma.surf" } }
+  for i in 0..<32 { book.pending.push(cred("p" + i.to_string())) }
+  book.active = Some(cred("a"))
+  let _ = secrets.set(VAULT_KEY, book.to_document())
+  let v = CredentialVault::open(secrets)
+  debug_assert(v.change(comma_core::VaultChange::Quarantine("a")) is comma_core::VaultAnswer::Queued(false), "not queued")
+  let kept = match secrets.get(VAULT_KEY) { Ok(Some(t)) => comma_core::VaultBook::from_document(t); _ => None }
+  debug_assert(kept is Some(b) && b.active is None && b.pending.length() == 32, "written without it")
 }

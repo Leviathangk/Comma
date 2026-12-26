@@ -250,6 +250,9 @@ pub enum QcWsCmd {
     comma_tls::Interrupt,
     ui::EventQueue[QcTicketSignal],
   )
+  // The composer's dictation (dictation_live.pion), on a socket worker of its own: (capture_gen, url, ws_out_q,
+  // queued_bytes, latest_ws_gen, ws_intr)
+  Compose(Int, String, ui::EventQueue[QcWsOut], AtomicInt, AtomicInt, comma_tls::Interrupt)
 }
 
 ///|
@@ -377,7 +380,13 @@ fn qc_downsample_pcm16(frames : Array[Double], rate : Int, channels : Int, dst :
 /// Owns `WsConn` from connect through close on one OS thread, skips stale queued generations immediately,
 /// enforces end-to-end connect/write deadlines, and drains TLS-buffered records safely.
 pub fn qc_ws_step(w : World, cmd : QcWsCmd, publish : (QcDictEv) -> Unit) -> Unit {
+  let (cmd, connect_ms, finish_ms) = match cmd {
+    QcWsCmd::Compose(gen, url, out, queued, latest, intr) =>
+      (QcWsCmd::Connect(0, gen, url, out, queued, AtomicInt::new(0), AtomicInt::new(0), AtomicInt::new(0), latest, intr, ui::EventQueue::new()), dictation_connect_ms, dictation_finalize_ms.to_double())
+    _ => (cmd, QC_WS_CONNECT_TIMEOUT_MS, QC_SEND_FINISH_DEADLINE_MS)
+  }
   match cmd {
+    QcWsCmd::Compose(_, _, _, _, _, _) => ()
     QcWsCmd::Connect(sid, gen, url, ws_out_q, ws_queued_bytes, ws_connected, ws_done, ws_dead, latest_ws_gen, ws_intr, tq) => {
       // Serialize CUA socket events with capture. A drop cannot overtake the last words or completion.
       let emit = fn(ev : QcDictEv) {
@@ -393,7 +402,7 @@ pub fn qc_ws_step(w : World, cmd : QcWsCmd, publish : (QcDictEv) -> Unit) -> Uni
         w,
         url,
         ws_intr,
-        connect_timeout_ms=QC_WS_CONNECT_TIMEOUT_MS,
+        connect_timeout_ms=connect_ms,
         write_timeout_ms=QC_WS_WRITE_TIMEOUT_MS,
       ) {
         Ok(c) => c
@@ -504,7 +513,7 @@ pub fn qc_ws_step(w : World, cmd : QcWsCmd, publish : (QcDictEv) -> Unit) -> Uni
           // Any read failure or timeout is a transport drop (`LiveDropped`), NEVER server completion (`LiveDone`),
           // allowing the mic worker (which already released OS audio) to hand off its full `[0..total]` PCM to clips.
           let elapsed_ms = (clock_monotonic_us() - finish_started_us).to_double() / 1000.0
-          if elapsed_ms >= QC_SEND_FINISH_DEADLINE_MS {
+          if elapsed_ms >= finish_ms {
             ws_dead.store(1)
             emit(QcDictEv::LiveDropped(sid, gen))
             break
@@ -609,11 +618,11 @@ pub struct QcMicIo {
 
 pub fn qc_mic_io(w : World) -> QcMicIo {
   QcMicIo::{
-    open: fn(device : String, rate : Int, channels : Int) { comma_audio_open(device.as_cstr(), rate, channels) },
-    rate: fn(h : Int) { comma_audio_rate(h) },
-    channels: fn(h : Int) { comma_audio_channels(h) },
-    read: fn(h : Int, buf : MicSamples, frames : Int, wait_ms : Int) { comma_audio_read(h, buf.at, frames, wait_ms) },
-    close: fn(h : Int) { comma_audio_close(h) },
+    open: fn(device : String, rate : Int, channels : Int) { unsafe { comma_audio_open(device.as_cstr(), rate, channels) } },
+    rate: fn(h : Int) { unsafe { comma_audio_rate(h) } },
+    channels: fn(h : Int) { unsafe { comma_audio_channels(h) } },
+    read: fn(h : Int, buf : MicSamples, frames : Int, wait_ms : Int) { unsafe { comma_audio_read(h, buf.at, frames, wait_ms) } },
+    close: fn(h : Int) { unsafe { comma_audio_close(h) } },
     sleep: fn(ms : Int) { sleep_ms(w, ms) },
   }
 }
@@ -681,7 +690,7 @@ fn qc_run_dictation(
   let cur_channels = if scripted > 0 { 2 } else { (io.channels)(h) }
   let chunk_frames = if cur_rate >= 50 { cur_rate / 50 } else { 320 }
   let buf_cap = chunk_frames * 8
-  let raw_buf = ptr_alloc((buf_cap * 2 + 16).to_int64())
+  let raw_buf = unsafe { ptr_alloc((buf_cap * 2 + 16).to_int64()) }
 
   // Mode: 0 = waiting/connecting, 1 = live WS confirmed connected, 2 = clip fallback
   let mut mode = 0
@@ -869,8 +878,8 @@ fn qc_run_dictation(
       let out : Array[Double] = []
       let n_samp = got * cur_channels
       for i in 0..<n_samp {
-        let lo = ptr_read_u8(raw_buf, (i * 2).to_int64()).to_int()
-        let hi = ptr_read_u8(raw_buf, (i * 2 + 1).to_int64()).to_int()
+        let lo = unsafe { ptr_read_u8(raw_buf, (i * 2).to_int64()) }.to_int()
+        let hi = unsafe { ptr_read_u8(raw_buf, (i * 2 + 1).to_int64()) }.to_int()
         let u = lo | (hi << 8)
         let signed = if u >= 32768 { u - 65536 } else { u }
         out.push(signed.to_double() / 32768.0)
@@ -965,7 +974,7 @@ fn qc_run_dictation(
     (io.close)(h)
     h = -1
   }
-  ptr_free(raw_buf)
+  unsafe { ptr_free(raw_buf) }
   emit(QcDictEv::MicReleased(sid, gen))
 
   // Step 2: Handle finish (ctl == 2) vs cancel (ctl == 3); either, asked by then, wins over a lost device.

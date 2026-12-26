@@ -296,10 +296,18 @@ defmodule SalixIM.Provider.LarkSuite.TaskCard do
 
         action =
           cond do
-            member? -> :forward
-            card_message_id == "" -> :post
-            render_required?(payload, desired, region) -> :update
-            true -> :noop
+            member? ->
+              :forward
+
+            card_message_id == "" ->
+              :post
+
+            is_integer(rec["provider_outcome_ambiguous_at"]) or
+                render_required?(payload, desired, region) ->
+              :update
+
+            true ->
+              :noop
           end
 
         if action in [:noop, :forward],

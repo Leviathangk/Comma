@@ -731,7 +731,8 @@ defmodule SalixAgent.Loops.Capabilities do
   defp notify(loop, content, dedup) do
     case Loops.admit_notification(loop.loop_id, loop.incarnation) do
       :ok ->
-        with {:ok, _} = delivered <- deliver_notification(loop_record(loop), content, dedup) do
+        with {:ok, %{"status" => status}} = delivered when status != "skipped" <-
+               deliver_notification(loop_record(loop), content, dedup) do
           case Loops.record_run(loop.loop_id, loop.incarnation, "loop:#{loop.loop_id}:#{dedup}") do
             :ok -> delivered
             {:error, reason} -> {:error, "run not recorded: #{inspect(reason)}"}
@@ -811,6 +812,7 @@ defmodule SalixAgent.Loops.Capabilities do
       case result do
         {:ok, :created} -> "ok"
         {:ok, :duplicate} -> "already"
+        {:ok, :skipped} -> "ok"
         {:error, :missing_session_id} -> "unroutable"
         {:error, _} -> "error"
       end
@@ -818,6 +820,9 @@ defmodule SalixAgent.Loops.Capabilities do
     emit("loop_notify", outcome, SystemsClock.monotonic_time() - started)
 
     case result do
+      {:ok, :skipped} ->
+        {:ok, %{"status" => "skipped"}}
+
       {:ok, :created} ->
         {:ok, %{"status" => "queued"}}
 

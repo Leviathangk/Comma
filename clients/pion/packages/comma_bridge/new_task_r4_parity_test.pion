@@ -83,10 +83,10 @@ test "R4 E2E: Inbox waiting request in Cloud with single named model Claude B se
     comma_app_state::NewTaskModel::{ id: "claude-b", name: "Claude B", vendor: "anthropic", family: "Claude", efforts: [], explicit: false, default: true },
   ]))
   pdt_frame(r, t)
-  // Open the pending request, switch run target to Cloud -> chip displays Claude B
+  // Open the pending request, no computer listed: Cloud, its chip displays Claude B
   pdt_click(r, t, view::Role::Button, "Review R4")
-  pdt_click(r, t, view::Role::Button, comma_app::msg("station_task_workspace_default"))
-  pdt_click(r, t, view::Role::MenuItem, comma_app::msg("station_task_cloud"))
+  r4_machines(r.h, "ws_1")
+  pdt_frame(r, t)
   debug_assert(t.query(view::Role::Button, label="Claude B") is Some(_), "Inbox Cloud model chip displays Claude B")
   // Click Create task directly without re-picking model -> POST /accept MUST send catalog claude-b (never platform/worker)
   pdt_click(r, t, view::Role::Button, comma_app::msg("task_requests_accept"))
@@ -177,9 +177,9 @@ test "R5 E2E (P1 #1): Inbox Cloud with team catalog [Claude B (default), Comma b
   // Verify projected order: [Claude B (default), Comma built-in (id="")]
   let ms = r.b.model.new_task_models.get()
   debug_assert(ms.length() == 2 && ms[0].id == "claude-b" && ms[0].default && ms[0].efforts == ["high"] && ms[1].id == "" && ms[1].explicit, "team catalog order [Claude B (default), built-in]")
-  // 1. Switch rq-team-1 to Cloud -> displays Claude B (NEVER Comma built-in), direct Create posts catalog claude-b
-  pdt_click(r, t, view::Role::Button, comma_app::msg("station_task_workspace_default"))
-  pdt_click(r, t, view::Role::MenuItem, comma_app::msg("station_task_cloud"))
+  // 1. rq-team-1 waits in Cloud -> displays Claude B (NEVER Comma built-in), direct Create posts catalog claude-b
+  r4_machines(r.h, "ws_1")
+  pdt_frame(r, t)
   debug_assert(t.query(view::Role::Button, label="Claude B") is Some(_), "Inbox Cloud chip displays workspace default Claude B")
   debug_assert(t.query(view::Role::Button, label=comma_app::msg("station_task_builtin_model")) is None, "Inbox Cloud chip does not skip default to Comma built-in")
   pdt_click(r, t, view::Role::Button, comma_app::msg("station_task_create"))
@@ -187,10 +187,10 @@ test "R5 E2E (P1 #1): Inbox Cloud with team catalog [Claude B (default), Comma b
   debug_assert(r.asks("POST", accept1) == 1, "one accept POST for rq-team-1")
   let body1 = pdt_body(r, "POST", accept1)
   debug_assert(body1.contains("\"kind\":\"catalog\",\"model\":\"claude-b\"") && !body1.contains("platform"), "direct Accept sends claude-b, not platform/worker: \{body1}")
-  // 2. Open rq-team-2, switch to Cloud, explicitly choose Comma built-in -> sends platform/worker
+  // 2. Open rq-team-2, in Cloud too, explicitly choose Comma built-in -> sends platform/worker
   pdt_click(r, t, view::Role::Button, "Explicit builtin req")
-  pdt_click(r, t, view::Role::Button, comma_app::msg("station_task_workspace_default"))
-  pdt_click(r, t, view::Role::MenuItem, comma_app::msg("station_task_cloud"))
+  r4_machines(r.h, "ws_1")
+  pdt_frame(r, t)
   pdt_click(r, t, view::Role::Button, "Claude B")
   pdt_click(r, t, view::Role::MenuItem, comma_app::msg("station_task_builtin_model"))
   debug_assert(t.query(view::Role::Button, label=comma_app::msg("station_task_builtin_model")) is Some(_), "explicit pick switches chip to Comma built-in")
@@ -305,8 +305,8 @@ test "R5 E2E (P2 #3): Cloud model effort submenu (high) in both New Task and Inb
   pdt_answer(r2, t2, "GET", "/v1/comma/model-catalog", 200, catalog_json)
   pdt_answer(r2, t2, "GET", "/v1/comma/workspaces/ws_1/subscription-accounts?view=profiles&after=", 200, "{\"accounts\":[],\"next\":\"\"}")
   pdt_answer(r2, t2, "GET", "/v1/comma/workspaces/ws_1/agent-models", 200, agents_json)
-  pdt_click(r2, t2, view::Role::Button, comma_app::msg("station_task_workspace_default"))
-  pdt_click(r2, t2, view::Role::MenuItem, comma_app::msg("station_task_cloud"))
+  r4_machines(r2.h, "ws_1")
+  pdt_frame(r2, t2)
   pdt_click(r2, t2, view::Role::Button, "Claude B")
   let icb_r = t2.get(view::Role::MenuItem, label="Claude B").rect
   t2.tap(icb_r.0 + icb_r.2 / 2.0, icb_r.1 + icb_r.3 / 2.0)
@@ -353,8 +353,8 @@ test "R6 E2E (P1): Inbox personal workspace implicit Comma built-in (explicit=fa
   )
   let ms = r.b.model.new_task_models.get()
   debug_assert(ms.length() == 1 && ms[0].id == "" && !ms[0].explicit && ms[0].default, "personal implicit built-in has explicit=false")
-  pdt_click(r, t, view::Role::Button, comma_app::msg("station_task_workspace_default"))
-  pdt_click(r, t, view::Role::MenuItem, comma_app::msg("station_task_cloud"))
+  r4_machines(r.h, "ws_1")
+  pdt_frame(r, t)
   debug_assert(t.query(view::Role::Button, label=comma_app::msg("station_task_builtin_model")) is Some(_), "chip shows Comma built-in")
   pdt_click(r, t, view::Role::Button, comma_app::msg("station_task_create"))
   let accept_path = "/v1/comma/workspaces/ws_1/task-requests/rq-imp/accept"
@@ -605,4 +605,44 @@ test "New Task model chip E2E: opened, it spins while the cloud models are read,
   debug_assert(!chip.disabled, "the Workspace's default chosen: Opus 5.5")
   t.dispose()
   r.b.assert_current()
+}
+
+test "New Task model chip E2E: in a workspace still being set up it spins and is read again until ready; closed, no more" {
+  let setup = "{\"error\":\"workspace_provisioning\",\"retry_after_seconds\":2}"
+  let catalog = "{\"sources\":{\"anthropic\":{\"name\":\"Anthropic\"}},\"models\":[{\"id\":\"claude-opus-5-5\",\"name\":\"Opus 5.5\",\"family\":\"Opus\",\"vendor\":\"anthropic\",\"efforts\":[],\"routes\":{\"anthropic\":{\"protocol\":\"anthropic\"}}}]}"
+  let profiles = "/v1/comma/workspaces/ws_1/subscription-accounts?view=profiles&after="
+  let agents = "/v1/comma/workspaces/ws_1/agent-models"
+  for closed in [false, true] {
+    let r = pcb_run()
+    comma_app::set_locale(comma_i18n::Locale::En)
+    ui::set_pointing(None)
+    let t = ui::Tester::tree(fn(root : view::View) { render_app(root, r.b) }, w=1440.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+    pdt_frame(r, t)
+    r.b.act(comma_app_state::AppAction::OpenNewTask)
+    pdt_frame(r, t)
+    r4_machines(r.h, "ws_1")
+    pdt_answer(r, t, "GET", "/v1/comma/model-catalog", 200, catalog)
+    pdt_answer(r, t, "GET", profiles, 202, setup)
+    pdt_answer(r, t, "GET", agents, 202, setup)
+    debug_assert(r.b.model.new_task_models_loading.get(), "being set up: the chip spins")
+    let before = r.asks("GET", "/v1/comma/model-catalog")
+    if closed {
+      r.b.act(comma_app_state::AppAction::CloseNewTask)
+      pdt_frame(r, t)
+      r.h.advance(60000L)
+      pdt_frame(r, t)
+      debug_assert(r.asks("GET", "/v1/comma/model-catalog") == before, "closed: asked no more")
+      debug_assert(!r.b.model.new_task_models_loading.get(), "closed: nothing spins")
+    } else {
+      r.h.advance(2000L)
+      pdt_frame(r, t)
+      debug_assert(r.asks("GET", "/v1/comma/model-catalog") == before + 1, "read again after the hint")
+      pdt_answer(r, t, "GET", "/v1/comma/model-catalog", 200, catalog)
+      pdt_answer(r, t, "GET", profiles, 200, "{\"accounts\":[],\"next\":\"\"}")
+      pdt_answer(r, t, "GET", agents, 200, "{\"agents\":{\"router\":{\"agent_id\":\"ag_r\",\"selection\":{\"kind\":\"builtin\"}}},\"task_model\":{\"selection\":{\"kind\":\"catalog\",\"model\":\"claude-opus-5-5\",\"reasoning_effort\":null,\"allow_paid\":false}},\"cloud_task_model_ids\":[\"claude-opus-5-5\"]}")
+      debug_assert(!t.get(view::Role::Button, label="Opus 5.5").disabled, "ready: the Workspace's default, with the window still open")
+    }
+    t.dispose()
+    r.b.assert_current()
+  }
 }

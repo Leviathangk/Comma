@@ -229,6 +229,11 @@ defmodule SalixIM.StationTaskWatch do
             # station's Session is done with a result, and fails when the
             # Worker stops without one.
             self_review?: false,
+            # A proactive reflection Task (`SalixIM.Conversations.proactive_reflection_task?/1`):
+            # a quiet exit settles directly to `"completed"`/`"failed"` without
+            # nudging or waking the Router, while a Worker reply hands back normally.
+            proactive_reflection?: false,
+            preset_reflection?: false,
             # The latest Message seq the current stop was judged on: such a
             # Task fails only while it is still its latest
             # (`SalixIM.TaskRequestTask.stopped/4`).
@@ -414,6 +419,8 @@ defmodule SalixIM.StationTaskWatch do
             ),
           report_to_parent?: SalixIM.ChildTaskReport.reports_to_parent?(conversation),
           self_review?: Conversations.task_request_task?(conversation),
+          proactive_reflection?: Conversations.proactive_reflection_task?(conversation),
+          preset_reflection?: Conversations.preset_reflection_task?(conversation),
           run_started_at: conversation["run_started_at"],
           run_ended_seq: conversation["run_ended_seq"],
           place:
@@ -483,6 +490,8 @@ defmodule SalixIM.StationTaskWatch do
         loop_router_agent_id: nil,
         report_to_parent?: false,
         self_review?: false,
+        proactive_reflection?: false,
+        preset_reflection?: false,
         run_started_at: nil,
         run_ended_seq: nil,
         place: nil,
@@ -787,7 +796,10 @@ defmodule SalixIM.StationTaskWatch do
         if state.self_review? and TaskRequestTask.tracked?(conversation) do
           observe_tracked(state, conversation, messages)
         else
-          state |> settle(messages) |> review_from(messages) |> fail_on_latest(messages)
+          state
+          |> settle(messages, conversation)
+          |> review_from(messages)
+          |> fail_on_latest(messages)
         end
 
       {:error, _reason} ->
@@ -798,17 +810,19 @@ defmodule SalixIM.StationTaskWatch do
   defp observe_tracked(state, conversation, messages) do
     case TaskRequestTask.active_interruption(conversation) do
       %{"reason" => reason, "seq" => iseq} ->
-        state = state |> settle(messages) |> end_review()
+        state = state |> settle(messages, conversation) |> end_review()
         _ = fail_task_on_interruption(state, reason, conversation["message_tail_seq"] || 0, iseq)
         state
 
       nil ->
         case TaskRequestTask.active_pending_result(conversation) do
           {result_seq, result_at} ->
-            state |> settle(messages) |> begin_review(result_seq, result_at || now())
+            state
+            |> settle(messages, conversation)
+            |> begin_review(result_seq, result_at || now())
 
           nil ->
-            state = state |> settle(messages) |> end_review()
+            state = state |> settle(messages, conversation) |> end_review()
 
             case {state.pending, TaskRequestTask.active_pending_epoch(conversation)} do
               {nil, epoch} when is_integer(epoch) ->
@@ -883,8 +897,12 @@ defmodule SalixIM.StationTaskWatch do
     )
   end
 
-  defp settle(state, messages) do
-    case decide(messages, state) do
+  @doc false
+  def settle(state, messages, task) do
+    case decide_check(messages, state, task) do
+      :quiet ->
+        %{cancel(state) | pending: nil}
+
       :none ->
         beyond_window(state, messages)
 
@@ -1352,10 +1370,13 @@ defmodule SalixIM.StationTaskWatch do
   defp check(state) do
     waited = state.pending.epoch
 
-    with {:ok, %{"kind" => "agent_task", "status" => "active"}} <-
+    with {:ok, %{"kind" => "agent_task", "status" => "active"} = task} <-
            ConversationActor.get_conversation(state.owner),
          {:ok, messages} <- read_messages(state) do
-      case decide(messages, state) do
+      case decide_check(messages, state, task) do
+        :quiet ->
+          %{cancel(state) | pending: nil}
+
         {:unanswered, ^waited, at, message_id} ->
           pending = %{
             state.pending
@@ -1389,6 +1410,55 @@ defmodule SalixIM.StationTaskWatch do
         )
 
         recheck(state)
+    end
+  end
+
+  @doc false
+  def decide_check(messages, state, task) do
+    case decide(messages, state) do
+      {:unanswered, epoch, _, _} = decision ->
+        quiet =
+          get_in(task, ["metadata", TaskWorkerWatch.quiet_key(), state.worker_participant_id])
+
+        if Conversations.preset_reflection_task?(task) and is_integer(quiet) and quiet >= epoch and
+             quiet_wakes_only?(messages, state), do: :quiet, else: decision
+
+      decision ->
+        decision
+    end
+  end
+
+  # A quiet Loop run must never answer an outstanding human or Router request.
+  defp quiet_wakes_only?(messages, state) do
+    floor =
+      Enum.reduce(messages, Map.get(state, :run_ended_seq) || 0, fn m, acc ->
+        if worker_reply?(m, state) or
+             TaskWorkerWatch.stopped_for_worker?(m, state.worker_participant_id),
+           do: max(seq(m), acc),
+           else: acc
+      end)
+
+    open = Enum.filter(messages, &(seq(&1) > floor and delegation?(&1, state)))
+    open != [] and Enum.all?(open, &TaskWorkerWatch.quiet_wake?/1)
+  end
+
+  defp preset_run?(state, messages),
+    do: state.preset_reflection? and quiet_wakes_only?(messages, state)
+
+  defp quiet_preset(state, reason) do
+    if reason != :idle_no_reply do
+      Logger.warning(
+        "station task watch #{state.conversation_id}: preset reflection skipped reason=#{reason}"
+      )
+    end
+
+    case ConversationActor.preset_reflection_quiet(
+           state.owner,
+           state.worker_participant_id,
+           state.pending.epoch
+         ) do
+      :ok -> %{cancel(state) | pending: nil}
+      _ -> recheck(state)
     end
   end
 
@@ -1467,10 +1537,28 @@ defmodule SalixIM.StationTaskWatch do
   # waited out below: its own `sandbox_notice` records what became of it and
   # ends this wait (`SalixWeb.CodingSandboxes`, `failed` and `lost`) without
   # waking the Router (Home reporting is handled in a follow-up).
+  defp act(
+         %{proactive_reflection?: true} = state,
+         :vm_not_ready,
+         %{place: :cloud_vm},
+         _session,
+         messages,
+         age
+       ) do
+    if age >= threshold(:vm_not_ready) do
+      settle_proactive_reflection(state, messages, "failed", "vm_not_ready")
+    else
+      recheck(state)
+    end
+  end
+
   defp act(state, :vm_not_ready, %{place: :cloud_vm} = standing, session, messages, age) do
     cond do
       sent?(messages, state.pending.epoch, TaskWorkerWatch.notify_type()) ->
         state |> report_once(:vm_not_ready, standing, session, age) |> recheck()
+
+      age >= threshold(:vm_not_ready) and preset_run?(state, messages) ->
+        quiet_preset(state, :vm_not_ready)
 
       age >= threshold(:vm_not_ready) ->
         tell(state, :vm_not_ready, "vm_not_ready", standing, session, age)
@@ -1507,6 +1595,23 @@ defmodule SalixIM.StationTaskWatch do
   # The Session sits idle without a reply (or the station has none of the
   # Task any more): reminded once the delegation and the idleness are both
   # old enough, then reported to the Router once idle that long again.
+  defp act(
+         %{proactive_reflection?: true} = state,
+         :idle_no_reply,
+         _standing,
+         session,
+         messages,
+         age
+       ) do
+    threshold = threshold(:idle_no_reply)
+
+    if age < threshold or not settled?(session, threshold) do
+      recheck(state)
+    else
+      settle_proactive_reflection(state, messages, "completed", "idle_no_reply")
+    end
+  end
+
   defp act(state, :idle_no_reply, standing, session, messages, age) do
     epoch = state.pending.epoch
     threshold = threshold(:idle_no_reply)
@@ -1517,6 +1622,9 @@ defmodule SalixIM.StationTaskWatch do
 
       age < threshold or not settled?(session, threshold) ->
         recheck(state)
+
+      preset_run?(state, messages) ->
+        quiet_preset(state, :idle_no_reply)
 
       sent?(messages, epoch, TaskWorkerWatch.nudge_type()) ->
         tell(state, :idle_no_reply, "stopped_after_reminder", standing, session, age)
@@ -1529,15 +1637,57 @@ defmodule SalixIM.StationTaskWatch do
   # Its runtime does not start: no reminder (it would only add to what is
   # pending); the Router is told once the stage is old enough, or at once
   # when the failure reads as sign-in, quota or billing.
+  defp act(
+         %{proactive_reflection?: true} = state,
+         :cannot_start,
+         _standing,
+         session,
+         messages,
+         age
+       ) do
+    if blocking_failure?(session.last_failure) or age >= threshold(:cannot_start) do
+      settle_proactive_reflection(
+        state,
+        messages,
+        "failed",
+        session.last_failure || "cannot_start"
+      )
+    else
+      recheck(state)
+    end
+  end
+
   defp act(state, :cannot_start, standing, session, messages, age) do
     cond do
       sent?(messages, state.pending.epoch, TaskWorkerWatch.notify_type()) ->
         state |> report_once(:cannot_start, standing, session, age) |> recheck()
 
       blocking_failure?(session.last_failure) or age >= threshold(:cannot_start) ->
-        tell(state, :cannot_start, "cannot_start", standing, session, age)
+        if preset_run?(state, messages),
+          do: quiet_preset(state, :cannot_start),
+          else: tell(state, :cannot_start, "cannot_start", standing, session, age)
 
       true ->
+        recheck(state)
+    end
+  end
+
+  defp settle_proactive_reflection(state, messages, target_status, reason) do
+    if target_status == "failed" do
+      Logger.warning(
+        "station task watch #{state.conversation_id}: proactive reflection failed quietly (#{reason})"
+      )
+    end
+
+    case ConversationActor.proactive_reflection_worker_stopped(
+           state.owner,
+           tail_seq(messages),
+           target_status
+         ) do
+      {:ok, status} when status in ["completed", "failed", "cancelled", "archived"] ->
+        unwatch(state)
+
+      _other ->
         recheck(state)
     end
   end
@@ -1595,15 +1745,20 @@ defmodule SalixIM.StationTaskWatch do
   # tell), under the place last known, and this wait ends: there is no
   # station to check on.
   defp left(%{pending: pending} = state, messages, age) do
-    if told?(state, messages, pending.epoch) do
-      %{state | pending: nil}
-    else
-      standing = %{place: state.place || :other, vm_status: nil}
+    cond do
+      preset_run?(state, messages) ->
+        quiet_preset(state, :station_left)
 
-      case notify(state, "station_left", nil) do
-        :error -> retry_later(state)
-        _told_or_nobody -> %{report(state, :station_left, standing, nil, age) | pending: nil}
-      end
+      told?(state, messages, pending.epoch) ->
+        %{state | pending: nil}
+
+      true ->
+        standing = %{place: state.place || :other, vm_status: nil}
+
+        case notify(state, "station_left", nil) do
+          :error -> retry_later(state)
+          _told_or_nobody -> %{report(state, :station_left, standing, nil, age) | pending: nil}
+        end
     end
   end
 

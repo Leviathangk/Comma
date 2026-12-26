@@ -205,10 +205,59 @@ pub fn install_web_views(bridge : comma_bridge::Bridge) -> WebViewsHost {
   ui::on_message("comma.miniapp", fn(raw : String, _bytes : Option[Bytes]) -> Unit {
     let _ = h.handle_miniapp_message(raw)
   })
+  let _ = install_pdf_regions()
   ui::on_message("comma.html_preview", fn(raw : String, _bytes : Option[Bytes]) -> Unit {
     let _ = h.handle_html_message(raw)
   })
   h
+}
+
+// (an area of a PDF asked about, read by pdf.js in the page as Electron reads it: web-views.mjs `installPdfRegions`,
+// which knows the PDF by the number its pages' source carries (`ui::Pdf::page_src`). Told: the reader it set)
+fn install_pdf_regions() -> (view::View, comma_app::PdfRegionAsk, (Option[comma_app::PdfRegionRead]) -> Unit) -> Unit {
+  let waiting : Map[Int, (Option[comma_app::PdfRegionRead]) -> Unit] = Map::new()
+  let last = [0]
+  let read = fn(owner : view::View, ask : comma_app::PdfRegionAsk, told : (Option[comma_app::PdfRegionRead]) -> Unit) {
+    last[0] = last[0] + 1
+    let id = last[0]
+    let (x, y, w, h) = ask.region
+    let said = comma_protocol::encode(comma_protocol::jobj([
+      ("id", comma_protocol::jint(id.to_int64())),
+      ("doc", comma_protocol::jint(pdf_doc_of((ask.doc.src)(ask.page)).to_int64())),
+      ("page", comma_protocol::jint(ask.page.to_int64())),
+      ("region", comma_protocol::jobj([("x", json::Json::Float(x)), ("y", json::Json::Float(y)), ("width", json::Json::Float(w)), ("height", json::Json::Float(h))])),
+    ]))
+    waiting.set(id, told)
+    let _ = owner.owns(fn() { waiting.remove(id) })
+    if ui::env("__pdf_region:" + said) != "1" {
+      waiting.remove(id)
+      told(None)
+    }
+  }
+  comma_app::set_pdf_region_reader(Some(read))
+  ui::on_message("comma.pdf_region", fn(raw : String, picture : Option[Bytes]) -> Unit {
+    let answer = match json::parse(raw) { Ok(j) => j; Err(_) => return }
+    let id = answer.get_i64("id").unwrap_or(0L).to_int()
+    match waiting.get(id) {
+      Some(told) => {
+        waiting.remove(id)
+        told(if answer.get_bool("ok").unwrap_or(false) { Some(comma_app::PdfRegionRead::{ text: answer.get_str("text").unwrap_or(""), png: match picture { Some(b) if b.length() > 0 => Some(b); _ => None } }) } else { None })
+      }
+      None => ()
+    }
+  })
+  read
+}
+
+// (the number in a page's source, `pdf:<number>/<page>`)
+fn pdf_doc_of(src : String) -> Int {
+  let mut n = 0
+  let mut i = "pdf:".length()
+  while i < src.length() && src.code_unit_at(i) >= 0x30 && src.code_unit_at(i) <= 0x39 {
+    n = n * 10 + src.code_unit_at(i) - 0x30
+    i = i + 1
+  }
+  n
 }
 
 ///|
@@ -319,7 +368,7 @@ fn WebViewsHost::drop_mini_pages(self : WebViewsHost, app_id : String) -> Unit {
   let keep : Array[WebMiniEntry] = []
   for e in self.mini_pages {
     if e.app_id == app_id {
-      e.page.close()
+      self.mini_page_gone(e)
     } else {
       keep.push(e)
     }
@@ -327,6 +376,15 @@ fn WebViewsHost::drop_mini_pages(self : WebViewsHost, app_id : String) -> Unit {
   self.mini_pages.clear()
   for e in keep {
     self.mini_pages.push(e)
+  }
+}
+
+// (the page `e` closed: what it asked for taken back, MiniAppFrame's unmount)
+fn WebViewsHost::mini_page_gone(self : WebViewsHost, e : WebMiniEntry) -> Unit {
+  e.page.close()
+  e.pending_ops.clear()
+  if self.bridge.mini_app_key(e.app_id) == Some(e.session_key) {
+    self.bridge.mini_app_page_gone(e.app_id)
   }
 }
 
@@ -381,15 +439,19 @@ fn WebViewsHost::mount_miniapp(self : WebViewsHost, slot : view::View, id : Stri
   page.tell_frame("{\"t\":\"miniapp_files_done\"}")
 
   let phase = signals::signal(WebMiniPhase::Starting)
-  self.mini_pages.push(WebMiniEntry::{ app_id: id, session_key: key, page, phase, dark, pending_ops: Map::new() })
+  let mine = WebMiniEntry::{ app_id: id, session_key: key, page, phase, dark, pending_ops: Map::new() }
+  self.mini_pages.push(mine)
 
   let r = comma_tokens::radius_xl
   let _ = slot.fill().fills_across(view::Live::Is(true))
   let _ = slot.owns(fn() {
+    // (its own page, never the one a newer place of the app mounted since)
     page.close()
     let keep : Array[WebMiniEntry] = []
     for e in self.mini_pages {
-      if !(e.app_id == id && e.session_key == key) {
+      if physical_equal(e, mine) {
+        self.mini_page_gone(e)
+      } else {
         keep.push(e)
       }
     }
@@ -452,11 +514,11 @@ pub fn WebViewsHost::handle_miniapp_message(self : WebViewsHost, raw : String) -
     true
   } else if t == "error" {
     let reason = msg.get_str("reason").unwrap_or("")
-    entry.page.close()
+    self.mini_page_gone(entry)
     entry.phase.set(WebMiniPhase::Failed(reason))
     true
   } else if t == "stalled" {
-    entry.page.close()
+    self.mini_page_gone(entry)
     entry.phase.set(WebMiniPhase::Stalled)
     true
   } else if t == "call" {
@@ -768,7 +830,7 @@ pub fn WebViewsHost::pump(self : WebViewsHost) -> Unit {
   let keep : Array[WebMiniEntry] = []
   for e in self.mini_pages {
     if self.bridge.mini_app_key(e.app_id) != Some(e.session_key) || !e.page.here() {
-      e.page.close()
+      self.mini_page_gone(e)
       continue
     }
     keep.push(e)

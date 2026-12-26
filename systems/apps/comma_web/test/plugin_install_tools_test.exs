@@ -81,6 +81,10 @@ defmodule CommaWeb.PluginInstallToolsTest do
     assert uninstalled["google"]["summary"] =~ "Gmail"
     assert uninstalled["linear"]["mcp_ids"] != []
 
+    # Lark and Feishu say which requests their scan card answers.
+    for id <- ~w(feishu lark), do: assert(uninstalled[id]["install_when"] != "", id)
+    assert uninstalled["notion"]["install_when"] == ""
+
     assert {:ok, _} = Plugins.install(user, %{}, w["id"], "notion")
     assert {:ok, catalog} = PluginCatalog.fetch(w["salix_tenant_id"], w["default_group_id"])
     assert "notion" in Enum.map(catalog["installed"], & &1["id"])

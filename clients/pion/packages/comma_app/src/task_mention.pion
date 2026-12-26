@@ -1,0 +1,432 @@
+// A Task a message names (MessageInlineElements.tsx `MessageInlineTask` over InlineTask.tsx, inline-task.css): its
+// capsule, live as the account knows the Task; the Task's summary card under the pointer or the keyboard's focus, read
+// again each time it opens, what it read last kept meanwhile and through a read that fails; and its menu (Open in
+// sidebar, Open Task, Archive), no card opening while one is up. One no longer this person's to see, or archived, is
+// words alone. In an agent's bubble the capsule is a button of its own; in the person's it is a run of their words, the
+// card and the menu then hung by that run.
+
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "text"
+import "ui"
+import "view"
+
+///|
+/// HoverCard.tsx's delays as InlineTask opens it: `delay={0}`, its own `closeDelay`.
+let mention_open_ms : Double = 0.0
+
+let mention_close_ms : Double = 100.0
+
+// Whether the messages under it are a live conversation's, whose Tasks have cards and menus, and the route those cards
+// stay inside (`previewBoundaryRef`). None where a conversation is only shown (a preview, a shared page:
+// `passiveInlineTaskLinkAdapter`).
+let mention_route : ui::Context[Option[view::View]] = ui::Context::new(fn() { None })
+
+// What a mention shows now.
+#derive(Eq)
+struct MentionFace {
+  // The Task as its card says it: `updated_ms` when it changed.
+  item : comma_app_state::TaskItem
+  // What its card wears (its Loop, labels, where it was asked, what it does); None where nothing is known.
+  meta : Option[comma_app_state::TaskMeta]
+  // Whether its title is the Task's own, not what stands for one.
+  titled : Bool
+  archived : Bool
+  lost : Bool
+}
+
+fn MentionFace::open(self : MentionFace) -> Bool {
+  !self.lost && !self.archived
+}
+
+// A Task named in one place: what its card there has read, kept as long as the place is.
+struct Mention {
+  model : comma_app_state::AppModel
+  id : String
+  said : comma_app_state::TaskItem
+  read : signals::Signal[Option[(comma_app_state::TaskItem, comma_app_state::TaskMeta, Bool)]]
+  revoked : signals::Signal[Bool]
+  // Its card is open.
+  shown : signals::Signal[Bool]
+}
+
+// Task `said.id` named in `v`, `said` what the message itself says of it (its title "" where it says none).
+fn Mention::new(v : view::View, model : comma_app_state::AppModel, said : comma_app_state::TaskItem) -> Mention {
+  let x = Mention::{ model, id: said.id, said, read: signals::signal(None), revoked: signals::signal(false), shown: signals::signal(false) }
+  v.reacts(fn() { if x.shown.get() { model.task_ref_preview_of(x.id) } else { None } }, fn(got : Option[comma_app_state::TaskRefPreview]) {
+    match got {
+      Some(comma_app_state::TaskRefPreview::RefReady(t, meta, archived)) => x.read.set(Some((t, meta, archived)))
+      Some(comma_app_state::TaskRefPreview::RefRevoked) => x.revoked.set(true)
+      _ => ()
+    }
+  })
+  let _ = v.owns(fn() { x.card_closed() })
+  // (its page left goes on holding it, nothing of it told any more: what its card asked is let go as the page is)
+  let _ = v.when_active(while_covered=true, fn() { fn() { x.card_closed() } })
+  x
+}
+
+// Its card opened: the Task read for it, and the labels' catalog where nothing has read it yet.
+fn Mention::card_opened(self : Mention) -> Unit {
+  if self.shown.untracked() { return }
+  self.shown.set(true)
+  self.model.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::ShowTaskRef(self.id))))
+  if self.model.settings_feed.untracked().labels is None {
+    self.model.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::OpenArea("labels"))))
+  }
+}
+
+fn Mention::card_closed(self : Mention) -> Unit {
+  if !self.shown.untracked() { return }
+  self.shown.set(false)
+  self.model.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::LeaveTaskRef(self.id))))
+}
+
+// (a listed Task's status as its activity: `projectedTask?.status`)
+fn mention_status(s : comma_app_state::TaskState) -> String {
+  match s {
+    comma_app_state::TaskState::InProgress | comma_app_state::TaskState::Loops => "in_progress"
+    comma_app_state::TaskState::NeedsReview => "needs_review"
+    comma_app_state::TaskState::Done => "done"
+    comma_app_state::TaskState::Cancelled => "cancelled"
+  }
+}
+
+// As it is now: the Task as the account has it or, where newer, as its card read it (`latest`), else as the message
+// says; never read with an older preview than the message itself (`currentPreview`).
+fn Mention::face(self : Mention) -> MentionFace {
+  let m = self.model
+  let listed = comma_app_state::find_task(m.tasks.get(), self.id)
+  let snap = comma_app_state::find_task(m.more.task_ref_snapshots.get(), self.id)
+  let facts = m.task_mention_facts_of(self.id)
+  let (said_ms, said_activity, summary) = match facts {
+    Some(x) => (x.said_ms, x.said_activity, x.meta)
+    None => (self.said.updated_ms, "", None)
+  }
+  let mut item = if listed is None && snap is None { self.said } else { chat_task_ref(m, self.id, "") }
+  let untitled = match (listed, snap) {
+    (None, None) => self.said.title.trim() == ""
+    _ => comma_app_state::resolve_task_ref(m.tasks.get(), m.more.task_ref_snapshots.get(), self.id, "").title == ""
+  }
+  let missing = m.more.task_ref_misses.get().contains(self.id) && untitled && self.said.title.trim() == ""
+  let read = match self.read.get() {
+    Some(p) if p.0.updated_ms >= said_ms => Some(p)
+    _ => None
+  }
+  let known = summary is Some(_) || listed is Some(_)
+  let latest = match read {
+    Some(p) if p.0.updated_ms > item.updated_ms || (!known && p.0.updated_ms == item.updated_ms) => Some(p)
+    _ => None
+  }
+  let mut titled = !untitled
+  match latest {
+    Some(p) if p.0.title != "" => { item = p.0; titled = true }
+    Some(p) => item = comma_app_state::TaskItem::{ ..item, state: p.0.state, updated_ms: p.0.updated_ms }
+    None => ()
+  }
+  if !titled {
+    item = comma_app_state::TaskItem::{ ..item, title: if self.said.title.trim() != "" { self.said.title } else { msg("chat_ref_task") } }
+  }
+  let own = match summary { Some(x) => Some(x); None => meta_of(m, self.id) }
+  let wears = match latest { Some(p) => Some(p.1); None => own }
+  // (the Loop is the account's, which a preview does not say)
+  let repeats = match own { Some(x) => x.repeats; None => match read { Some(p) => p.1.repeats; None => None } }
+  let activity = match (listed, read) {
+    (Some(t), _) => mention_status(t.state)
+    (None, Some(p)) if p.1.activity != "" => p.1.activity
+    _ => said_activity
+  }
+  let when = match (listed, read) {
+    (Some(t), _) => t.updated_ms
+    (None, Some(p)) => p.0.updated_ms
+    _ => if facts is Some(_) { said_ms } else { item.updated_ms }
+  }
+  let archived = m.more.task_ref_archived.get().contains(self.id) || (match latest { Some(p) => p.2; None => false })
+  MentionFace::{
+    item: comma_app_state::TaskItem::{ ..item, updated_ms: when },
+    meta: Some(match wears {
+      Some(x) => comma_app_state::TaskMeta::{ ..x, repeats, activity }
+      None => comma_app_state::TaskMeta::{ id: self.id, activity, labels: [], origin: "", pull: None, repeats, together: [], together_count: 0, runs_on: None, requested_by: "", requested_by_id: "", created_ms: 0L, client_platform: "", requested_by_avatar: "", host: None }
+    }),
+    titled,
+    archived,
+    lost: self.revoked.get() || missing,
+  }
+}
+
+// --- Its capsule in an agent's bubble or a sentence ------------------------------------------------------------------------
+
+///|
+/// An inline Task chip in `parent` (InlineTask.tsx, inline-task.css: `rounded-sm`, `1px md 1px xs`, its status glyph
+/// 20 and its title `gap-xxs`, one line at most 24rem wide, which keeps the chip inside its 28rem; on an agent bubble
+/// `fg-senary`), its Task as `model` has it, else as `t` says. A Task no longer open to the person (the dashed circle,
+/// text-tertiary) or archived (the archive glyph, text-disabled) is words alone: nothing to press, nothing under the
+/// pointer; so is a chip where no Task opens (no `model`), in its own ink. In a live conversation it has its menu, and
+/// its hover card while `preview`.
+pub fn inline_task_node(parent : view::View, t : comma_app_state::TaskItem, on_bubble~ : Bool = true, model? : comma_app_state::AppModel, preview~ : Bool = true) -> view::View {
+  let m = match model {
+    Some(m) => m
+    None => {
+      let still = MentionFace::{ item: t, meta: None, titled: t.title != "", archived: false, lost: false }
+      return parent.box(fn(c : view::View) { mention_look(c, fn() { still }, false, on_bubble) })
+    }
+  }
+  parent.box(fn(holder : view::View) -> Unit {
+    let _ = holder.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+    let x = Mention::new(holder, m, t)
+    let face = holder.memo_by(fn() { x.face() }, fn(a, b) { a == b })
+    holder.switch_by(fn() { let f = face(); (f.lost, f.archived) }, fn(slot : view::View, k : (Bool, Bool)) -> Unit {
+      let _ = slot.row(view::Live::Is(true)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+      if k.0 || k.1 {
+        let _ = slot.box(fn(c : view::View) { mention_look(c, face, false, on_bubble) })
+        return
+      }
+      let chip = plain_button(slot, fn() { face().item.title }, fn() { open_task_in(Some(m), x.id) }, fn(c : view::View) { mention_look(c, face, true, on_bubble) })
+      // (`:focus-visible`: 2px border-brand, 2 out)
+      let _ = chip.focus_ring(view::Live::By(fn() { Some((2.0, 2.0, comma_ui::colors().border_brand)) }))
+      match (mention_route.untracked(slot), layer_over(slot, None)) {
+        (Some(route), Some(layer)) => {
+          let menu = MentionMenu::new(layer, chip, m, x.id)
+          let under = fn(wx : Double, wy : Double) {
+            let (w, h) = chip.laid_size()
+            menu.open((0.0, 0.0, w, h), wx, wy)
+          }
+          // (the menu key's and Shift+F10's too: the host tells both as this)
+          let _ = chip.on_menu(fn(ev : view::Menu) { if ev.by == view::MenuBy::Pointer { under(ev.wx, ev.wy) } else { under(-1.0, -1.0) } })
+          if preview {
+            let open = signals::signal(false)
+            chip.reacts(fn() { open.get() }, fn(on : Bool) { if on { x.card_opened() } else { x.card_closed() } })
+            let _ = chip.owns(fn() { x.card_closed() })
+            comma_ui::hover_card_node(layer, chip, fn(card : view::View) { mention_card(card, m, face) }, label=signals::untracked(face).item.title, delay=mention_open_ms, close_delay=mention_close_ms, boundary=route, open~)
+          }
+        }
+        _ => ()
+      }
+    })
+  })
+}
+
+// (what a capsule shows in `c`, `opens` while it takes a press)
+fn mention_look(c : view::View, face : () -> MentionFace, opens : Bool, on_bubble : Bool) -> Unit {
+  let _ = c
+  .row(view::Live::Is(true))
+  .lines_up(view::Live::Is(Some(view::Along::Middle)))
+  .gap(view::Live::Is(comma_tokens::space_xxs))
+  .padding(view::Live::Is((comma_tokens::space_xs, 1.0, comma_tokens::space_md, 1.0)))
+  .margin(view::Live::Is((comma_tokens::space_xxs, 0.0, comma_tokens::space_xxs, 0.0)))
+  .radius(view::Live::Is(comma_tokens::radius_sm))
+  .shrink(view::Live::Is(1.0))
+  .min_width(view::Live::Is(Some(0.0)))
+  // (deeper under the pointer and pressed (`.comma-inline-task:hover`, `:active`): fg-quinary in an agent's bubble,
+  // bg-quaternary elsewhere)
+  let hand = comma_ui::eased_by(c, fn() { opens && comma_ui::lit(c, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+  let _ = c.ground(view::Live::By(fn() { let c2 = comma_ui::colors(); if on_bubble { comma_ui::mix(c2.fg_quinary, hand.shown(c), c2.fg_senary) } else { comma_ui::mix(c2.bg_quaternary, hand.shown(c), c2.bg_tertiary) } }))
+  let now = signals::untracked(face)
+  let ink = fn() { let c2 = comma_ui::colors(); if now.lost { c2.text_tertiary } else if now.archived { c2.text_disabled } else { c2.markdown_text_primary } }
+  if now.lost {
+    let _ = comma_ui::icon_node(c, ic("CircleDashedIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().sidebar_icon_secondary })
+    let _ = words_node(c, fn() { msg("chat_ref_task_unavailable") }, comma_tokens::type_small, ink, max_lines=1).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+    return
+  }
+  if now.archived {
+    let _ = comma_ui::icon_node(c, ic("ArchiveIcon"), comma_tokens::space_xl, ink)
+  } else {
+    // (taskStatusIcon: its Loop's where that stopped or stands between runs; turning while the Task runs, where it is
+    // the Task's own state and not words alone)
+    c.switch_by(fn() { let f = face(); (f.item.state, match f.meta { Some(x) => x.repeats; None => None }) }, fn(g : view::View, _k : (comma_app_state::TaskState, Option[comma_app_state::TaskLoop])) -> Unit {
+      let f = signals::untracked(face)
+      let stop = loop_stop(f.item.state, f.meta)
+      task_glyph(g, f.item.state, stop, if stop is Some(_) { None } else { loop_standing(f.item.state, f.meta) }, fn() { "" }, opens)
+    })
+  }
+  // (a new title of the same Task swaps in; what stood for one gives way at once: `titleIdentity`)
+  let title = comma_ui::title_swap_node(c, fn() { face().item.title }, fn() { comma_ui::words_in(comma_tokens::type_small, max_lines=1) }, ink, identity=fn() { let f = face(); if f.titled { f.item.id } else { "" } })
+  let _ = title.shrink(view::Live::Is(1.0)).max_width(view::Live::Is(Some(comma_ui::tw(96.0))))
+}
+
+// --- Its card --------------------------------------------------------------------------------------------------------------
+
+// What a mention's card holds in `card` (TaskSummaryCard.tsx in InlineTask: a Task card with no ground, border nor shadow
+// of its own, `px-md py-sm gap-sm`; no Worker's step in a chat): its glyph and title, its progress while it runs, its
+// chips, when it changed or its Loop next runs.
+fn mention_card(card : view::View, m : comma_app_state::AppModel, face : () -> MentionFace) -> Unit {
+  let _ = card.box(fn(body : view::View) -> Unit {
+    let _ = body.points(view::Live::Is(false)).min_width(view::Live::Is(Some(0.0)))
+    let labels = fn() { match face().meta { Some(x) => labels_of(m, x.labels); None => [] } }
+    body.switch_by(fn() { let f = face(); (f.item.state, f.meta, labels(), locale()) }, fn(v : view::View, k : (comma_app_state::TaskState, Option[comma_app_state::TaskMeta], Array[comma_app_state::LabelRow], comma_i18n::Locale)) -> Unit {
+      let (state, meta, worn, _) = k
+      let stop = loop_stop(state, meta)
+      let standing = if stop is Some(_) { None } else { loop_standing(state, meta) }
+      let still = fn() { "" }
+      let _ = v.padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_sm))).gap(view::Live::Is(comma_tokens::space_sm)).min_width(view::Live::Is(Some(0.0)))
+      let _ = v.box(fn(top : view::View) -> Unit {
+        let _ = top.gap(view::Live::Is(comma_tokens::space_xs))
+        let _ = top.box(fn(r : view::View) -> Unit {
+          let _ = r.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_sm))
+          let _ = r.box(fn(slot : view::View) -> Unit {
+            let _ = slot.padding(view::Live::Is((0.0, comma_tokens::space_xxs, 0.0, 0.0))).shrink(view::Live::Is(0.0))
+            task_glyph(slot, state, stop, standing, still, true)
+          })
+          let title = comma_ui::title_swap_node(r, fn() { face().item.title }, fn() { comma_ui::words_in(row_role(), weight=comma_tokens::weight_medium, wrap=true) }, fn() { comma_ui::colors().text_primary }, identity=fn() { face().item.id })
+          let _ = title.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0))
+        })
+        if active_bucket(state) {
+          let _ = top.box(fn(line : view::View) -> Unit {
+            let _ = line.min_width(view::Live::Is(Some(0.0))).padding(view::Live::Is((comma_tokens::space_xl + comma_tokens::space_sm, comma_tokens::space_xxs, 0.0, comma_tokens::space_xxs)))
+            progress_line(line, signals::untracked(face).item, meta, stop, standing, still)
+          })
+        }
+      })
+      match meta {
+        Some(x) =>
+          match task_meta_chips(x, worn) {
+            Some(make) => {
+              let _ = v.box(fn(bs : view::View) -> Unit {
+                let _ = bs.row(view::Live::Is(true)).wraps(view::Live::Is(Some(comma_tokens::space_xs))).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs))
+                make(bs)
+              })
+            }
+            None => ()
+          }
+        None => ()
+      }
+      let _ = words_node(v, fn() {
+        match standing {
+          Some(x) if x.next_run != "" => x.next_run
+          _ => { let at = face().item.updated_ms; if at == 0L { msg("tasks_updated_recently") } else { msg("tasks_updated_date", args=[("date", task_date(at))]) } }
+        }
+      }, row_role(), fn() { comma_ui::colors().text_quaternary })
+    })
+  })
+}
+
+// --- Its menu --------------------------------------------------------------------------------------------------------------
+
+// The menu of Task `id` named in `anchor` (InlineTask.tsx's MenuPopover, `bottom start` under the capsule), made the
+// first time it opens. Archive stays up, dimmed, until its answer is in, and the menu goes then.
+struct MentionMenu {
+  layer : comma_ui::Layer
+  anchor : view::View
+  model : comma_app_state::AppModel
+  id : String
+  menu : signals::Ref[Option[comma_ui::ContextMenu]]
+}
+
+fn MentionMenu::new(layer : comma_ui::Layer, anchor : view::View, model : comma_app_state::AppModel, id : String) -> MentionMenu {
+  MentionMenu::{ layer, anchor, model, id, menu: signals::ref_new(None) }
+}
+
+fn MentionMenu::rows(self : MentionMenu) -> Array[comma_ui::ContextEntry] {
+  let (m, id) = (self.model, self.id)
+  let rows = [
+    comma_ui::context_row(comma_ui::menu_item(msg("chat_task_open_sidebar"), fn() { m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenTask(id))) }, icon=ic("PanelRightIcon"))),
+    comma_ui::context_row(comma_ui::menu_item(msg("chat_task_open"), fn() { open_task_page(m, id) }, icon=ic("ExpandSimpleIcon"))),
+  ]
+  if m.task_ref_archivable(id) || m.task_archiving(id) {
+    rows.push(comma_ui::context_row(comma_ui::menu_item(msg("tasks_archive"), fn() {
+      m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::ArchiveTask(id))))
+    }, icon=ic("ArchiveIcon"), waits=fn() { m.task_archiving(id) })))
+  }
+  rows
+}
+
+// Opened under `box` of its anchor, asked for at (`wx`, `wy`) of the window ((-1, -1): from the keys).
+fn MentionMenu::open(self : MentionMenu, box : (Double, Double, Double, Double), wx : Double, wy : Double) -> Unit {
+  signals::untracked(fn() {
+    let cm = match self.menu.v {
+      Some(cm) => cm
+      None => {
+        let cm = comma_ui::ContextMenu::new()
+        self.menu.v = Some(cm)
+        comma_ui::context_menu_node(self.layer, self.anchor, cm, fn() { self.rows() }, label=msg("chat_ref_task"), compact=false, ground_first=true)
+        self.anchor.reacts(fn() { self.model.task_archiving(self.id) }, fn(on : Bool) {
+          if !on && cm.is_open() { cm.close() }
+        }, at_start=false)
+        cm
+      }
+    }
+    comma_ui::hover_cards_wait(self.anchor, cm, wx, wy)
+    cm.open_under(box)
+  })
+}
+
+// --- Its capsule in the person's own words ------------------------------------------------------------------------------------
+
+// The Task named in the person's bubble: its link among their words, and what hangs by it.
+struct BubbleMention {
+  mention : Mention
+  link : String
+}
+
+fn BubbleMention::new(v : view::View, model : comma_app_state::AppModel, id : String) -> BubbleMention {
+  BubbleMention::{ mention: Mention::new(v, model, mention_unsaid(id)), link: task_link_of(id) }
+}
+
+// (a Task its message says nothing of but its id)
+fn mention_unsaid(id : String) -> comma_app_state::TaskItem {
+  comma_app_state::TaskItem::{ id, title: "", state: comma_app_state::TaskState::InProgress, assignee: "", priority: 0, updated_ms: 0L, report: "" }
+}
+
+fn task_link_of(id : String) -> String {
+  "comma:task/" + id
+}
+
+// (the run of `rs` its capsule is, -1 for none: off, it is no link)
+fn BubbleMention::run(self : BubbleMention, rs : Array[text::Run]) -> Int {
+  for i, r in rs {
+    if r.link == self.link { return i }
+  }
+  -1
+}
+
+// Its menu, for the words `w`: opened under the capsule.
+fn BubbleMention::menu(self : BubbleMention, w : view::View, runs : () -> Array[text::Run]) -> (Double, Double) -> Unit {
+  let made : signals::Ref[Option[MentionMenu]] = signals::ref_new(None)
+  fn(wx : Double, wy : Double) {
+    let menu = match made.v {
+      Some(x) => x
+      None => {
+        let layer = match layer_over(w, None) { Some(l) => l; None => return }
+        let x = MentionMenu::new(layer, w, self.mention.model, self.mention.id)
+        made.v = Some(x)
+        x
+      }
+    }
+    let k = self.run(signals::untracked(runs))
+    let (lw, lh) = w.laid_size()
+    match ui::runs_link_piece(w, k, self.link)(lw, lh) {
+      Some(box) => menu.open(box, wx, wy)
+      None => ()
+    }
+  }
+}
+
+// Its card, for the words `w` whose links are `links`.
+fn BubbleMention::card(self : BubbleMention, w : view::View, links : ui::RunsLinks, runs : () -> Array[text::Run]) -> Unit {
+  let (route, layer) = match (mention_route.untracked(w), layer_over(w, None)) {
+    (Some(r), Some(l)) => (r, l)
+    _ => return
+  }
+  let x = self.mention
+  let face = w.memo_by(fn() { x.face() }, fn(a, b) { a == b })
+  let pointed = fn() -> (Int, String) {
+    let k = links.pointed.get()
+    let rs = runs()
+    if k >= 0 && k < rs.length() && rs[k].link == self.link { (k, self.link) } else { (-1, "") }
+  }
+  run_card_attach(layer, w, pointed, fn(k : Int, href : String) { Some(ui::runs_link_piece(w, k, href)) }, RunCard::{
+    open_ms: mention_open_ms,
+    close_ms: mention_close_ms,
+    boundary: Some(route),
+    opened: fn(_href : String) { x.card_opened() },
+    closed: fn(_href : String) { x.card_closed() },
+    label: fn(_k : Int) { signals::untracked(face).item.title },
+    body: fn(c : view::View, _k : Int, _href : String, _open : () -> Bool) -> () -> Double {
+      let _ = c.padding(view::Live::Is((comma_tokens::space_sm, comma_tokens::space_sm, comma_tokens::space_sm, comma_tokens::space_sm)))
+      mention_card(c, x.model, face)
+      fn() { comma_ui::tw(80.0) }
+    },
+  })
+}

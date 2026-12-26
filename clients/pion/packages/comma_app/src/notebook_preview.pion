@@ -1,0 +1,630 @@
+// A Jupyter notebook's preview (NotebookFilePreview.tsx over notebook.ts): each cell a row, its run's number `[n]` in a
+// narrow gutter, the cell beside it: Markdown as the app draws it, code in a box coloured in the notebook's language
+// with what it printed and drew under it, a raw cell in a dashed box. The same view stands in Drive's preview and in the
+// Chat Sidebar. What Electron leaves unbounded is bounded here, and said where it cuts: an output's or a cell's words at
+// `text_preview_max`, a table's rows and columns as a CSV's and all tables' cells together (notebook_html.pion), a
+// drawing in SVG at `notebook_svg_max`, all cells' outputs at `notebook_outputs_max`. All code cells' numbered and coloured
+// lines are bounded together too (`notebook_lines_max`); a cell past that keeps all its words, unnumbered.
+
+import "base64"
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "markdown"
+import "text"
+import "ui"
+import "ui_svg"
+import "view"
+
+///|
+/// The most cells a notebook's preview draws (notebook.ts `notebookPreviewMaxCells`).
+pub let notebook_cells_max : Int = 200
+
+///|
+/// The largest SVG drawn of an output: past it the output's next kind is shown.
+pub let notebook_svg_max : Int = 2097152
+
+///|
+/// The most outputs drawn of all of a notebook's cells.
+pub let notebook_outputs_max : Int = 2000
+
+///|
+/// The most lines of all of a notebook's code cells drawn numbered and coloured, a view and more each, and the most bytes
+/// of them: a cell with no room left is drawn as one piece of plain words.
+pub let notebook_lines_max : Int = 10000
+
+///|
+pub let notebook_colored_max : Int = 524288
+
+///|
+/// What a code cell printed or drew.
+pub enum NotebookOutput {
+  // (a stream's words; whether it is `stderr`)
+  OutputStream(String, Bool)
+  // (a PNG's, a JPEG's, a GIF's or a WebP's bytes; none where they could not be read)
+  OutputPicture(Bytes)
+  // (an SVG's text)
+  OutputDrawing(String)
+  OutputHtml(Array[HtmlPart])
+  OutputMarkdown(String)
+  OutputText(String)
+  // (an error's name, what it says, where it came from)
+  OutputError(String, String, String)
+  // (the cell's other outputs, left out)
+  OutputMore
+}
+
+///|
+pub enum NotebookCell {
+  CellMarkdown(String)
+  CellRaw(String)
+  // (its source, its run's number where it was run, its outputs)
+  CellCode(String, Option[String], Array[NotebookOutput])
+}
+
+///|
+/// A notebook as read: its first `notebook_cells_max` cells, whether there are more, its language as a file's extension.
+pub struct Notebook {
+  cells : Array[NotebookCell]
+  cut : Bool
+  extension : String
+}
+
+// (`v`'s field `key`, the last of that name as `JSON.parse` keeps it; None where it has none)
+fn nb_field(v : JsonValue, key : String) -> Option[JsonValue] {
+  let mut out : Option[JsonValue] = None
+  match v {
+    JsonValue::JObj(kv) => {
+      for p in kv {
+        if p.0 == key {
+          out = Some(p.1)
+        }
+      }
+    }
+    _ => ()
+  }
+  out
+}
+
+fn nb_string(v : JsonValue, key : String) -> Option[String] {
+  match nb_field(v, key) { Some(JsonValue::JStr(s)) => Some(s); _ => None }
+}
+
+// (notebook.ts `joinSource`: a string, or the strings it is made of)
+fn nb_words(v : Option[JsonValue]) -> String {
+  match v {
+    Some(JsonValue::JStr(s)) => s
+    Some(JsonValue::JArr(xs)) => {
+      let sb = StringBuilder::new()
+      for x in xs {
+        match x {
+          JsonValue::JStr(s) => sb.write_string(s)
+          _ => ()
+        }
+      }
+      sb.to_string()
+    }
+    _ => ""
+  }
+}
+
+///|
+/// `s` without the escape sequences a terminal's colours and links are written in (notebook.ts `stripAnsi`): `ESC [`
+/// to its final byte, `ESC ]` to its bell or `ESC \`, and the two-character ones; an unfinished one is left.
+pub fn strip_ansi(s : String) -> String {
+  let n = s.length()
+  let sb = StringBuilder::new()
+  let mut from = 0
+  let mut i = 0
+  while i < n {
+    if s.code_unit_at(i) != 0x1B {
+      i += 1
+      continue
+    }
+    let end = ansi_end(s, i + 1)
+    if end < 0 {
+      i += 1
+      continue
+    }
+    sb.write_string(s.slice(from, i))
+    from = end
+    i = end
+  }
+  if from == 0 {
+    return s
+  }
+  sb.write_string(s.slice(from, n))
+  sb.to_string()
+}
+
+// (where the sequence whose ESC is before `at` ends; -1 where it is none)
+fn ansi_end(s : String, at : Int) -> Int {
+  let n = s.length()
+  if at >= n {
+    return -1
+  }
+  let c = s.code_unit_at(at)
+  if c == 0x5B {
+    let mut i = at + 1
+    while i < n && s.code_unit_at(i) >= 0x30 && s.code_unit_at(i) <= 0x3F {
+      i += 1
+    }
+    while i < n && s.code_unit_at(i) >= 0x20 && s.code_unit_at(i) <= 0x2F {
+      i += 1
+    }
+    return if i < n && s.code_unit_at(i) >= 0x40 && s.code_unit_at(i) <= 0x7E { i + 1 } else { -1 }
+  }
+  if c == 0x5D {
+    let mut i = at + 1
+    while i < n && s.code_unit_at(i) != 0x07 && s.code_unit_at(i) != 0x1B {
+      i += 1
+    }
+    if i < n && s.code_unit_at(i) == 0x07 {
+      return i + 1
+    }
+    if i + 1 < n && s.code_unit_at(i + 1) == 0x5C {
+      return i + 2
+    }
+  }
+  if c >= 0x40 && c <= 0x5F { at + 1 } else { -1 }
+}
+
+// (notebook.ts `parseRichOutput`: the richest of what an output carries)
+fn notebook_rich(data : JsonValue, room : HtmlRoom) -> Option[NotebookOutput] {
+  for mime in ["image/png", "image/jpeg", "image/gif", "image/webp"] {
+    let raw = nb_words(nb_field(data, mime)).trim(" \t\r\n").to_string()
+    if base64_only(raw) {
+      return Some(NotebookOutput::OutputPicture(base64::decode_loose(raw).unwrap_or(Bytes::new(0))))
+    }
+  }
+  let svg = nb_words(nb_field(data, "image/svg+xml")).trim(" \t\r\n").to_string()
+  if svg != "" && svg.length() <= notebook_svg_max {
+    return Some(NotebookOutput::OutputDrawing(svg))
+  }
+  let page = nb_words(nb_field(data, "text/html"))
+  match html_read(page, room~) {
+    Some(parts) => return Some(NotebookOutput::OutputHtml(parts))
+    None => ()
+  }
+  let md = nb_words(nb_field(data, "text/markdown"))
+  if md.trim(" \t\r\n").to_string() != "" {
+    return Some(NotebookOutput::OutputMarkdown(md))
+  }
+  let plain = nb_words(nb_field(data, "text/plain"))
+  if plain != "" { Some(NotebookOutput::OutputText(strip_ansi(plain))) } else { None }
+}
+
+fn notebook_output(o : JsonValue, room : HtmlRoom) -> Option[NotebookOutput] {
+  match nb_string(o, "output_type") {
+    Some("stream") => {
+      let words = strip_ansi(nb_words(nb_field(o, "text")))
+      if words == "" { None } else { Some(NotebookOutput::OutputStream(words, nb_string(o, "name") == Some("stderr"))) }
+    }
+    Some("error") => {
+      let trace : Array[String] = []
+      match nb_field(o, "traceback") {
+        Some(JsonValue::JArr(xs)) => {
+          for x in xs {
+            match x {
+              JsonValue::JStr(s) => trace.push(s)
+              _ => ()
+            }
+          }
+        }
+        _ => ()
+      }
+      Some(NotebookOutput::OutputError(nb_string(o, "ename").unwrap_or("Error"), strip_ansi(nb_string(o, "evalue").unwrap_or("")), strip_ansi(trace.join("\n"))))
+    }
+    Some("display_data") | Some("execute_result") =>
+      match nb_field(o, "data") {
+        Some(JsonValue::JObj(kv)) => notebook_rich(JsonValue::JObj(kv), room)
+        _ => None
+      }
+    _ => None
+  }
+}
+
+// (notebook.ts `extensionByLanguage`)
+fn notebook_extension(language : String) -> String {
+  match language {
+    "python" | "python3" => "py"
+    "javascript" => "js"
+    "typescript" => "ts"
+    "julia" => "jl"
+    "rust" => "rs"
+    "bash" | "shell" => "sh"
+    "ruby" => "rb"
+    "c++" => "cpp"
+    "kotlin" => "kt"
+    _ => language
+  }
+}
+
+///|
+/// The notebook in `text` (notebook.ts `parseNotebook`: nbformat 4's `cells`, or nbformat 3's first worksheet's); None
+/// where it is not one.
+pub fn notebook_read(text : String) -> Option[Notebook] {
+  let doc = match json_read(text) { Some(d) => d; None => return None }
+  let all = match nb_field(doc, "cells") {
+    Some(JsonValue::JArr(xs)) => xs
+    _ =>
+      match nb_field(doc, "worksheets") {
+        Some(JsonValue::JArr(sheets)) if sheets.length() > 0 =>
+          match nb_field(sheets[0], "cells") { Some(JsonValue::JArr(xs)) => xs; _ => return None }
+        _ => return None
+      }
+  }
+  let about = fn(part : String, key : String) -> String {
+    match nb_field(doc, "metadata") {
+      Some(meta) => match nb_field(meta, part) { Some(p) => nb_string(p, key).unwrap_or(""); None => "" }
+      None => ""
+    }
+  }
+  let mut language = ascii_lower(about("language_info", "name"))
+  if language == "" {
+    language = ascii_lower(about("kernelspec", "language"))
+  }
+  if language == "" {
+    language = "python"
+  }
+  let said = ascii_lower(about("language_info", "file_extension"))
+  let said = if said.starts_with(".") { said.slice(1, said.length()).to_string() } else { said }
+  let cells : Array[NotebookCell] = []
+  let room = HtmlRoom::new()
+  let mut left = notebook_outputs_max
+  for i, c in all {
+    if i >= notebook_cells_max {
+      break
+    }
+    match c {
+      JsonValue::JObj(_) | JsonValue::JArr(_) => {
+        let cell = notebook_cell(c, room, left)
+        match cell {
+          NotebookCell::CellCode(_, _, outputs) => left -= outputs.length()
+          _ => ()
+        }
+        cells.push(cell)
+      }
+      _ => ()
+    }
+  }
+  Some(Notebook::{ cells, cut: all.length() > notebook_cells_max, extension: if said != "" { said } else { notebook_extension(language) } })
+}
+
+// (at most `most` outputs, then that more are left out)
+fn notebook_cell(c : JsonValue, room : HtmlRoom, most : Int) -> NotebookCell {
+  let source = nb_words(match nb_field(c, "source") { None | Some(JsonValue::JNull) => nb_field(c, "input"); s => s })
+  match nb_string(c, "cell_type") {
+    Some("markdown") | Some("heading") => NotebookCell::CellMarkdown(source)
+    Some("code") => {
+      let count = match nb_field(c, "execution_count") {
+        Some(JsonValue::JNum(n)) => Some(n)
+        _ => match nb_field(c, "prompt_number") { Some(JsonValue::JNum(n)) => Some(n); _ => None }
+      }
+      let outputs : Array[NotebookOutput] = []
+      match nb_field(c, "outputs") {
+        Some(JsonValue::JArr(os)) => {
+          for o in os {
+            if outputs.length() >= most {
+              outputs.push(NotebookOutput::OutputMore)
+              break
+            }
+            match notebook_output(o, room) {
+              Some(x) => outputs.push(x)
+              None => ()
+            }
+          }
+        }
+        _ => ()
+      }
+      NotebookCell::CellCode(source, count, outputs)
+    }
+    _ => NotebookCell::CellRaw(source)
+  }
+}
+
+///|
+/// How big an SVG is drawn, as a page's `<img>` lays it out: its own `width` and `height` in points of the screen, one of
+/// them and its `viewBox`'s shape, or its `viewBox`; 300 by 150 where it says none of them.
+pub fn svg_natural(xml : String) -> (Double, Double) {
+  let at = xml.index_of("<svg")
+  let head = if at < 0 { "" } else { let rest = xml.slice(at, xml.length()).to_string(); let end = rest.index_of(">"); if end < 0 { rest } else { rest.slice(0, end).to_string() } }
+  let ratio = svg_ratio(head)
+  match (svg_length(head, "width"), svg_length(head, "height")) {
+    (Some(w), Some(h)) => (w, h)
+    (Some(w), None) => match ratio { Some(r) => (w, w / r); None => (w, 150.0) }
+    (None, Some(h)) => match ratio { Some(r) => (h * r, h); None => (300.0, h) }
+    (None, None) =>
+      match svg_box(head) {
+        Some(b) => b
+        None => (300.0, 150.0)
+      }
+  }
+}
+
+// (`s` with a space for each byte `apart` says parts what it says)
+fn spaced(s : String, apart : (Int) -> Bool) -> String {
+  let sb = StringBuilder::new()
+  let mut from = 0
+  for i in 0..<s.length() {
+    if apart(s.code_unit_at(i)) {
+      sb.write_string(s.slice(from, i))
+      sb.write_string(" ")
+      from = i + 1
+    }
+  }
+  sb.write_string(s.slice(from, s.length()))
+  sb.to_string()
+}
+
+// (attribute `name` of an element's opening tag, its quotes either kind)
+fn svg_attr(head : String, name : String) -> Option[String] {
+  let flat = spaced(head, html_space)
+  for quote in ["\"", "'"] {
+    let open = " " + name + "=" + quote
+    let at = flat.index_of(open)
+    if at >= 0 {
+      let rest = flat.slice(at + open.length(), flat.length()).to_string()
+      let end = rest.index_of(quote)
+      if end >= 0 {
+        return Some(rest.slice(0, end).to_string())
+      }
+    }
+  }
+  None
+}
+
+// (a CSS length in points of the screen; None for a share of its room, or where it is none)
+fn svg_length(head : String, name : String) -> Option[Double] {
+  let s = match svg_attr(head, name) { Some(s) => s.trim(" ").to_string(); None => return None }
+  let mut end = 0
+  while end < s.length() && ((s.code_unit_at(end) >= 0x30 && s.code_unit_at(end) <= 0x39) || s.code_unit_at(end) == 0x2E) {
+    end += 1
+  }
+  let unit = match ascii_lower(s.slice(end, s.length()).to_string()) {
+    "" | "px" => 1.0
+    "pt" => 96.0 / 72.0
+    "pc" => 16.0
+    "in" => 96.0
+    "cm" => 96.0 / 2.54
+    "mm" => 96.0 / 25.4
+    "em" | "rem" => 16.0
+    "ex" => 8.0
+    _ => return None
+  }
+  match s.slice(0, end).to_string().to_double() {
+    Some(v) if v > 0.0 => Some(v * unit)
+    _ => None
+  }
+}
+
+fn svg_box(head : String) -> Option[(Double, Double)] {
+  let words = match svg_attr(head, "viewBox") { Some(s) => spaced(s, fn(c : Int) { c == 0x2C }); None => return None }
+  let parts : Array[Double] = []
+  for p in words.split(" ") {
+    let t = p.to_string()
+    if t != "" {
+      match t.to_double() {
+        Some(v) => parts.push(v)
+        None => return None
+      }
+    }
+  }
+  if parts.length() == 4 && parts[2] > 0.0 && parts[3] > 0.0 { Some((parts[2], parts[3])) } else { None }
+}
+
+// --- Drawn -------------------------------------------------------------------------------------------------------
+
+// (`max-h-(--container-sm)`: 480)
+let notebook_picture_tall : Double = comma_ui::tw(120.0)
+
+// (an output's words: `font-mono text-xs whitespace-pre-wrap`; a line break at their end is no line)
+fn notebook_words(parent : view::View, words : String, ink : () -> Int64, weight~ : Int = comma_tokens::weight_regular, role~ : comma_tokens::TypeRole = comma_tokens::type_mini) -> Unit {
+  let (shown, cut) = notebook_kept(words)
+  let line = if shown.ends_with("\n") { shown.slice(0, shown.length() - 1).to_string() } else { shown }
+  let _ = parent.box(fn(w : view::View) -> Unit {
+    let _ = w.min_width(view::Live::Is(Some(0.0))).words_runs(view::Live::Is([text::Run::{ ..text::plain(if line == "" { " " } else { line }), mono: true }]), look=comma_ui::words_in(role, weight~, wrap=true)).ink(view::Live::By(ink))
+  })
+  if cut {
+    text_cut_note(parent)
+  }
+}
+
+// (the first `text_preview_max` bytes of `words`, and whether that leaves some out)
+fn notebook_kept(words : String) -> (String, Bool) {
+  if words.length() <= text_preview_max { (words, false) } else { (utf8_head(words.to_bytes(), text_preview_max).to_string(), true) }
+}
+
+fn notebook_markdown(parent : view::View, m : comma_app_state::AppModel, words : String) -> Unit {
+  let (shown, cut) = notebook_kept(words)
+  let _ = parent.box(fn(md : view::View) -> Unit {
+    let _ = md.min_width(view::Live::Is(Some(0.0)))
+    md_blocks(md, markdown::parse_document(shown, comma_ui::markdown_options()).blocks, model=m)
+  })
+  if cut {
+    text_cut_note(parent)
+  }
+}
+
+// (`border-l-2 pl-md`, what `body` draws beside it)
+fn notebook_barred(parent : view::View, ink : () -> Int64, body : (view::View) -> Unit) -> Unit {
+  let _ = parent.box(fn(b : view::View) -> Unit {
+    let bar = comma_ui::tw(0.5)
+    let _ = b.min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xs)).padding(view::Live::Is((bar + comma_tokens::space_md, 0.0, 0.0, 0.0)))
+    let _ = b.box(fn(r : view::View) -> Unit {
+      let _ = r.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, Some(0.0))).width(view::Live::Is(Some(bar))).points(view::Live::Is(false)).ground(view::Live::By(ink))
+    })
+    body(b)
+  })
+}
+
+// (a plot's paper, white in either theme: `w-fit max-w-full rounded-md border-[0.5px] border-primary bg-base-white p-sm`,
+// what `body` draws in it `w` by `h` at the most, `max-h-(--container-sm)`, its shape kept; nothing in it where the
+// picture could not be read, as a page's `<img>`)
+fn notebook_paper(parent : view::View, sides : Option[(Double, Double)], body : (view::View, Double, Double, Double) -> Unit) -> Unit {
+  let _ = parent.box(fn(lane : view::View) -> Unit {
+    let _ = lane.row(view::Live::Is(true)).min_width(view::Live::Is(Some(0.0)))
+    let _ = lane.box(fn(p : view::View) -> Unit {
+      let sm = comma_tokens::space_sm
+      let _ = p.row(view::Live::Is(true)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).padding(comma_ui::inside_border(p, sm, sm, sm, sm))
+      comma_ui::face(p, fn() { comma_tokens::radius_md }, fn() { comma_tokens::palette_alpha_white100 }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) })
+      match sides {
+        Some((w, h)) => body(p, w, h, if h > notebook_picture_tall { w * notebook_picture_tall / h } else { w })
+        None => ()
+      }
+    })
+  })
+}
+
+fn notebook_output_node(parent : view::View, m : comma_app_state::AppModel, o : NotebookOutput) -> Unit {
+  let secondary = fn() { comma_ui::colors().text_secondary }
+  match o {
+    NotebookOutput::OutputStream(words, false) => notebook_words(parent, words, fn() { comma_ui::colors().text_tertiary })
+    NotebookOutput::OutputStream(words, true) => notebook_barred(parent, fn() { comma_ui::colors().border_error }, fn(b : view::View) { notebook_words(b, words, secondary) })
+    NotebookOutput::OutputPicture(b) =>
+      notebook_paper(parent, match picture_sides(b) { Some((w, h)) if w > 0 && h > 0 => Some((w.to_double(), h.to_double())); _ => None }, fn(p : view::View, w : Double, h : Double, wide : Double) {
+        notebook_picture(p, b, w, h, wide, "")
+      })
+    NotebookOutput::OutputDrawing(xml) =>
+      notebook_paper(parent, Some(svg_natural(xml)), fn(p : view::View, w : Double, h : Double, wide : Double) {
+        let _ = p.box(fn(pic : view::View) -> Unit {
+          let _ = pic.width(view::Live::Is(Some(wide))).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).aspect(view::Live::Is(w / h)).says(view::Live::Is(Some(view::said(view::Role::Image, label=""))))
+          let _ = ui_svg::svg_node(pic, view::Live::Is(xml), max_px=2048).fill()
+        })
+      })
+    NotebookOutput::OutputHtml(parts) => notebook_html_node(parent, m, parts)
+    NotebookOutput::OutputMarkdown(words) => notebook_markdown(parent, m, words)
+    NotebookOutput::OutputText(words) => notebook_words(parent, words, secondary)
+    NotebookOutput::OutputMore => text_cut_note(parent, words=msg("file_preview_notebook_output_truncated"))
+    NotebookOutput::OutputError(name, why, trace) =>
+      notebook_barred(parent, fn() { comma_ui::colors().border_error_solid }, fn(b : view::View) {
+        notebook_words(b, if why == "" { name } else { name + ": " + why }, fn() { comma_ui::colors().text_error_primary }, weight=comma_tokens::weight_semibold)
+        if trace != "" {
+          notebook_words(b, trace, secondary)
+        }
+      })
+  }
+}
+
+// (`grid-cols-[var(--spacing-4xl)_minmax(0,1fr)] gap-x-md`: what `gutter` and `body` draw in its two columns)
+fn notebook_row(parent : view::View, gutter : (view::View) -> Unit, body : (view::View) -> Unit) -> Unit {
+  let _ = parent.box(fn(row : view::View) -> Unit {
+    let _ = row.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_md)).min_width(view::Live::Is(Some(0.0)))
+    let _ = row.box(fn(g : view::View) -> Unit {
+      let _ = g.width(view::Live::Is(Some(comma_tokens::space_4xl))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::End)))
+      gutter(g)
+    })
+    let _ = row.box(fn(b : view::View) -> Unit {
+      let _ = b.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_sm))
+      body(b)
+    })
+  })
+}
+
+// (what is left of `notebook_lines_max` and `notebook_colored_max`)
+struct CodeRoom {
+  mut lines : Int
+  mut bytes : Int
+}
+
+// (whether all of `source` fits, which then takes its room; a later, shorter one still may)
+fn CodeRoom::takes(self : CodeRoom, source : String) -> Bool {
+  if source.length() > self.bytes {
+    return false
+  }
+  let mut lines = 1
+  for i in 0..<source.length() {
+    if source.code_unit_at(i) == 0x0A {
+      lines += 1
+    }
+  }
+  if lines > self.lines {
+    return false
+  }
+  self.lines -= lines
+  self.bytes -= source.length()
+  true
+}
+
+fn notebook_cell_node(parent : view::View, m : comma_app_state::AppModel, cell : NotebookCell, ext : String, room : CodeRoom) -> Unit {
+  let empty = fn(_g : view::View) { () }
+  let (md, sm) = (comma_tokens::space_md, comma_tokens::space_sm)
+  match cell {
+    NotebookCell::CellMarkdown(words) => notebook_row(parent, empty, fn(b : view::View) { notebook_markdown(b, m, words) })
+    NotebookCell::CellRaw(words) =>
+      notebook_row(parent, empty, fn(b : view::View) {
+        let _ = b.box(fn(raw : view::View) -> Unit {
+          let _ = raw.min_width(view::Live::Is(Some(0.0))).padding(comma_ui::inside_border(raw, md, sm, md, sm))
+          comma_ui::face(raw, fn() { comma_tokens::radius_md }, fn() { 0L }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) })
+          let _ = raw.edge_dashed(view::Live::Is(true))
+          notebook_words(raw, words, fn() { comma_ui::colors().text_tertiary })
+        })
+      })
+    NotebookCell::CellCode(source, count, outputs) =>
+      notebook_row(parent, fn(g : view::View) {
+        // (beside the first line of its source; "In" is read, not drawn)
+        let words = "[" + count.unwrap_or("\u{a0}") + "]"
+        let _ = g.box(fn(n : view::View) -> Unit {
+          let _ = n.margin(view::Live::Is((0.0, sm, 0.0, 0.0))).height(view::Live::Is(Some(comma_tokens::type_small.line))).lies_along(view::Live::Is(view::Lies::Middle)).says(view::Live::Is(Some(view::said(view::Role::Text, label="In " + words))))
+          let _ = n.box(fn(w : view::View) -> Unit {
+            let _ = w.words_runs(view::Live::Is([text::Run::{ ..text::plain(words), mono: true }]), look=comma_ui::words_in(comma_tokens::type_mini, tabular=true)).ink(view::Live::By(fn() { let c = comma_ui::colors(); if count is Some(_) { c.text_tertiary } else { c.text_quaternary } }))
+          })
+        })
+      }, fn(b : view::View) {
+        let (shown, cut) = notebook_kept(source)
+        let _ = b.box(fn(code : view::View) -> Unit {
+          let _ = code.min_width(view::Live::Is(Some(0.0))).padding(comma_ui::inside_border(code, md, sm, md, sm))
+          comma_ui::face(code, fn() { comma_tokens::radius_md }, fn() { comma_ui::colors().bg_secondary }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_secondary) })
+          if room.takes(shown) {
+            skill_source(code, "cell." + ext, shown)
+          } else {
+            notebook_words(code, shown, fn() { comma_ui::colors().text_secondary }, role=comma_tokens::type_small)
+          }
+        })
+        if cut {
+          text_cut_note(b)
+        }
+        if outputs.length() > 0 {
+          let _ = b.box(fn(outs : view::View) -> Unit {
+            let _ = outs.min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(sm)).padding(view::Live::Is((md, 0.0, md, 0.0)))
+            for o in outputs {
+              notebook_output_node(outs, m, o)
+            }
+          })
+        }
+      })
+  }
+}
+
+///|
+/// The notebook of the bytes `data` in `parent`, which takes the height it is given where the notebook has no cells and
+/// says so in its middle; where more cells are left out, that said over it, held at the top of what scrolls it; where it
+/// is no notebook, that said.
+pub fn notebook_node(parent : view::View, m : comma_app_state::AppModel, name : String, data : Bytes) -> Unit {
+  let _ = parent.grow(view::Live::Is(1.0))
+  match notebook_read(comma_app_state::file_text(data)) {
+    None => { let _ = preview_message_node(parent, msg("file_preview_failed"), alert=true) }
+    Some(nb) => {
+      let xl = comma_tokens::space_xl
+      let _ = parent.box(fn(room : view::View) -> Unit {
+        let _ = room.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).padding(view::Live::Is((comma_tokens::space_md, xl, xl, xl)))
+        let _ = room.box(fn(col : view::View) -> Unit {
+          let _ = col.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(xl)).says(view::Live::Is(Some(view::said(view::Role::Group, label="notebook:" + name))))
+          let _ = ui::words_picked(col)
+          if nb.cells.length() == 0 {
+            let _ = preview_message_node(col, msg("file_preview_notebook_empty"))
+          }
+          let code = CodeRoom::{ lines: notebook_lines_max, bytes: notebook_colored_max }
+          for c in nb.cells {
+            notebook_cell_node(col, m, c, nb.extension, code)
+          }
+        })
+      })
+      if nb.cut {
+        // (made after the cells and laid out before them: what scrolls under it is drawn under it)
+        let count = nb.cells.length()
+        let _ = preview_notice_node(parent, fn() { msg("file_preview_notebook_truncated", args=[("count", "\{count}")]) }).order(view::Live::Is(-1)).sticky(view::Live::Is(Some(0.0)))
+      }
+    }
+  }
+}

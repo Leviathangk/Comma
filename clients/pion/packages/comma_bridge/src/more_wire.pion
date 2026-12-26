@@ -26,6 +26,8 @@ struct MoreWire {
   mut chat_ver : Int
   mut public_ver : Int
   mut files_for : String
+  // Each conversation shown and its last message as it was last looked at for documents that came.
+  mut docs_since : Array[(String, Int64)]
   mut channels : comma_app_state::ChannelsFeed
   mut team : comma_app_state::TeamFeed
   mut invitations : Array[comma_app_state::TeamInvitationRow]
@@ -80,11 +82,16 @@ struct MoreWire {
   // Chat files the host writes to Downloads as they arrive (`DownloadMedia`), until each is said done or failed (media
   // key, file name).
   streaming : Array[(String, String)]
-  // Chat files being saved to be copied (`CopyChatFile`), by media key, or opened (`OpenChatFile`): media key,
-  // application, whether a failure is said; those of them no Download asked for too, which say nothing of being saved;
-  // and where each one copied or opened was saved, so a copy or an open again reuses it.
-  copying : Array[String]
-  opening : Array[(String, String, Bool)]
+  // Chat files being saved to be copied, by media key and whether as a Task's file (`CopyTaskFile`) or not
+  // (`CopyChatFile`), or opened (`OpenChatFile`): media key, file name, application, whether a Task's file; those of
+  // them no Download asked for too, which say nothing of being saved; and where each one copied or opened was saved, so
+  // a copy or an open again reuses it.
+  copying : Array[(String, Bool)]
+  opening : Array[(String, String, String, Bool)]
+  // Those saved and handed to the host, until it says how each ended (`Bridge::saved_file_opened`), and the number of the
+  // last (never one of an account before).
+  handed : Array[HandedFile]
+  mut handed_seq : Int
   quiet : Array[String]
   copies : Map[String, String]
   // The one of them the download notice says how far it got (the last begun: its key), and what it said last.
@@ -94,6 +101,10 @@ struct MoreWire {
   mut targets_seen : Option[Array[comma_app_state::CollabTarget]]
   // The files the Chat Sidebar's annotations sent so far: each upload's key made of it.
   mut inspection_serial : Int
+  // Makes camera photos JPEGs, then attaches them to the thread (`Bridge::on_camera_photos`).
+  mut photo_maker : Option[(String, Array[(String, Bytes)]) -> Unit]
+  // Makes a camera photo a message already holds a JPEG (`Bridge::on_held_photos`).
+  mut held_photo_maker : Option[(HeldPhoto) -> Unit]
   // The `@` menu's Slack directory, the channel whose list is open and who is in it, and its Drive's state, each as
   // last given.
   mut slack : (Array[comma_app_state::SlackChannelRow], Array[comma_app_state::SlackPersonRow])
@@ -118,8 +129,11 @@ struct MoreWire {
   media : Array[(String, comma_app_state::MediaState)]
   // The parts players asked for (media key, offset, whether the core was seen reading it), until each is told.
   spans : Array[(String, Int64, Bool)]
-  // In-flight ranged reads for standalone HTML chat attachments (8 MiB spans up to 10 MiB, matching Electron `wholeFile.ts`).
-  ranged_html : Array[RangedHtmlRead]
+  // The chat files being read in parts for their previews (`comma_app_state::preview_read`), as `wholeFile.ts`,
+  // `readPrefix.ts` and `archive.ts` read them.
+  parts : Array[PartRead]
+  // The chat files read whole to be saved while their preview holds a part of them (media keys): never told as media.
+  saving_whole : Array[String]
   // The sends and changes followed (key, the core's key), each as last given.
   changes : Array[(String, String, String)]
   // A message sent into a Task together that is started for it: (the start's key, the dialog's, the conversation
@@ -155,11 +169,16 @@ struct MoreWire {
   mut participant_status_seen : Option[comma_app_state::ParticipantStatusFeed]
   // The shown threads' history boundaries and their sends the core no longer holds, as last told the model.
   mut boundaries : Option[Array[String]]
+  // The words each Task shown was delegated for, as last told the model.
+  mut origins : Array[(String, Array[comma_app_state::Message])]
   mut send_missing : Option[Array[(String, Array[(String, String)])]]
   mut context_serial : Int
   mut lives_seen : Array[comma_app_state::ChatLive]
+  mut lines_seen : Array[comma_app_state::TaskLine]
   mut task_participants_seen : Array[comma_app_state::TaskParticipantRow]
   mut plugin_detail_for : String
+  // The plugin whose page Team › Plugins shows, over whatever page is behind it ("" none).
+  mut team_plugin : String
   mut plugin_detail_ver : Int
   mut plugin_detail_seen : Option[comma_app_state::PluginDetailFeed]
   mut plugin_install_ver : Int
@@ -204,6 +223,7 @@ fn MoreWire::new() -> MoreWire {
     back_seen: 0,
     public_ver: -1,
     files_for: "",
+    docs_since: [],
     channels: comma_app_state::channels_none,
     team: comma_app_state::team_none,
     invitations: [],
@@ -246,12 +266,16 @@ fn MoreWire::new() -> MoreWire {
     streaming: [],
     copying: [],
     opening: [],
+    handed: [],
+    handed_seq: 0,
     quiet: [],
     copies: Map::new(),
     progress_for: "",
     progress_said: "",
     targets_seen: None,
     inspection_serial: 0,
+    photo_maker: None,
+    held_photo_maker: None,
     slack: ([], []),
     slack_channel: "",
     slack_members: ("", []),
@@ -269,7 +293,8 @@ fn MoreWire::new() -> MoreWire {
     shares: [],
     media: [],
     spans: [],
-    ranged_html: [],
+    parts: [],
+    saving_whole: [],
     changes: [],
     forward_new: [],
     forward_from: ("", "", ""),
@@ -293,11 +318,14 @@ fn MoreWire::new() -> MoreWire {
     preview_history_seen: None,
     participant_status_seen: None,
     boundaries: None,
+    origins: [],
     send_missing: None,
     context_serial: 0,
     lives_seen: [],
+    lines_seen: [],
     task_participants_seen: [],
     plugin_detail_for: "",
+    team_plugin: "",
     plugin_detail_ver: -1,
     plugin_detail_seen: None,
     plugin_install_ver: -1,
@@ -325,6 +353,17 @@ fn MoreWire::new() -> MoreWire {
   }
 }
 
+// A chat file saved and handed to the host's Open in: the ask's number, its media key, file name, application, whether it
+// is a Task's file, where it was saved.
+struct HandedFile {
+  ask : Int
+  key : String
+  name : String
+  app : String
+  task : Bool
+  path : String
+}
+
 // Another account or workspace: what was read under the one before is let go (the model forgets its own).
 fn MoreWire::forget(self : MoreWire) -> Unit {
   self.conn_ver = -1
@@ -332,6 +371,7 @@ fn MoreWire::forget(self : MoreWire) -> Unit {
   self.docs_group = ""
   self.chat_ver = -1
   self.files_for = ""
+  self.docs_since = []
   self.files = []
   self.replies_for = ""
   self.replies = []
@@ -344,6 +384,7 @@ fn MoreWire::forget(self : MoreWire) -> Unit {
   self.streaming.clear()
   self.copying.clear()
   self.opening.clear()
+  self.handed.clear()
   self.quiet.clear()
   self.copies.clear()
   self.progress_for = ""
@@ -396,7 +437,8 @@ fn MoreWire::forget(self : MoreWire) -> Unit {
   self.roster = []
   self.shares.clear()
   self.media.clear()
-  self.ranged_html.clear()
+  self.parts.clear()
+  self.saving_whole.clear()
   self.changes.clear()
   self.slug = ""
   self.team_open = ""
@@ -414,8 +456,10 @@ fn MoreWire::forget(self : MoreWire) -> Unit {
   self.preview_history_seen = None
   self.participant_status_seen = None
   self.boundaries = None
+  self.origins = []
   self.send_missing = None
   self.lives_seen = []
+  self.lines_seen = []
   self.task_participants_seen = []
   self.plugin_detail_for = ""
   self.plugin_detail_ver = -1
@@ -694,31 +738,42 @@ fn Bridge::more_effect(self : Bridge, c : comma_app_state::MoreCmd) -> Unit {
       team(comma_core::TeamCmd::CreateSystemFile(p))
     }
     comma_app_state::MoreCmd::DeleteSystemFile(p, hash) => team(comma_core::TeamCmd::DeleteSystemFile(p, hash))
-    comma_app_state::MoreCmd::CancelStationPreview(key) => {
-      if self.media_source(key) is Some(src) {
-        chat(comma_core::ChatMoreCmd::CancelStationPreview(src))
-        let held = x.media.copy()
-        x.media.clear()
-        for m in held { if m.0 != key || m.1 != comma_app_state::MediaState::MediaAsked { x.media.push(m) } }
+    comma_app_state::MoreCmd::CancelPreview(key) => {
+      // (a file read in parts: the part under way is stopped and no other asked)
+      for i, r in x.parts {
+        if r.key == key {
+          let _ = x.parts.remove(i)
+          if !self.span_wanted(r.src, r.at()) {
+            chat(comma_core::ChatMoreCmd::ForgetMediaRange(r.src, r.at()))
+          }
+          break
+        }
+      }
+      // (a save's own read of the whole file goes on)
+      let mut saved = false
+      for d in x.pending_downloads {
+        if d.0 == key { saved = true }
+      }
+      if !saved && self.media_source(key) is Some(src) {
+        // (all of a station's reads of the file: not while a player or a card waits for one)
+        if !self.spans_wanted(src) { chat(comma_core::ChatMoreCmd::CancelStationPreview(src)) }
+        if !(x.media_now(key) is Some(comma_app_state::MediaState::MediaHere(_, _))) { x.media_forgot(key) }
       }
     }
     comma_app_state::MoreCmd::LoadMedia(key) =>
       match self.media_source(key) {
         Some(src) =>
-          match self.html_chat_file_meta(key) {
-            Some((mime, size)) => {
-              let max = comma_app_state::html_preview_max_bytes.to_int64()
-              if size > max {
+          match self.parted_file(key) {
+            Some((name, mime, size, how)) =>
+              if how is comma_app_state::PreviewRead::WholeUpTo(most) && size > most.to_int64() {
                 self.fed(comma_app_state::MoreFeed::Media(key, comma_app_state::MediaState::MediaRefused("too_large")))
-              } else if !self.ranged_html_active(key) {
-                x.ranged_html.push(RangedHtmlRead::{ key, src, offset: 0L, total: -1L, media_type: mime, chunks: [], seen: false })
+              } else if !self.reads_parts(key) {
+                let read = PartRead::new(key, src, name, mime, how)
+                x.parts.push(read)
                 self.fed(comma_app_state::MoreFeed::Media(key, comma_app_state::MediaState::MediaAsked))
-                chat(comma_core::ChatMoreCmd::LoadMediaRange(src, 0L, HTML_RANGE_CHUNK))
+                chat(read.ask())
               }
-            }
-            None => {
-              self.read_media(key, src)
-            }
+            None => self.read_media(key, src)
           }
         None => self.fed(comma_app_state::MoreFeed::Media(key, comma_app_state::MediaState::MediaRefused("unknown")))
       }
@@ -746,39 +801,36 @@ fn Bridge::more_effect(self : Bridge, c : comma_app_state::MoreCmd) -> Unit {
         None => self.fed(comma_app_state::MoreFeed::MediaSpan(key, offset, comma_app_state::SpanRead::SpanRefused("unknown")))
       }
     comma_app_state::MoreCmd::ForgetMediaSpan(_, _) => ()
-    comma_app_state::MoreCmd::CopyChatFile(key, name) =>
-      match x.copies.get(key) {
-        Some(path) =>
-          if !x.copying.contains(key) {
-            x.copying.push(key)
-            self.copy_chat_file(key, path, name)
-          }
-        None if self.media_source(key) is None => self.copy_failed()
-        None =>
-          if !x.copying.contains(key) {
-            x.copying.push(key)
-            // (one a Download is saving already is copied once it is there)
-            if signals::untracked(fn() { self.model.chat_download_of(key) }) != comma_app_state::ChatDownload::DownloadBusy {
-              x.quiet.push(key)
-              self.more_effect(comma_app_state::MoreCmd::DownloadChatFile(key, name))
-            }
-          }
+    comma_app_state::MoreCmd::CopyChatFile(key, name) => self.copy_file(key, name, false)
+    comma_app_state::MoreCmd::CopyTaskFile(key, name) => self.copy_file(key, name, true)
+    comma_app_state::MoreCmd::StopChatCopy(key) => drop_copy(x.copying, (key, false))
+    comma_app_state::MoreCmd::StopTaskFile(key) => {
+      drop_copy(x.copying, (key, true))
+      for i = x.opening.length() - 1; i >= 0; i -= 1 {
+        if x.opening[i].0 == key && x.opening[i].3 {
+          let _ = x.opening.remove(i)
+        }
       }
-    comma_app_state::MoreCmd::StopChatCopy(key) => drop_key(x.copying, key)
+      for i = x.handed.length() - 1; i >= 0; i -= 1 {
+        if x.handed[i].key == key && x.handed[i].task {
+          let _ = x.handed.remove(i)
+        }
+      }
+    }
     comma_app_state::MoreCmd::SavePicture(name, bytes) => self.save_chat_file("", name, bytes)
-    comma_app_state::MoreCmd::OpenChatFile(key, name, app, said) =>
-      if signals::untracked(fn() { self.model.file_open_of(key) }) != comma_app_state::FileOpen::OpenBusy {
-        self.fed(comma_app_state::MoreFeed::FileOpen(key, comma_app_state::FileOpen::OpenBusy))
+    comma_app_state::MoreCmd::OpenChatFile(key, name, app, task) =>
+      // (a message's card takes no press while its file is under way; a Task's file is opened each time it is asked,
+      // whatever a card of the same file is at)
+      if task || signals::untracked(fn() { self.model.file_open_of(key) }) != comma_app_state::FileOpen::OpenBusy {
+        if !task {
+          self.fed(comma_app_state::MoreFeed::FileOpen(key, comma_app_state::FileOpen::OpenBusy))
+        }
         match x.copies.get(key) {
-          Some(path) => self.open_saved(key, app, said, path)
-          None if self.media_source(key) is None => self.open_failed(key, said)
+          Some(path) => self.open_saved(key, name, app, task, path)
+          None if self.media_source(key) is None => self.open_failed(key, name, app, task)
           None => {
-            x.opening.push((key, app, said))
-            // (one a Download is saving already is opened once it is there)
-            if signals::untracked(fn() { self.model.chat_download_of(key) }) != comma_app_state::ChatDownload::DownloadBusy {
-              x.quiet.push(key)
-              self.more_effect(comma_app_state::MoreCmd::DownloadChatFile(key, name))
-            }
+            x.opening.push((key, name, app, task))
+            self.save_for_use(key, name)
           }
         }
       }
@@ -819,10 +871,10 @@ fn Bridge::more_effect(self : Bridge, c : comma_app_state::MoreCmd) -> Unit {
             }
             _ =>
               match signals::untracked(fn() { self.model.media_of(key) }) {
-                // (bytes the view already holds, an HTML file read in parts past what one read of the core takes
-                // included: saved as they are, never read again (a whole read of it is refused too_large, and would
-                // overwrite the preview showing it))
-                Some(comma_app_state::MediaState::MediaHere(bytes, _)) => self.save_chat_file(key, name, bytes)
+                // (bytes the view already holds, a file read in parts past what one read of the core takes included:
+                // saved as they are, never read again (a whole read of it is refused too_large, and would overwrite the
+                // preview showing it); never those of a preview that read a part of the file)
+                Some(comma_app_state::MediaState::MediaHere(bytes, _)) if self.preview_whole(key, bytes) => self.save_chat_file(key, name, bytes)
                 _ => {
                   let mut already = false
                   for p in x.pending_downloads {
@@ -838,6 +890,9 @@ fn Bridge::more_effect(self : Bridge, c : comma_app_state::MoreCmd) -> Unit {
                     if !x.quiet.contains(key) {
                       self.fed(comma_app_state::MoreFeed::ChatDownload(key, comma_app_state::ChatDownload::DownloadBusy))
                     }
+                  }
+                  if self.parted_file(key) is Some(_) && !x.saving_whole.contains(key) {
+                    x.saving_whole.push(key)
                   }
                   x.media_said(key, comma_app_state::MediaState::MediaAsked)
                   chat(comma_core::ChatMoreCmd::LoadMedia(src))
@@ -1068,6 +1123,11 @@ fn Bridge::more_effect(self : Bridge, c : comma_app_state::MoreCmd) -> Unit {
         }
       }
     }
+    comma_app_state::MoreCmd::HaveUploaded(files) => {
+      for f in files {
+        (self.ports.dispatch)(comma_core::CoreCmd::HaveGroupFile(f.0, f.1))
+      }
+    }
     comma_app_state::MoreCmd::RemoveAttachment(key) => self.remove_attachment(key)
     comma_app_state::MoreCmd::RetryAttachment(key) => self.retry_attachment(key)
     comma_app_state::MoreCmd::SetDraft(thread, words) => (self.ports.dispatch)(comma_core::CoreCmd::SetComposer(self.draft_key(thread), words))
@@ -1098,7 +1158,7 @@ fn Bridge::more_effect(self : Bridge, c : comma_app_state::MoreCmd) -> Unit {
     comma_app_state::MoreCmd::RecordMeetingManual | comma_app_state::MoreCmd::RecordMeetingFor(_, _) |
     comma_app_state::MoreCmd::StopMeeting | comma_app_state::MoreCmd::PauseMeeting(_) | comma_app_state::MoreCmd::RetryMeeting |
     comma_app_state::MoreCmd::DiscardMeeting | comma_app_state::MoreCmd::DismissMeeting | comma_app_state::MoreCmd::DismissMeetingFor(_) | comma_app_state::MoreCmd::OpenRecordingsFolder | comma_app_state::MoreCmd::RetryPendingSync(_, _) |
-    comma_app_state::MoreCmd::DiscardPendingSync(_) | comma_app_state::MoreCmd::ListMeetingMics | comma_app_state::MoreCmd::SelectMeetingMic(_) |
+    comma_app_state::MoreCmd::DiscardPendingSync(_) | comma_app_state::MoreCmd::AnswerMeetingResume(_, _) | comma_app_state::MoreCmd::ListMeetingMics | comma_app_state::MoreCmd::SelectMeetingMic(_) |
     comma_app_state::MoreCmd::RevealPath(_) | comma_app_state::MoreCmd::OpenPath(_) | comma_app_state::MoreCmd::OpenSavedFile(_, _, _) | comma_app_state::MoreCmd::SaveSkillMarkdown(_, _, _) | comma_app_state::MoreCmd::Relaunch => (self.shell)(comma_app_state::Effect::More(c))
     // IM guest claim: anonymous preview + authenticated redemption via comma_core.
     comma_app_state::MoreCmd::CheckClaim(token) => {
@@ -1154,6 +1214,9 @@ fn Bridge::more_effect(self : Bridge, c : comma_app_state::MoreCmd) -> Unit {
       let url = self.ports.core.config().api_base_url + comma_protocol::public_share_attachment_path(token, seq, index)
       (self.ports.open_url)(url)
     }
+    comma_app_state::MoreCmd::TeamPluginPage(plugin_id) => self.team_plugin_page(plugin_id)
+    // (the page behind Settings: read as Settings' own page goes)
+    comma_app_state::MoreCmd::OpenPluginDetail(plugin_id) if x.team_plugin != "" && plugin_id != x.team_plugin => ()
     comma_app_state::MoreCmd::OpenPluginDetail(plugin_id) => {
       x.plugin_detail_for = plugin_id
       x.plugin_detail_ver = -1
@@ -1198,6 +1261,8 @@ fn Bridge::more_effect(self : Bridge, c : comma_app_state::MoreCmd) -> Unit {
         (self.ports.dispatch)(comma_core::CoreCmd::LoadTaskPreview(g, task_id))
       }
     }
+    comma_app_state::MoreCmd::ShowTaskRef(task_id) => self.show_task_ref(task_id)
+    comma_app_state::MoreCmd::LeaveTaskRef(task_id) => self.leave_task_ref(task_id)
     comma_app_state::MoreCmd::FocusTaskPreview(slot) => {
       let resolved = match slot {
         Some((group, task_id, reveal, ver)) => {
@@ -1240,7 +1305,6 @@ fn Bridge::more_effect(self : Bridge, c : comma_app_state::MoreCmd) -> Unit {
     comma_app_state::MoreCmd::SetTaskLabels(task, labels) => (self.ports.dispatch)(comma_core::CoreCmd::SetTaskLabels(task, labels.to_imm()))
     comma_app_state::MoreCmd::SetTaskRun(task, pick) =>
     (self.ports.dispatch)(comma_core::CoreCmd::SetTaskRun(task, comma_protocol::TaskRunChoice::{ place: pick.place, device_id: pick.device_id, model_kind: pick.model_kind, model: pick.model, provider: pick.provider, effort: "" }))
-    // (what a switch may choose: the cloud's models and the still.fail devices' stations, as the New task window reads them)
     comma_app_state::MoreCmd::RequestStationRuns(station) => {
       if station == "" {
         (self.ports.dispatch)(comma_core::CoreCmd::ReadTaskMachines)
@@ -1248,10 +1312,8 @@ fn Bridge::more_effect(self : Bridge, c : comma_app_state::MoreCmd) -> Unit {
         (self.ports.dispatch)(comma_core::CoreCmd::ReadStationProfiles("", station))
       }
     }
-    comma_app_state::MoreCmd::ReadTaskRunChoices => {
-      (self.ports.dispatch)(comma_core::CoreCmd::ReadTaskModels)
-      (self.ports.dispatch)(comma_core::CoreCmd::ListTaskDevices(TASK_DEVICES_PLUGIN))
-    }
+    // (what a switch may choose: Comma's models here; the computers are read while they show, `WatchTaskRuns`)
+    comma_app_state::MoreCmd::ReadTaskRunChoices => (self.ports.dispatch)(comma_core::CoreCmd::ReadTaskModels)
     // (the Task Feed: task_feed.pion)
     comma_app_state::MoreCmd::FeedShow(_) | comma_app_state::MoreCmd::FeedHide | comma_app_state::MoreCmd::FeedRefresh | comma_app_state::MoreCmd::FeedLoadMore | comma_app_state::MoreCmd::FeedMarkSeen(_) | comma_app_state::MoreCmd::FeedAccept(_, _, _) | comma_app_state::MoreCmd::FeedReply(_, _, _) => self.task_feed_effect(c)
     // (a Task's work beside its conversation: task_work.pion)
@@ -1326,7 +1388,26 @@ fn Bridge::forward_source(self : Bridge, m : String) -> Option[(String, String)]
   self.conv_of_message(m)
 }
 
-// (the shown conversation a message is in, as (group, conversation))
+// (what each Task shown, the route's and those beside it, was delegated for, as rows of the conversation it was said in)
+fn Bridge::task_origins_shown(self : Bridge) -> Array[(String, comma_core::TaskOrigin, Array[comma_core::ChatRow])] {
+  let out : Array[(String, comma_core::TaskOrigin, Array[comma_core::ChatRow])] = []
+  let tasks : Array[String] = if self.open_conv != "" { [self.open_conv] } else { [] }
+  for c in self.wire.work.sides { if !tasks.contains(c.task) { tasks.push(c.task) } }
+  for t in tasks {
+    match self.ports.core.task_origin(t) {
+      Some(o) => {
+        let rows : Array[comma_core::ChatRow] = []
+        for m in o.messages { rows.push(comma_core::ChatRow::Message(m)) }
+        out.push((t, o, rows))
+      }
+      None => ()
+    }
+  }
+  out
+}
+
+// (the shown conversation a message is in, as (group, conversation); the words a shown Task was delegated for, the one
+// they were said in)
 fn Bridge::conv_of_message(self : Bridge, message : String) -> Option[(String, String)] {
   for c in self.shown_chat_convs() {
     for r in c.2.rows {
@@ -1335,6 +1416,9 @@ fn Bridge::conv_of_message(self : Bridge, message : String) -> Option[(String, S
         _ => ()
       }
     }
+  }
+  for o in self.task_origins_shown() {
+    for m in o.1.messages { if m.message_id == message { return Some((o.1.group_id, o.1.conversation_id)) } }
   }
   None
 }
@@ -1359,24 +1443,150 @@ fn Bridge::drafts_from_core(self : Bridge) -> Array[(String, String)] {
   out
 }
 
-// Chunk size for ranged HTML preview reads (8 MiB, matching Electron `wholeFile.ts` `readChunk`).
-let HTML_RANGE_CHUNK : Int64 = 8388608L
+// The most one part of a file asks for (`wholeFile.ts` `readChunk`: 8 MB).
+let PART_READ_MAX : Int64 = 8388608L
 
-struct RangedHtmlRead {
+// A chat file being read in parts for its preview: one piece of it after another (`from`, `want` bytes; -1: to the
+// file's end, not known yet), each piece in parts of at most `PART_READ_MAX`.
+struct PartRead {
   key : String
   src : comma_protocol::FileSource
-  mut offset : Int64
+  name : String
+  how : comma_app_state::PreviewRead
+  mut from : Int64
+  mut want : Int64
+  mut got : Int64
   mut total : Int64
   mut media_type : String
   chunks : Array[Bytes]
-  // Whether the core was seen reading the part asked now.
-  mut seen : Bool
+  // (an archive: whether its first bytes were looked at, and its directory's reader where it is a ZIP)
+  mut probed : Bool
+  mut zip : Option[comma_app::ZipReader]
+}
+
+// (the core keeps one read of a file from one offset, for all who ask it: a player or a card (`spans`), and a preview
+// (`parts`). The first to be done with it leaves it while the other waits)
+fn Bridge::span_wanted(self : Bridge, src : comma_protocol::FileSource, offset : Int64) -> Bool {
+  for f in self.wire.spans {
+    if f.1 == offset && self.media_source(f.0) is Some(s) && comma_protocol::file_source_key(s) == comma_protocol::file_source_key(src) {
+      return true
+    }
+  }
+  false
+}
+
+fn Bridge::spans_wanted(self : Bridge, src : comma_protocol::FileSource) -> Bool {
+  for f in self.wire.spans {
+    if self.media_source(f.0) is Some(s) && comma_protocol::file_source_key(s) == comma_protocol::file_source_key(src) {
+      return true
+    }
+  }
+  false
+}
+
+fn Bridge::part_wanted(self : Bridge, src : comma_protocol::FileSource, offset : Int64) -> Bool {
+  for r in self.wire.parts {
+    if r.at() == offset && comma_protocol::file_source_key(r.src) == comma_protocol::file_source_key(src) {
+      return true
+    }
+  }
+  false
+}
+
+// What a part read comes to: the next part asked, or how the file is told.
+enum PartStep {
+  PartAsks
+  PartTold(comma_app_state::MediaState)
+}
+
+fn PartRead::new(key : String, src : comma_protocol::FileSource, name : String, media_type : String, how : comma_app_state::PreviewRead) -> PartRead {
+  let want = match how {
+    comma_app_state::PreviewRead::HeadOf(most) => most.to_int64()
+    // (its first bytes say whether it is a ZIP, and the answer how long it is)
+    comma_app_state::PreviewRead::ArchiveListing => 4L
+    _ => -1L
+  }
+  PartRead::{ key, src, name, how, from: 0L, want, got: 0L, total: -1L, media_type, chunks: [], probed: false, zip: None }
+}
+
+fn PartRead::at(self : PartRead) -> Int64 {
+  self.from + self.got
+}
+
+fn PartRead::ask(self : PartRead) -> comma_core::ChatMoreCmd {
+  let left = self.want - self.got
+  comma_core::ChatMoreCmd::LoadMediaRange(self.src, self.at(), if self.want < 0L || left > PART_READ_MAX { PART_READ_MAX } else { left })
+}
+
+// (the piece of `want` bytes from `from` is next)
+fn PartRead::turn(self : PartRead, from : Int64, want : Int64) -> PartStep {
+  self.from = from
+  self.want = want
+  self.got = 0L
+  self.chunks.clear()
+  PartStep::PartAsks
+}
+
+fn PartRead::refused(self : PartRead, why : String) -> PartStep {
+  PartStep::PartTold(comma_app_state::MediaState::MediaRefused(why))
+}
+
+// (the part asked last is `span`)
+fn PartRead::took(self : PartRead, span : comma_protocol::FileSpan) -> PartStep {
+  if span.media_type != "" {
+    self.media_type = span.media_type
+  }
+  if self.total < 0L {
+    self.total = span.size
+  }
+  if self.how is comma_app_state::PreviewRead::WholeUpTo(most) && self.total > most.to_int64() {
+    return self.refused("too_large")
+  }
+  let rest = self.total - self.from
+  if self.want < 0L || self.want > rest {
+    self.want = if rest > 0L { rest } else { 0L }
+  }
+  let room = self.want - self.got
+  let take = if span.bytes.length().to_int64() > room { room.to_int() } else { span.bytes.length() }
+  if take > 0 {
+    self.chunks.push(if take == span.bytes.length() { span.bytes } else { span.bytes.slice(0, take) })
+    self.got = self.got + take.to_int64()
+  }
+  if self.got < self.want {
+    return if take == 0 { self.refused("failed") } else { PartStep::PartAsks }
+  }
+  let piece = concat_bytes(self.chunks)
+  if self.how is comma_app_state::PreviewRead::ArchiveListing {
+    if !self.probed {
+      self.probed = true
+      if comma_app::archive_is_zip(self.name, self.media_type, piece) {
+        let z = comma_app::ZipReader::new(self.total)
+        self.zip = Some(z)
+        return self.lists(z, Bytes::new(0))
+      }
+      if self.total > comma_app_state::preview_archive_max.to_int64() {
+        return self.refused("too_large")
+      }
+      return self.turn(0L, self.total)
+    }
+    match self.zip {
+      Some(z) => return self.lists(z, piece)
+      None => ()
+    }
+  }
+  PartStep::PartTold(comma_app_state::MediaState::MediaHere(piece, self.media_type))
+}
+
+// (the ZIP's directory, `piece` just read of it: more of it, or all that its preview takes)
+fn PartRead::lists(self : PartRead, z : comma_app::ZipReader, piece : Bytes) -> PartStep {
+  match z.next(piece) {
+    comma_app::ZipStep::ZipReads(from, want) => self.turn(from, want)
+    comma_app::ZipStep::ZipListed(count, cd) => PartStep::PartTold(comma_app_state::MediaState::MediaHere(comma_app::zip_of_directory(count, cd), self.media_type))
+    comma_app::ZipStep::ZipRefused(why) => self.refused(if why == comma_app::ArchiveError::ArchiveTooLarge { "too_large" } else { "failed" })
+  }
 }
 
 fn concat_bytes(chunks : Array[Bytes]) -> Bytes {
-  if chunks.length() == 0 {
-    return Bytes::new(0)
-  }
   if chunks.length() == 1 {
     return chunks[0]
   }
@@ -1387,40 +1597,61 @@ fn concat_bytes(chunks : Array[Bytes]) -> Bytes {
   let out = Bytes::new(total)
   let mut dst = 0
   for c in chunks {
-    for i in 0..<c.length() {
-      out[dst + i] = c[i]
-    }
+    c.blit_to(out, 0, dst, c.length())
     dst += c.length()
   }
   out
 }
 
-fn Bridge::html_chat_file_meta(self : Bridge, key : String) -> Option[(String, Int64)] {
+// (the chat file of media key `key`: its name, its type, its size, 0 not known)
+fn Bridge::chat_file_said(self : Bridge, key : String) -> Option[(String, String, Int64)] {
   for f in self.wire.files {
-    if comma_app_state::chat_file_key(f) == key && f.index >= 0 && comma_app_state::is_html_preview(f.name, f.mime) {
-      return Some((f.mime, f.size))
+    if comma_app_state::chat_file_key(f) == key {
+      return Some((f.name, f.mime, f.size))
     }
   }
   for c in self.wire.work.sides {
     for f in c.files {
-      if comma_app_state::chat_file_key(f) == key && f.index >= 0 && comma_app_state::is_html_preview(f.name, f.mime) {
-        return Some((f.mime, f.size))
+      if comma_app_state::chat_file_key(f) == key {
+        return Some((f.name, f.mime, f.size))
       }
     }
   }
   for t in self.work_shown() {
     for f in self.ports.core.task_edit(t).files {
-      let mime = f.mime_type.unwrap_or("")
-      if comma_app_state::task_file_key(f.message_id, f.index.to_int()) == key && comma_app_state::is_html_preview(f.file_name, mime) {
-        return Some((mime, f.size))
+      if comma_app_state::task_file_key(f.message_id, f.index.to_int()) == key {
+        return Some((f.file_name, f.mime_type.unwrap_or(""), f.size))
       }
     }
   }
-  None
+  match signals::untracked(fn() { self.model.previewed_file(key) }) {
+    Some(f) => Some((f.name, f.mime, f.size))
+    None => None
+  }
 }
 
-fn Bridge::ranged_html_active(self : Bridge, key : String) -> Bool {
-  for r in self.wire.ranged_html {
+// (that file where its preview reads it in parts, and how; None: read at once)
+fn Bridge::parted_file(self : Bridge, key : String) -> Option[(String, String, Int64, comma_app_state::PreviewRead)] {
+  match self.chat_file_said(key) {
+    Some((name, mime, size)) =>
+      match comma_app_state::preview_read(name, mime, size) {
+        comma_app_state::PreviewRead::OneRead => None
+        how => Some((name, mime, size, how))
+      }
+    None => None
+  }
+}
+
+// (whether what the preview of `key` holds is the whole file)
+fn Bridge::preview_whole(self : Bridge, key : String, bytes : Bytes) -> Bool {
+  match self.chat_file_said(key) {
+    Some((name, mime, size)) => comma_app_state::preview_holds_whole(name, mime, size, bytes)
+    None => true
+  }
+}
+
+fn Bridge::reads_parts(self : Bridge, key : String) -> Bool {
+  for r in self.wire.parts {
     if r.key == key {
       return true
     }
@@ -1470,8 +1701,13 @@ fn Bridge::saved_for_use(self : Bridge, key : String, name : String, r : Result[
   let x = self.wire
   let said = !x.quiet.contains(key)
   drop_key(x.quiet, key)
-  let copied = x.copying.contains(key)
-  let opened : Array[(String, String, Bool)] = []
+  let copied : Array[Bool] = []
+  for c in x.copying {
+    if c.0 == key {
+      copied.push(c.1)
+    }
+  }
+  let opened : Array[(String, String, String, Bool)] = []
   for i = x.opening.length() - 1; i >= 0; i -= 1 {
     if x.opening[i].0 == key {
       opened.push(x.opening.remove(i))
@@ -1479,43 +1715,118 @@ fn Bridge::saved_for_use(self : Bridge, key : String, name : String, r : Result[
   }
   match r {
     Ok(path) => {
-      if copied || opened.length() > 0 || !said {
+      if copied.length() > 0 || opened.length() > 0 || !said {
         x.copies.set(key, path)
       }
-      if copied {
-        self.copy_chat_file(key, path, name)
+      for task in copied {
+        self.copy_chat_file(key, path, task)
       }
       for o in opened {
-        self.open_saved(key, o.1, o.2, path)
+        self.open_saved(key, o.1, o.2, o.3, path)
       }
     }
     Err(_) => {
-      if copied {
-        drop_key(x.copying, key)
-        self.copy_failed()
+      for task in copied {
+        drop_copy(x.copying, (key, task))
+        self.copy_failed(task~)
       }
       for o in opened {
-        self.open_failed(key, o.2)
+        self.open_failed(key, o.1, o.2, o.3)
       }
     }
   }
   said
 }
 
-// (the saved file handed to the host, which tells at once whether the system took it; one it did not is saved anew the
-// next time)
-fn Bridge::open_saved(self : Bridge, key : String, app : String, said : Bool, path : String) -> Unit {
-  (self.shell)(comma_app_state::Effect::More(comma_app_state::MoreCmd::OpenSavedFile(key, path, app)))
-  if signals::untracked(fn() { self.model.file_open_of(key) }) != comma_app_state::FileOpen::OpenIdle {
-    self.wire.copies.remove(key)
-    self.open_failed(key, said)
+fn drop_copy(xs : Array[(String, Bool)], c : (String, Bool)) -> Unit {
+  for i, x in xs {
+    if x == c {
+      let _ = xs.remove(i)
+      break
+    }
   }
 }
 
-fn Bridge::open_failed(self : Bridge, key : String, said : Bool) -> Unit {
-  self.fed(comma_app_state::MoreFeed::FileOpen(key, comma_app_state::FileOpen::OpenFailed))
-  if said {
-    self.model.say("", said="file_download_open_failed_title", tone=comma_app_state::NoticeTone::NoticeFailed, key="task-file-action-failed")
+// (file `key` saved to Downloads for a copy or an open waiting for it, nothing said of the save; one being saved
+// already, by a Download, a copy or an open, is not asked for again)
+fn Bridge::save_for_use(self : Bridge, key : String, name : String) -> Unit {
+  let x = self.wire
+  for d in x.streaming {
+    if d.0 == key {
+      return
+    }
+  }
+  for d in x.pending_downloads {
+    if d.0 == key {
+      return
+    }
+  }
+  x.quiet.push(key)
+  self.more_effect(comma_app_state::MoreCmd::DownloadChatFile(key, name))
+}
+
+// (fileClipboard.ts `copySavedFile`; `task`: its `kind` "file", a Task's file, else a video's)
+fn Bridge::copy_file(self : Bridge, key : String, name : String, task : Bool) -> Unit {
+  let x = self.wire
+  if x.copying.contains((key, task)) {
+    return
+  }
+  match x.copies.get(key) {
+    Some(path) => {
+      x.copying.push((key, task))
+      self.copy_chat_file(key, path, task)
+    }
+    None if self.media_source(key) is None => self.copy_failed(task~)
+    None => {
+      x.copying.push((key, task))
+      self.save_for_use(key, name)
+    }
+  }
+}
+
+// (the saved file handed to the host, which tells once the system answered: `saved_file_opened`)
+fn Bridge::open_saved(self : Bridge, key : String, name : String, app : String, task : Bool, path : String) -> Unit {
+  let x = self.wire
+  x.handed_seq += 1
+  let ask = x.handed_seq
+  x.handed.push(HandedFile::{ ask, key, name, app, task, path })
+  (self.shell)(comma_app_state::Effect::More(comma_app_state::MoreCmd::OpenSavedFile(ask, path, app)))
+  // (no host shell to open it)
+  if !self.surf.has_shell {
+    self.saved_file_opened(ask, false)
+  }
+}
+
+///|
+/// The host's answer to `MoreCmd::OpenSavedFile` number `ask`: whether the system took the file. One it did not is saved
+/// anew the next time (fileOpenActions.ts `run`). What another account asked, or a Task's panel closed since
+/// (`StopTaskFile`), is told nothing; what a message's card says is a card's own open alone.
+pub fn Bridge::saved_file_opened(self : Bridge, ask : Int, took : Bool) -> Unit {
+  let x = self.wire
+  for i, h in x.handed {
+    if h.ask == ask {
+      let _ = x.handed.remove(i)
+      if !took {
+        if x.copies.get(h.key) == Some(h.path) {
+          x.copies.remove(h.key)
+        }
+        self.open_failed(h.key, h.name, h.app, h.task)
+      } else if !h.task {
+        self.fed(comma_app_state::MoreFeed::FileOpen(h.key, comma_app_state::FileOpen::OpenIdle))
+      }
+      return
+    }
+  }
+}
+
+// (a Task's file: TaskFileMenu.tsx `failed`, under its one key; one not shown in Finder as a save that failed)
+fn Bridge::open_failed(self : Bridge, key : String, name : String, app : String, task : Bool) -> Unit {
+  if !task {
+    self.fed(comma_app_state::MoreFeed::FileOpen(key, comma_app_state::FileOpen::OpenFailed))
+  } else if app == "" {
+    self.model.say("", said="file_download_failed_title", detail=comma_app::msg("file_download_failed_description", args=[("fileName", name)]), tone=comma_app_state::NoticeTone::NoticeFailed, key=TASK_FILE_FAILED)
+  } else {
+    self.model.say("", said="file_download_open_failed_title", tone=comma_app_state::NoticeTone::NoticeFailed, key=TASK_FILE_FAILED)
   }
 }
 
@@ -1619,6 +1930,20 @@ fn Bridge::media_source(self : Bridge, input : String) -> Option[comma_protocol:
     for o in self.ports.core.repo_picker().owners {
       match o.avatar_ref {
         Some(r) if r != "" && key == "repo-avatar:" + r => return Some(comma_protocol::FileSource::LinkPreviewAvatar(r))
+        _ => ()
+      }
+    }
+    return None
+  }
+  // (someone a previewed link names: only while that preview is shown)
+  if key.starts_with("link-avatar:") {
+    for l in self.model.more.work.links.get() {
+      match l.1 {
+        comma_app_state::LinkView::LinkPreview(p) =>
+          match comma_app_state::link_preview_person(p) {
+            Some(who) if comma_app_state::link_avatar_key(who) == key => return Some(comma_protocol::FileSource::LinkPreviewAvatar(who.avatar_ref))
+            _ => ()
+          }
         _ => ()
       }
     }
@@ -1778,6 +2103,15 @@ fn media_wire_bytes(st : comma_app_state::MediaState) -> Int {
   }
 }
 
+fn MoreWire::media_forgot(self : MoreWire, key : String) -> Unit {
+  for i, m in self.media {
+    if m.0 == key {
+      let _ = self.media.remove(i)
+      return
+    }
+  }
+}
+
 fn MoreWire::media_said(self : MoreWire, key : String, st : comma_app_state::MediaState) -> Unit {
   let next : Array[(String, comma_app_state::MediaState)] = []
   for m in self.media {
@@ -1832,6 +2166,7 @@ fn forward_words(msgs : Array[comma_app_state::Message], id : String) -> (String
         match p {
           comma_app_state::Part::Said(w) | comma_app_state::Part::Markdown(w) => words = if words == "" { w } else { words + "\n\n" + w }
           comma_app_state::Part::CopyBody(_) => ()
+          comma_app_state::Part::Pieces(alone, _) => words = alone
           _ => plain = false
         }
       }
@@ -2856,10 +3191,13 @@ fn block_size_of(block : json::Json) -> Int64 {
 // The files the active conversation's messages carry: both structured `image`/`file`/`local_file` blocks AND
 // workspace/local files parsed out of user messages (`Attached files in your workspace:` / `Attached local files...`).
 fn chat_files_of_view(v : comma_core::ChatView) -> Array[comma_app_state::ChatFile] {
-  let out : Array[comma_app_state::ChatFile] = []
   // (a station-hosted Task's files are its station's: `comma_protocol::attachment_owner`)
-  let hosted = v.hosted
-  for r in v.rows {
+  chat_files_of_rows(v.rows, v.hosted)
+}
+
+fn chat_files_of_rows(rows : Array[comma_core::ChatRow], hosted : Bool) -> Array[comma_app_state::ChatFile] {
+  let out : Array[comma_app_state::ChatFile] = []
+  for r in rows {
     match r {
       comma_core::ChatRow::Message(msg) => {
         if msg.is_hidden_in_chat() {
@@ -3207,18 +3545,81 @@ fn Bridge::panel_dismissals_from_core(self : Bridge) -> Unit {
     self.task_runs_from = self.tasks_seen
     let runs : Array[(String, Int64)] = []
     for t in self.tasks_seen {
-      let at = match t.run_started_at {
-        Some(x) => Some(x)
-        None => if t.station_host is Some(_) { t.updated_at } else { None }
-      }
-      match at {
-        // (`normalizeUnixTimestampMs`: seconds below 1e12 read as seconds)
-        Some(x) => runs.push((t.id, if x < 1.0e12 { (x * 1000.0).to_int64() } else { x.to_int64() }))
+      match run_started_ms(t) {
+        Some(at) => runs.push((t.id, at))
         None => ()
       }
     }
     self.fed(comma_app_state::MoreFeed::TaskRuns(runs))
   }
+}
+
+// (when `t`'s latest run started, as the server or, a station's chat, its last change says it; Unix ms, None not known)
+fn run_started_ms(t : comma_protocol::TaskConversation) -> Option[Int64] {
+  let at = match t.run_started_at {
+    Some(x) => Some(x)
+    None => if t.station_host is Some(_) { t.updated_at } else { None }
+  }
+  match at {
+    // (`normalizeUnixTimestampMs`: seconds below 1e12 read as seconds)
+    Some(x) => Some(if x < 1.0e12 { (x * 1000.0).to_int64() } else { x.to_int64() })
+    None => None
+  }
+}
+
+// What the chat Task panel needs past the list (useChatCreatedTasks.ts): the account's summaries of the Tasks messages
+// name that the list does not hold or holds older (`useTaskSummaries`), and which reviews were not seen yet. Made again
+// only as the Tasks, the summaries or the reader's marks move. An archived Task has neither.
+fn Bridge::dock_facts_from_core(self : Bridge) -> Unit {
+  let core = self.ports.core
+  let key = (self.tasks_ver, core.task_summary_version())
+  let marks = core.review_seen_marks()
+  let same_marks = match self.dock_marks_seen {
+    Some(was) => physical_equal(was, marks)
+    None => false
+  }
+  if key == self.dock_seen && same_marks {
+    return
+  }
+  self.dock_seen = key
+  self.dock_marks_seen = Some(marks)
+  let listed : Map[String, Double] = Map::new()
+  let all : Array[comma_protocol::TaskConversation] = []
+  for t in self.tasks_seen {
+    listed.set(t.id, t.updated_at.unwrap_or(0.0))
+    all.push(t)
+  }
+  let facts : Array[comma_app_state::TaskRefFact] = []
+  for id in self.task_ref_groups.keys() {
+    // (the list read again asks for every summary anew: what was last said of one stands until it answers)
+    let group = self.task_ref_groups.get(id).unwrap_or("")
+    match core.task_summary(group, id) {
+      Some(t) => self.dock_known.set(id, t)
+      None => if core.task_summary_answered(group, id) { let _ = self.dock_known.remove(id) }
+    }
+    guard self.dock_known.get(id) is Some(t) else { continue }
+    // (an archived Task is not among `tasks_seen`: the list's word of it is asked by itself)
+    let listed_at = match listed.get(id) {
+      Some(at) => Some(at)
+      None => match core.listed_task(id) { Some(row) => Some(row.updated_at.unwrap_or(0.0)); None => None }
+    }
+    let newer = match listed_at {
+      Some(at) => t.updated_at.unwrap_or(0.0) > at
+      None => true
+    }
+    if !newer {
+      continue
+    }
+    match state_of(t) {
+      Some(state) => {
+        facts.push(comma_app_state::TaskRefFact::{ item: task_item(t, state), meta: task_meta(t), run_ms: run_started_ms(t).unwrap_or(0L) })
+        all.push(t)
+      }
+      None => ()
+    }
+  }
+  self.fed(comma_app_state::MoreFeed::TaskRefFacts(facts))
+  self.fed(comma_app_state::MoreFeed::TaskReviewUnseen(core.reviews_unseen(all)))
 }
 
 // (the language the station's words come back in: the app's)
@@ -3247,6 +3648,32 @@ fn live_of(thread : String, v : comma_core::ChatView) -> comma_app_state::ChatLi
       comma_core::ReplyWait::AwaitTimedOut => comma_app_state::ReplyWait::AwaitTimedOut
     },
   }
+}
+
+// (what Task `task`'s status line stands on; None for what is no Task)
+fn task_line_of(core : comma_core::Core, task : String) -> Option[comma_app_state::TaskLine] {
+  let said = core.task_line(task)?
+  Some(comma_app_state::TaskLine::{
+    thread: task,
+    people: match said.people {
+      Some(xs) => {
+        let out : Array[comma_app_state::TaskLinePerson] = []
+        for x in xs {
+          match status_feed(task, Some(x.1)) {
+            Some(status) => out.push(comma_app_state::TaskLinePerson::{ name: x.0, status })
+            None => ()
+          }
+        }
+        Some(out)
+      }
+      None => None
+    },
+    newest: match said.newest {
+      Some(n) => Some(comma_app_state::TaskNewest::{ from_person: n.from_person, failed: n.failed, from_router: n.from_router, continues_turn: n.continues_turn, asks: n.asks, brief: n.brief, router_request: n.router_request })
+      None => None
+    },
+    in_progress: said.in_progress,
+  })
 }
 
 // The Tasks together started for a message (Send to collaboration): once one is made the message follows into it (or its
@@ -3294,13 +3721,57 @@ fn Bridge::forward_new_from_core(self : Bridge) -> Unit {
   }
 }
 
+// The documents of the messages that came since each conversation shown was last looked at (ConversationView.tsx's
+// `documentsSince`): only what comes after a conversation was first read counts, so opening one never opens its old
+// files, and only in a chat the person sees: a Task's on its page, Home's on Home or floating open over another page.
+fn Bridge::documents_came(self : Bridge, shown : Array[(String, String, comma_core::ChatView, Bool)]) -> Unit {
+  let m = self.model
+  let (route, floats) = signals::untracked(fn() { (m.route.get(), m.router_open() && m.settings.get() is None) })
+  let before = self.wire.docs_since
+  let now : Array[(String, Int64)] = []
+  let came : Array[(String, Bool)] = []
+  for c in shown {
+    let (_, id, v, task) = c
+    if !v.history_known {
+      continue
+    }
+    let mut last = 0L
+    for r in v.rows {
+      match r { comma_core::ChatRow::Message(msg) => { let n = msg.seq.unwrap_or(0L); if n > last { last = n } }; _ => () }
+    }
+    now.push((id, last))
+    let mut since = last
+    for b in before { if b.0 == id { since = b.1 } }
+    let seen = if task { comma_app_state::sidebar_host(route) == id } else { route == comma_app_state::Route::Home || floats }
+    if last <= since || !seen {
+      continue
+    }
+    for r in v.rows {
+      match r {
+        comma_core::ChatRow::Message(msg) if msg.seq.unwrap_or(0L) > since && (msg.is_effective_user() || msg.actor_type != "system") => {
+          for f in self.wire.files {
+            if f.message == msg.message_id && comma_app_state::doc_named(f.name) {
+              came.push((comma_app_state::chat_file_key(f), !msg.is_effective_user()))
+            }
+          }
+        }
+        _ => ()
+      }
+    }
+  }
+  self.wire.docs_since = now
+  for d in came {
+    self.model_do(comma_app_state::AppAction::More(comma_app_state::MoreAct::DocCame(d.0, d.1)))
+  }
+}
+
 fn Bridge::chat_more_from_core(self : Bridge) -> Unit {
   let core = self.ports.core
   let x = self.wire
   // The files, reply links and senders of the threads shown: Home's Router chat and the open Task, each by its
   // messages, so neither takes the other's place.
   let shown = self.shown_chat_convs()
-  if shown.length() > 0 || x.files.length() > 0 || x.replies.length() > 0 || x.senders.length() > 0 || x.sources.length() > 0 {
+  if shown.length() > 0 || x.origins.length() > 0 || x.files.length() > 0 || x.replies.length() > 0 || x.senders.length() > 0 || x.sources.length() > 0 {
     let _ = self.ports.signals.chats_version.get()
     let me = match signals::untracked(fn() { self.ports.signals.session.get() }).phase {
       comma_protocol::SessionPhase::SignedIn(p, _) => p.user_id
@@ -3316,6 +3787,9 @@ fn Bridge::chat_more_from_core(self : Bridge) -> Unit {
     let js : Array[comma_app_state::ReplyLink] = []
     let srcs : Array[comma_app_state::ChatSource] = []
     let bs : Array[String] = []
+    let origins : Array[(String, Array[comma_app_state::Message])] = []
+    let origin_files : Array[comma_app_state::ChatFile] = []
+    let origin_srcs : Array[comma_app_state::ChatSource] = []
     for c in shown {
       let (_, cid, v, task) = c
       conv_key = conv_key + cid + "\u{0}"
@@ -3335,6 +3809,19 @@ fn Bridge::chat_more_from_core(self : Bridge) -> Unit {
         bs.push(b)
       }
     }
+    for o in self.task_origins_shown() {
+      let (task, origin, rows) = o
+      origins.push((task, thread_rows_of(rows, conv_id=origin.conversation_id, group_id=origin.group_id)))
+      for f in chat_files_of_rows(rows, false) {
+        origin_files.push(f)
+        if comma_app_state::doc_named(f.name) { sources.push((f.message, origin.group_id, origin.conversation_id)) }
+      }
+      origin_srcs.extend(chat_sources_of(rows))
+    }
+    if origins != x.origins {
+      x.origins = origins
+      self.fed(comma_app_state::MoreFeed::TaskOrigins(origins))
+    }
     if Some(bs) != x.boundaries {
       x.boundaries = Some(bs)
       self.fed(comma_app_state::MoreFeed::HistoryBoundaries(bs))
@@ -3345,6 +3832,17 @@ fn Bridge::chat_more_from_core(self : Bridge) -> Unit {
         if comma_app_state::doc_named(f.name) { sources.push((f.message, self.group_of(c.task), c.task)) }
         fs.push(f)
       }
+    }
+    // (and those of the words a Task was delegated for, once: Home, shown with it, lists them itself)
+    for f in origin_files {
+      let mut listed = false
+      for h in fs { if h.message == f.message && h.index == f.index { listed = true; break } }
+      if !listed { fs.push(f) }
+    }
+    for o in origin_srcs {
+      let mut listed = false
+      for h in srcs { if h.message == o.message { listed = true; break } }
+      if !listed { srcs.push(o) }
     }
     self.sends_from_core()
     if fs != x.files || x.files_for != conv_key {
@@ -3391,6 +3889,7 @@ fn Bridge::chat_more_from_core(self : Bridge) -> Unit {
         (self.ports.dispatch)(comma_core::CoreCmd::TaskWork(comma_core::TaskWorkCmd::ReadMemberships))
       }
     }
+    self.documents_came(shown)
     // Canonical participant status for the open conversation.
     let ps_feed = if self.open_conv == "" {
       None
@@ -3438,6 +3937,23 @@ fn Bridge::chat_more_from_core(self : Bridge) -> Unit {
       None => ()
     }
   }
+  let lines : Array[comma_app_state::TaskLine] = []
+  let line = fn(task : String) {
+    match task_line_of(core, task) {
+      Some(l) => lines.push(l)
+      None => ()
+    }
+  }
+  if self.open_conv != "" {
+    line(self.open_conv)
+  }
+  for c in x.work.sides {
+    line(c.task)
+  }
+  if lines != x.lines_seen {
+    x.lines_seen = lines
+    self.fed(comma_app_state::MoreFeed::TaskLines(lines))
+  }
   if lives != x.lives_seen {
     x.lives_seen = lives
     self.fed(comma_app_state::MoreFeed::ChatLive(lives))
@@ -3480,110 +3996,85 @@ fn Bridge::chat_more_from_core(self : Bridge) -> Unit {
       x.streaming.push(d)
     }
   }
-  // The parts players asked for: each told once read or refused, and let go of in the core (the player holds it then).
-  if x.spans.length() > 0 {
-    let left : Array[(String, Int64, Bool)] = []
-    for f in x.spans {
-      let (k, offset, seen) = f
-      let told : Option[comma_app_state::SpanRead] = match self.media_source(k) {
-        None => Some(comma_app_state::SpanRead::SpanRefused("unknown"))
-        Some(src) =>
-          match core.media_span_read(src, offset) {
-            comma_core::MediaRead::MediaReady(span) => Some(comma_app_state::SpanRead::SpanHere(span.bytes, span.size))
-            comma_core::MediaRead::MediaFailed(why) => Some(comma_app_state::SpanRead::SpanRefused(why))
-            comma_core::MediaRead::MediaLoading => {
-              left.push((k, offset, true))
-              None
-            }
-            // (no read of it: let go of under it (a sign-out, another account) once it was under way; else not yet asked)
-            comma_core::MediaRead::MediaNone =>
-              if seen {
-                Some(comma_app_state::SpanRead::SpanRefused("network"))
-              } else {
-                left.push(f)
-                None
-              }
-          }
-      }
-      match told {
-        Some(r) => {
-          self.fed(comma_app_state::MoreFeed::MediaSpan(k, offset, r))
-          match self.media_source(k) {
-            Some(src) => (self.ports.dispatch)(comma_core::CoreCmd::ChatMore(comma_core::ChatMoreCmd::ForgetMediaRange(src, offset)))
-            None => ()
-          }
+  // The parts players and cards asked for: each told once read or refused, and let go of in the core first (who asked
+  // holds it then, and may ask its next part, or this one again, as it hears).
+  for f in x.spans.copy() {
+    let (k, offset, seen) = f
+    let src = self.media_source(k)
+    let told : Option[comma_app_state::SpanRead] = match src {
+      None => Some(comma_app_state::SpanRead::SpanRefused("unknown"))
+      Some(src) =>
+        match core.media_span_read(src, offset) {
+          comma_core::MediaRead::MediaReady(span) => Some(comma_app_state::SpanRead::SpanHere(span.bytes, span.size))
+          comma_core::MediaRead::MediaFailed(why) => Some(comma_app_state::SpanRead::SpanRefused(why))
+          comma_core::MediaRead::MediaLoading => None
+          // (no read of it: let go of under it (a sign-out, another account) once it was under way; else not yet asked)
+          comma_core::MediaRead::MediaNone => if seen { Some(comma_app_state::SpanRead::SpanRefused("network")) } else { continue }
         }
-        None => ()
+    }
+    for i, w in x.spans {
+      if w.0 == k && w.1 == offset {
+        match told {
+          Some(_) => { let _ = x.spans.remove(i) }
+          None => x.spans[i] = (k, offset, true)
+        }
+        break
       }
     }
-    x.spans.clear()
-    for f in left {
-      x.spans.push(f)
+    match told {
+      Some(r) => {
+        match src {
+          Some(src) => if !self.part_wanted(src, offset) { (self.ports.dispatch)(comma_core::CoreCmd::ChatMore(comma_core::ChatMoreCmd::ForgetMediaRange(src, offset))) }
+          None => ()
+        }
+        self.fed(comma_app_state::MoreFeed::MediaSpan(k, offset, r))
+      }
+      None => ()
     }
   }
-  // The standalone HTML previews read in 8 MiB parts up to 10 MiB (`whole_of` keeps `FILE_READ_MAX`): each part let go
-  // of in the core once taken, the next asked; the whole told once read, or why not.
-  if x.ranged_html.length() > 0 {
-    let max = comma_app_state::html_preview_max_bytes.to_int64()
-    let keep : Array[RangedHtmlRead] = []
+  // The previews read in parts: each part let go of in the core once taken, the next asked; the file told once all its
+  // preview takes is read, or why not.
+  if x.parts.length() > 0 {
+    let keep : Array[PartRead] = []
     let next_cmds : Array[comma_core::ChatMoreCmd] = []
-    for r in x.ranged_html {
-      let at = r.offset
-      match core.media_span_read(r.src, at) {
+    let ended : Array[(String, comma_app_state::MediaState)] = []
+    for r in x.parts {
+      let at = r.at()
+      let told = match core.media_span_read(r.src, at) {
         comma_core::MediaRead::MediaReady(span) => {
           next_cmds.push(comma_core::ChatMoreCmd::ForgetMediaRange(r.src, at))
-          if span.media_type != "" {
-            r.media_type = span.media_type
-          }
-          if r.total < 0L {
-            r.total = span.size
-          }
-          if r.total > max {
-            self.fed(comma_app_state::MoreFeed::Media(r.key, comma_app_state::MediaState::MediaRefused("too_large")))
-          } else {
-            let rem = r.total - r.offset
-            let take = if span.bytes.length().to_int64() > rem { rem.to_int() } else { span.bytes.length() }
-            if take > 0 {
-              r.chunks.push(if take == span.bytes.length() { span.bytes } else { span.bytes.slice(0, take) })
-              r.offset = r.offset + take.to_int64()
+          match r.took(span) {
+            PartStep::PartAsks => {
+              next_cmds.push(r.ask())
+              None
             }
-            if r.offset >= r.total {
-              self.fed(comma_app_state::MoreFeed::Media(r.key, comma_app_state::MediaState::MediaHere(concat_bytes(r.chunks), r.media_type)))
-            } else if take == 0 {
-              self.fed(comma_app_state::MoreFeed::Media(r.key, comma_app_state::MediaState::MediaRefused("failed")))
-            } else {
-              let left = r.total - r.offset
-              let ask = if left > HTML_RANGE_CHUNK { HTML_RANGE_CHUNK } else { left }
-              r.seen = false
-              next_cmds.push(comma_core::ChatMoreCmd::LoadMediaRange(r.src, r.offset, ask))
-              keep.push(r)
-            }
+            PartStep::PartTold(st) => Some(st)
           }
         }
         comma_core::MediaRead::MediaFailed(why) => {
           next_cmds.push(comma_core::ChatMoreCmd::ForgetMediaRange(r.src, at))
-          self.fed(comma_app_state::MoreFeed::Media(r.key, comma_app_state::MediaState::MediaRefused(why)))
+          Some(comma_app_state::MediaState::MediaRefused(why))
         }
-        comma_core::MediaRead::MediaLoading => {
-          r.seen = true
-          keep.push(r)
-        }
-        // (no read of it: let go of under it (a sign-out, another account, the budget) once it was under way; else
-        // not yet asked)
-        comma_core::MediaRead::MediaNone =>
-          if r.seen {
-            self.fed(comma_app_state::MoreFeed::Media(r.key, comma_app_state::MediaState::MediaRefused("network")))
-          } else {
-            keep.push(r)
-          }
+        comma_core::MediaRead::MediaLoading => None
+        // (a part is asked as its read is noted, and no sync runs within another: none here is one let go of under it (a
+        // sign-out, another account, the budget))
+        comma_core::MediaRead::MediaNone => Some(comma_app_state::MediaState::MediaRefused("network"))
+      }
+      match told {
+        Some(st) => ended.push((r.key, st))
+        None => keep.push(r)
       }
     }
-    x.ranged_html.clear()
+    x.parts.clear()
     for r in keep {
-      x.ranged_html.push(r)
+      x.parts.push(r)
     }
     for cmd in next_cmds {
       (self.ports.dispatch)(comma_core::CoreCmd::ChatMore(cmd))
+    }
+    // (told last: a preview may go as it hears, and stop its read)
+    for e in ended {
+      self.fed(comma_app_state::MoreFeed::Media(e.0, e.1))
     }
   }
   // The media asked for (and any pending chat file downloads waiting on them).
@@ -3604,9 +4095,17 @@ fn Bridge::chat_more_from_core(self : Bridge) -> Unit {
           comma_core::MediaRead::MediaFailed(why) => comma_app_state::MediaState::MediaRefused(why)
           comma_core::MediaRead::MediaLoading | comma_core::MediaRead::MediaNone => comma_app_state::MediaState::MediaAsked
         }
+        // (one read whole only to be saved: its preview keeps what it read)
+        let quiet = x.saving_whole.contains(k)
         if x.media_now(k) != Some(st) {
           x.media_said(k, st)
-          self.fed(comma_app_state::MoreFeed::Media(k, st))
+          if !quiet {
+            self.fed(comma_app_state::MoreFeed::Media(k, st))
+          }
+        }
+        if quiet && st != comma_app_state::MediaState::MediaAsked {
+          drop_key(x.saving_whole, k)
+          x.media_forgot(k)
         }
         if x.pending_downloads.length() > 0 {
           match st {
@@ -4230,6 +4729,8 @@ fn Bridge::dictation_from_model(self : Bridge) -> Unit {
   let d = signals::untracked(fn() { self.model.more.dictation.get() })
   let ev = match (was, v, d) {
     (_, comma_app_state::VoiceState::VoiceListening, comma_app_state::Dictation::Requesting) => Some(comma_app_state::DictationEvent::Ticket)
+    // (confirmed with words heard live: their end is the host's to say (`Bridge::dictation_said`), or the recording's)
+    (comma_app_state::VoiceState::VoiceListening, comma_app_state::VoiceState::VoiceIdle, comma_app_state::Dictation::Finishing(w)) if w != "" => None
     (comma_app_state::VoiceState::VoiceListening, comma_app_state::VoiceState::VoiceIdle, _) => Some(comma_app_state::DictationEvent::Ended(""))
     (_, comma_app_state::VoiceState::VoiceUnavailable(why), _) => Some(comma_app_state::DictationEvent::Error(why))
     _ => None
@@ -4293,11 +4794,7 @@ fn Bridge::wire_reads(self : Bridge) -> Unit {
   } else if !people {
     x.team_open = ""
   }
-  let on_plugin_detail = match signals::untracked(fn() { self.model.route.get() }) {
-    comma_app_state::Route::Place(comma_app_state::Nav::Plugins) => signals::untracked(fn() { self.model.plugin_open.get() }).is_some()
-    _ => false
-  }
-  if !on_plugin_detail && x.plugin_detail_for != "" {
+  if x.team_plugin == "" && self.plugin_page_open() == "" && x.plugin_detail_for != "" {
     x.plugin_detail_for = ""
     (self.ports.dispatch)(comma_core::CoreCmd::ClosePluginDetail)
   }
@@ -4364,6 +4861,33 @@ pub fn markdown_paths(text : String) -> Array[String] {
     }
   }
   out
+}
+
+// The plugin whose own page the window is at ("" none).
+fn Bridge::plugin_page_open(self : Bridge) -> String {
+  match signals::untracked(fn() { self.model.route.get() }) {
+    comma_app_state::Route::Place(comma_app_state::Nav::Plugins) => signals::untracked(fn() { self.model.plugin_open.get() }).unwrap_or("")
+    _ => ""
+  }
+}
+
+// Team › Plugins shows the page of `plugin_id`, or none of its pages: one plugin's resources are kept at a time, so what
+// was kept is let go (a confirmation open on it with it: usePluginPersonalSources.ts:47) and the plugin shown now is
+// read: Settings' own, else the one of the page behind it.
+fn Bridge::team_plugin_page(self : Bridge, plugin_id : String) -> Unit {
+  let x = self.wire
+  if plugin_id == x.team_plugin {
+    return
+  }
+  x.team_plugin = plugin_id
+  if x.plugin_detail_for != "" {
+    (self.ports.dispatch)(comma_core::CoreCmd::ClosePluginDetail)
+  }
+  x.plugin_detail_for = if plugin_id != "" { plugin_id } else { self.plugin_page_open() }
+  x.plugin_detail_ver = -1
+  if x.plugin_detail_for != "" {
+    (self.ports.dispatch)(comma_core::CoreCmd::LoadPluginDetail(x.plugin_detail_for))
+  }
 }
 
 fn Bridge::plugin_detail_from_core(self : Bridge) -> Unit {
@@ -4780,11 +5304,12 @@ fn Bridge::detail_of_task(self : Bridge, task : String) -> comma_app_state::Task
   }
   comma_app_state::TaskDetail::{
     id: task,
+    archived: core.task_archived(task),
     status: e.status,
     labels_busy: e.labels_busy,
     labels_failed: e.labels_failed,
     run: match e.run {
-      Some(r) => Some(comma_app_state::TaskRunView::{ place: r.place, device_id: r.device_id, place_name: r.place_name, sandbox_state: r.sandbox_state, repo: r.repo, model_kind: r.model_kind, model_name: r.model_name, model_provider: r.model_provider, vendor: r.vendor })
+      Some(r) => Some(comma_app_state::TaskRunView::{ place: r.place, device_id: r.device_id, place_name: r.place_name, sandbox_state: r.sandbox_state, repo: r.repo, model_kind: r.model_kind, model_name: r.model_name, model_provider: r.model_provider, vendor: r.vendor, task_models: r.task_models })
       None => None
     },
     workers,
@@ -4906,7 +5431,7 @@ fn Bridge::drive_ask_step(self : Bridge) -> Unit {
     let ask = x.drive_asks[0]
     while ask.at < ask.files.length() {
       let (id, name, size) = ask.files[ask.at]
-      if size <= comma_app_state::attachment_max_bytes && comma_app_state::attachment_allowed(name) && ask.admitted.length() < comma_app_state::attachments_max {
+      if size <= comma_app_state::attachment_max_bytes && comma_app_state::attachment_allowed(name) && ask.admitted.length() < comma_app_state::ATTACHMENTS_MAX {
         self.read_to_attach(drive_ask_thread, id, name)
         return
       }
@@ -5102,6 +5627,7 @@ fn Bridge::wire_from_core(self : Bridge) -> Unit {
   self.sync_warning_from_core()
   self.runtime_updates_from_core()
   self.panel_dismissals_from_core()
+  self.dock_facts_from_core()
   self.plugin_detail_from_core()
   self.plugin_install_from_core()
   self.mcp_from_core()

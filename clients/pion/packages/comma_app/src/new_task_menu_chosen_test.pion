@@ -72,8 +72,102 @@ test "new task: on a still.fail station the row of the runtime chosen says its m
   t.dispose()
 }
 
+test "new task: a computer's model opens its efforts, the one chosen beside its name and on the chip; a model with none is a row alone" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let run = fn(model : String, efforts : Array[String]) { comma_app_state::NewTaskComputerRun::{ key: "work\t" + model, profile: "work", profile_name: "Work", runtime: "codex", model, efforts } }
+  let say = fn(more : Array[comma_app_state::NewTaskComputerRun]) {
+    let runs = [run("gpt-a", ["low", "high"]), run("gpt-b", ["low", "high"]), run("gpt-c", [])]
+    for r in more { runs.push(r) }
+    m.act(comma_app_state::AppAction::NewTaskComputerRunsLoaded(comma_app_state::NewTaskComputerRuns::{ station: "st_lab", loading: false, failed: "", runs }))
+  }
+  m.act(comma_app_state::AppAction::OpenNewTask)
+  m.act(comma_app_state::AppAction::NewTaskPlacesKnown(Some([("st_lab", true)]), true))
+  m.act(comma_app_state::AppAction::NewTaskSetTarget(comma_app_state::NewTaskTarget::TargetComputer("st_lab")))
+  say([])
+  let t = ui::Tester::tree(fn(r : view::View) { app_root(r, m) }, w=1280.0, h=800.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(300.0)
+  let default = msg("settings_providers_picker_default_effort")
+  let rows = fn(chip : String) -> String {
+    t.click(view::Role::Button, label=chip)
+    t.run_for(400.0)
+    nmc_row(t, "gpt-a").join("|") + "/" + nmc_row(t, "gpt-b").join("|") + "/" + nmc_row(t, "gpt-c").join("|")
+  }
+  let said = rows("gpt-a")
+  debug_assert(said == "gpt-a|" + default + "/gpt-b/gpt-c", "the first run, at its default: " + said)
+  t.click(view::Role::MenuItem, label="gpt-b")
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::MenuItem, label=default) is Some(_) && t.query(view::Role::MenuItem, label="low") is Some(_) && m.new_task_station_runs.get().length() == 0, "its efforts open beside it, nothing chosen yet")
+  t.click(view::Role::MenuItem, label="high")
+  t.run_for(400.0)
+  debug_assert(m.new_task_station_runs.get() == [("st_lab", "work\tgpt-b", "high")], "the run and the effort")
+  let (x, y, w, h) = t.get(view::Role::Button, label="gpt-b high").rect
+  let words : Array[String] = []
+  for d in t.drawn() {
+    if d.words != "" && d.x >= x - 0.5 && d.x + d.w <= x + w + 0.5 && d.y >= y - 0.5 && d.y + d.h <= y + h + 0.5 { words.push(d.words) }
+  }
+  debug_assert(words == ["gpt-b", "high"], "the chip says both: " + words.join("|"))
+  let said = rows("gpt-b high")
+  debug_assert(said == "gpt-a/gpt-b|high/gpt-c", "the one chosen: " + said)
+  t.click(view::Role::MenuItem, label="gpt-b")
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::MenuItemCheckbox, label="high") is Some(_) && t.query(view::Role::MenuItem, label="low") is Some(_) && t.query(view::Role::MenuItem, label=default) is Some(_), "it alone ticked among its efforts")
+  // (a model with none: chosen at once)
+  t.click(view::Role::MenuItem, label="gpt-c")
+  t.run_for(400.0)
+  debug_assert(m.new_task_station_runs.get() == [("st_lab", "work\tgpt-c", "")] && t.query(view::Role::Button, label="gpt-c") is Some(_), "a row alone")
+  // (more than one profile: each row names its own)
+  say([{ ..run("gpt-d", ["low"]), key: "home\tgpt-d", profile: "home", profile_name: "Home" }])
+  t.click(view::Role::Button, label="gpt-c")
+  t.run_for(400.0)
+  debug_assert(nmc_row(t, "gpt-a") == ["gpt-a", "Work"] && nmc_row(t, "gpt-d") == ["gpt-d", "Home"], "whose account runs it: " + nmc_row(t, "gpt-a").join("|") + "/" + nmc_row(t, "gpt-d").join("|"))
+  t.dispose()
+}
+
 // (the model chip's words now: the model, then its effort)
 fn nmc_chip(m : comma_app_state::AppModel) -> String {
   let effort = m.new_task_effort_now()
   if effort == "" { task_model_words(m) } else { task_model_words(m) + " " + effort }
+}
+
+test "new task: what runs a coding sandbox: one line's models of a subscription in one row, each with its efforts; the one chosen on the chip while it is offered" {
+  let src = nt_source(nt_example_repos(0))
+  let run = fn(account : String, model : String, name : String, family : String, efforts : Array[String]) { NewTaskRun::{ ..nt_run_of("claude", account, model, name), account_name: account, family, efforts } }
+  let work = [run("Work", "", "", "", ["low", "max"]), run("Work", "o4", "Opus 4.6", "Opus", ["low"]), run("Work", "o5", "Opus 5.5", "Opus", ["low", "high"]), run("Work", "s5", "Sonnet 5", "Sonnet", [])]
+  src.runs.set((work, true))
+  let m = comma_app_state::AppModel::new(tasks=[])
+  m.act(comma_app_state::AppAction::OpenNewTask)
+  m.act(comma_app_state::AppAction::NewTaskSetTarget(comma_app_state::NewTaskTarget::TargetRepo("example", "repo", "")))
+  let t = ui::Tester::tree(fn(r : view::View) { app_root(r, m) }, w=1280.0, h=800.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(300.0)
+  let claude = msg("coding_runtime_claude")
+  let default = msg("settings_providers_picker_default_effort")
+  let press = fn(role : view::Role, label : String) { t.click(role, label~); t.run_for(400.0) }
+  let item = fn(label : String) { t.query(view::Role::MenuItem, label~) }
+  press(view::Role::Button, claude)
+  debug_assert(nmc_row(t, claude) == [claude, default] && nmc_row(t, "Opus") == ["Opus"] && nmc_row(t, "Sonnet 5") == ["Sonnet 5"], "the runtime's own model at its default, the Opus line, Sonnet alone")
+  debug_assert(item("Opus 5.5") is None, "its models inside it")
+  press(view::Role::MenuItem, "Opus")
+  debug_assert(t.get(view::Role::MenuItem, label="Opus 5.5").rect.1 < t.get(view::Role::MenuItem, label="Opus 4.6").rect.1, "the newest first")
+  press(view::Role::MenuItem, "Opus 5.5")
+  debug_assert(item("low") is Some(_) && item("high") is Some(_) && src.chosen.get() == ("", ""), "its efforts, nothing chosen yet")
+  press(view::Role::MenuItem, "high")
+  debug_assert(src.chosen.get() == ("claude\tWork\to5", "high"), "the run and its effort")
+  press(view::Role::Button, "Opus 5.5 high")
+  debug_assert(nmc_row(t, "Opus") == ["Opus", "5.5 · high"] && nmc_row(t, claude) == [claude], "the line's row says it: " + nmc_row(t, "Opus").join("|"))
+  // (two subscriptions: each its own rows, named)
+  let both = work.copy()
+  both.push(run("Home", "o4", "Opus 4.6", "Opus", ["low"]))
+  src.runs.set((both, true))
+  t.tap(4.0, 796.0)
+  t.run_for(400.0)
+  press(view::Role::Button, "Opus 5.5 high")
+  debug_assert(nmc_row(t, "Opus") == ["Opus", "Work", "5.5 · high"] && nmc_row(t, "Opus 4.6") == ["Opus 4.6", "Home"], "whose: " + nmc_row(t, "Opus").join("|") + "/" + nmc_row(t, "Opus 4.6").join("|"))
+  t.tap(4.0, 796.0)
+  t.run_for(400.0)
+  // (the effort no longer offered: the run at its default)
+  src.runs.set(([run("Work", "o5", "Opus 5.5", "Opus", ["low"])], true))
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Button, label="Opus 5.5") is Some(_), "not offered now")
+  set_new_task_source(None)
+  t.dispose()
 }

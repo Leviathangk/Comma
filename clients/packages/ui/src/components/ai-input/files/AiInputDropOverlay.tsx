@@ -9,7 +9,11 @@ import {
   aiInputDropOverlayWash,
 } from "../styles";
 
-const dropTypeIcons = [FileIcon, ImageIcon, VideoIcon] as const;
+const dropTypeIcons = [
+  { key: "file", Icon: FileIcon },
+  { key: "image", Icon: ImageIcon },
+  { key: "video", Icon: VideoIcon },
+];
 
 export const AiInputDropOverlay = ({
   active,
@@ -28,12 +32,8 @@ export const AiInputDropOverlay = ({
     data-testid="ai-input-drop-overlay"
   >
     <div aria-hidden className={aiInputDropOverlayIcons}>
-      {dropTypeIcons.map((Icon, index) => (
-        <span
-          className={aiInputDropOverlayIcon}
-          key={Icon.displayName ?? index}
-          style={{ zIndex: index }}
-        >
+      {dropTypeIcons.map(({ key, Icon }, index) => (
+        <span className={aiInputDropOverlayIcon} key={key} style={{ zIndex: index }}>
           <Icon className="size-4" />
         </span>
       ))}

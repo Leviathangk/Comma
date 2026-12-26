@@ -518,6 +518,105 @@ if (-not (Test-DoneRecord $newer @("true", "2"))) { throw "an older build's reco
 if (-not (Test-DoneRecord $older @("true"))) { throw "an older build's record true must pass" }
 if (Test-DoneRecord $older @("2")) { throw "an older build never writes 2" }
 if (Test-DoneRecord $newer @("")) { throw "no record must fail" }
+. (Join-Path (Split-Path -Parent $path) "core-check.ps1")
+# (twohop.ps1's reader, which core-check.ps1 uses)
+function Read-SharedBytes([string]$Path) { , [System.IO.File]::ReadAllBytes($Path) }
+$root = Join-Path ([System.IO.Path]::GetTempPath()) ("core-check-" + [guid]::NewGuid().ToString("n"))
+$null = New-Item -ItemType Directory -Path (Join-Path $root "core"), (Join-Path $root "blender")
+try {
+  $a = Join-Path $root "core/a.sqlite"
+  [System.IO.File]::WriteAllText($a, "one"); [System.IO.File]::WriteAllText((Join-Path $root "blender/apps.json"), "{}")
+  $when = [datetime]::new(2026, 1, 2, 3, 4, 5, [System.DateTimeKind]::Utc)
+  [System.IO.File]::SetLastWriteTimeUtc($a, $when)
+  $before = Core-Files $root
+  if ($before.Count -ne 2 -or @(Core-FilesDiffer $before (Core-Files $root)).Count -ne 0) { throw "unchanged files must be the same" }
+  [System.IO.File]::WriteAllText($a, "two"); [System.IO.File]::SetLastWriteTimeUtc($a, $when)
+  if (@(Core-FilesDiffer $before (Core-Files $root)).Count -ne 1) { throw "other bytes of the same size and time must be seen" }
+  [System.IO.File]::WriteAllText($a, "one"); [System.IO.File]::SetLastWriteTimeUtc($a, $when.AddSeconds(1))
+  if (@(Core-FilesDiffer $before (Core-Files $root)).Count -ne 1) { throw "another modification time must be seen" }
+  [System.IO.File]::SetLastWriteTimeUtc($a, $when)
+  [System.IO.File]::WriteAllText((Join-Path $root "core/a.sqlite-shm"), "")
+  if (@(Core-FilesDiffer $before (Core-Files $root)).Count -ne 1) { throw "a new file must be seen" }
+  [System.IO.File]::Delete((Join-Path $root "core/a.sqlite-shm")); [System.IO.File]::Delete($a)
+  if (@(Core-FilesDiffer $before (Core-Files $root)).Count -ne 1) { throw "a file gone must be seen" }
+} finally { [System.IO.Directory]::Delete($root, $true) }
+$devices = @(ConvertFrom-Json '[{"deviceId":"d1","name":"One","voiceKeyId":"v1","createdAt":1798203488154,"confirmed":true},{"deviceId":"d2","name":"Two","voiceKeyId":"v2","createdAt":2,"confirmed":true}]')
+$kept = '[{"deviceId":"d1","connectorToken":"tok-d1","voiceKeyId":"v1","name":"One","createdAt":1798203488154,"confirmed":true},{"deviceId":"d2","connectorToken":"tok-d2","voiceKeyId":"v2","name":"Two","createdAt":2,"confirmed":true}]'
+if (@(Core-DevicesDiffer (ConvertFrom-Json $kept) $devices "tok-").Count -ne 0) { throw "the same devices must pass" }
+foreach ($bad in @('"tok-d2"', '"v2"', '"Two"', '"d2"', '1798203488154')) {
+  $other = if ($bad.StartsWith('"')) { '"other"' } else { "7" }
+  $said = @(Core-DevicesDiffer (ConvertFrom-Json $kept.Replace($bad, $other)) $devices "tok-")
+  if ($said.Count -lt 1) { throw "a device with another $bad must be seen" }
+  if (($said -join " ") -match "tok-") { throw "a device's token must not be said" }
+}
+if (@(Core-DevicesDiffer (ConvertFrom-Json "[]") $devices "tok-").Count -ne 2) { throw "devices not there must be seen" }
+if (-not (Core-RowsRead @(ConvertFrom-Json '[{"check":"a","of":1,"missing":[]}]'))) { throw "rows with something looked for are an answer" }
+# The step's look at a build: \$exeWords its program (none: no such file), \$answers what core-check.py says a side.
+function Test-CheckCore([string]$step, $exeWords, [hashtable]$answers, [bool]$planted = $false, $electronNow = "1", $imports = @(), $before = $null) {
+  $InstallRoot = Join-Path ([System.IO.Path]::GetTempPath()) "core-check-$([guid]::NewGuid().ToString('n'))"
+  $ExeName = "comma.exe"; $PionData = $InstallRoot; $ElectronData = $InstallRoot; $Work = $InstallRoot; $Canary = "x"; $Summary = @{ core_import_T6 = $before }
+  $script:Told = ""
+  $script:Said = [System.Collections.Generic.List[object]]::new(); $script:Clock = [datetime]"2026-01-01"
+  $script:CoreSeen = [ordered]@{ a = "1" }; $script:CoreJudged = $false; $script:CoreOwn = $false
+  function Say($text) { $script:Told += $text }
+  function Start-Sleep { }
+  function Get-Date { $script:Clock = $script:Clock.AddSeconds(25); $script:Clock }
+  function Core-Rows([string]$side, [string]$data) { $answers[$side] }
+  function Core-Devices($seed) { }
+  function Core-Files($root) { [ordered]@{ a = $electronNow } }
+  function Log-NewLines($step) { $imports }
+  function Verdict($step, $what, $ok, $detail) { $script:Said.Add([pscustomobject]@{ what = $what; ok = [bool]$ok }) }
+  $null = New-Item -ItemType Directory -Force -Path (Join-Path $InstallRoot "current")
+  try {
+    if ($null -ne $exeWords) { [System.IO.File]::WriteAllText((Join-Path $InstallRoot "current\\$ExeName"), $exeWords) }
+    [System.IO.File]::WriteAllText((Join-Path $Work "drill-core-seed.json"), '{"devices":[{"deviceId":"d1"}]}')
+    if ($planted) { Core-Own $step }
+    Check-Core $step
+  } finally { Remove-Item -LiteralPath $InstallRoot -Recurse -Force }
+  [pscustomobject]@{ rows = $script:Said.Count; red = @($script:Said | Where-Object { -not $_.ok }).Count; unseen = @(Core-NotShown).Count; taken = @($script:Said | Where-Object { $_.what -like "taken from*" }).Count; told = $script:Told }
+}
+function Core-Said($of, [string]$missing) { [ordered]@{ error = ""; rows = @([pscustomobject]@{ check = "a"; of = $of; missing = @($missing | Where-Object { $_ }) }) } }
+$whole = @{ pion = (Core-Said 2 ""); plant = (Core-Said 3 ""); own = (Core-Said 3 "") }
+$takes = "x comma-legacy-core- x"
+$r = Test-CheckCore "T6" "an older build" $whole
+if ($r.rows -ne 1 -or $r.red -ne 0 -or $r.unseen -ne 1) { throw "a build that takes nothing: one row says so, and the outcome does ($($r | ConvertTo-Json -Compress))" }
+$r = Test-CheckCore "T6" $null $whole
+if ($r.red -ne 1 -or $r.unseen -ne 1) { throw "a program that cannot be read must fail at T6" }
+$r = Test-CheckCore "T7" "an older build" $whole
+if ($r.rows -lt 2 -or $r.unseen -ne 0) { throw "T7 is judged whatever its build says" }
+foreach ($step in @("T6", "T7")) {
+  $r = Test-CheckCore $step $takes $whole
+  if ($r.rows -lt 2 -or $r.red -ne 0 -or $r.unseen -ne 0) { throw "a build that took it all must pass at $step" }
+}
+if ((Test-CheckCore "T7" $takes @{ pion = (Core-Said 2 "lost") }).red -ne 1) { throw "what was not taken must fail" }
+$plain = (Test-CheckCore "T7" $takes $whole).rows
+$r = Test-CheckCore "T7" $takes $whole $true
+if ($r.red -ne 0 -or $r.rows -ne $plain + 2) { throw "this app's own data is looked at before and after hop 2" }
+if ((Test-CheckCore "T7" $takes $whole $false "2").red -ne 1) { throw "an Electron app's file changed must fail" }
+if ((Test-CheckCore "T7" $takes @{ pion = [ordered]@{ error = "python exit 1"; rows = @() } }).red -ne 1) { throw "core-check.py ending in an error must fail" }
+# (an import at T7 is a second one only where hop 1's build took it all)
+$again = @("x config import: desk: taken")
+foreach ($c in @(
+  @{ before = [ordered]@{ complete = $true }; lines = $again; red = 1 }, @{ before = [ordered]@{ complete = $true }; lines = @(); red = 0 },
+  @{ before = [ordered]@{ complete = $false }; lines = $again; red = 0 }, @{ before = "not in this build"; lines = $again; red = 0 }
+)) {
+  if ((Test-CheckCore "T7" $takes $whole $false "1" $c.lines $c.before).red -ne $c.red) { throw "an import at T7 after $($c.before | ConvertTo-Json -Compress) with $($c.lines.Count) lines must give $($c.red) red" }
+}
+# (what no Windows computer can show is judged, never counted as taken)
+foreach ($lost in @("", "keepAwakeWhenLidClosed")) {
+  $both = Core-Said 2 ""
+  $both.rows += [pscustomobject]@{ check = "NOT SHOWN TAKEN: b"; of = 2; missing = @($lost | Where-Object { $_ }) }
+  $one = Test-CheckCore "T7" $takes $whole
+  $r = Test-CheckCore "T7" $takes @{ pion = $both }
+  if ($r.rows -ne $one.rows + 1 -or $r.taken -ne $one.taken -or $r.told -notlike "*2 of 2 taken*" -or $r.red -ne [int][bool]$lost) { throw "a row that shows nothing taken must be judged and not counted ($($r | ConvertTo-Json -Compress))" }
+}
+foreach ($side in @("plant", "own")) {
+  foreach ($bad in @((Core-Said 3 "draft"), [ordered]@{ error = "python exit 1"; rows = @() })) {
+    $answers = $whole.Clone(); $answers[$side] = $bad
+    if ((Test-CheckCore "T7" $takes $answers $true).red -ne 1) { throw "this app's own data not there must fail: $side" }
+  }
+}
+foreach ($none in @('[]', '[{"check":"a","of":0,"missing":[]}]')) { if (Core-RowsRead @(ConvertFrom-Json $none)) { throw "nothing looked for must be no answer: $none" } }
 # Stop in input validation, before any Windows side effects.
 $inputs = @{ Work = "unused"; OldSetup = "unused"; OldVersion = "unused"; FeedBase = "unused"; RestMinutes = -1 }
 try { & $path @inputs -Real; throw "accepted invalid rest duration" } catch {
@@ -549,7 +648,7 @@ foreach ($c in @(
   $said = ""; try { & $path @loop @more -Hop1Override -RestartNow } catch { $said = $_.Exception.Message }
   if ($said -notlike $c.says) { throw "restart-now input refusal: expected '$($c.says)', got '$said'" }
 }
-foreach ($dep in @("hop2-faults.ps1", "restart-now.ps1", "restart-standalone.ps1", "quickchat-probe.ps1", "settings-check.ps1", "firewall.ps1", "release-verify.ps1")) {
+foreach ($dep in @("hop2-faults.ps1", "restart-now.ps1", "restart-standalone.ps1", "quickchat-probe.ps1", "settings-check.ps1", "core-check.ps1", "firewall.ps1", "release-verify.ps1", "hand-verify.ps1", "hand-verify-check.ps1", "lsun-batch-verify.ps1", "lsun-batch-verify-check.ps1")) {
   $depPath = Join-Path (Split-Path -Parent $path) $dep
   if (-not (Test-Path -LiteralPath $depPath -PathType Leaf)) {
     throw "missing required PowerShell script $dep at $depPath"
@@ -761,6 +860,13 @@ Write-Output "pwsh-preflight-ok"
   });
   if (res.status !== 0) {
     throw new Error(`pwsh preflight failed (exit ${res.status}): ${(res.stderr || res.stdout || "").trim()}`);
+  }
+  // (hand-verify.ps1's and lsun-batch-verify.ps1's whole runs on a made-up computer, in processes of their own: they put stand-ins in Windows' place)
+  for (const name of ["hand-verify", "lsun-batch-verify"]) {
+    const hand = spawnSync("pwsh", ["-NoProfile", "-File", resolve(dirname(twohopPath), `${name}-check.ps1`)], { encoding: "utf8" });
+    if (hand.status !== 0) {
+      throw new Error(`${name} check failed (exit ${hand.status}): ${(hand.stderr || hand.stdout || "").trim()}`);
+    }
   }
   return { ran: true, version: probe.stdout.trim() };
 }

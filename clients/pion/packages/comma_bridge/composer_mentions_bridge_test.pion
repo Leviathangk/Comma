@@ -212,6 +212,8 @@ test "P-455 R2: unavailable conv drops late local Drive read; hosted-only synch:
     true
   })
   debug_assert(b2.model.workspace_local_drive.get(), "ws_1 standard enables local_drive")
+  let let_go : Array[Int] = []
+  b2.on_local_drive_reads_dropped(fn(upto : Int) { let_go.push(upto) })
   // Same-workspace disable -> re-enable via `surfaces_from_core` (`false -> true` and `true -> false` both bump epoch).
   b2.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::AttachDriveFile("home", "synch:local-1:toggle.md", "toggle.md"))))
   debug_assert(reads2.length() == 1, "toggle read started")
@@ -219,6 +221,7 @@ test "P-455 R2: unavailable conv drops late local Drive read; hosted-only synch:
   b2.model.workspace_local_drive.set(false)
   b2.surfaces_from_core()
   debug_assert(b2.model.workspace_local_drive.get() && b2.wire.local_drive_attach_epoch == ep0 + 1 && b2.wire.local_drive_attach.length() == 0, "re-enable via surfaces_from_core bumped epoch and cleared pending reads")
+  debug_assert(let_go == [reads2[0].0], "P-474: the host told to stop that read")
   b2.deliver_local_drive_read(reads2[0].0, Ok("stale-toggle".to_bytes()))
   debug_assert(b2.model.pasted_for("home").items.length() == 0, "stale callback dropped even after re-enabling local_drive in same workspace")
   // Also prove `true -> false` inside `surfaces_from_core` bumps epoch and drops pending reads.
@@ -243,11 +246,96 @@ test "P-455 R2: unavailable conv drops late local Drive read; hosted-only synch:
   b2.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::SelectWorkspace("ws_2")))
   s2()
   debug_assert(h2.core.current_workspace() == Some("ws_2") && b2.wire.local_drive_attach_epoch > ep_before_sw, "real SelectWorkspace bumped epoch")
+  debug_assert(let_go[let_go.length() - 1] == reads2[1].0 && reads2[1].0 > reads2[0].0, "P-474: the host told to stop it on the switch")
   b2.deliver_local_drive_read(reads2[1].0, Ok("stale-ws".to_bytes()))
   debug_assert(b2.model.pasted_for("home").items.length() == 0, "late callback dropped after real workspace switch")
+  // (to a Team Workspace, which has no local Drive to turn on again: the switch itself stops them)
+  let (h4, b4, s4) = r7_review_app(Map::new(), ws_std2.replace("\"name\":\"Two\",\"kind\":\"standard\"", "\"name\":\"Two\",\"kind\":\"team\""))
+  let (reads4, let_go4) : (Array[Int], Array[Int]) = ([], [])
+  b4.on_local_drive_read(fn(req_id : Int, _id : String, _exp_origin : String, _exp_root : String) -> Bool {
+    reads4.push(req_id)
+    true
+  })
+  b4.on_local_drive_reads_dropped(fn(upto : Int) { let_go4.push(upto) })
+  b4.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::AttachDriveFile("home", "synch:local-1:team.md", "team.md"))))
+  debug_assert(reads4.length() == 1 && let_go4.is_empty(), "read before the switch to a team")
+  b4.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::SelectWorkspace("ws_2")))
+  s4()
+  debug_assert(h4.core.current_workspace() == Some("ws_2") && !b4.model.workspace_local_drive.get(), "in the team")
+  debug_assert(let_go4 == reads4, "P-474: the host told to stop it on the switch to a team")
   r.b.assert_current()
   b2.assert_current()
   b3.assert_current()
+  b4.assert_current()
+}
+
+test "P-474: signing out stops the host's reads of another device's files; local Drive off, an Ask Comma Agent waiting on one goes on without it" {
+  let r = signed_in()
+  let reads : Array[Int] = []
+  let let_go : Array[Int] = []
+  r.b.on_local_drive_read(fn(req_id : Int, _id : String, _exp_origin : String, _exp_root : String) -> Bool {
+    reads.push(req_id)
+    true
+  })
+  r.b.on_local_drive_reads_dropped(fn(upto : Int) { let_go.push(upto) })
+  r.b.model.workspace_local_drive.set(true)
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::AttachDriveFile("home", "synch:local-1:far.md", "far.md"))))
+  debug_assert(reads.length() == 1 && let_go.is_empty(), "read, and left to run")
+  r.b.act(comma_app_state::AppAction::SignOut)
+  r.app.settle()
+  r.b.sync()
+  debug_assert(!r.b.signed_in && let_go.length() > 0 && let_go[0] == reads[0], "signed out: stopped")
+
+  let ws = "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"One\",\"kind\":\"standard\",\"status\":\"ready\"}]}"
+  let (_h, b, _s) = r7_review_app(Map::new(), ws)
+  let asked : Array[(Int, String)] = []
+  b.on_local_drive_read(fn(req_id : Int, id : String, _exp_origin : String, _exp_root : String) -> Bool {
+    asked.push((req_id, id))
+    true
+  })
+  let ask = fn(name : String) {
+    b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::AskDriveFiles([("synch:local-1:" + name, name, 4L)]))))
+  }
+  ask("one.md")
+  ask("two.md")
+  debug_assert(asked.length() == 1, "the second waits for the first")
+  b.model.workspace_local_drive.set(false)
+  b.surfaces_from_core()
+  debug_assert(asked.length() == 2 && asked[1].1 == "synch:local-1:two.md", "the first left out, the second read")
+  b.deliver_local_drive_read(asked[1].0, Ok("two!".to_bytes()))
+  let on : Array[String] = []
+  for a in b.model.pasted_for("home").items { on.push(a.name) }
+  debug_assert(on == ["two.md"], "on Home's composer: " + on.join(","))
+}
+
+test "P-474: local Drive off while Ask Comma Agent waits on a file that is not this computer's: another composer's local read is let go, the ask still gets its file" {
+  let hold = Hold::{ on: false }
+  let r = held_question(hold)
+  let m = r.b.model
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  let reads : Array[Int] = []
+  let let_go : Array[Int] = []
+  r.b.on_local_drive_read(fn(req_id : Int, _id : String, _exp_origin : String, _exp_root : String) -> Bool {
+    reads.push(req_id)
+    true
+  })
+  r.b.on_local_drive_reads_dropped(fn(upto : Int) { let_go.push(upto) })
+  m.workspace_local_drive.set(true)
+  hold.on = true
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::AttachDriveFile("home", "synch:local-1:far.md", "far.md"))))
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::AskDriveFiles([("synch:comma-drive:smoke-brief.md", "smoke-brief.md", 100L)]))))
+  debug_assert(reads.length() == 1 && sent(r, "ReadDriveFile") == 1 && m.pasted_for("home").items.is_empty(), "both under way: the attachment's on this computer, the ask's hosted")
+  m.workspace_local_drive.set(false)
+  r.b.surfaces_from_core()
+  debug_assert(let_go.length() > 0 && let_go[let_go.length() - 1] == reads[0], "the local read stopped")
+  hold.on = false
+  r.app.settle()
+  r.b.sync()
+  let on : Array[String] = []
+  for a in m.pasted_for("home").items { on.push(a.name) }
+  debug_assert(on == ["smoke-brief.md"], "the ask's file on Home's composer, the attachment's not: " + on.join(","))
+  r.b.assert_current()
 }
 
 test "P-478: Slack HTTPS mentions decode cleanly through thread_rows_of for incoming and outgoing user messages" {
@@ -308,12 +396,12 @@ test "P-478 R2: CopyBody round-trip, UTF-16 token edit shift, no double-parse, a
   let plain_rows = thread_rows_of([p478_user_msg("u-plain", "hello world")])
   debug_assert(plain_rows.length() == 1 && plain_rows[0].parts == [comma_app_state::Part::Said("hello world")], "plain message keeps single Said part")
 
-  // 2) DM decode -> bubble shows @Mia -> copy preserves original link -> paste back restores U1 token.
+  // 2) DM decode -> bubble shows its chip, Mia -> copy preserves original link -> paste back restores U1 token.
   let dm_wire = "[Slack DM @Mia](https://app.slack.com/team/U1)"
   let dm_rows = thread_rows_of([p478_user_msg("u-dm", dm_wire)])
   debug_assert(dm_rows.length() == 1 && dm_rows[0].parts == [comma_app_state::Part::Said("@Mia"), comma_app_state::Part::CopyBody(dm_wire)], "DM decoded with CopyBody")
   let dm_drawn = p478_drawn_text(dm_rows[0])
-  debug_assert(dm_drawn.contains("@Mia") && !dm_drawn.contains("[Slack DM"), "DM bubble shows @Mia: \{dm_drawn}")
+  debug_assert(dm_drawn == "Mia" && !dm_drawn.contains("[Slack DM"), "DM bubble shows Mia, beside Slack's icon: \{dm_drawn}")
   let copied = comma_app::message_copy_words(dm_rows[0])
   debug_assert(copied == dm_wire, "copy preserves original DM link: \{copied}")
   let (dm_shown, dm_toks) = comma_app::project_tokens(copied)
@@ -332,13 +420,13 @@ test "P-478 R2: CopyBody round-trip, UTF-16 token edit shift, no double-parse, a
   debug_assert(shifted.length() == 2 && shifted[0].from == 4 && shifted[0].to == 7 && shifted[1].from == 7 && shifted[1].to == 8, "both tokens shifted +1")
   debug_assert(comma_app::wire_words(inserted, shifted) == "x" + mix_wire, "re-sent wire preserves both links")
 
-  // 4) Nested Slack-like prefix is never double-parsed by message_node.
+  // 4) Nested Slack-like prefix is parsed once; the bubble draws the mention within it by its name.
   let nested_wire = "[Slack #x[Slack @a](https://app.slack.com/team/U)](https://app.slack.com/client/T/C)"
   let nested_want = "[Slack #x@a](https://app.slack.com/client/T/C)"
   let nested_rows = thread_rows_of([p478_user_msg("u-nest", nested_wire)])
   debug_assert(nested_rows.length() == 1 && nested_rows[0].parts == [comma_app_state::Part::Said(nested_want), comma_app_state::Part::CopyBody(nested_wire)], "nested parsed once in bridge")
   let nested_drawn = p478_drawn_text(nested_rows[0])
-  debug_assert(nested_drawn.contains(nested_want), "message_node does not double-parse nested Slack link: \{nested_drawn}")
+  debug_assert(nested_drawn.contains("[Slack #xa](https://app.slack.com/client/T/C)"), "the one mention in it by its name, the words round it as written: \{nested_drawn}")
   debug_assert(comma_app::message_copy_words(nested_rows[0]) == nested_wire, "nested copy preserves raw wire")
 
   // 5) Reply excerpt preserves leading # on user Said, while Markdown still strips heading prefix.

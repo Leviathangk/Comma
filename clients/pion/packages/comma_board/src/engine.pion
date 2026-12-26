@@ -1,0 +1,2040 @@
+// Pure Pion 240Hz dual-track whiteboard engine:
+// - CommittedDoc + command-based Undo/Redo stack
+// - 240Hz Transient interaction state (Idle | Pan | Marquee | Drag | Resize | Crop)
+// - Logarithmic cursor-anchored zoom, analytical critically-damped spring (220ms, frame-0 interruptible),
+//   sidebar resize viewport-center lock
+// - Live Alt+Drag duplicate (mid-drag Alt toggle without moving pointer, 1 Undo on pointer-up)
+// - Cmd+D smart offset duplicate, arrow nudge, non-destructive UV crop + View::image_in rect math, 4-tier LOD
+
+import "dmath"
+
+///|
+pub let spring_duration_ms : Double = 220.0
+
+///|
+pub let pair_spring_duration_ms : Double = 300.0
+
+///|
+pub let birth_anim_duration_ms : Double = 280.0
+
+///|
+/// Full prism refraction reveal (normal-map wave rising bottom to top) when a skeleton resolves.
+pub let reveal_anim_duration_ms : Double = 1150.0
+
+///|
+/// Plain fade used instead of the prism wave under reduced motion.
+pub let reveal_anim_reduced_ms : Double = 180.0
+
+///|
+pub let safe_pad_top : Double = 72.0
+
+///|
+pub let safe_pad_bottom : Double = 88.0
+
+///|
+pub let safe_pad_left : Double = 48.0
+
+///|
+pub let safe_pad_right : Double = 48.0
+
+///|
+/// Smooth-out easing matching `cubic-bezier(0.22, 1.0, 0.36, 1.0)`.
+pub fn smooth_out_progress(elapsed_ms : Double, duration_ms : Double) -> Double {
+  if duration_ms <= 0.0 || elapsed_ms >= duration_ms {
+    return 1.0
+  }
+  if elapsed_ms <= 0.0 {
+    return 0.0
+  }
+  let x = elapsed_ms / duration_ms
+  let mut lo = 0.0
+  let mut hi = 1.0
+  let mut t = x
+  for _ in 0..<12 {
+    let inv = 1.0 - t
+    let bx = 3.0 * inv * inv * t * 0.22 + 3.0 * inv * t * t * 0.36 + t * t * t
+    if bx < x {
+      lo = t
+    } else {
+      hi = t
+    }
+    t = (lo + hi) * 0.5
+  }
+  let inv = 1.0 - t
+  clamp_d(3.0 * inv * inv * t * 1.0 + 3.0 * inv * t * t * 1.0 + t * t * t, 0.0, 1.0)
+}
+
+///|
+/// In-memory slide-out animation for a freshly spawned skeleton placeholder (never persisted to `.cboard.json`).
+pub struct NodeBirthAnim {
+  pub node_id : String
+  pub source_id : String
+  pub from_x : Double
+  pub from_y : Double
+  pub start_ms : Double
+  pub duration_ms : Double
+}
+
+///|
+/// In-memory soft reveal animation when a skeleton resolves into its real image (never persisted to `.cboard.json`).
+pub struct NodeRevealAnim {
+  pub node_id : String
+  pub start_ms : Double
+  pub duration_ms : Double
+}
+
+///|
+pub let max_undo_stack : Int = 128
+
+///|
+#derive(Eq)
+pub struct CameraSpring {
+  pub start_ms : Double
+  pub duration_ms : Double
+  pub from_x : Double
+  pub from_y : Double
+  pub from_zoom : Double
+  pub to_x : Double
+  pub to_y : Double
+  pub to_zoom : Double
+}
+
+///|
+/// Analytical critically-damped spring progress `p(t) in [0, 1]` from `now - start` (zero `dt` accumulation).
+pub fn spring_progress(elapsed_ms : Double, duration_ms : Double) -> Double {
+  if duration_ms <= 0.0 || elapsed_ms >= duration_ms {
+    return 1.0
+  }
+  if elapsed_ms <= 0.0 {
+    return 0.0
+  }
+  // Critically damped envelope: 1 - (1 + w*u) * exp(-w*u), normalized at u=1 with w=7.5.
+  let u = elapsed_ms / duration_ms
+  let w = 7.5
+  let raw = 1.0 - (1.0 + w * u) * dmath::exp(-w * u)
+  let end_val = 1.0 - (1.0 + w) * dmath::exp(-w)
+  clamp_d(raw / end_val, 0.0, 1.0)
+}
+
+///|
+#derive(Eq)
+pub struct NodeStartPos {
+  pub id : String
+  pub x : Double
+  pub y : Double
+  pub w : Double
+  pub h : Double
+}
+
+///|
+#derive(Eq)
+pub enum TransientMode {
+  Idle
+  Pan(Double, Double, Double, Double) // start_sx, start_sy, start_cam_x, start_cam_y
+  Marquee(Double, Double, Double, Double) // start_wx, start_wy, cur_wx, cur_wy
+  Drag(Double, Double, Double, Double, Array[NodeStartPos], Bool) // start_wx, start_wy, cur_wx, cur_wy, starts, cloning
+  Resize(String, CornerHandle, Double, Double, WorldRect) // node_id, handle, start_wx, start_wy, orig_rect
+  Crop(String, BoardCrop, Option[(CornerHandle, Double, Double, BoardCrop)]) // node_id, working_crop, active_handle_drag
+}
+
+///|
+#derive(Eq)
+pub struct NodeDelta {
+  pub id : String
+  pub before : Option[BoardNode]
+  pub after : Option[BoardNode]
+}
+
+///|
+#derive(Eq)
+pub struct UndoCommand {
+  pub deltas : Array[NodeDelta]
+  pub before_selection : Array[String]
+  pub after_selection : Array[String]
+}
+
+///|
+pub struct BoardEngine {
+  pub mut doc : BoardDoc
+  pub mut revision : String
+  pub mut dirty : Bool
+  pub mut selected : Array[String]
+  pub mut hovered_id : Option[String]
+  pub mut alt_down : Bool
+  pub mut shift_down : Bool
+  pub mut cmd_down : Bool
+  pub mut mode : TransientMode
+  pub mut spring : Option[CameraSpring]
+  pub mut birth_anims : Array[NodeBirthAnim]
+  pub mut reveal_anims : Array[NodeRevealAnim]
+  pub mut anim_now_ms : Double
+  /// Mirrors the platform reduced-motion setting; shortens image reveals to a 180ms fade.
+  pub mut reduced_motion : Bool
+  pub mut snap : SnapResult
+  pub mut hover_distances : Array[DistanceSegment]
+  pub mut clone_nodes : Array[BoardNode]
+  pub mut drag_dx : Double
+  pub mut drag_dy : Double
+  pub mut resize_preview : Option[(String, WorldRect)]
+  pub mut last_dup_offset : (Double, Double)
+  pub mut id_seq : Int
+  pub undo_stack : Array[UndoCommand]
+  pub redo_stack : Array[UndoCommand]
+  pub grid : SpatialGrid
+}
+
+///|
+pub fn BoardEngine::new(doc : BoardDoc, revision~ : String = "") -> BoardEngine {
+  let grid = SpatialGrid::new()
+  grid.rebuild(doc.nodes)
+  BoardEngine::{
+    doc,
+    revision,
+    dirty: false,
+    selected: [],
+    hovered_id: None,
+    alt_down: false,
+    shift_down: false,
+    cmd_down: false,
+    mode: TransientMode::Idle,
+    spring: None,
+    birth_anims: [],
+    reveal_anims: [],
+    anim_now_ms: 0.0,
+    reduced_motion: false,
+    snap: SnapResult::empty(),
+    hover_distances: [],
+    clone_nodes: [],
+    drag_dx: 0.0,
+    drag_dy: 0.0,
+    resize_preview: None,
+    last_dup_offset: (32.0, 32.0),
+    id_seq: 1,
+    undo_stack: [],
+    redo_stack: [],
+    grid,
+  }
+}
+
+///|
+pub fn BoardEngine::next_node_id(self : BoardEngine, now_ms : Int64) -> String {
+  self.id_seq += 1
+  "n_" + now_ms.to_string() + "_" + self.id_seq.to_string()
+}
+
+///|
+pub fn BoardEngine::rebuild_grid(self : BoardEngine) -> Unit {
+  self.grid.rebuild(self.doc.nodes)
+}
+
+// --- Coordinate transforms -------------------------------------------------------------------------------------------
+
+///|
+pub fn BoardEngine::screen_to_world(self : BoardEngine, sx : Double, sy : Double) -> (Double, Double) {
+  let z = max_d(self.doc.camera.zoom, board_min_zoom)
+  ((sx - self.doc.camera.x) / z, (sy - self.doc.camera.y) / z)
+}
+
+///|
+pub fn BoardEngine::world_to_screen(self : BoardEngine, wx : Double, wy : Double) -> (Double, Double) {
+  let z = self.doc.camera.zoom
+  (wx * z + self.doc.camera.x, wy * z + self.doc.camera.y)
+}
+
+///|
+pub fn BoardEngine::viewport_world_rect(self : BoardEngine, vw : Double, vh : Double) -> WorldRect {
+  let (x0, y0) = self.screen_to_world(0.0, 0.0)
+  let (x1, y1) = self.screen_to_world(vw, vh)
+  WorldRect::{ x: x0, y: y0, w: max_d(x1 - x0, 0.0), h: max_d(y1 - y0, 0.0) }
+}
+
+// --- Camera: logarithmic zoom, pan, analytical spring, sidebar resize lock -------------------------------------------
+
+///|
+/// Interrupts any active camera spring on frame 0.
+pub fn BoardEngine::interrupt_spring(self : BoardEngine) -> Unit {
+  self.spring = None
+}
+
+///|
+/// Logarithmic cursor-anchored wheel zoom: `z' = clamp(z * exp(-dy * 0.0022), 0.02, 64.0)`.
+pub fn BoardEngine::wheel_zoom(self : BoardEngine, sx : Double, sy : Double, dy : Double) -> Unit {
+  self.interrupt_spring()
+  if !is_finite(dy) || !is_finite(sx) || !is_finite(sy) {
+    return
+  }
+  let old_z = max_d(self.doc.camera.zoom, board_min_zoom)
+  let factor = dmath::exp(-clamp_d(dy, -500.0, 500.0) * 0.0022)
+  let new_z = clamp_d(old_z * factor, board_min_zoom, board_max_zoom)
+  let wx = (sx - self.doc.camera.x) / old_z
+  let wy = (sy - self.doc.camera.y) / old_z
+  self.doc = BoardDoc::{
+    ..self.doc,
+    camera: BoardCamera::{ x: sx - wx * new_z, y: sy - wy * new_z, zoom: new_z },
+  }
+}
+
+///|
+/// Trackpad pinch zoom anchored strictly at `(sx, sy)` with scale multiplier `scale_delta`.
+pub fn BoardEngine::pinch_zoom(self : BoardEngine, sx : Double, sy : Double, scale_delta : Double, pan_dx : Double, pan_dy : Double) -> Unit {
+  self.interrupt_spring()
+  if !is_finite(scale_delta) || scale_delta <= 0.0 {
+    return
+  }
+  let old_z = max_d(self.doc.camera.zoom, board_min_zoom)
+  let new_z = clamp_d(old_z * scale_delta, board_min_zoom, board_max_zoom)
+  let wx = (sx - self.doc.camera.x) / old_z
+  let wy = (sy - self.doc.camera.y) / old_z
+  self.doc = BoardDoc::{
+    ..self.doc,
+    camera: BoardCamera::{
+      x: sx - wx * new_z + (if is_finite(pan_dx) { pan_dx } else { 0.0 }),
+      y: sy - wy * new_z + (if is_finite(pan_dy) { pan_dy } else { 0.0 }),
+      zoom: new_z,
+    },
+  }
+}
+
+///|
+pub fn BoardEngine::pan_by(self : BoardEngine, dx : Double, dy : Double) -> Unit {
+  self.interrupt_spring()
+  if !is_finite(dx) || !is_finite(dy) {
+    return
+  }
+  self.doc = BoardDoc::{
+    ..self.doc,
+    camera: BoardCamera::{
+      x: self.doc.camera.x + dx,
+      y: self.doc.camera.y + dy,
+      zoom: self.doc.camera.zoom,
+    },
+  }
+}
+
+///|
+/// Starts an analytical critically-damped camera spring to `(to_x, to_y, to_zoom)` with a custom duration.
+pub fn BoardEngine::animate_camera_with_duration(
+  self : BoardEngine,
+  to_x : Double,
+  to_y : Double,
+  to_zoom : Double,
+  now_ms : Double,
+  duration_ms : Double,
+) -> Unit {
+  self.anim_now_ms = now_ms
+  self.spring = Some(CameraSpring::{
+    start_ms: now_ms,
+    duration_ms,
+    from_x: self.doc.camera.x,
+    from_y: self.doc.camera.y,
+    from_zoom: self.doc.camera.zoom,
+    to_x,
+    to_y,
+    to_zoom: clamp_d(to_zoom, board_min_zoom, board_max_zoom),
+  })
+}
+
+///|
+/// Starts an analytical 220ms critically-damped camera spring to `(to_x, to_y, to_zoom)`.
+pub fn BoardEngine::animate_camera(self : BoardEngine, to_x : Double, to_y : Double, to_zoom : Double, now_ms : Double) -> Unit {
+  self.animate_camera_with_duration(to_x, to_y, to_zoom, now_ms, spring_duration_ms)
+}
+
+///|
+/// Ensures `new_node_id` (paired with `source_id`) is comfortably visible inside the safe viewport when initiating an edit:
+/// - If all four corners of `new_node_id` already lie inside the safe viewport (`pad_top=72, pad_bottom=88, pad_left=48, pad_right=48`)
+///   and its screen width is `>= 40.0`, the camera does NOT move and returns `false`.
+/// - Otherwise starts a 300ms critically-damped spring (interruptible on frame 0 by any wheel/pinch/drag) that frames
+///   `union(source, new_node)` optically centred inside the safe viewport (`target_zoom <= min(cam.zoom, 1.0)`).
+pub fn BoardEngine::ensure_pair_in_view(
+  self : BoardEngine,
+  source_id : String,
+  new_node_id : String,
+  vw : Double,
+  vh : Double,
+  now_ms : Double,
+  bottom_inset~ : Double = 0.0,
+) -> Bool {
+  if vw <= 0.0 || vh <= 0.0 {
+    return false
+  }
+  let src = match self.find_node(source_id) {
+    Some(n) => n
+    None => return false
+  }
+  let dst = match self.find_node(new_node_id) {
+    Some(n) => n
+    None => return false
+  }
+  let pad_bottom = if bottom_inset > safe_pad_bottom { bottom_inset } else { safe_pad_bottom }
+  let cam = self.doc.camera
+  let sx0 = dst.x * cam.zoom + cam.x
+  let sy0 = dst.y * cam.zoom + cam.y
+  let sx1 = (dst.x + dst.w) * cam.zoom + cam.x
+  let sy1 = (dst.y + dst.h) * cam.zoom + cam.y
+  let sw = sx1 - sx0
+  if sw >= 40.0 && sx0 >= safe_pad_left && sy0 >= safe_pad_top && sx1 <= vw - safe_pad_right && sy1 <= vh - pad_bottom {
+    return false
+  }
+  let ux0 = min_d(src.x, dst.x)
+  let uy0 = min_d(src.y, dst.y)
+  let ux1 = max_d(src.x + src.w, dst.x + dst.w)
+  let uy1 = max_d(src.y + src.h, dst.y + dst.h)
+  let safe_w = max_d(vw - safe_pad_left - safe_pad_right, 32.0)
+  let safe_h = max_d(vh - safe_pad_top - pad_bottom, 32.0)
+  let fit_zoom = min_d(safe_w / max_d(ux1 - ux0, 1.0), safe_h / max_d(uy1 - uy0, 1.0))
+  let target_zoom = clamp_d(fit_zoom, board_min_zoom, min_d(cam.zoom, 1.0))
+  let safe_cx = safe_pad_left + safe_w * 0.5
+  let safe_cy = safe_pad_top + safe_h * 0.5
+  let ucx = (ux0 + ux1) * 0.5
+  let ucy = (uy0 + uy1) * 0.5
+  self.animate_camera_with_duration(safe_cx - ucx * target_zoom, safe_cy - ucy * target_zoom, target_zoom, now_ms, pair_spring_duration_ms)
+  true
+}
+
+///|
+/// Starts the 280ms smooth-out slide-out animation for `node_id` from behind `source_id`'s right edge.
+pub fn BoardEngine::start_birth_anim(self : BoardEngine, node_id : String, source_id : String, from_x : Double, from_y : Double, now_ms : Double) -> Unit {
+  let t0 = if self.has_active_animations() { max_d(now_ms, self.anim_now_ms) } else { now_ms }
+  self.anim_now_ms = t0
+  let keep : Array[NodeBirthAnim] = []
+  for a in self.birth_anims {
+    if a.node_id != node_id {
+      keep.push(a)
+    }
+  }
+  keep.push(NodeBirthAnim::{ node_id, source_id, from_x, from_y, start_ms: t0, duration_ms: birth_anim_duration_ms })
+  self.birth_anims = keep
+}
+
+///|
+/// Starts the 1150ms prism reveal (180ms fade under reduced motion) animation for `node_id` when its skeleton resolves into a real image.
+pub fn BoardEngine::start_reveal_anim(self : BoardEngine, node_id : String, now_ms : Double) -> Unit {
+  let t0 = if self.has_active_animations() { max_d(now_ms, self.anim_now_ms) } else { now_ms }
+  self.anim_now_ms = t0
+  let keep_b : Array[NodeBirthAnim] = []
+  for a in self.birth_anims {
+    if a.node_id != node_id {
+      keep_b.push(a)
+    }
+  }
+  self.birth_anims = keep_b
+  let keep_r : Array[NodeRevealAnim] = []
+  for a in self.reveal_anims {
+    if a.node_id != node_id {
+      keep_r.push(a)
+    }
+  }
+  keep_r.push(NodeRevealAnim::{ node_id, start_ms: t0, duration_ms: self.reveal_duration_ms() })
+  self.reveal_anims = keep_r
+}
+
+///|
+/// Returns `Some((x, y, scale, opacity))` while `node_id` is sliding out from behind its source, else `None`.
+pub fn BoardEngine::birth_state(self : BoardEngine, node_id : String) -> Option[(Double, Double, Double, Double)] {
+  for a in self.birth_anims {
+    if a.node_id == node_id {
+      let elapsed = self.anim_now_ms - a.start_ms
+      if elapsed >= a.duration_ms {
+        return None
+      }
+      match self.find_node(node_id) {
+        Some(n) => {
+          let p = smooth_out_progress(elapsed, a.duration_ms)
+          let x = a.from_x + (n.x - a.from_x) * p
+          let y = a.from_y + (n.y - a.from_y) * p
+          let scale = 0.94 + 0.06 * p
+          return Some((x, y, scale, p))
+        }
+        None => return None
+      }
+    }
+  }
+  None
+}
+
+///|
+/// Returns `Some((scale, opacity))` while `node_id` is softly revealing from its skeleton ground, else `None`.
+pub fn BoardEngine::reveal_state(self : BoardEngine, node_id : String) -> Option[(Double, Double)] {
+  for a in self.reveal_anims {
+    if a.node_id == node_id {
+      let elapsed = self.anim_now_ms - a.start_ms
+      if elapsed >= a.duration_ms {
+        return None
+      }
+      let p = smooth_out_progress(elapsed, a.duration_ms)
+      return Some((0.985 + 0.015 * p, p))
+    }
+  }
+  None
+}
+
+///|
+/// Reveal length for the current motion setting: 1150ms prism wave, or 180ms fade under reduced motion.
+pub fn BoardEngine::reveal_duration_ms(self : BoardEngine) -> Double {
+  if self.reduced_motion {
+    reveal_anim_reduced_ms
+  } else {
+    reveal_anim_duration_ms
+  }
+}
+
+///|
+/// Returns linear reveal progress in `[0, 1)` while `node_id` is revealing, else `None`; drives the prism wave shader.
+pub fn BoardEngine::reveal_progress(self : BoardEngine, node_id : String) -> Option[Double] {
+  for a in self.reveal_anims {
+    if a.node_id == node_id {
+      let elapsed = self.anim_now_ms - a.start_ms
+      if elapsed >= a.duration_ms {
+        return None
+      }
+      return Some(max_d(0.0, elapsed / a.duration_ms))
+    }
+  }
+  None
+}
+
+///|
+pub fn BoardEngine::has_birth_anim(self : BoardEngine, node_id : String) -> Bool {
+  for a in self.birth_anims {
+    if a.node_id == node_id && self.anim_now_ms - a.start_ms < a.duration_ms {
+      return true
+    }
+  }
+  false
+}
+
+///|
+pub fn BoardEngine::has_reveal_anim(self : BoardEngine, node_id : String) -> Bool {
+  for a in self.reveal_anims {
+    if a.node_id == node_id && self.anim_now_ms - a.start_ms < a.duration_ms {
+      return true
+    }
+  }
+  false
+}
+
+///|
+pub fn BoardEngine::has_active_animations(self : BoardEngine) -> Bool {
+  self.spring is Some(_) || self.birth_anims.length() > 0 || self.reveal_anims.length() > 0
+}
+
+///|
+/// Advances camera spring, birth slide-outs, and image reveals at `now_ms`.
+/// Prunes finished animations so idle frames drop to zero (`idle_2s == 0`).
+pub fn BoardEngine::tick_animations(self : BoardEngine, now_ms : Double) -> Bool {
+  self.anim_now_ms = now_ms
+  let sp_active = self.tick_spring(now_ms)
+  if self.birth_anims.length() > 0 {
+    let keep_b : Array[NodeBirthAnim] = []
+    for a in self.birth_anims {
+      if now_ms - a.start_ms < a.duration_ms && self.find_node(a.node_id) is Some(_) {
+        keep_b.push(a)
+      }
+    }
+    self.birth_anims = keep_b
+  }
+  if self.reveal_anims.length() > 0 {
+    let keep_r : Array[NodeRevealAnim] = []
+    for a in self.reveal_anims {
+      if now_ms - a.start_ms < a.duration_ms && self.find_node(a.node_id) is Some(_) {
+        keep_r.push(a)
+      }
+    }
+    self.reveal_anims = keep_r
+  }
+  sp_active || self.birth_anims.length() > 0 || self.reveal_anims.length() > 0
+}
+
+///|
+/// Advances the analytical spring at timestamp `now_ms`. Returns true while still animating (0 idle frames once done).
+pub fn BoardEngine::tick_spring(self : BoardEngine, now_ms : Double) -> Bool {
+  match self.spring {
+    None => false
+    Some(sp) => {
+      let p = spring_progress(now_ms - sp.start_ms, sp.duration_ms)
+      let nx = sp.from_x + (sp.to_x - sp.from_x) * p
+      let ny = sp.from_y + (sp.to_y - sp.from_y) * p
+      let log_z0 = dmath::ln(max_d(sp.from_zoom, board_min_zoom))
+      let log_z1 = dmath::ln(max_d(sp.to_zoom, board_min_zoom))
+      let nz = clamp_d(dmath::exp(log_z0 + (log_z1 - log_z0) * p), board_min_zoom, board_max_zoom)
+      self.doc = BoardDoc::{ ..self.doc, camera: BoardCamera::{ x: nx, y: ny, zoom: nz } }
+      if p >= 1.0 {
+        self.spring = None
+        false
+      } else {
+        true
+      }
+    }
+  }
+}
+
+///|
+/// Preserves the viewport center world coordinate when the right sidebar is resized.
+pub fn BoardEngine::lock_center_on_resize(self : BoardEngine, old_w : Double, new_w : Double) -> Unit {
+  if !is_finite(old_w) || !is_finite(new_w) || old_w <= 0.0 || new_w <= 0.0 {
+    return
+  }
+  self.doc = BoardDoc::{
+    ..self.doc,
+    camera: BoardCamera::{
+      ..self.doc.camera,
+      x: self.doc.camera.x + (new_w - old_w) * 0.5,
+    },
+  }
+}
+
+///|
+/// Fits all nodes (or resets to 100%) into viewport `(vw, vh)` with an analytical 220ms spring.
+pub fn BoardEngine::fit_to_screen(self : BoardEngine, vw : Double, vh : Double, now_ms : Double) -> Unit {
+  if self.doc.nodes.length() == 0 || vw <= 0.0 || vh <= 0.0 {
+    self.animate_camera(0.0, 0.0, 1.0, now_ms)
+    return
+  }
+  let mut min_x = 1.0e18
+  let mut min_y = 1.0e18
+  let mut max_x = -1.0e18
+  let mut max_y = -1.0e18
+  for n in self.doc.nodes {
+    min_x = min_d(min_x, n.x)
+    min_y = min_d(min_y, n.y)
+    max_x = max_d(max_x, n.x + n.w)
+    max_y = max_d(max_y, n.y + n.h)
+  }
+  let bw = max_d(max_x - min_x, 1.0)
+  let bh = max_d(max_y - min_y, 1.0)
+  let pad = 64.0
+  let zx = max_d(vw - pad * 2.0, 32.0) / bw
+  let zy = max_d(vh - pad * 2.0, 32.0) / bh
+  let zoom = clamp_d(min_d(zx, zy), board_min_zoom, 2.0)
+  let cx = (min_x + max_x) * 0.5
+  let cy = (min_y + max_y) * 0.5
+  self.animate_camera(vw * 0.5 - cx * zoom, vh * 0.5 - cy * zoom, zoom, now_ms)
+}
+
+///|
+/// Springs the camera to `to_zoom` while keeping the viewport centre `(vw/2, vh/2)` fixed in world space.
+pub fn BoardEngine::zoom_about_center(self : BoardEngine, vw : Double, vh : Double, to_zoom : Double, now_ms : Double) -> Unit {
+  let old_z = max_d(self.doc.camera.zoom, board_min_zoom)
+  let new_z = clamp_d(if is_finite(to_zoom) { to_zoom } else { 1.0 }, board_min_zoom, board_max_zoom)
+  let cx = vw * 0.5
+  let cy = vh * 0.5
+  let wx = (cx - self.doc.camera.x) / old_z
+  let wy = (cy - self.doc.camera.y) / old_z
+  self.animate_camera(cx - wx * new_z, cy - wy * new_z, new_z, now_ms)
+}
+
+///|
+/// Selects `node_id` alone and springs the camera to centre it: at the current zoom when it fits there with `pad`
+/// round it, else zoomed out (or in, to at most 100%) until it does. Returns false for an unknown node.
+pub fn BoardEngine::focus_node(self : BoardEngine, node_id : String, vw : Double, vh : Double, now_ms : Double, pad~ : Double = 96.0) -> Bool {
+  match self.find_node(node_id) {
+    Some(n) => {
+      self.selected = [node_id]
+      self.hover_distances = []
+      if vw <= 0.0 || vh <= 0.0 {
+        return true
+      }
+      let r = self.effective_rect(n)
+      let fit = min_d(max_d(vw - pad * 2.0, 32.0) / max_d(r.w, 1.0), max_d(vh - pad * 2.0, 32.0) / max_d(r.h, 1.0))
+      let z = self.doc.camera.zoom
+      let zoom = clamp_d(if r.w * z <= vw - pad * 2.0 && r.h * z <= vh - pad * 2.0 { z } else { min_d(fit, 1.0) }, board_min_zoom, board_max_zoom)
+      let cx = r.x + r.w * 0.5
+      let cy = r.y + r.h * 0.5
+      self.animate_camera(vw * 0.5 - cx * zoom, vh * 0.5 - cy * zoom, zoom, now_ms)
+      true
+    }
+    None => false
+  }
+}
+
+///|
+/// The node `step` places after (or before, negative) the one selected alone, in the board's order, wrapping round;
+/// the first (or last) when no single node is selected. None on an empty board.
+pub fn BoardEngine::neighbor_node(self : BoardEngine, step : Int) -> Option[String] {
+  let n = self.doc.nodes.length()
+  if n == 0 {
+    return None
+  }
+  let mut at = -1
+  if self.selected.length() == 1 {
+    for i, node in self.doc.nodes {
+      if node.id == self.selected[0] {
+        at = i
+      }
+    }
+  }
+  let next = if at < 0 { if step >= 0 { 0 } else { n - 1 } } else { ((at + step) % n + n) % n }
+  Some(self.doc.nodes[next].id)
+}
+
+///|
+/// Indexes of the nodes the navigation scrubber draws a tick for: all of them up to `most`, else `most` spread evenly
+/// from the first to the last.
+pub fn scrub_ticks(count : Int, most~ : Int = 24) -> Array[Int] {
+  let out : Array[Int] = []
+  if count <= 0 || most <= 0 {
+    return out
+  }
+  if count <= most {
+    for i in 0..<count {
+      out.push(i)
+    }
+    return out
+  }
+  for k in 0..<most {
+    let i = if most == 1 { 0 } else { (k.to_double() * (count - 1).to_double() / (most - 1).to_double() + 0.5).to_int() }
+    out.push(i)
+  }
+  out
+}
+
+///|
+/// Which of `ticks` ticks, `spacing` apart from `lead` in, the scrubber's point `x` is on (clamped to the ends).
+pub fn scrub_tick_at(x : Double, lead : Double, spacing : Double, ticks : Int) -> Int {
+  if ticks <= 0 || spacing <= 0.0 {
+    return -1
+  }
+  let i = ((x - lead) / spacing).floor().to_int()
+  if i < 0 { 0 } else if i >= ticks { ticks - 1 } else { i }
+}
+
+///|
+/// Next zoom stop for the HUD `+` / `−` buttons: a 2^(1/2) step, snapping through 100%.
+pub fn zoom_step(zoom : Double, zoom_in : Bool) -> Double {
+  let z = max_d(if is_finite(zoom) { zoom } else { 1.0 }, board_min_zoom)
+  let f = 1.4142135623730951
+  let next = if zoom_in { z * f } else { z / f }
+  // Land exactly on 100% when the step crosses it so the readout returns to a round number.
+  let crosses = (z < 0.999 && next > 1.001) || (z > 1.001 && next < 0.999)
+  clamp_d(if crosses { 1.0 } else { next }, board_min_zoom, board_max_zoom)
+}
+
+// --- Canvas presentation (background + grid) -------------------------------------------------------------------------
+
+///|
+/// Sets the canvas background (a preset key or `#RRGGBB`; invalid input falls back to `default`).
+/// Presentation only: no undo entry, no node change. Returns true when the stored value changed.
+pub fn BoardEngine::set_canvas_background(self : BoardEngine, bg : String, now_ms : Int64) -> Bool {
+  let next = normalize_canvas_bg(bg)
+  if next == self.doc.canvas.background {
+    return false
+  }
+  self.doc = BoardDoc::{ ..self.doc, canvas: BoardCanvas::{ ..self.doc.canvas, background: next }, updated_at_ms: now_ms }
+  self.dirty = true
+  true
+}
+
+///|
+/// Shows or hides the canvas dot grid. Presentation only, like `set_canvas_background`.
+pub fn BoardEngine::set_show_grid(self : BoardEngine, show : Bool, now_ms : Int64) -> Bool {
+  if show == self.doc.canvas.show_grid {
+    return false
+  }
+  self.doc = BoardDoc::{ ..self.doc, canvas: BoardCanvas::{ ..self.doc.canvas, show_grid: show }, updated_at_ms: now_ms }
+  self.dirty = true
+  true
+}
+
+///|
+/// Restores the full image of a cropped node as one undoable edit. Returns false when nothing changed.
+pub fn BoardEngine::reset_node_crop(self : BoardEngine, node_id : String, now_ms : Int64) -> Bool {
+  match self.find_node(node_id) {
+    Some(n) =>
+      if n.crop.is_full() || n.locked {
+        false
+      } else {
+        let next_nodes : Array[BoardNode] = []
+        for m in self.doc.nodes {
+          if m.id == node_id {
+            next_nodes.push(BoardNode::{ ..m, crop: BoardCrop::full(), updated_at_ms: now_ms })
+          } else {
+            next_nodes.push(m)
+          }
+        }
+        self.commit_change(next_nodes, [node_id], now_ms)
+        true
+      }
+    None => false
+  }
+}
+
+// --- UV Crop -> View::image_in & 4-tier LOD --------------------------------------------------------------------------
+
+///|
+/// Converts normalized UV crop `(u0, v0, u1, v1)` into `View::image_in` local pixel rect:
+/// `(-u0 * W / du, -v0 * H / dv, W / du, H / dv)`.
+pub fn image_in_rect(crop : BoardCrop, screen_w : Double, screen_h : Double) -> (Double, Double, Double, Double) {
+  let c = crop.clamped()
+  let du = max_d(c.u1 - c.u0, board_min_crop_span)
+  let dv = max_d(c.v1 - c.v0, board_min_crop_span)
+  (-c.u0 * screen_w / du, -c.v0 * screen_h / dv, screen_w / du, screen_h / dv)
+}
+
+///|
+/// 4-tier LOD `max_px` selection for `View::image`: `256 / 1024 / 2048 / 0` (0 = full decode up to 8192).
+pub fn lod_max_px(screen_w : Double, screen_h : Double, dpr : Double) -> Int {
+  let phys = max_d(screen_w, screen_h) * max_d(dpr, 1.0)
+  if phys <= 256.0 {
+    256
+  } else if phys <= 1024.0 {
+    1024
+  } else if phys <= 2048.0 {
+    2048
+  } else {
+    0
+  }
+}
+
+// --- Selection & Effective Geometry (Transient-aware) ----------------------------------------------------------------
+
+///|
+pub fn BoardEngine::find_node(self : BoardEngine, id : String) -> Option[BoardNode] {
+  for n in self.doc.nodes {
+    if n.id == id {
+      return Some(n)
+    }
+  }
+  None
+}
+
+///|
+/// Effective world rect of node `n` including transient drag/resize preview (zero doc mutation on 240Hz frame).
+pub fn BoardEngine::effective_rect(self : BoardEngine, n : BoardNode) -> WorldRect {
+  match self.mode {
+    TransientMode::Drag(_, _, _, _, _, cloning) =>
+    if !cloning && self.selected.contains(n.id) && !n.locked {
+      return WorldRect::{ x: n.x + self.drag_dx, y: n.y + self.drag_dy, w: n.w, h: n.h }
+    }
+    TransientMode::Resize(rid, _, _, _, _) =>
+    match self.resize_preview {
+      Some((pid, r)) if pid == rid && pid == n.id => return r
+      _ => ()
+    }
+    _ => ()
+  }
+  WorldRect::{ x: n.x, y: n.y, w: n.w, h: n.h }
+}
+
+///|
+/// Effective crop of node `n` (live working crop while in Crop mode).
+pub fn BoardEngine::effective_crop(self : BoardEngine, n : BoardNode) -> BoardCrop {
+  match self.mode {
+    TransientMode::Crop(cid, working, _) if cid == n.id => working
+    _ => n.crop
+  }
+}
+
+///|
+/// Bounding box of the current selection (effective geometry during drag/resize).
+pub fn BoardEngine::selection_bounds(self : BoardEngine) -> Option[WorldRect] {
+  if self.selected.length() == 0 {
+    return None
+  }
+  let mut min_x = 1.0e18
+  let mut min_y = 1.0e18
+  let mut max_x = -1.0e18
+  let mut max_y = -1.0e18
+  let mut found = false
+  match self.mode {
+    TransientMode::Drag(_, _, _, _, _, true) if self.clone_nodes.length() > 0 => {
+      for c in self.clone_nodes {
+        min_x = min_d(min_x, c.x)
+        min_y = min_d(min_y, c.y)
+        max_x = max_d(max_x, c.x + c.w)
+        max_y = max_d(max_y, c.y + c.h)
+        found = true
+      }
+    }
+    _ => {
+      for n in self.doc.nodes {
+        if self.selected.contains(n.id) {
+          let r = self.effective_rect(n)
+          min_x = min_d(min_x, r.x)
+          min_y = min_d(min_y, r.y)
+          max_x = max_d(max_x, r.x + r.w)
+          max_y = max_d(max_y, r.y + r.h)
+          found = true
+        }
+      }
+    }
+  }
+  if !found {
+    None
+  } else {
+    Some(WorldRect::{ x: min_x, y: min_y, w: max_x - min_x, h: max_y - min_y })
+  }
+}
+
+// --- Node-level Delta Undo / Redo ------------------------------------------------------------------------------------
+
+fn compute_node_deltas(before : Array[BoardNode], after : Array[BoardNode]) -> Array[NodeDelta] {
+  let before_map : Map[String, BoardNode] = Map::new()
+  for n in before { before_map.set(n.id, n) }
+  let after_map : Map[String, BoardNode] = Map::new()
+  for n in after { after_map.set(n.id, n) }
+  let deltas : Array[NodeDelta] = []
+  for n in before {
+    match after_map.get(n.id) {
+      None => deltas.push(NodeDelta::{ id: n.id, before: Some(n), after: None })
+      Some(an) => if an != n { deltas.push(NodeDelta::{ id: n.id, before: Some(n), after: Some(an) }) }
+    }
+  }
+  for n in after {
+    if before_map.get(n.id) is None {
+      deltas.push(NodeDelta::{ id: n.id, before: None, after: Some(n) })
+    }
+  }
+  deltas
+}
+
+fn apply_node_deltas(current : Array[BoardNode], deltas : Array[NodeDelta], reverse : Bool) -> Array[BoardNode] {
+  let nodes = current.copy()
+  let count = deltas.length()
+  for step in 0..<count {
+    let idx = if reverse { count - 1 - step } else { step }
+    let d = deltas[idx]
+    let target = if reverse { d.before } else { d.after }
+    let mut found = -1
+    for i, n in nodes {
+      if n.id == d.id {
+        found = i
+        break
+      }
+    }
+    match target {
+      None => {
+        if found >= 0 {
+          let filtered : Array[BoardNode] = []
+          for i, n in nodes {
+            if i != found { filtered.push(n) }
+          }
+          nodes.clear()
+          for n in filtered { nodes.push(n) }
+        }
+      }
+      Some(replacement) => {
+        if found >= 0 {
+          nodes[found] = replacement
+        } else {
+          nodes.push(replacement)
+        }
+      }
+    }
+  }
+  nodes
+}
+
+fn filter_existing_selection(sel : Array[String], nodes : Array[BoardNode]) -> Array[String] {
+  let out : Array[String] = []
+  for id in sel {
+    for n in nodes {
+      if n.id == id {
+        out.push(id)
+        break
+      }
+    }
+  }
+  out
+}
+
+fn BoardEngine::commit_change(self : BoardEngine, next_nodes : Array[BoardNode], next_sel : Array[String], now_ms : Int64) -> Unit {
+  let deltas = compute_node_deltas(self.doc.nodes, next_nodes)
+  let cmd = UndoCommand::{
+    deltas,
+    before_selection: self.selected.copy(),
+    after_selection: next_sel.copy(),
+  }
+  self.undo_stack.push(cmd)
+  if self.undo_stack.length() > max_undo_stack {
+    let trimmed : Array[UndoCommand] = []
+    for i in 1..<self.undo_stack.length() {
+      trimmed.push(self.undo_stack[i])
+    }
+    self.undo_stack.clear()
+    for s in trimmed { self.undo_stack.push(s) }
+  }
+  self.redo_stack.clear()
+  self.doc = BoardDoc::{ ..self.doc, nodes: next_nodes, updated_at_ms: now_ms }
+  self.selected = next_sel
+  self.dirty = true
+  self.rebuild_grid()
+}
+
+///|
+pub fn BoardEngine::undo(self : BoardEngine, now_ms : Int64) -> Bool {
+  if self.undo_stack.length() == 0 {
+    return false
+  }
+  match self.undo_stack.pop() {
+    Some(entry) => {
+      self.redo_stack.push(entry)
+      let next_nodes = apply_node_deltas(self.doc.nodes, entry.deltas, true)
+      self.doc = BoardDoc::{ ..self.doc, nodes: next_nodes, updated_at_ms: now_ms }
+      self.selected = filter_existing_selection(entry.before_selection, next_nodes)
+      self.dirty = true
+      self.mode = TransientMode::Idle
+      self.snap = SnapResult::empty()
+      self.clone_nodes = []
+      self.rebuild_grid()
+      true
+    }
+    None => false
+  }
+}
+
+///|
+pub fn BoardEngine::redo(self : BoardEngine, now_ms : Int64) -> Bool {
+  if self.redo_stack.length() == 0 {
+    return false
+  }
+  match self.redo_stack.pop() {
+    Some(entry) => {
+      self.undo_stack.push(entry)
+      let next_nodes = apply_node_deltas(self.doc.nodes, entry.deltas, false)
+      self.doc = BoardDoc::{ ..self.doc, nodes: next_nodes, updated_at_ms: now_ms }
+      self.selected = filter_existing_selection(entry.after_selection, next_nodes)
+      self.dirty = true
+      self.mode = TransientMode::Idle
+      self.snap = SnapResult::empty()
+      self.clone_nodes = []
+      self.rebuild_grid()
+      true
+    }
+    None => false
+  }
+}
+
+// --- Pointer & Modifier Interactions (240Hz Transient Track) ---------------------------------------------------------
+
+fn BoardEngine::other_rects_for_snap(self : BoardEngine, exclude_selected : Bool) -> Array[WorldRect] {
+  let out : Array[WorldRect] = []
+  for n in self.doc.nodes {
+    if !exclude_selected || !self.selected.contains(n.id) {
+      out.push(WorldRect::{ x: n.x, y: n.y, w: n.w, h: n.h })
+    }
+  }
+  out
+}
+
+fn BoardEngine::rebuild_clones(self : BoardEngine, starts : Array[NodeStartPos], dx : Double, dy : Double, now_ms : Int64) -> Unit {
+  let mut max_z = 0
+  for n in self.doc.nodes {
+    if n.z_index > max_z { max_z = n.z_index }
+  }
+  let clones : Array[BoardNode] = []
+  for i, st in starts {
+    match self.find_node(st.id) {
+      Some(orig) => {
+        max_z += 1
+        clones.push(BoardNode::{
+          ..orig,
+          id: "clone_" + (i + 1).to_string() + "_" + now_ms.to_string(),
+          x: st.x + dx,
+          y: st.y + dy,
+          z_index: max_z,
+          lineage: BoardLineage::{ ..orig.lineage, parent_node_id: Some(orig.id) },
+          pending_task: None,
+          updated_at_ms: now_ms,
+        })
+      }
+      None => ()
+    }
+  }
+  self.clone_nodes = clones
+}
+
+fn BoardEngine::update_drag_geometry(self : BoardEngine, start_wx : Double, start_wy : Double, cur_wx : Double, cur_wy : Double, starts : Array[NodeStartPos], cloning : Bool, now_ms : Int64) -> Unit {
+  let mut raw_dx = cur_wx - start_wx
+  let mut raw_dy = cur_wy - start_wy
+  // Shift constrains movement to horizontal or vertical axis.
+  if self.shift_down {
+    if abs_d(raw_dx) >= abs_d(raw_dy) {
+      raw_dy = 0.0
+    } else {
+      raw_dx = 0.0
+    }
+  }
+  // Compute bounding box of moving items at raw offset for Figma 5px smart snap.
+  let mut min_x = 1.0e18
+  let mut min_y = 1.0e18
+  let mut max_x = -1.0e18
+  let mut max_y = -1.0e18
+  for st in starts {
+    min_x = min_d(min_x, st.x + raw_dx)
+    min_y = min_d(min_y, st.y + raw_dy)
+    max_x = max_d(max_x, st.x + st.w + raw_dx)
+    max_y = max_d(max_y, st.y + st.h + raw_dy)
+  }
+  let moving_box = WorldRect::{ x: min_x, y: min_y, w: max_d(max_x - min_x, 1.0), h: max_d(max_y - min_y, 1.0) }
+  // When cloning, originals stay in place so clones can even snap to originals!
+  let others = self.other_rects_for_snap(!cloning)
+  let snap = compute_snap(moving_box, others, self.doc.camera.zoom, self.cmd_down)
+  self.snap = snap
+  self.drag_dx = raw_dx + snap.dx
+  self.drag_dy = raw_dy + snap.dy
+  if cloning {
+    self.rebuild_clones(starts, self.drag_dx, self.drag_dy, now_ms)
+  } else {
+    self.clone_nodes = []
+  }
+}
+
+///|
+/// Live modifier update (from `View::on_key_first` `code == 0` flagsChanged!).
+/// Toggles Alt+Drag clone mode immediately mid-drag without moving pointer,
+/// toggles Cmd snap override live, and updates Alt-hover distance measurement.
+pub fn BoardEngine::set_modifiers(self : BoardEngine, alt : Bool, shift : Bool, cmd : Bool, now_ms : Int64) -> Unit {
+  let changed = alt != self.alt_down || shift != self.shift_down || cmd != self.cmd_down
+  self.alt_down = alt
+  self.shift_down = shift
+  self.cmd_down = cmd
+  if !changed {
+    return
+  }
+  match self.mode {
+    TransientMode::Drag(sx, sy, cx, cy, starts, _was_cloning) => {
+      let cloning = alt && self.doc.nodes.length() + starts.length() <= board_max_nodes
+      self.mode = TransientMode::Drag(sx, sy, cx, cy, starts, cloning)
+      self.update_drag_geometry(sx, sy, cx, cy, starts, cloning, now_ms)
+    }
+    TransientMode::Idle => self.refresh_hover_distances()
+    _ => ()
+  }
+}
+
+///|
+pub fn BoardEngine::set_hover(self : BoardEngine, wx : Double, wy : Double) -> Unit {
+  self.hovered_id = match self.grid.hit_top_node(self.doc.nodes, wx, wy) {
+    Some(idx) => Some(self.doc.nodes[idx].id)
+    None => None
+  }
+  self.refresh_hover_distances()
+}
+
+fn BoardEngine::refresh_hover_distances(self : BoardEngine) -> Unit {
+  if !self.alt_down || self.selected.length() == 0 {
+    self.hover_distances = []
+    return
+  }
+  match (self.selection_bounds(), self.hovered_id) {
+    (Some(sel_box), Some(hid)) if !self.selected.contains(hid) =>
+    match self.find_node(hid) {
+      Some(hn) => self.hover_distances = measure_hover_distance(sel_box, WorldRect::{ x: hn.x, y: hn.y, w: hn.w, h: hn.h })
+      None => self.hover_distances = []
+    }
+    _ => self.hover_distances = []
+  }
+}
+
+///|
+pub fn BoardEngine::pointer_down(self : BoardEngine, sx : Double, sy : Double, space_pan : Bool, now_ms : Int64) -> Unit {
+  self.interrupt_spring()
+  let (wx, wy) = self.screen_to_world(sx, sy)
+  if space_pan {
+    self.mode = TransientMode::Pan(sx, sy, self.doc.camera.x, self.doc.camera.y)
+    return
+  }
+  // If in Crop mode, check crop handles on the cropped node first.
+  match self.mode {
+    TransientMode::Crop(cid, working, _) => {
+      match self.find_node(cid) {
+        Some(cn) => {
+          let r = WorldRect::{ x: cn.x, y: cn.y, w: cn.w, h: cn.h }
+          match hit_corner_handle(r, wx, wy, self.doc.camera.zoom) {
+            Some(h) => {
+              self.mode = TransientMode::Crop(cid, working, Some((h, wx, wy, working)))
+              return
+            }
+            None => {
+              // Clicking outside commits crop.
+              if wx < cn.x || wx > cn.x + cn.w || wy < cn.y || wy > cn.y + cn.h {
+                let _ = self.commit_crop(now_ms)
+              } else {
+                return
+              }
+            }
+          }
+        }
+        None => self.mode = TransientMode::Idle
+      }
+    }
+    _ => ()
+  }
+
+  // Check corner resize handles of single selected unlocked node.
+  if self.selected.length() == 1 {
+    match self.find_node(self.selected[0]) {
+      Some(sn) if !sn.locked => {
+        let r = WorldRect::{ x: sn.x, y: sn.y, w: sn.w, h: sn.h }
+        match hit_corner_handle(r, wx, wy, self.doc.camera.zoom) {
+          Some(h) => {
+            self.mode = TransientMode::Resize(sn.id, h, wx, wy, r)
+            self.resize_preview = Some((sn.id, r))
+            return
+          }
+          None => ()
+        }
+      }
+      _ => ()
+    }
+  }
+
+  // Hit-test nodes top-most first.
+  match self.grid.hit_top_node(self.doc.nodes, wx, wy) {
+    Some(idx) => {
+      let hit = self.doc.nodes[idx]
+      if self.shift_down {
+        if self.selected.contains(hit.id) {
+          let keep : Array[String] = []
+          for s in self.selected { if s != hit.id { keep.push(s) } }
+          self.selected = keep
+        } else {
+          self.selected.push(hit.id)
+        }
+      } else if !self.selected.contains(hit.id) {
+        self.selected = [hit.id]
+      }
+      let starts : Array[NodeStartPos] = []
+      for n in self.doc.nodes {
+        if self.selected.contains(n.id) && !n.locked {
+          starts.push(NodeStartPos::{ id: n.id, x: n.x, y: n.y, w: n.w, h: n.h })
+        }
+      }
+      if starts.length() > 0 {
+        let cloning = self.alt_down && self.doc.nodes.length() + starts.length() <= board_max_nodes
+        self.drag_dx = 0.0
+        self.drag_dy = 0.0
+        self.mode = TransientMode::Drag(wx, wy, wx, wy, starts, cloning)
+        if cloning {
+          self.rebuild_clones(starts, 0.0, 0.0, now_ms)
+        }
+      }
+    }
+    None => {
+      if !self.shift_down {
+        self.selected = []
+      }
+      self.mode = TransientMode::Marquee(wx, wy, wx, wy)
+    }
+  }
+  self.refresh_hover_distances()
+}
+
+///|
+pub fn BoardEngine::pointer_move(self : BoardEngine, sx : Double, sy : Double, now_ms : Int64) -> Unit {
+  let (wx, wy) = self.screen_to_world(sx, sy)
+  match self.mode {
+    TransientMode::Idle => self.set_hover(wx, wy)
+    TransientMode::Pan(start_sx, start_sy, cam_x, cam_y) => {
+      self.doc = BoardDoc::{
+        ..self.doc,
+        camera: BoardCamera::{
+          x: cam_x + (sx - start_sx),
+          y: cam_y + (sy - start_sy),
+          zoom: self.doc.camera.zoom,
+        },
+      }
+    }
+    TransientMode::Marquee(sx0, sy0, _, _) => {
+      self.mode = TransientMode::Marquee(sx0, sy0, wx, wy)
+      let box = WorldRect::from_points(sx0, sy0, wx, wy)
+      let idxs = self.grid.query_indices(self.doc.nodes, box)
+      let picked : Array[String] = []
+      for idx in idxs {
+        picked.push(self.doc.nodes[idx].id)
+      }
+      self.selected = picked
+    }
+    TransientMode::Drag(start_wx, start_wy, _, _, starts, cloning) => {
+      self.mode = TransientMode::Drag(start_wx, start_wy, wx, wy, starts, cloning)
+      self.update_drag_geometry(start_wx, start_wy, wx, wy, starts, cloning, now_ms)
+    }
+    TransientMode::Resize(rid, handle, start_wx, start_wy, orig) => {
+      let dx = wx - start_wx
+      let dy = wy - start_wy
+      let mut nx = orig.x
+      let mut ny = orig.y
+      let mut nw = orig.w
+      let mut nh = orig.h
+      match handle {
+        CornerHandle::BottomRight => {
+          nw = max_d(orig.w + dx, 24.0)
+          nh = max_d(orig.h + dy, 24.0)
+        }
+        CornerHandle::BottomLeft => {
+          nw = max_d(orig.w - dx, 24.0)
+          nx = orig.x + orig.w - nw
+          nh = max_d(orig.h + dy, 24.0)
+        }
+        CornerHandle::TopRight => {
+          nw = max_d(orig.w + dx, 24.0)
+          nh = max_d(orig.h - dy, 24.0)
+          ny = orig.y + orig.h - nh
+        }
+        CornerHandle::TopLeft => {
+          nw = max_d(orig.w - dx, 24.0)
+          nx = orig.x + orig.w - nw
+          nh = max_d(orig.h - dy, 24.0)
+          ny = orig.y + orig.h - nh
+        }
+      }
+      // Aspect ratio lock for image nodes.
+      let aspect = orig.w / max_d(orig.h, 1.0)
+      let by_w = nw / aspect
+      if abs_d(nw - orig.w) >= abs_d(nh - orig.h) {
+        nh = max_d(by_w, 24.0)
+        match handle {
+          CornerHandle::TopLeft | CornerHandle::TopRight => ny = orig.y + orig.h - nh
+          _ => ()
+        }
+      } else {
+        nw = max_d(nh * aspect, 24.0)
+        match handle {
+          CornerHandle::TopLeft | CornerHandle::BottomLeft => nx = orig.x + orig.w - nw
+          _ => ()
+        }
+      }
+      self.resize_preview = Some((rid, WorldRect::{ x: nx, y: ny, w: nw, h: nh }))
+    }
+    TransientMode::Crop(cid, working, Some((handle, start_wx, start_wy, start_crop))) => {
+      match self.find_node(cid) {
+        Some(cn) => {
+          let du = (wx - start_wx) / max_d(cn.w, 1.0) * (start_crop.u1 - start_crop.u0)
+          let dv = (wy - start_wy) / max_d(cn.h, 1.0) * (start_crop.v1 - start_crop.v0)
+          let next_c = match handle {
+            CornerHandle::TopLeft =>
+            BoardCrop::{ u0: start_crop.u0 + du, v0: start_crop.v0 + dv, u1: start_crop.u1, v1: start_crop.v1 }.clamped()
+            CornerHandle::TopRight =>
+            BoardCrop::{ u0: start_crop.u0, v0: start_crop.v0 + dv, u1: start_crop.u1 + du, v1: start_crop.v1 }.clamped()
+            CornerHandle::BottomRight =>
+            BoardCrop::{ u0: start_crop.u0, v0: start_crop.v0, u1: start_crop.u1 + du, v1: start_crop.v1 + dv }.clamped()
+            CornerHandle::BottomLeft =>
+            BoardCrop::{ u0: start_crop.u0 + du, v0: start_crop.v0, u1: start_crop.u1, v1: start_crop.v1 + dv }.clamped()
+          }
+          self.mode = TransientMode::Crop(cid, next_c, Some((handle, start_wx, start_wy, start_crop)))
+        }
+        None => self.mode = TransientMode::Crop(cid, working, None)
+      }
+    }
+    TransientMode::Crop(_, _, None) => ()
+  }
+}
+
+///|
+/// Ends the active pointer gesture and commits at most 1 Undo command if geometry changed.
+pub fn BoardEngine::pointer_up(self : BoardEngine, now_ms : Int64) -> Bool {
+  let mut committed = false
+  match self.mode {
+    TransientMode::Drag(_, _, _, _, starts, cloning) => {
+      let moved = abs_d(self.drag_dx) > 0.01 || abs_d(self.drag_dy) > 0.01
+      if cloning && self.clone_nodes.length() > 0 {
+        let next_nodes = self.doc.nodes.copy()
+        let next_sel : Array[String] = []
+        for c in self.clone_nodes {
+          let real_id = self.next_node_id(now_ms)
+          next_nodes.push(BoardNode::{ ..c, id: real_id, updated_at_ms: now_ms })
+          next_sel.push(real_id)
+        }
+        self.last_dup_offset = (self.drag_dx, self.drag_dy)
+        self.commit_change(next_nodes, next_sel, now_ms)
+        committed = true
+      } else if moved && starts.length() > 0 {
+        let next_nodes : Array[BoardNode] = []
+        for n in self.doc.nodes {
+          if self.selected.contains(n.id) && !n.locked {
+            next_nodes.push(BoardNode::{ ..n, x: n.x + self.drag_dx, y: n.y + self.drag_dy, updated_at_ms: now_ms })
+          } else {
+            next_nodes.push(n)
+          }
+        }
+        self.commit_change(next_nodes, self.selected.copy(), now_ms)
+        committed = true
+      }
+      self.mode = TransientMode::Idle
+      self.snap = SnapResult::empty()
+      self.clone_nodes = []
+      self.drag_dx = 0.0
+      self.drag_dy = 0.0
+    }
+    TransientMode::Resize(rid, _, _, _, orig) => {
+      match self.resize_preview {
+        Some((pid, r)) if pid == rid && (abs_d(r.x - orig.x) > 0.01 || abs_d(r.y - orig.y) > 0.01 || abs_d(r.w - orig.w) > 0.01 || abs_d(r.h - orig.h) > 0.01) => {
+          let next_nodes : Array[BoardNode] = []
+          for n in self.doc.nodes {
+            if n.id == rid {
+              next_nodes.push(BoardNode::{ ..n, x: r.x, y: r.y, w: r.w, h: r.h, updated_at_ms: now_ms })
+            } else {
+              next_nodes.push(n)
+            }
+          }
+          self.commit_change(next_nodes, self.selected.copy(), now_ms)
+          committed = true
+        }
+        _ => ()
+      }
+      self.mode = TransientMode::Idle
+      self.resize_preview = None
+    }
+    TransientMode::Crop(cid, working, Some(_)) => {
+      self.mode = TransientMode::Crop(cid, working, None)
+    }
+    TransientMode::Pan(_, _, _, _) | TransientMode::Marquee(_, _, _, _) => {
+      self.mode = TransientMode::Idle
+    }
+    _ => ()
+  }
+  committed
+}
+
+// --- Commands: Add, Delete, Duplicate (Cmd+D), Nudge, Crop, PendingTask ----------------------------------------------
+
+///|
+pub fn BoardEngine::add_node(self : BoardEngine, node : BoardNode, select~ : Bool = true, now_ms : Int64) -> Bool {
+  if self.doc.nodes.length() >= board_max_nodes {
+    return false
+  }
+  let next_nodes = self.doc.nodes.copy()
+  next_nodes.push(node)
+  let next_sel = if select { [node.id] } else { self.selected.copy() }
+  self.commit_change(next_nodes, next_sel, now_ms)
+  true
+}
+
+///|
+pub fn BoardEngine::delete_selected_ids(self : BoardEngine, now_ms : Int64) -> Array[String] {
+  if self.selected.length() == 0 {
+    return []
+  }
+  let next_nodes : Array[BoardNode] = []
+  let removed : Array[String] = []
+  for n in self.doc.nodes {
+    if self.selected.contains(n.id) && !n.locked {
+      removed.push(n.id)
+    } else {
+      next_nodes.push(n)
+    }
+  }
+  if removed.length() == 0 {
+    return []
+  }
+  self.commit_change(next_nodes, [], now_ms)
+  removed
+}
+
+///|
+pub fn BoardEngine::delete_selected(self : BoardEngine, now_ms : Int64) -> Bool {
+  self.delete_selected_ids(now_ms).length() > 0
+}
+
+///|
+/// `⌘D` smart offset duplicate (commits 1 Undo entry).
+pub fn BoardEngine::duplicate_selected(self : BoardEngine, now_ms : Int64) -> Bool {
+  if self.selected.length() == 0 {
+    return false
+  }
+  let mut max_z = 0
+  for n in self.doc.nodes {
+    if n.z_index > max_z { max_z = n.z_index }
+  }
+  let (ox, oy) = self.last_dup_offset
+  let dx = if abs_d(ox) < 1.0 && abs_d(oy) < 1.0 { 32.0 } else { ox }
+  let dy = if abs_d(ox) < 1.0 && abs_d(oy) < 1.0 { 32.0 } else { oy }
+  let next_nodes = self.doc.nodes.copy()
+  let next_sel : Array[String] = []
+  for n in self.doc.nodes {
+    if self.selected.contains(n.id) && next_nodes.length() < board_max_nodes {
+      max_z += 1
+      let nid = self.next_node_id(now_ms)
+      next_nodes.push(BoardNode::{
+        ..n,
+        id: nid,
+        x: n.x + dx,
+        y: n.y + dy,
+        z_index: max_z,
+        lineage: BoardLineage::{ ..n.lineage, parent_node_id: Some(n.id) },
+        pending_task: None,
+        updated_at_ms: now_ms,
+      })
+      next_sel.push(nid)
+    }
+  }
+  if next_sel.length() == 0 {
+    return false
+  }
+  self.commit_change(next_nodes, next_sel, now_ms)
+  true
+}
+
+///|
+/// Arrow key nudge (1px normal, 10px with Shift).
+pub fn BoardEngine::nudge_selected(self : BoardEngine, dir_x : Int, dir_y : Int, shift : Bool, now_ms : Int64) -> Bool {
+  if self.selected.length() == 0 || (dir_x == 0 && dir_y == 0) {
+    return false
+  }
+  let step = if shift { 10.0 } else { 1.0 }
+  let dx = dir_x.to_double() * step
+  let dy = dir_y.to_double() * step
+  let next_nodes : Array[BoardNode] = []
+  let mut changed = false
+  for n in self.doc.nodes {
+    if self.selected.contains(n.id) && !n.locked {
+      changed = true
+      next_nodes.push(BoardNode::{ ..n, x: n.x + dx, y: n.y + dy, updated_at_ms: now_ms })
+    } else {
+      next_nodes.push(n)
+    }
+  }
+  if !changed {
+    return false
+  }
+  self.commit_change(next_nodes, self.selected.copy(), now_ms)
+  true
+}
+
+///|
+pub fn BoardEngine::enter_crop(self : BoardEngine, node_id : String) -> Bool {
+  match self.find_node(node_id) {
+    Some(n) if !n.locked => {
+      self.selected = [node_id]
+      self.mode = TransientMode::Crop(node_id, n.crop, None)
+      true
+    }
+    _ => false
+  }
+}
+
+///|
+pub fn BoardEngine::set_working_crop(self : BoardEngine, crop : BoardCrop) -> Bool {
+  match self.mode {
+    TransientMode::Crop(cid, _, drag) => {
+      self.mode = TransientMode::Crop(cid, crop.clamped(), drag)
+      true
+    }
+    _ => false
+  }
+}
+
+///|
+pub fn BoardEngine::commit_crop(self : BoardEngine, now_ms : Int64) -> Bool {
+  match self.mode {
+    TransientMode::Crop(cid, working, _) => {
+      let next_nodes : Array[BoardNode] = []
+      let mut changed = false
+      let c = working.clamped()
+      for n in self.doc.nodes {
+        if n.id == cid {
+          if n.crop != c {
+            changed = true
+          }
+          next_nodes.push(BoardNode::{ ..n, crop: c, updated_at_ms: now_ms })
+        } else {
+          next_nodes.push(n)
+        }
+      }
+      self.mode = TransientMode::Idle
+      if changed {
+        self.commit_change(next_nodes, [cid], now_ms)
+        true
+      } else {
+        false
+      }
+    }
+    _ => false
+  }
+}
+
+///|
+pub fn BoardEngine::cancel_crop(self : BoardEngine) -> Unit {
+  match self.mode {
+    TransientMode::Crop(_, _, _) => self.mode = TransientMode::Idle
+    _ => ()
+  }
+}
+
+///|
+/// Updates a node's asset / pending_task (e.g. when an independent Worker Chat finishes or fails).
+pub fn BoardEngine::resolve_pending_task(
+  self : BoardEngine,
+  task_id : String,
+  file_path : Option[String],
+  mime_type : String,
+  natural_w : Int,
+  natural_h : Int,
+  error : Option[String],
+  now_ms : Int64,
+) -> Bool {
+  let next_nodes : Array[BoardNode] = []
+  let revealed_ids : Array[String] = []
+  let mut matched = false
+  for n in self.doc.nodes {
+    match n.pending_task {
+      Some(pt) if pt.task_id == task_id => {
+        matched = true
+        match file_path {
+          Some(fp) => {
+            let nw = if natural_w > 0 { natural_w } else { n.natural_w }
+            let nh = if natural_h > 0 { natural_h } else { n.natural_h }
+            next_nodes.push(BoardNode::{
+              ..n,
+              natural_w: nw,
+              natural_h: nh,
+              asset: BoardAsset::{ ..n.asset, file_path: fp, mime_type },
+              pending_task: None,
+              updated_at_ms: now_ms,
+            })
+            revealed_ids.push(n.id)
+          }
+          None =>
+          next_nodes.push(BoardNode::{
+            ..n,
+            pending_task: Some(PendingTask::{ ..pt, status: "failed", error }),
+            updated_at_ms: now_ms,
+          })
+        }
+      }
+      _ => next_nodes.push(n)
+    }
+  }
+  if matched {
+    self.doc = BoardDoc::{ ..self.doc, nodes: next_nodes, updated_at_ms: now_ms }
+    self.dirty = true
+    self.rebuild_grid()
+    for rid in revealed_ids {
+      self.start_reveal_anim(rid, now_ms.to_double())
+    }
+  }
+  matched
+}
+
+///|
+/// Resets a failed placeholder node in-place back to `"running"` with `new_task_id` (no duplicate node created).
+pub fn BoardEngine::reset_pending_task(
+  self : BoardEngine,
+  node_id : String,
+  new_task_id : String,
+  now_ms : Int64,
+) -> Bool {
+  let next_nodes : Array[BoardNode] = []
+  let mut matched = false
+  for n in self.doc.nodes {
+    if n.id == node_id {
+      match n.pending_task {
+        Some(pt) => {
+          matched = true
+          next_nodes.push(BoardNode::{
+            ..n,
+            pending_task: Some(PendingTask::{ ..pt, task_id: new_task_id, status: "running", error: None }),
+            updated_at_ms: now_ms,
+          })
+        }
+        None => next_nodes.push(n)
+      }
+    } else {
+      next_nodes.push(n)
+    }
+  }
+  if matched {
+    self.doc = BoardDoc::{ ..self.doc, nodes: next_nodes, updated_at_ms: now_ms }
+    self.dirty = true
+    self.rebuild_grid()
+  }
+  matched
+}
+
+///|
+/// Backfills decoded natural pixel dimensions `(nw, nh)` onto `node_id` and preserves aspect ratio
+/// (fixing square placeholder dimensions when an image was added with `0, 0`).
+pub fn BoardEngine::update_node_natural_size(
+  self : BoardEngine,
+  node_id : String,
+  nw : Int,
+  nh : Int,
+  now_ms : Int64,
+) -> Bool {
+  if nw <= 0 || nh <= 0 {
+    return false
+  }
+  let next_nodes : Array[BoardNode] = []
+  let mut matched = false
+  for n in self.doc.nodes {
+    if n.id == node_id {
+      if n.natural_w == nw && n.natural_h == nh {
+        return false
+      }
+      matched = true
+      let mut dw = n.w
+      let mut dh = n.h
+      if n.natural_w <= 1 || n.natural_h <= 1 {
+        let base = max_d(min_d(max_d(n.w, n.h), 420.0), 120.0)
+        if nw >= nh {
+          dw = base
+          dh = max_d(base * nh.to_double() / nw.to_double(), 48.0)
+        } else {
+          dh = base
+          dw = max_d(base * nw.to_double() / nh.to_double(), 48.0)
+        }
+      }
+      next_nodes.push(BoardNode::{
+        ..n,
+        w: dw,
+        h: dh,
+        natural_w: nw,
+        natural_h: nh,
+        updated_at_ms: now_ms,
+      })
+    } else {
+      next_nodes.push(n)
+    }
+  }
+  if matched {
+    self.doc = BoardDoc::{ ..self.doc, nodes: next_nodes, updated_at_ms: now_ms }
+    self.dirty = true
+    self.rebuild_grid()
+  }
+  matched
+}
+
+// --- Video Editing Operations (v7: Trim, Split, Playback Controls, Drop Placeholders) --------------------------------
+
+///|
+/// Applies a non-destructive trim `[trim_start_ms, trim_end_ms]` to a video node as a single atomic Undo command.
+pub fn BoardEngine::apply_video_trim(
+  self : BoardEngine,
+  node_id : String,
+  trim_start_ms : Int,
+  trim_end_ms : Int,
+  now_ms : Int64,
+) -> Bool {
+  let next_nodes : Array[BoardNode] = []
+  let mut changed = false
+  for n in self.doc.nodes {
+    if n.id == node_id && n.is_video() {
+      match n.video {
+        Some(v) if v.duration_ms > 0 => {
+          let tmp = BoardVideoMeta::{ ..v, trim_start_ms: Some(trim_start_ms), trim_end_ms: Some(trim_end_ms) }
+          let (s, e) = tmp.effective_trim()
+          let next_ts = if s > 0 || e < v.duration_ms { Some(s) } else { None }
+          let next_te = if s > 0 || e < v.duration_ms { Some(e) } else { None }
+          let nv = BoardVideoMeta::{ ..v, trim_start_ms: next_ts, trim_end_ms: next_te }
+          if nv != v {
+            changed = true
+            next_nodes.push(BoardNode::{ ..n, video: Some(nv), updated_at_ms: now_ms })
+          } else {
+            next_nodes.push(n)
+          }
+        }
+        _ => next_nodes.push(n)
+      }
+    } else {
+      next_nodes.push(n)
+    }
+  }
+  if !changed {
+    return false
+  }
+  self.commit_change(next_nodes, self.selected.copy(), now_ms)
+  true
+}
+
+///|
+/// Resets a video node's trim back to full duration as a single atomic Undo command.
+pub fn BoardEngine::reset_video_trim(self : BoardEngine, node_id : String, now_ms : Int64) -> Bool {
+  let next_nodes : Array[BoardNode] = []
+  let mut changed = false
+  for n in self.doc.nodes {
+    if n.id == node_id && n.is_video() {
+      match n.video {
+        Some(v) if v.trim_start_ms is Some(_) || v.trim_end_ms is Some(_) => {
+          changed = true
+          next_nodes.push(BoardNode::{
+            ..n,
+            video: Some(BoardVideoMeta::{ ..v, trim_start_ms: None, trim_end_ms: None }),
+            updated_at_ms: now_ms,
+          })
+        }
+        _ => next_nodes.push(n)
+      }
+    } else {
+      next_nodes.push(n)
+    }
+  }
+  if !changed {
+    return false
+  }
+  self.commit_change(next_nodes, self.selected.copy(), now_ms)
+  true
+}
+
+///|
+pub fn BoardEngine::set_video_muted(self : BoardEngine, node_id : String, muted : Bool, now_ms : Int64) -> Bool {
+  let next_nodes : Array[BoardNode] = []
+  let mut changed = false
+  for n in self.doc.nodes {
+    if n.id == node_id && n.is_video() {
+      match n.video {
+        Some(v) if v.muted != muted => {
+          changed = true
+          next_nodes.push(BoardNode::{ ..n, video: Some(BoardVideoMeta::{ ..v, muted }), updated_at_ms: now_ms })
+        }
+        _ => next_nodes.push(n)
+      }
+    } else {
+      next_nodes.push(n)
+    }
+  }
+  if !changed {
+    return false
+  }
+  self.commit_change(next_nodes, self.selected.copy(), now_ms)
+  true
+}
+
+///|
+pub fn BoardEngine::set_video_playback_rate(self : BoardEngine, node_id : String, rate : Double, now_ms : Int64) -> Bool {
+  let norm = normalize_video_rate(rate)
+  let next_nodes : Array[BoardNode] = []
+  let mut changed = false
+  for n in self.doc.nodes {
+    if n.id == node_id && n.is_video() {
+      match n.video {
+        Some(v) if abs_d(v.playback_rate - norm) > 0.001 => {
+          changed = true
+          next_nodes.push(BoardNode::{ ..n, video: Some(BoardVideoMeta::{ ..v, playback_rate: norm }), updated_at_ms: now_ms })
+        }
+        _ => next_nodes.push(n)
+      }
+    } else {
+      next_nodes.push(n)
+    }
+  }
+  if !changed {
+    return false
+  }
+  self.commit_change(next_nodes, self.selected.copy(), now_ms)
+  true
+}
+
+///|
+pub fn BoardEngine::set_video_loop(self : BoardEngine, node_id : String, loop_play : Bool, now_ms : Int64) -> Bool {
+  let next_nodes : Array[BoardNode] = []
+  let mut changed = false
+  for n in self.doc.nodes {
+    if n.id == node_id && n.is_video() {
+      match n.video {
+        Some(v) if v.loop_play != loop_play => {
+          changed = true
+          next_nodes.push(BoardNode::{ ..n, video: Some(BoardVideoMeta::{ ..v, loop_play }), updated_at_ms: now_ms })
+        }
+        _ => next_nodes.push(n)
+      }
+    } else {
+      next_nodes.push(n)
+    }
+  }
+  if !changed {
+    return false
+  }
+  self.commit_change(next_nodes, self.selected.copy(), now_ms)
+  true
+}
+
+///|
+/// Non-destructively splits a video node at `split_at_ms` into two clips sharing `asset.file_path`:
+/// - Left clip (`node_id`) keeps `[trim_start, split_at_ms]`
+/// - Right clip (new node) gets `[split_at_ms, trim_end]`, placed via `place_derived_node` + `ensure_pair_in_view` + 280ms birth slide-out.
+/// Single atomic Undo restores original left clip and removes the right clip.
+pub fn BoardEngine::split_video_node(
+  self : BoardEngine,
+  node_id : String,
+  split_at_ms : Int,
+  now_ms : Int64,
+  right_poster_path~ : Option[String] = None,
+  vw~ : Double = 0.0,
+  vh~ : Double = 0.0,
+  anim_now_ms~ : Double = 0.0,
+  bottom_inset~ : Double = 0.0,
+) -> Option[String] {
+  let src = match self.find_node(node_id) {
+    Some(n) if n.is_video() && !n.locked => n
+    _ => return None
+  }
+  let v = match src.video {
+    Some(vm) => vm
+    None => return None
+  }
+  let (cur_s, cur_e) = v.effective_trim()
+  if split_at_ms < cur_s + board_min_video_trim_ms || split_at_ms > cur_e - board_min_video_trim_ms {
+    return None
+  }
+  let right_id = self.next_node_id(now_ms)
+  let (rx, ry) = place_derived_node(src, src.w, src.h, self.doc.nodes)
+  let mut max_z = 0
+  for n in self.doc.nodes {
+    if n.z_index > max_z { max_z = n.z_index }
+  }
+  let left_meta = BoardVideoMeta::{
+    ..v,
+    trim_start_ms: if cur_s > 0 { Some(cur_s) } else { Some(0) },
+    trim_end_ms: Some(split_at_ms),
+  }
+  let right_meta = BoardVideoMeta::{
+    ..v,
+    trim_start_ms: Some(split_at_ms),
+    trim_end_ms: if cur_e < v.duration_ms { Some(cur_e) } else { Some(v.duration_ms) },
+    poster_path: match right_poster_path { Some(p) => Some(p); None => v.poster_path },
+  }
+  let right_node = BoardNode::{
+    ..src,
+    id: right_id,
+    x: rx,
+    y: ry,
+    z_index: max_z + 1,
+    video: Some(right_meta),
+    lineage: BoardLineage::{
+      parent_node_id: Some(src.id),
+      source_task_id: src.lineage.source_task_id,
+      action: Some("split"),
+      prompt: None,
+    },
+    pending_task: None,
+    updated_at_ms: now_ms,
+  }
+  let next_nodes : Array[BoardNode] = []
+  for n in self.doc.nodes {
+    if n.id == node_id {
+      next_nodes.push(BoardNode::{ ..n, video: Some(left_meta), updated_at_ms: now_ms })
+    } else {
+      next_nodes.push(n)
+    }
+  }
+  next_nodes.push(right_node)
+  self.commit_change(next_nodes, [right_id], now_ms)
+  let t0 = if anim_now_ms > 0.0 { anim_now_ms } else { now_ms.to_double() }
+  self.start_birth_anim(right_id, src.id, src.x + src.w * 0.65, src.y, t0)
+  if vw > 0.0 && vh > 0.0 {
+    let _ = self.ensure_pair_in_view(src.id, right_id, vw, vh, t0, bottom_inset~)
+  }
+  Some(right_id)
+}
+
+///|
+/// Inserts an instant minimal Skeleton placeholder at `(x, y)` for a dropped or pasted image/video.
+pub fn BoardEngine::add_dropped_placeholder(
+  self : BoardEngine,
+  title : String,
+  kind : String,
+  x : Double,
+  y : Double,
+  w : Double,
+  h : Double,
+  now_ms : Int64,
+) -> (String, String) {
+  let id = self.next_node_id(now_ms)
+  let task_id = "drop_" + id
+  let mut max_z = 0
+  for n in self.doc.nodes {
+    if n.z_index > max_z { max_z = n.z_index }
+  }
+  let node = BoardNode::{
+    id,
+    kind,
+    title,
+    x,
+    y,
+    w: max_d(w, 64.0),
+    h: max_d(h, 64.0),
+    natural_w: 1,
+    natural_h: 1,
+    z_index: max_z + 1,
+    locked: false,
+    asset: BoardAsset::{ ..BoardAsset::empty(), mime_type: if kind == "video" { "video/mp4" } else { "image/png" } },
+    crop: BoardCrop::full(),
+    video: if kind == "video" { Some(BoardVideoMeta::new(0)) } else { None },
+    lineage: BoardLineage::empty(),
+    pending_task: Some(PendingTask::{ task_id, action: "drop_upload", status: "running", prompt: None, error: None }),
+    updated_at_ms: now_ms,
+  }
+  let next_nodes = self.doc.nodes.copy()
+  next_nodes.push(node)
+  self.doc = BoardDoc::{ ..self.doc, nodes: next_nodes, updated_at_ms: now_ms }
+  self.dirty = true
+  self.rebuild_grid()
+  (id, task_id)
+}
+
+///|
+/// Resolves a drop/paste Skeleton placeholder into its real image or video node and starts the prism reveal.
+pub fn BoardEngine::resolve_dropped_placeholder(
+  self : BoardEngine,
+  node_id : String,
+  file_path : Option[String],
+  mime_type : String,
+  natural_w : Int,
+  natural_h : Int,
+  video : Option[BoardVideoMeta],
+  error : Option[String],
+  now_ms : Int64,
+) -> Bool {
+  let next_nodes : Array[BoardNode] = []
+  let mut matched = false
+  let mut revealed = false
+  for n in self.doc.nodes {
+    if n.id == node_id {
+      matched = true
+      match file_path {
+        Some(fp) => {
+          let nw = if natural_w > 0 { natural_w } else { n.natural_w }
+          let nh = if natural_h > 0 { natural_h } else { n.natural_h }
+          let mut dw = n.w
+          let mut dh = n.h
+          if nw > 1 && nh > 1 {
+            let base = max_d(min_d(max_d(n.w, n.h), 480.0), 200.0)
+            if nw >= nh {
+              dw = base
+              dh = max_d(base * nh.to_double() / nw.to_double(), 64.0)
+            } else {
+              dh = base
+              dw = max_d(base * nw.to_double() / nh.to_double(), 64.0)
+            }
+          }
+          next_nodes.push(BoardNode::{
+            ..n,
+            w: dw,
+            h: dh,
+            natural_w: nw,
+            natural_h: nh,
+            asset: BoardAsset::{ ..n.asset, file_path: fp, mime_type },
+            video: match video { Some(vm) => Some(vm); None => n.video },
+            pending_task: None,
+            updated_at_ms: now_ms,
+          })
+          revealed = true
+        }
+        None =>
+          next_nodes.push(BoardNode::{
+            ..n,
+            pending_task: Some(PendingTask::{
+              task_id: match n.pending_task { Some(pt) => pt.task_id; None => "drop_" + n.id },
+              action: "drop_upload",
+              status: "failed",
+              prompt: None,
+              error,
+            }),
+            updated_at_ms: now_ms,
+          })
+      }
+    } else {
+      next_nodes.push(n)
+    }
+  }
+  if matched {
+    self.doc = BoardDoc::{ ..self.doc, nodes: next_nodes, updated_at_ms: now_ms }
+    self.dirty = true
+    self.rebuild_grid()
+    if revealed {
+      self.start_reveal_anim(node_id, now_ms.to_double())
+    }
+  }
+  matched
+}

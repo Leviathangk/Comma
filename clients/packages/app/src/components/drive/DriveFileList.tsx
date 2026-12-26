@@ -243,7 +243,7 @@ function DriveFolderRow({
     <div
       aria-label={messages.drive_folder_row_open({ name })}
       className={cx(
-        "group/drive-folder relative flex w-full min-w-0 cursor-default items-center gap-md rounded-lg px-md py-xs text-left outline-none",
+        "group/drive-folder relative flex w-full min-w-0 cursor-default items-center gap-md rounded-lg px-md py-sm text-left outline-none",
         "focus-visible:shadow-focus-gray",
         selection === "all" ? "bg-sidebar-bg-item" : "hover:bg-sidebar-bg-item"
       )}
@@ -260,7 +260,7 @@ function DriveFolderRow({
       role="button"
       tabIndex={0}
     >
-      <div className="flex min-w-0 flex-1 items-center gap-md">
+      <div className="flex min-h-6 min-w-0 flex-1 items-center gap-md">
         {/* Selecting a folder selects everything under it; the checkbox
             reads back the folder's contents (all, some, none). The cell is
             fenced off from the row's click, like a file row's. */}
@@ -394,7 +394,7 @@ const DriveFileRow = memo(function DriveFileRow({
     <>
       <div
         className={cx(
-          "group/drive-file relative flex w-full min-w-0 cursor-default items-center gap-md rounded-lg px-md py-xs text-left outline-none",
+          "group/drive-file relative flex w-full min-w-0 cursor-default items-center gap-md rounded-lg px-md py-sm text-left outline-none",
           "focus-visible:shadow-focus-gray",
           selected || menu.isOpen ? "bg-sidebar-bg-item" : "hover:bg-sidebar-bg-item"
         )}
@@ -419,7 +419,7 @@ const DriveFileRow = memo(function DriveFileRow({
         role="button"
         tabIndex={0}
       >
-        <div className="flex min-w-0 flex-1 items-center gap-md">
+        <div className="flex min-h-6 min-w-0 flex-1 items-center gap-md">
           {/* The checkbox cell is carved out of the row's open gesture. */}
           <div
             className={cx(
@@ -814,7 +814,7 @@ export function DriveFileList({
   const list = useRef<HTMLDivElement>(null);
   const rectListener = useRef<((rect: Rect) => void) | undefined>(undefined);
   const [probe, setProbe] = useState<HTMLDivElement | null>(null);
-  const [geometry, setGeometry] = useState({ block: 40, gap: 2, margin: 0 });
+  const [geometry, setGeometry] = useState({ block: 36, gap: 2, margin: 0 });
   const [focusedKey, setFocusedKey] = useState<string | null>(null);
   const [menuFileId, setMenuFileId] = useState<string | null>(null);
   const onMenuOpenChange = useCallback((id: string, open: boolean) => {
@@ -984,7 +984,7 @@ export function DriveFileList({
                 visibility: "hidden",
                 pointerEvents: "none",
                 height:
-                  "calc(max(24px, 1.5rem, var(--text-sm--line-height)) + var(--spacing-md) * 2)",
+                  "calc(max(24px, 1.5rem, var(--text-sm--line-height)) + var(--spacing-sm) * 2)",
                 marginBottom: "var(--spacing-xxs)",
                 width: 1,
               }}

@@ -1,0 +1,189 @@
+// A version of a chat's Markdown document that comes while the person is in the chat (ConversationView.tsx's
+// `documentsSince`, ChatSidebarContext.tsx `openFilePreview`, FilePreviewPanel.tsx): the document's tab takes it in its
+// place, and brings nothing to the front. A document an Agent sends that has no tab opens one in front; one a person
+// sends opens none. A version the person picks goes to that tab too. The version shown stays on the page until the new
+// one is read, so the page never blanks between them, and an Agent's version is typed in where it differs, once
+// (document_playback.pion).
+
+import "signals"
+
+///|
+/// A version that came: its media key, the version its tab showed before it ("" none: a tab of its own), whether an
+/// Agent wrote it, and whether its tab was in front as it came.
+pub struct DocArrival {
+  pub key : String
+  pub from : String
+  pub agent : Bool
+  pub shown : Bool
+  // (its page was shown: coming back to the tab does not type it again)
+  mut seen : Bool
+}
+
+///|
+/// The versions that came, and those not read yet that a tab waits for.
+pub struct DocArrivals {
+  mut came : Array[DocArrival]
+  mut waiting : Array[DocArrival]
+}
+
+fn DocArrivals::new() -> DocArrivals {
+  DocArrivals::{ came: [], waiting: [] }
+}
+
+// (the tab of document `name` of the conversation `f`'s message is in, "" none)
+fn AppModel::doc_tab(self : AppModel, f : ChatFile) -> String {
+  let sources = self.more.document_sources.get()
+  let conv = fn(message : String) -> String {
+    for s in sources { if s.0 == message { return s.2 } }
+    ""
+  }
+  let own = conv(f.message)
+  for t in self.more.preview_tabs.get().tabs {
+    match self.chat_file_by_key(t) {
+      Some(o) if o.name == f.name && !o.local && conv(o.message) == own => return t
+      _ => ()
+    }
+  }
+  ""
+}
+
+// (whether file tab `key` is what the open sidebar shows)
+fn AppModel::doc_in_front(self : AppModel, key : String) -> Bool {
+  signals::untracked(fn() { self.right_sidebar_open.get() && self.sidebar_tab.get() == SidebarTab::Files && self.more.preview_tabs.get().active == Some(key) })
+}
+
+// (tab `a.from` is of version `a.key` now, where it stood, pinned as it was)
+fn AppModel::doc_takes(self : AppModel, a : DocArrival) -> Unit {
+  let tabs = signals::untracked(fn() { self.more.preview_tabs.get() })
+  let to = fn(ids : Array[String], was : String, now : String) -> Array[String] {
+    let out : Array[String] = []
+    for id in ids { out.push(if id == was { now } else { id }) }
+    out
+  }
+  let mut from = a.from
+  let mut shown = self.doc_in_front(from)
+  // (a version never shown gives its place to the next: what is typed starts where the page still is)
+  for c in self.more.arrivals.came {
+    if c.key == a.from && !c.seen {
+      from = c.from
+      shown = shown && c.shown
+    }
+  }
+  self.doc_noted(DocArrival::{ ..a, from, shown })
+  signals::batch(fn() {
+    self.sidebar.pinned.set(to(signals::untracked(fn() { self.sidebar.pinned.get() }), "file:" + a.from, "file:" + a.key))
+    self.more.preview_tabs.set(PreviewTabs::{ tabs: to(tabs.tabs, a.from, a.key), active: if tabs.active == Some(a.from) { Some(a.key) } else { tabs.active } })
+  })
+}
+
+fn AppModel::doc_noted(self : AppModel, a : DocArrival) -> Unit {
+  let book = self.more.arrivals
+  let next : Array[DocArrival] = []
+  for c in book.came { if c.key != a.key && c.key != a.from { next.push(c) } }
+  next.push(a)
+  book.came = latest(next, PREVIEW_TABS_MAX)
+}
+
+// (version `key` came, `agent`: from an Agent)
+fn AppModel::doc_came(self : AppModel, key : String, agent : Bool) -> Array[Effect] {
+  let f = match signals::untracked(fn() { self.chat_file_by_key(key) }) { Some(f) if doc_named(f.name) && !f.local => f; _ => return [] }
+  let tab = signals::untracked(fn() { self.doc_tab(f) })
+  if tab == key {
+    return []
+  }
+  self.note_preview_name(key, f.name)
+  if tab == "" {
+    if !agent {
+      return []
+    }
+    self.doc_noted(DocArrival::{ key, from: "", agent, shown: false, seen: false })
+    let fx = self.apply_more(MoreAct::PreviewOpen(key))
+    for x in self.dispatch(AppAction::SetSidebarTab(SidebarTab::Files)) { fx.push(x) }
+    return fx
+  }
+  self.doc_turned(tab, key, agent)
+}
+
+// (tab `tab` turned to version `key` of its document: at once where nobody is looking at it or the version is here, else
+// as it is read)
+fn AppModel::doc_turned(self : AppModel, tab : String, key : String, agent : Bool) -> Array[Effect] {
+  let a = DocArrival::{ key, from: tab, agent, shown: true, seen: false }
+  let book = self.more.arrivals
+  let waiting : Array[DocArrival] = []
+  for w in book.waiting { if w.from != tab { waiting.push(w) } }
+  let read = match signals::untracked(fn() { self.media_of(key) }) { None | Some(MediaState::MediaAsked) => false; _ => true }
+  if read || !self.doc_in_front(tab) {
+    book.waiting = waiting
+    self.doc_takes(a)
+    return []
+  }
+  waiting.push(a)
+  book.waiting = waiting
+  self.apply_more(MoreAct::Do(MoreCmd::LoadMedia(key)))
+}
+
+// (file `key` opened by the person: a document has one tab in its conversation, whichever version is asked for
+// (`filePreviewTabId`), so that tab turns to it. None: it has no tab of another version)
+fn AppModel::doc_opened(self : AppModel, key : String) -> Option[Array[Effect]] {
+  let tab = signals::untracked(fn() { match self.chat_file_by_key(key) { Some(f) if doc_named(f.name) && !f.local => self.doc_tab(f); _ => "" } })
+  if tab == "" || tab == key {
+    return None
+  }
+  let fx = self.doc_turned(tab, key, false)
+  let tabs = signals::untracked(fn() { self.more.preview_tabs.get() })
+  self.more.preview_tabs.set(PreviewTabs::{ ..tabs, active: Some(if tabs.tabs.contains(key) { key } else { tab }) })
+  Some(fx)
+}
+
+// (file `key` was read, or refused: the tab that waits for it takes it; one closed or on another version meanwhile does
+// not)
+fn AppModel::doc_read(self : AppModel, key : String) -> Unit {
+  let book = self.more.arrivals
+  let rest : Array[DocArrival] = []
+  let mut now : Option[DocArrival] = None
+  for w in book.waiting { if w.key == key { now = Some(w) } else { rest.push(w) } }
+  match now {
+    Some(a) => {
+      book.waiting = rest
+      if signals::untracked(fn() { self.more.preview_tabs.get() }).tabs.contains(a.from) {
+        self.doc_takes(a)
+      }
+    }
+    None => ()
+  }
+}
+
+///|
+/// Version `key` as it came, while its page has not been shown; its page is shown now.
+pub fn AppModel::doc_shows(self : AppModel, key : String) -> Option[DocArrival] {
+  for c in self.more.arrivals.came {
+    if c.key == key && !c.seen {
+      c.seen = true
+      return Some(c)
+    }
+  }
+  None
+}
+
+///|
+/// Whether an Agent is at work now in the conversation file `f` is of (`documentWriterActive`), followed.
+pub fn AppModel::doc_writer_active(self : AppModel, f : ChatFile) -> Bool {
+  let mut conv = ""
+  for s in self.more.document_sources.get() { if s.0 == f.message { conv = s.2 } }
+  if conv == "" {
+    return false
+  }
+  if self.activity_working(conv) {
+    return true
+  }
+  // (Home's chat goes by its own name)
+  let lives = self.more.chat_live.get()
+  let mut by_id = false
+  for l in lives { if l.thread == conv { by_id = true } }
+  for l in lives {
+    if l.thread == conv || (!by_id && l.thread == "home") {
+      match l.status { Some(s) if s.state == "active" => return true; _ => () }
+    }
+  }
+  false
+}

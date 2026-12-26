@@ -134,6 +134,8 @@ defmodule SalixAgent.WorkspaceKnowledgeToolsTest do
 
     assert stored_agent_id == bft_agent_uuid
     assert payload["evidence_at_ms"] == base_ms
+    assert payload["value"] == "Ship every Tuesday"
+    assert payload["source_refs"] == [permalink]
 
     # 2. Reinforce with new source
     reinforced =
@@ -979,6 +981,23 @@ defmodule SalixAgent.WorkspaceKnowledgeToolsTest do
     assert_raise RuntimeError, ~r/knowledge\.search/, fn ->
       WorkspaceKnowledge.resolve(%{"entry_id" => "does-not-exist"}, writer_ctx)
     end
+  end
+
+  test "reclassifying PR progress removes the old decision from active recall", %{ctx: ctx} do
+    pr = %{"kind" => "decision", "subject" => "PR 42", "value" => "In review"}
+    old = record!(Map.put(pr, "sources", [source("review", 60_000)]), ctx)
+
+    update = %{
+      "kind" => "project_fact",
+      "subject" => "PR 42",
+      "value" => "Awaiting CI",
+      "sources" => [source("ci", 30_000)],
+      "supersedes_entry_id" => old["entry_id"]
+    }
+
+    id = record!(update, ctx)["entry_id"]
+    result = WorkspaceKnowledge.search(%{}, ctx) |> Jason.decode!()
+    assert [%{"entry_id" => ^id, "kind" => "project_fact"}] = result["entries"]
   end
 
   test "a due follow_up rejects pure reschedule without new evidence and supports evidenced update or resolve",

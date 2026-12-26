@@ -1,0 +1,443 @@
+// mDNS in this process (nearby_lan.pion) against a scripted network and a clock wound by hand: a receiver probed,
+// announced ever more seldom, answered for and taken back; its name changed where it is taken; a socket that cannot be
+// had or breaks; a browse that ends. The last test sends through real sockets on this computer's own loop.
+
+import "dns"
+import "signals"
+
+// (a network: what was said to it and when, what it says and when, its addresses, whether a socket can be had)
+struct LanNet {
+  clock : signals::Ref[Int64]
+  said : Array[(Int64, Bytes)]
+  heard : Array[(Int64, Bytes)]
+  addrs : signals::Ref[LanAddrs]
+  fails : signals::Ref[String]
+  breaks_at : signals::Ref[Int64]
+  stop_at : signals::Ref[Int64]
+  stop : AtomicInt
+  opened : signals::Ref[Int]
+  closed : signals::Ref[Int]
+  logs : Array[String]
+  turns : signals::Ref[Int]
+}
+
+fn ln_net(stop_at~ : Int64) -> LanNet {
+  LanNet::{
+    clock: signals::ref_new(0L),
+    said: [],
+    heard: [],
+    addrs: signals::ref_new(ln_addrs(20)),
+    fails: signals::ref_new(""),
+    breaks_at: signals::ref_new(-1L),
+    stop_at: signals::ref_new(stop_at),
+    stop: AtomicInt::new(0),
+    opened: signals::ref_new(0),
+    closed: signals::ref_new(0),
+    logs: [],
+    turns: signals::ref_new(0),
+  }
+}
+
+fn ln_addrs(last : Int) -> LanAddrs {
+  LanAddrs::{ v4: [0xC0A80100L + last.to_int64()], v6: [] }
+}
+
+// (the clock wound on; the stop is someone else's, set as its time passes)
+fn LanNet::wind(self : LanNet, ms : Int64) -> Unit {
+  // (a loop that would never end fails here)
+  self.turns.v += 1
+  if self.turns.v > 200000 { panic("it does not end") }
+  self.clock.v += ms
+  if self.stop_at.v >= 0L && self.clock.v >= self.stop_at.v { self.stop.store(1) }
+}
+
+fn LanNet::ports(self : LanNet) -> LanPorts {
+  LanPorts::{
+    open: fn() {
+      if self.fails.v != "" { return Err(self.fails.v) }
+      self.opened.v += 1
+      Ok(LanWire::{
+        say: fn(b : Bytes) { self.said.push((self.clock.v, b)) },
+        hear: fn(ms : Int) {
+          if self.breaks_at.v >= 0L && self.clock.v >= self.breaks_at.v {
+            self.breaks_at.v = -1L
+            return Err("the network went")
+          }
+          if self.heard.length() > 0 && self.heard[0].0 <= self.clock.v + ms.to_int64() {
+            let (at, b) = self.heard.remove(0)
+            self.wind(if at > self.clock.v { at - self.clock.v } else { 0L })
+            return Ok(Some(b))
+          }
+          self.wind(ms.to_int64())
+          Ok(None)
+        },
+        look: fn() { self.addrs.v },
+        close: fn() { self.closed.v += 1 },
+      })
+    },
+    now: fn() { self.clock.v },
+    wait: fn(ms : Int) { self.wind(ms.to_int64()) },
+    chance: fn(_under : Int) { 40 },
+    log: fn(line : String) { self.logs.push(line) },
+  }
+}
+
+fn LanNet::advertise(self : LanNet, name~ : String = "Lin", air~ : String = "ad-1") -> Unit {
+  lan_advertise(self.ports(), self.stop, name~, id="r-Lin_1", air~, port=48123)
+}
+
+fn ln_msg(b : Bytes) -> dns::Message {
+  match dns::decode_message(b) {
+    Ok(m) => m
+    Err(_) => panic("not a DNS packet")
+  }
+}
+
+fn ln_named(s : String) -> dns::Name {
+  match dns::Name::parse(s) {
+    Ok(n) => n
+    Err(_) => panic("not a name")
+  }
+}
+
+fn ln_ask(name : String, rtype : Int) -> Bytes {
+  lan_packet([dns::Question::new(ln_named(name), rtype, dns::class_in)], [], [])
+}
+
+fn ln_times(s : String, n : Int) -> String {
+  let sb = StringBuilder::new()
+  for _ in 0..<n { sb.write_string(s) }
+  sb.to_string()
+}
+
+// (when each packet was said, and what: a probe `?`, the receiver `+`, its goodbye `-`)
+fn LanNet::story(self : LanNet) -> String {
+  let out : Array[String] = []
+  for x in self.said {
+    let m = ln_msg(x.1)
+    let mark = if !m.header.qr { "?" } else if m.answers[0].ttl == 0L { "-" } else { "+" }
+    out.push(mark + x.0.to_string())
+  }
+  out.join(" ")
+}
+
+// (another computer's receiver, whole in one packet)
+fn ln_other(name : String, id : String, last : Int, port~ : Int = 4000) -> Bytes {
+  let ad = LanAdvert::new(name~, id~, air="ad-" + id, port~, addrs=ln_addrs(last), first=0L)
+  lan_packet([], ad.records(), [])
+}
+
+test "nearby lan: the host is Comma's own, made of the receiver's id" {
+  debug_assert(lan_nearby_host("0A1b-22") == "comma-nearby-0a1b-22", lan_nearby_host("0A1b-22"))
+  debug_assert(lan_nearby_host("__a..b__") == "comma-nearby-a-b", lan_nearby_host("__a..b__"))
+  debug_assert(lan_nearby_host("é") == "comma-nearby" && lan_nearby_host("") == "comma-nearby", "nothing of it left")
+  debug_assert(lan_nearby_host(ln_times("a", 80)).length() == 63, "a label at most")
+}
+
+test "nearby lan: the system's own way where it has one, this process elsewhere, none on a Mac without it" {
+  debug_assert(nearby_way(DesktopOs::Windows, "") == NEARBY_IN_PROCESS && nearby_way(DesktopOs::Linux, "") == NEARBY_IN_PROCESS, "in process")
+  debug_assert(nearby_way(DesktopOs::Linux, "/usr/bin/avahi-browse") == "/usr/bin/avahi-browse" && nearby_way(DesktopOs::MacOS, "/usr/bin/dns-sd") == "/usr/bin/dns-sd", "the system's")
+  debug_assert(nearby_way(DesktopOs::MacOS, "") == "", "none")
+}
+
+test "nearby lan: probed three times, announced ever more seldom and then no more, taken back once at its end" {
+  let n = ln_net(stop_at=12000000L)
+  n.advertise()
+  debug_assert(n.story() == "?40 ?290 ?540 +790 +3790 +12790 +39790 +120790 +363790 +1092790 +3279790 -12000000", n.story())
+  debug_assert(n.opened.v == 1 && n.closed.v == 1, "its socket closed")
+  let probe = ln_msg(n.said[0].1)
+  debug_assert(probe.questions[0].name.to_string().starts_with("Lin._comma-nearby._tcp.local") && probe.questions[0].qtype == dns::type_any, "its name asked for")
+  let found = lan_found(n.said[3].1, "")
+  debug_assert(found.length() == 1, "one receiver")
+  let s = found[0]
+  debug_assert(s.name == "Lin" && s.id == "r-Lin_1" && s.air_drop == "ad-1" && s.addresses == ["192.168.1.20"] && s.port == 48123, "all of it")
+  let bye = ln_msg(n.said[n.said.length() - 1].1)
+  for r in bye.answers { debug_assert(r.ttl == 0L, "nothing of it stays") }
+  debug_assert(bye.answers.length() == ln_msg(n.said[3].1).answers.length(), "every record taken back")
+  debug_assert(lan_found(n.said[n.said.length() - 1].1, "").length() == 0, "a goodbye is no receiver")
+}
+
+test "nearby lan: stopped while its name is probed, nothing is announced nor taken back" {
+  let n = ln_net(stop_at=300L)
+  n.advertise()
+  debug_assert(n.story() == "?40 ?290", n.story())
+  debug_assert(n.closed.v == 1, "its socket closed")
+  // (stopped before it began: no socket at all)
+  let m = ln_net(stop_at=-1L)
+  m.stop.store(1)
+  m.advertise()
+  debug_assert(m.opened.v == 0 && m.said.length() == 0, "nothing begun")
+}
+
+test "nearby lan: a stop is taken within a slice, however quiet the network and however long to the next word" {
+  let n = ln_net(stop_at=2000000L)
+  n.advertise()
+  debug_assert(n.clock.v < 2000000L + 200L, n.clock.v.to_string())
+}
+
+test "nearby lan: a flood of packets does not keep it from its stop" {
+  let n = ln_net(stop_at=-1L)
+  let ports = n.ports()
+  let mut heard = 0
+  let flood = LanPorts::{
+    ..ports,
+    open: fn() {
+      Ok(LanWire::{
+        say: fn(_b : Bytes) { () },
+        hear: fn(_ms : Int) {
+          heard += 1
+          if heard == 500 { n.stop.store(1) }
+          if heard > 5000 { panic("it never looks up") }
+          Ok(Some(Bytes::new(3)))
+        },
+        look: fn() { ln_addrs(1) },
+        close: fn() { n.closed.v += 1 },
+      })
+    },
+  }
+  lan_advertise(flood, n.stop, name="Lin", id="r-1", air="", port=1)
+  debug_assert(heard < 600 && n.closed.v == 1, heard.to_string())
+}
+
+test "nearby lan: a question about it is answered once for the packet, by whole records; another's is not" {
+  let n = ln_net(stop_at=2500L)
+  let kind = "_comma-nearby._tcp.local"
+  n.heard.push((600L, lan_ask()))
+  n.heard.push((1000L, lan_ask()))
+  n.heard.push((1100L, ln_ask("COMMA-nearby-r-lin-1.local", dns::type_a)))
+  n.heard.push((1200L, ln_ask("Lin." + kind, dns::type_srv)))
+  n.heard.push((1300L, ln_ask("_services._dns-sd._udp.local", dns::type_ptr)))
+  n.heard.push((1400L, ln_ask("_http._tcp.local", dns::type_ptr)))
+  n.heard.push((1500L, ln_ask("Kai." + kind, dns::type_any)))
+  n.heard.push((1600L, lan_packet([dns::Question::new(ln_named(kind), dns::type_ptr, dns::class_in), dns::Question::new(ln_named(kind), dns::type_any, dns::class_in)], [], [])))
+  n.advertise()
+  debug_assert(n.story() == "?40 ?290 ?540 +790 +1000 +1100 +1200 +1300 +1600 -2500", n.story())
+  let to_ask = ln_msg(n.said[4].1)
+  debug_assert(to_ask.header.aa && to_ask.header.id == 0 && to_ask.answers.length() == 1 && to_ask.additionals.length() == 3, "the pointer, and what it leads to beside it")
+  debug_assert(lan_found(n.said[4].1, "")[0].addresses == ["192.168.1.20"], "whole for who asked")
+  debug_assert(ln_msg(n.said[5].1).answers[0].rtype == dns::type_a && ln_msg(n.said[5].1).additionals.length() == 0, "its address alone")
+  let srv = ln_msg(n.said[6].1)
+  debug_assert(srv.answers.length() == 1 && srv.answers[0].rtype == dns::type_srv && srv.additionals.length() == 1 && srv.additionals[0].rtype == dns::type_a, "where it is, and its address")
+  debug_assert(ln_msg(n.said[7].1).additionals.length() == 0, "the type alone")
+  debug_assert(ln_msg(n.said[8].1).answers.length() == 1, "asked twice in a packet, said once")
+}
+
+test "nearby lan: a name taken on the network is changed, its own echo and a goodbye do not take it" {
+  let n = ln_net(stop_at=2000L)
+  let gone = LanAdvert::new(name="Lin", id="r-9", air="", port=1, addrs=ln_addrs(9), first=0L)
+  n.heard.push((50L, lan_packet([], gone.records(bye=true), [])))
+  n.heard.push((60L, ln_other("Lin", "r-Lin_1", 20)))
+  n.heard.push((70L, ln_other("Kai", "r-3", 30)))
+  n.heard.push((300L, ln_other("lin", "r-9", 9)))
+  // (once announced it is its own)
+  n.heard.push((1600L, ln_other("Lin (2)", "r-9", 9)))
+  n.advertise()
+  debug_assert(n.story() == "?40 ?290 ?550 ?800 ?1050 +1300 -2000", n.story())
+  debug_assert(ln_msg(n.said[2].1).questions[0].name.eq_ignore_case(lan_name(["Lin (2)", "_comma-nearby", "_tcp"])), "the next name asked for")
+  debug_assert(lan_found(n.said[5].1, "")[0].name == "Lin (2)", "and announced")
+}
+
+test "nearby lan: every name it tries taken, it is given up: nothing announced, its socket closed, said in the log" {
+  let n = ln_net(stop_at=-1L)
+  let p = n.ports()
+  let taken = LanPorts::{
+    ..p,
+    open: fn() {
+      match (p.open)() {
+        Ok(x) => Ok(LanWire::{ ..x, say: fn(b : Bytes) {
+          (x.say)(b)
+          let labels = ln_msg(b).questions[0].name.labels()
+          n.heard.push((n.clock.v, ln_other(labels[0].to_string(), "r-9", 9)))
+        } })
+        Err(e) => Err(e)
+      }
+    },
+  }
+  lan_advertise(taken, n.stop, name="Lin", id="r-1", air="", port=1)
+  debug_assert(n.said.length() == 10 && !n.story().contains("+") && !n.story().contains("-"), n.story())
+  debug_assert(n.closed.v == 1 && n.logs.length() == 1, "ended by itself")
+}
+
+test "nearby lan: a long name is cut between characters, its number kept; dots are no part of it" {
+  let long = ln_times("名", 30)
+  debug_assert(lan_label(long, 1) == ln_times("名", 21), lan_label(long, 1))
+  debug_assert(lan_label(long, 10) == ln_times("名", 19) + " (10)", lan_label(long, 10))
+  let ad = LanAdvert::new(name="Lin A. Mac", id="r-1", air="", port=1, addrs=ln_addrs(1), first=0L)
+  debug_assert(lan_found(lan_packet([], ad.records(), []), "")[0].name == "Lin A- Mac", "as bonjour-service says it")
+}
+
+test "nearby lan: another network, and the receiver is told again at once with its new addresses" {
+  let n = ln_net(stop_at=11000L)
+  let ports = n.ports()
+  let moving = LanPorts::{ ..ports, now: fn() {
+    if n.clock.v >= 4000L { n.addrs.v = ln_addrs(77) }
+    n.clock.v
+  } }
+  lan_advertise(moving, n.stop, name="Lin", id="r-1", air="", port=1)
+  debug_assert(n.story() == "?40 ?290 ?540 +790 +3790 +5000 +8000 -11000", n.story())
+  debug_assert(lan_found(n.said[5].1, "")[0].addresses == ["192.168.1.77"], "where it is now")
+}
+
+test "nearby lan: no socket to be had: asked for again every five seconds, said once, ended by its stop" {
+  let n = ln_net(stop_at=21000L)
+  n.fails.v = "address in use"
+  n.advertise()
+  debug_assert(n.opened.v == 0 && n.closed.v == 0 && n.logs.length() == 1, "once in the log")
+  debug_assert(n.clock.v == 21000L, n.clock.v.to_string())
+  // (had later: advertised from then on)
+  let m = ln_net(stop_at=9000L)
+  m.fails.v = "address in use"
+  let p = m.ports()
+  let later = LanPorts::{ ..p, now: fn() {
+    if m.clock.v >= 3000L { m.fails.v = "" }
+    m.clock.v
+  } }
+  lan_advertise(later, m.stop, name="Lin", id="r-1", air="", port=1)
+  debug_assert(m.story() == "?5000 ?5250 ?5500 +5750 +8750 -9050", m.story())
+}
+
+test "nearby lan: a socket that breaks is closed and had again, the receiver told again" {
+  let n = ln_net(stop_at=9000L)
+  n.breaks_at.v = 1000L
+  n.advertise()
+  debug_assert(n.story() == "?40 ?290 ?540 +790 +5000 +8000 -9000", n.story())
+  debug_assert(n.opened.v == 2 && n.closed.v == 2 && n.logs.length() == 1, "each socket closed")
+}
+
+test "nearby lan: a browse asks three times and ends after five seconds; each receiver told as it comes, once" {
+  let n = ln_net(stop_at=-1L)
+  n.heard.push((100L, ln_other("Kai", "r-3", 30)))
+  n.heard.push((200L, ln_other("Kai", "r-3", 30)))
+  n.heard.push((300L, ln_other("Lin", "r-1", 20)))
+  n.heard.push((1500L, ln_other("Mei", "r-4", 40)))
+  n.heard.push((5600L, ln_other("Late", "r-5", 50)))
+  let told : Array[(Int64, Int)] = []
+  let got = lan_browse(n.ports(), n.stop, "r-1", fn(xs : Array[NearbyService]) { told.push((n.clock.v, xs.length())) })
+  debug_assert(n.story() == "?0 ?1000 ?3000", n.story())
+  debug_assert(n.clock.v == 5000L && n.closed.v == 1, n.clock.v.to_string())
+  debug_assert(told == [(100L, 1), (1500L, 2)], "as they come")
+  match got {
+    Ok(xs) => debug_assert(xs.length() == 2 && xs[0].id == "r-3" && xs[1].id == "r-4", "this computer's own left out")
+    Err(e) => panic(e)
+  }
+}
+
+test "nearby lan: a browse ends with its stop, with a socket that breaks, and at once without one" {
+  let quiet = fn(_xs : Array[NearbyService]) { () }
+  let n = ln_net(stop_at=700L)
+  debug_assert(lan_browse(n.ports(), n.stop, "", quiet) is Ok(_) && n.clock.v <= 800L && n.closed.v == 1, "stopped")
+  let b = ln_net(stop_at=-1L)
+  b.breaks_at.v = 900L
+  b.heard.push((100L, ln_other("Kai", "r-3", 30)))
+  match lan_browse(b.ports(), b.stop, "", quiet) {
+    Ok(xs) => debug_assert(xs.length() == 1 && b.clock.v < 1000L && b.closed.v == 1, "what it had heard")
+    Err(e) => panic(e)
+  }
+  let c = ln_net(stop_at=-1L)
+  c.fails.v = "address in use"
+  debug_assert(lan_browse(c.ports(), c.stop, "", quiet) is Err(_) && c.clock.v == 0L && c.closed.v == 0, "why not")
+}
+
+test "nearby lan: asked for anything of its name, it says all it has there" {
+  let n = ln_net(stop_at=2500L)
+  n.heard.push((1200L, ln_ask("Lin._comma-nearby._tcp.local", dns::type_any)))
+  n.advertise()
+  debug_assert(n.story() == "?40 ?290 ?540 +790 +1200 -2500", n.story())
+  let types : Array[Int] = []
+  for r in ln_msg(n.said[4].1).answers { types.push(r.rtype) }
+  debug_assert(types.length() == 2 && types.contains(dns::type_srv) && types.contains(dns::type_txt), "where it is, and what it says of itself")
+}
+
+test "nearby lan: only a whole receiver counts, whatever a packet says" {
+  let ad = LanAdvert::new(name="Kai", id="r-3", air="", port=4000, addrs=LanAddrs::{ v4: [0xC0A8011EL], v6: [(0x20010db800000000L, 2L)] }, first=0L)
+  let all = ad.records()
+  let without = fn(rtype : Int) -> Int {
+    let some : Array[dns::ResourceRecord] = []
+    for r in all { if r.rtype != rtype { some.push(r) } }
+    lan_found(lan_packet([], some, []), "").length()
+  }
+  debug_assert(lan_found(lan_packet([], all, []), "")[0].addresses == ["192.168.1.30", "2001:db8::2"], "IPv4 first")
+  debug_assert(without(dns::type_srv) == 0 && without(dns::type_txt) == 0 && without(dns::type_ptr) == 0, "a part of one is none")
+  debug_assert(without(dns::type_a) == 1, "IPv6 alone will do")
+  debug_assert(lan_found(ln_other("Kai", "r-3", 30, port=1), "").length() == 1 && lan_found(ln_other("Kai", "r-3", 30, port=0), "").length() == 0, "no port, nowhere to ask")
+  let nowhere = LanAdvert::new(name="Kai", id="r-3", air="", port=4000, addrs=LanAddrs::{ v4: [], v6: [] }, first=0L)
+  debug_assert(lan_found(lan_packet([], nowhere.records(), []), "").length() == 0, "no address")
+  let nobody = LanAdvert::new(name="Kai", id="", air="", port=4000, addrs=ln_addrs(3), first=0L)
+  debug_assert(lan_found(lan_packet([], nobody.records(), []), "r-1").length() == 0, "no id")
+  let whole = lan_packet([], all, [])
+  for cut in 0..<whole.length() { debug_assert(lan_found(whole.slice(0, cut), "").length() == 0, "cut at " + cut.to_string()) }
+  debug_assert(lan_found(lan_ask(), "").length() == 0, "a question is no answer")
+  // (more than a list shows, in one packet)
+  let many : Array[dns::ResourceRecord] = []
+  for i in 0..<70 { many.extend(LanAdvert::new(name="N" + i.to_string(), id="r-" + i.to_string(), air="", port=1, addrs=ln_addrs(i), first=0L).records()) }
+  debug_assert(lan_found(lan_packet([], many, []), "").length() == 64, "64 at most")
+}
+
+test "nearby lan: a computer's networks: joined by each one's first address, told by those with a card" {
+  let v4 = fn(a : Int, b : Int, c : Int, d : Int) { netwatch::IpNet::v4(netwatch::IpAddr::v4(a, b, c, d), 24) }
+  // (up, with multicast: Linux's flag and the others')
+  let up = 0x9001
+  let nic = fn(name : String, mac : Option[Int64], flags : Int, addrs : Array[netwatch::IpNet]) { netwatch::Interface::{ name, index: 1, flags, mac, addrs } }
+  let trying = netwatch::IpNet::v6(netwatch::IpAddr::V6(1L, 2L), 64, 0, netwatch::Ipv6AddrFlags::{ ..netwatch::Ipv6AddrFlags::none(), tentative: true })
+  let settled = netwatch::IpNet::v6(netwatch::IpAddr::V6(1L, 3L), 64, 0, netwatch::Ipv6AddrFlags::none())
+  let (on, told) = lan_networks([
+    nic("wifi", Some(7L), up, [v4(192, 168, 1, 20), v4(192, 168, 1, 21), trying, settled]),
+    nic("tunnel", None, up, [v4(10, 0, 0, 2)]),
+    nic("zero", Some(0L), up, [v4(10, 0, 1, 2)]),
+    nic("off", Some(8L), 0x9000, [v4(10, 0, 2, 2)]),
+    nic("loop", Some(9L), 0x9009, [v4(127, 0, 0, 1)]),
+    nic("deaf", None, 1, [v4(10, 0, 3, 2)]),
+  ])
+  debug_assert(on == [0xC0A80114L, 0x0A000002L, 0x0A000102L], "each that is up, once")
+  debug_assert(told == LanAddrs::{ v4: [0xC0A80114L, 0xC0A80115L], v6: [(1L, 3L)] }, "with a hardware address, settled")
+}
+
+test "nearby lan: an address on one of this computer's networks is tried before the others" {
+  let own = [(0xC0A80114L, 24), (0x0A010203L, 8)]
+  debug_assert(lan_address_order(["172.17.0.1", "fe80::1", "2001:db8::2", "192.168.2.9", "192.168.1.30", "10.9.9.9", "192.168.1.30"], own~) == ["192.168.1.30", "10.9.9.9", "172.17.0.1", "192.168.2.9", "2001:db8::2"], "near, then far, then IPv6")
+  debug_assert(lan_address_order(["lin.local.", "10.0.0.1"], own~) == ["10.0.0.1", "lin.local."], "a name as it is")
+  let to = fn(os : DesktopOs) {
+    let argv = lan_post_argv("curl", "http://x/", 30, os~)
+    let mut at = 0
+    for i, a in argv { if a == "-o" { at = i + 1 } }
+    argv[at]
+  }
+  debug_assert(to(DesktopOs::Windows) == "NUL" && to(DesktopOs::MacOS) == "/dev/null" && to(DesktopOs::Linux) == "/dev/null", "the answer's body goes nowhere")
+}
+
+test "nearby lan: two real sockets of one port hear each other over this computer's own loop, until closed" {
+  let port = match udp::UdpSocket::bind_multicast_v4(0) {
+    Ok(s) => {
+      let p = match s.local_addr() { Ok(a) => a.port; Err(e) => panic(e.message()) }
+      let _ = s.close()
+      p
+    }
+    Err(e) => panic(e.message())
+  }
+  let loop_only = fn() { Some(([0x7F000001L], ln_addrs(1))) }
+  let open = fn() {
+    match lan_wire(port, loop_only) {
+      Ok(x) => x
+      Err(e) => panic(e)
+    }
+  }
+  let a = open()
+  let b = open()
+  debug_assert((a.look)() == ln_addrs(1) && (b.look)() == ln_addrs(1), "both in the group")
+  (a.say)(ln_other("Kai", "r-3", 30))
+  let mut found = ""
+  for _ in 0..<20 {
+    if found != "" { break }
+    match (b.hear)(500) {
+      Ok(Some(p)) => {
+        for s in lan_found(p, "") { found = s.id }
+      }
+      Ok(None) => ()
+      Err(e) => panic(e)
+    }
+  }
+  debug_assert(found == "r-3", "heard")
+  (a.close)()
+  (b.close)()
+  debug_assert((b.hear)(0) is Err(_), "closed")
+}

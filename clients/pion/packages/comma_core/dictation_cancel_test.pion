@@ -80,3 +80,65 @@ test "dictation core: the same account in another session (409) ends what was as
   debug_assert(h.core.dictation_transcript("a") == Some(DictationTranscript::TranscribeFailed("signed_out")), "a late answer writes nothing")
   debug_assert(h.respond("POST", dcc_route, 200, dcc_words("new")) && h.core.dictation_transcript("d") == Some(DictationTranscript::Transcribed("new")), "the new session's words")
 }
+
+fn dcc_asks(h : FakeHost) -> Int {
+  let mut n = 0
+  for s in h.sent {
+    if s.req.path == dcc_route {
+      n = n + 1
+    }
+  }
+  n
+}
+
+fn dcc_big() -> ImmArray[Byte] {
+  // (an M4A container of 320 KiB, ten seconds of the desktop's PCM)
+  let out : Array[Byte] = qc_pcm_m4a().to_array()
+  while out.length() < 327680 {
+    out.push(b'\x00')
+  }
+  out.to_imm()
+}
+
+// recordings.ts DICTATION_TIMEOUT_MS: 10 s from the ask, the audio's size and the wait for a slot no part of it.
+test "dictation core: every dictation is given up 10 s after it was asked, however large, a send's wait for a slot included" {
+  let h = qc_host()
+  let small = qc_pcm_m4a()
+  let failed = fn(k : String) { h.core.dictation_transcript(k) == Some(DictationTranscript::TranscribeFailed("timeout")) }
+  let going = fn(k : String) { h.core.dictation_transcript(k) == Some(DictationTranscript::Transcribing) }
+  h.cmd(CoreCmd::TranscribeDictation("big", dcc_big()))
+  h.advance(4000L)
+  h.cmd(CoreCmd::TranscribeDictation("b", small))
+  h.cmd(CoreCmd::TranscribeDictation("c", small))
+  // (asked at 4 s, sent at 10 s when the large one's slot is free: given up at 14 s, not 20)
+  h.cmd(CoreCmd::TranscribeQuickChatClip("send", small, true))
+  let sent = dcc_asks(h)
+  h.advance(5999L)
+  debug_assert(going("big") && dcc_asks(h) == sent, "9.999 s")
+  h.advance(1L)
+  debug_assert(failed("big") && dcc_asks(h) == sent + 1, "10 s, whatever its size; the waiting one goes")
+  h.advance(3999L)
+  debug_assert(going("send") && going("b"), "13.999 s")
+  h.advance(1L)
+  debug_assert(failed("send") && failed("b") && failed("c"), "each 10 s from its own ask")
+}
+
+test "dictation core: a send's clip that waited 10 s with no slot free ends without being sent" {
+  let h = qc_host()
+  let audio = qc_pcm_m4a()
+  for k in ["a", "b", "c"] {
+    h.cmd(CoreCmd::TranscribeDictation(k, audio))
+  }
+  for k in ["wait", "wait2", "wait3", "wait4", "gone"] {
+    h.cmd(CoreCmd::TranscribeQuickChatClip(k, audio, true))
+  }
+  h.cmd(CoreCmd::CancelDictation("gone"))
+  let sent = dcc_asks(h)
+  // (the slots' own requests time out in the same moment, before them: none takes one)
+  h.advance(10000L)
+  for k in ["wait", "wait2", "wait3", "wait4"] {
+    debug_assert(h.core.dictation_transcript(k) == Some(DictationTranscript::TranscribeFailed("timeout")), k + " ended")
+  }
+  debug_assert(h.core.dictation_transcript("gone") is None, "given up before")
+  debug_assert(!h.has_request("POST", dcc_route) && dcc_asks(h) == sent, "nothing left on its way")
+}

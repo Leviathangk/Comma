@@ -432,6 +432,9 @@ test "Inbox requests: accepted where chosen, the Task it became is told once; on
   debug_assert(comma_protocol::encode(comma_protocol::accept_task_request_body_on(comma_protocol::AcceptPlace::PlaceCloud("", ""), true)) == "{\"to\":\"task\",\"model\":{\"kind\":\"platform\",\"tier\":\"worker\"}}", "Comma's built-in model")
   debug_assert(comma_protocol::encode(comma_protocol::accept_task_request_body_on(comma_protocol::AcceptPlace::PlaceCloud("m", ""), false)) == "{\"to\":\"task\",\"model\":{\"kind\":\"catalog\",\"model\":\"m\"}}", "a team's workspace never says allow_paid")
   debug_assert(comma_protocol::encode(comma_protocol::accept_task_request_body_on(comma_protocol::AcceptPlace::PlaceCloud("claude-b", "high"), true)) == "{\"to\":\"task\",\"model\":{\"kind\":\"catalog\",\"model\":\"claude-b\",\"reasoning_effort\":\"high\",\"allow_paid\":true}}", "effort encoded as reasoning_effort")
+  let sandbox = fn(place : comma_protocol::AcceptPlace) { comma_protocol::encode(comma_protocol::accept_task_request_body_on(place, true)) }
+  debug_assert(sandbox(comma_protocol::AcceptPlace::PlaceSandbox("example", "repo", "", "codex", "", "", "")) == "{\"to\":\"task\",\"runs_on\":{\"kind\":\"sandbox\"},\"repo\":{\"owner\":\"example\",\"name\":\"repo\"},\"model\":{\"kind\":\"runtime\",\"provider\":\"codex\"}}", "a coding sandbox, what is not chosen not said")
+  debug_assert(sandbox(comma_protocol::AcceptPlace::PlaceSandbox("example", "repo", "dev", "claude", "claude-b", "high", "pf_1")) == "{\"to\":\"task\",\"runs_on\":{\"kind\":\"sandbox\"},\"repo\":{\"owner\":\"example\",\"name\":\"repo\",\"base_ref\":\"dev\"},\"model\":{\"kind\":\"runtime\",\"provider\":\"claude\",\"model\":\"claude-b\",\"reasoning_effort\":\"high\"},\"account_id\":\"pf_1\"}", "all of it chosen")
   // 409: the sender withdrew it first. 500: it failed. Each is its request's refusal; no Task is told.
   h.cmd(wx(ExtraCmd::AcceptTaskRequestOn("rq_2", comma_protocol::AcceptPlace::PlaceDefault)))
   debug_assert(h.respond("POST", RP_REQUESTS + "/rq_2/accept", 409, "{\"error\":{\"code\":\"task_request_closed\"}}"), "closed first")
@@ -593,6 +596,30 @@ test "Sharing off in another workspace drops the cache and ignores a late refres
   debug_assert(c.pending_location_requests().length() == 1 && c.pending_location_requests()[0].id == "b", "only Team")
   h.cmd(.SelectWorkspace("ws_1"))
   debug_assert(c.pending_location_requests().length() == 1 && c.pending_location_requests()[0].id == "a", "only Personal")
+}
+
+// location-sharing.test.ts "is off until the person turns it on, and a position given meanwhile goes nowhere", "forgets
+// it when turned off", and `#position` let go with the account.
+test "Share location: a position given while off, before it was turned off, or under another account never comes back" {
+  let h = lv_host()
+  let c = h.core
+  let pos = Some(comma_protocol::ClientLocation::{ latitude: 35.6812, longitude: 139.7671, accuracy_m: Some(25.0), read_at: "2026-11-12T03:00:00Z" })
+  let share = fn(on : Bool) { h.cmd(.SetLocationSharing("", "ws_1", on)) }
+  h.cmd(.ReportClientLocation("", "ws_1", pos))
+  share(true)
+  debug_assert(c.location_for_group("g_1").is_none(), "given while off")
+  h.cmd(.ReportClientLocation("", "ws_1", pos))
+  debug_assert(c.location_for_group("g_1").is_some(), "given while on")
+  share(false)
+  share(true)
+  debug_assert(c.location_for_group("g_1").is_none(), "forgotten when turned off")
+  h.cmd(.ReportClientLocation("", "ws_1", pos))
+  h.cmd(.Extra(.AddAccount))
+  pb_signed_in(h, "u_2", "kai@example.com", "bearer-2")
+  h.cmd(.SetLocationSharing("u_2", "ws_1", true))
+  debug_assert(c.location_for_group("g_1").is_none(), "another account's")
+  h.cmd(.Extra(.SwitchAccount("u_1")))
+  debug_assert(c.location_for_group("g_1").is_none(), "not on the way back either")
 }
 
 // agent-requests.test.ts "reads a task_create request and settles it through agentRequests.completeTaskCreate": a New

@@ -1,0 +1,209 @@
+// A device's preview in a message's card (screen_peek.pion) over a scripted way, as ScreenLink.test.tsx holds
+// ScreenPeek: what it asks, each frame acknowledged, the last picture kept while it is seen and its decoder let go once it
+// is not, two videos at once, and when it asks again.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_mesh"
+import "comma_protocol"
+import "json"
+import "signals"
+import "ui"
+import "view"
+
+// (each preview's own way, by the one asked)
+struct SpeRig {
+  ways : Array[RsWay]
+  peeks : Array[comma_app::ScreenPeeked]
+  said : Array[String]
+  t : ui::Tester
+}
+
+fn spe_device(id : String) -> comma_app_state::ListedDevice {
+  comma_app_state::ListedDevice::{ id, instance: "i-1", name: "Fold", model: "", title: "Fold · Android 16", phone: false, agent: false, peek: true, width: 1080.0, height: 2400.0 }
+}
+
+fn spe_rig(n : Int, h264~ : Bool = true) -> SpeRig {
+  let ways : Array[RsWay] = []
+  let peeks : Array[comma_app::ScreenPeeked] = []
+  let said : Array[String] = []
+  for _i in 0..<n { ways.push(rs_way()) }
+  let t = ui::Tester::tree(fn(root : view::View) {
+    for i, w in ways {
+      let port = remote_screen_port(w.way(), log=fn(line : String) { said.push(line) })
+      let _ = root.box(fn(p : view::View) {
+        let _ = p.width(view::Live::Is(Some(272.0))).height(view::Live::Is(Some(100.0))).shrink(view::Live::Is(0.0))
+        let peek = (port.peek)(p, "dev_1", spe_device("android:emulator-\{i}"))
+        (peek.show)(true)
+        peeks.push(peek)
+      })
+    }
+  }, w=300.0, h=400.0, h264~)
+  SpeRig::{ ways, peeks, said, t }
+}
+
+fn spe_config(codec : String) -> Bytes {
+  rs_json(comma_mesh::SCREEN_CONFIG, "{\"codec\":\"" + codec + "\",\"width\":288,\"height\":640,\"description\":\"" + (if codec == "jpeg" { "" } else { comma_protocol::base64_encode("avcc".to_bytes()) }) + "\"}")
+}
+
+fn spe_acked(w : RsWay, from : Int) -> Int {
+  let mut n = 0
+  for s in w.said(from) { if s.0 == comma_mesh::SCREEN_ACK { n += 1 } }
+  n
+}
+
+test "screen preview: it only looks, small, at the device its card found; JPEG pictures drawn and acknowledged; no longer seen, it goes at once" {
+  let r = spe_rig(1)
+  let w = r.ways[0]
+  debug_assert(w.asks.length() == 1, "opened")
+  let ask = match json::parse(w.asks[0]) { Ok(v) => v; Err(_) => abort("ask") }
+  let want = match json::parse("{\"codecs\":[\"jpeg\",\"h264\"],\"control\":false,\"peek\":true,\"maxWidth\":640,\"maxHeight\":640,\"instance\":\"i-1\"}") { Ok(v) => v; Err(_) => abort("want") }
+  debug_assert(json::stringify(ask).unwrap_or("a") == json::stringify(want).unwrap_or("b"), w.asks[0])
+  (w.bytes)(spe_config("jpeg").concat(rs_video(true, 1000L)))
+  r.t.draw()
+  debug_assert(!(r.peeks[0].drawn)() && spe_acked(w, 0) == 0, "not yet")
+  let id = r.t.stream_ids()[0]
+  r.t.stream_shows(id, 1000.0, 294, 640)
+  r.t.draw()
+  r.t.draw()
+  debug_assert((r.peeks[0].drawn)() && spe_acked(w, 0) == 1, "drawn and acknowledged: \{spe_acked(w, 0)}")
+  let (late, gone) = (w.bytes, w.ended)
+  (r.peeks[0].show)(false)
+  debug_assert(w.closes == [1] && !(r.peeks[0].drawn)() && !r.t.stream_ids().contains(id), "closed with its decoder, before anything is drawn")
+  // (what was on its way is nobody's: it opens no decoder, and nothing asks again)
+  late(spe_config("jpeg").concat(rs_video(true, 2000L)))
+  gone("offline", "gone")
+  r.t.draw()
+  debug_assert(r.t.stream_ids().length() == 0 && r.said.length() == 0, "nothing of it heard")
+  rs_wait(r.t, 6000.0)
+  debug_assert(w.asks.length() == 1, "not asked while not seen")
+  (r.peeks[0].show)(true)
+  r.t.draw()
+  debug_assert(w.asks.length() == 2 && w.closes.length() == 1, "one again")
+  // (nor does the one before end or feed the one open now)
+  late(spe_config("jpeg").concat(rs_video(true, 3000L)))
+  gone("", "")
+  debug_assert(r.t.stream_ids().length() == 0, "the one before unheard")
+  rs_wait(r.t, 6000.0)
+  debug_assert(w.asks.length() == 2, "the one open goes on: \{w.asks.length()}")
+  (w.bytes)(spe_config("jpeg").concat(rs_video(true, 4000L)))
+  r.t.draw()
+  let again = r.t.stream_ids()[0]
+  r.t.stream_shows(again, 4000.0, 294, 640)
+  r.t.draw()
+  r.t.draw()
+  debug_assert((r.peeks[0].drawn)() && again != id, "its picture, on a decoder of its own")
+  // (ended while seen: asked again, the last picture there meanwhile)
+  (w.ended)("", "")
+  rs_wait(r.t, 5100.0)
+  debug_assert(w.asks.length() == 3 && (r.peeks[0].drawn)() && r.t.stream_ids() == [again], "kept while it asks again")
+  r.t.dispose()
+  debug_assert(w.closes == [1, 3] && r.t.stream_ids().length() == 0, "closed with its card")
+}
+
+test "screen preview: two decode video at once; a third goes and asks again later, and has its turn once one is free" {
+  let r = spe_rig(3)
+  for w in r.ways { (w.bytes)(spe_config("h264")) }
+  r.t.draw()
+  debug_assert(r.ways[0].closes.length() == 0 && r.ways[1].closes.length() == 0 && r.ways[2].closes == [1], "the third let go")
+  (r.ways[0].ended)("", "")
+  rs_wait(r.t, 5100.0)
+  debug_assert(r.ways[2].asks.length() == 2, "asked again")
+  (r.ways[2].bytes)(spe_config("h264"))
+  r.t.draw()
+  debug_assert(r.ways[2].closes == [1], "its turn")
+  r.t.dispose()
+  // (all given back with their cards; JPEG takes none)
+  let s = spe_rig(3)
+  for i, w in s.ways { (w.bytes)(spe_config(if i == 0 { "jpeg" } else { "h264" })) }
+  s.t.draw()
+  for w in s.ways { debug_assert(w.closes.length() == 0, "room for each") }
+  s.t.dispose()
+}
+
+test "screen preview: refused, or with no answer in 20 s, it asks again after 5 s; answered, it stays" {
+  let r = spe_rig(1)
+  let w = r.ways[0]
+  (w.ended)("busy", "one client can preview at most 2 screens at once")
+  rs_wait(r.t, 4900.0)
+  debug_assert(w.asks.length() == 1, "not yet")
+  rs_wait(r.t, 200.0)
+  debug_assert(w.asks.length() == 2, "again")
+  let why = "one client can preview at most 2 screens at once"
+  (w.ended)("busy", why)
+  debug_assert(r.said.length() == 1 && r.said[0].contains(why), "why, said once: \{r.said.length()}")
+  rs_wait(r.t, 5100.0)
+  debug_assert(w.asks.length() == 3, "and again")
+  rs_wait(r.t, 19000.0)
+  debug_assert(w.closes.length() == 0, "still waited for")
+  rs_wait(r.t, 1100.0)
+  debug_assert(w.closes == [3] && r.said.length() == 2, "given up, and said")
+  rs_wait(r.t, 5100.0)
+  debug_assert(w.asks.length() == 4, "and once more")
+  // (its station answered; nothing of the screen came yet)
+  w.opened = true
+  rs_wait(r.t, 40000.0)
+  debug_assert(w.asks.length() == 4 && w.closes == [3], "open, it stays")
+  r.t.dispose()
+}
+
+test "screen preview: a decoder that loses its state is given a key frame; at the third break in a row the view opens again" {
+  let r = spe_rig(1)
+  let w = r.ways[0]
+  (w.bytes)(spe_config("h264").concat(rs_video(true, 1000L)))
+  r.t.draw()
+  let id = r.t.stream_ids()[0]
+  let keys = fn() { let mut n = 0; for s in w.said(0) { if s.0 == comma_mesh::SCREEN_KEYFRAME { n += 1 } }; n }
+  for i in 1..=2 {
+    r.t.stream_broken(id)
+    r.t.draw()
+    r.t.draw()
+    debug_assert(keys() == i && w.closes.length() == 0, "break \{i}: \{keys()}")
+  }
+  r.t.stream_broken(id)
+  r.t.draw()
+  r.t.draw()
+  debug_assert(w.closes == [1] && keys() == 2, "the third ends it")
+  rs_wait(r.t, 5100.0)
+  debug_assert(w.asks.length() == 2, "opened again")
+  r.t.dispose()
+}
+
+test "screen preview: a host that decodes no video opens nothing, the card's mark stays" {
+  let r = spe_rig(1, h264=false)
+  rs_wait(r.t, 6000.0)
+  debug_assert(r.ways[0].asks.length() == 0 && !(r.peeks[0].drawn)(), "nothing asked")
+  r.t.dispose()
+}
+
+test "screen preview: its page left but kept, its decoder goes with it; back, it has one of its own" {
+  let w = rs_way()
+  let page = signals::signal(0)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    root.each(fn() { [page.get()] }, fn(id : Int) { id }, fn(v : view::View, id : signals::Signal[Int]) {
+      let _ = v.fill()
+      if id.untracked() == 0 {
+        let peek = (remote_screen_port(w.way()).peek)(v, "dev_1", spe_device("android:emulator-1"))
+        let _ = v.when_active(while_covered=true, fn() {
+          (peek.show)(true)
+          fn() { (peek.show)(false) }
+        })
+      }
+    }, at_once=true, keeps=fn() { [1 - page.get()] }, keeps_holds=fn(_id : Int) { true })
+  }, w=300.0, h=400.0, h264=true)
+  (w.bytes)(spe_config("h264").concat(rs_video(true, 1000L)))
+  t.draw()
+  let ids = t.stream_ids()
+  debug_assert(ids.length() == 1, "decoding")
+  page.set(1)
+  t.draw()
+  debug_assert(t.stream_ids().length() == 0 && w.closes == [1], "let go: \{t.stream_ids().length()} \{w.closes.length()}")
+  page.set(0)
+  t.draw()
+  debug_assert(w.asks.length() == 2, "asked again")
+  (w.bytes)(spe_config("h264").concat(rs_video(true, 2000L)))
+  t.draw()
+  debug_assert(t.stream_ids().length() == 1 && t.stream_ids()[0] != ids[0], "a decoder of its own")
+  t.dispose()
+  debug_assert(t.stream_ids().length() == 0, "gone with its card")
+}

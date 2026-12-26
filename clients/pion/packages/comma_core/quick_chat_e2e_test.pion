@@ -173,3 +173,41 @@ test "quick chat core: dictationTicket, clip purpose dictation vs quick_chat_sen
   h.cmd(CoreCmd::SignOut)
   debug_assert(h.core.quick_chat_ticket("tk_req_2") is None, "sign-out forgets account quick chat state")
 }
+
+// P-527 QC-2. Old: a refused send kept the server's code, which no notice knew, so a spent Team budget read as any
+// failure. New: quick-chat.ts `failureOf`'s kinds.
+test "quick chat core: P-527 a refused send says whose credits ran out, that it was refused, or neither" {
+  let cases : Array[(Int, String, String)] = [
+    (402, "{\"error\":\"budget_exhausted\"}", "budget_exhausted"),
+    (402, "{\"error\":\"budget_exhausted\",\"exhaustion_scope\":\"team_member_cap\"}", "budget_member_cap"),
+    (402, "{\"error\":\"budget_exhausted\",\"exhaustion_scope\":\"team_pool_exhausted\"}", "budget_team_pool"),
+    (402, "{\"error\":\"budget_exhausted\",\"exhaustion_scope\":\"org_spend_cap_exceeded\"}", "budget_team_pool"),
+    (403, "{\"error\":\"forbidden\"}", "refused"),
+    (409, "{\"error\":\"session_changed\"}", "refused"),
+    (500, "{\"error\":\"internal\"}", "internal"),
+  ]
+  // (the send itself, then the Home it first asks for)
+  for ensuring in [false, true] {
+    for each in cases {
+      let (status, body, want) = each
+      let h = qc_host()
+      let crid = "qc_req_000000000527"
+      let mut path = "/v1/comma/groups/g_2/assistant-chat?message_limit=1"
+      h.cmd(CoreCmd::QuickChatSend("ws_2", crid, "team update"))
+      if !ensuring {
+        debug_assert(h.respond("POST", path, 200, "{\"id\":\"c_home_2\",\"group_id\":\"g_2\",\"title\":\"Team Home\",\"status\":\"active\",\"kind\":\"user_chat\"}"), "Home ensured")
+        path = "/v1/comma/groups/g_2/conversations/c_home_2/messages"
+      }
+      debug_assert(h.respond("POST", path, status, body), "answered")
+      if status >= 500 {
+        // (tried once more)
+        h.advance(1000L)
+        let _ = h.respond("POST", path, status, body)
+      }
+      match h.core.quick_chat_send_status(crid) {
+        Some(QuickChatSendStatus::QuickChatFailed("ws_2", code, _)) => debug_assert(code == want, "\{ensuring} \{status}: \{code}, not \{want}")
+        _ => debug_assert(false, "\{ensuring} \{status} \{want}: not failed")
+      }
+    }
+  }
+}

@@ -1,0 +1,412 @@
+// The composer's dictation as it is spoken (dictationController.ts): beside the recording the audio thread keeps
+// (audio_host.pion), what the microphone hears goes on to `CommaWeb.DictationSocket` as 16 kHz mono PCM, and the words
+// come back into the composer while the person speaks. The whole recording stays the backup: where the stream cannot be
+// had, is refused, stalls or drops, no word is lost: those heard stay shown, the recording goes on up to a minute in all
+// and is transcribed whole; only where that brings nothing do the words heard go in, said to have been cut short.
+//
+// This is the render thread's side: the ticket, the times, the words. The audio thread only pushes PCM (`LiveTap`,
+// `LiveFeed`); the socket is on a worker of its own (`qc_ws_step`, `QcWsCmd::Compose`). Every wait has a time of its own
+// here, woken by the app's `WakeClock` whether a window draws or not, and `let_go` ends them all: so nothing the server,
+// the network or a thread does keeps the microphone, the socket or "Transcribing…" on.
+
+import "comma_app_state"
+import "comma_bridge"
+import "comma_protocol"
+import "comma_tls"
+import "ui"
+
+///|
+/// The longest a dictation heard live goes on (`DICTATION_LIVE_MAX_DURATION_MS`, the socket's own three minutes), and one
+/// only recorded (`DICTATION_BATCH_MAX_DURATION_MS`): there it confirms by itself.
+pub let dictation_live_max_ms : Int64 = 180000L
+pub let dictation_batch_max_ms : Int64 = 60000L
+
+// How long the ticket may take once the microphone is on, the socket to open, and the last words to come once confirmed
+// (`DICTATION_TICKET_TIMEOUT_MS`, `DICTATION_LIVE_CONNECT_TIMEOUT_MS`, `DICTATION_LIVE_FINALIZE_TIMEOUT_MS`).
+let dictation_ticket_ms : Int64 = 2000L
+let dictation_connect_ms : Int = 3000
+let dictation_finalize_ms : Int64 = 15000L
+
+// A frame of the stream (`DICTATION_STREAM_CHUNK_SAMPLES` 2048), and how much may wait to be taken: the 64 frames
+// (8.2 s) `DICTATION_LIVE_BACKLOG_MAX_FRAMES` lets wait before the socket is open, and as many on one that stalls.
+let dictation_chunk_bytes : Int = 4096
+let dictation_backlog_bytes : Int = 64 * 4096
+
+///|
+/// Where the audio thread puts what it hears for the socket: `off` set to 1 (by either side), it puts no more.
+pub struct LiveTap {
+  out : ui::EventQueue[QcWsOut]
+  queued : AtomicInt
+  off : AtomicInt
+}
+
+// The audio thread's side of a `LiveTap`: its samples made 16 kHz mono, cut in frames.
+struct LiveFeed {
+  tap : LiveTap
+  resampler : MonoResampler
+  acc : Array[Byte]
+}
+
+fn LiveFeed::new(tap : LiveTap, rate : Int, channels : Int) -> LiveFeed {
+  LiveFeed::{ tap, resampler: MonoResampler::new(rate, channels), acc: [] }
+}
+
+fn LiveFeed::reconfigure(self : LiveFeed, rate : Int, channels : Int) -> Unit {
+  self.resampler.reconfigure(rate, channels)
+}
+
+// What was heard, sent on a frame at a time. False once: too much waits, and no more is sent.
+fn LiveFeed::push(self : LiveFeed, frames : Array[Double]) -> Bool {
+  if self.tap.off.load() != 0 {
+    return true
+  }
+  let mono : Array[Double] = []
+  self.resampler.push(frames, mono)
+  for s in mono {
+    let v = pcm16(s)
+    let u = if v < 0 { v + 65536 } else { v }
+    self.acc.push((u % 256).to_byte())
+    self.acc.push((u / 256).to_byte())
+    if self.acc.length() == dictation_chunk_bytes {
+      if self.tap.queued.load() + dictation_chunk_bytes > dictation_backlog_bytes {
+        self.tap.off.store(1)
+        self.acc.clear()
+        return false
+      }
+      self.send()
+    }
+  }
+  true
+}
+
+fn LiveFeed::send(self : LiveFeed) -> Unit {
+  let _ = self.tap.queued.fetch_add(self.acc.length())
+  self.tap.out.emit(QcWsOut::Chunk(self.acc.to_imm()))
+  self.acc.clear()
+}
+
+// Confirmed: what is left of the last frame, then the end.
+fn LiveFeed::finish(self : LiveFeed) -> Unit {
+  if self.tap.off.load() != 0 {
+    return
+  }
+  if self.acc.length() > 0 {
+    self.send()
+  }
+  self.tap.out.emit(QcWsOut::Finish)
+}
+
+// Where the stream is: none; its ticket or socket on its way; open; the server done with it; failed or given up.
+#derive(Eq)
+enum LiveAt {
+  LiveNone
+  LiveWaiting
+  LiveOn
+  LiveDone
+  LiveOff
+}
+
+///|
+/// The composer's dictation heard live, one at a time.
+pub struct DictationLive {
+  bridge : comma_bridge::Bridge
+  worker : ui::Worker[QcWsCmd, QcDictEv]
+  now : () -> Int64
+  wake_at : (Int64) -> Unit
+  mut batch : (Bytes) -> Unit
+  mut gen : Int
+  latest : AtomicInt
+  mut at : LiveAt
+  // Whether the stream failed (else it was only let go of).
+  mut failed : Bool
+  // Whether the recording is what is transcribed, the stream over before it was confirmed (`mode: "batch"`).
+  mut whole : Bool
+  mut tap : LiveTap
+  mut intr : comma_tls::Interrupt
+  // The ticket's answer, once there: where the socket is, "" none to be had.
+  mut url : Option[String]
+  segments : Map[Int, String]
+  mut confirmed : Bool
+  // The recording, confirmed and waiting for the server's last words.
+  mut held : Option[Bytes]
+  // When the microphone came on, and the times waited to, 0 none (`now`'s ms).
+  mut since : Int64
+  mut ticket_by : Int64
+  mut open_by : Int64
+  mut done_by : Int64
+  mut confirm_at : Int64
+}
+
+///|
+/// `worker`: its loop `qc_ws_step`. `now`: a clock that only goes forward (ms); `wake_at`: the frames woken then, for
+/// `poll`, which each frame runs.
+pub fn DictationLive::new(bridge : comma_bridge::Bridge, worker : ui::Worker[QcWsCmd, QcDictEv], now~ : () -> Int64, wake_at~ : (Int64) -> Unit) -> DictationLive {
+  let l = DictationLive::{
+    bridge,
+    worker,
+    now,
+    wake_at,
+    batch: fn(_wav : Bytes) { () },
+    gen: 0,
+    latest: AtomicInt::new(0),
+    at: LiveAt::LiveNone,
+    failed: false,
+    whole: false,
+    tap: live_tap(),
+    intr: comma_tls::Interrupt::new(),
+    url: None,
+    segments: Map::new(),
+    confirmed: false,
+    held: None,
+    since: -1L,
+    ticket_by: 0L,
+    open_by: 0L,
+    done_by: 0L,
+    confirm_at: 0L,
+  }
+  worker.bind(fn(ev : QcDictEv) { l.heard(ev) })
+  l
+}
+
+fn live_tap() -> LiveTap {
+  LiveTap::{ out: ui::EventQueue::new(), queued: AtomicInt::new(0), off: AtomicInt::new(0) }
+}
+
+///|
+/// Where a recording is transcribed whole.
+pub fn DictationLive::on_batch(self : DictationLive, f : (Bytes) -> Unit) -> Unit {
+  self.batch = f
+}
+
+///|
+/// A dictation starts: its ticket is asked while the microphone comes on. Where the audio thread puts what it hears.
+pub fn DictationLive::begin(self : DictationLive) -> LiveTap {
+  self.let_go()
+  self.gen = self.gen + 1
+  self.latest.store(self.gen)
+  self.at = LiveAt::LiveWaiting
+  self.tap = live_tap()
+  self.intr = comma_tls::Interrupt::new()
+  let gen = self.gen
+  self.bridge.request_quick_chat_ticket(self.ticket_id(), fn(ticket : Option[comma_protocol::DictationTicket], _why : String) {
+    if self.gen == gen && self.at == LiveAt::LiveWaiting {
+      self.url = Some(match ticket { Some(t) => comma_protocol::dictation_socket_url(t); None => "" })
+      self.ticket_by = 0L
+      if self.since >= 0L { self.connect() }
+      self.arm()
+    }
+  })
+  self.tap
+}
+
+fn DictationLive::ticket_id(self : DictationLive) -> String {
+  comma_bridge::dictation_ticket_prefix + self.gen.to_string()
+}
+
+///|
+/// The microphone is on: from here its times are counted.
+pub fn DictationLive::began(self : DictationLive) -> Unit {
+  if self.at == LiveAt::LiveNone || self.since >= 0L {
+    return
+  }
+  self.since = (self.now)()
+  self.confirm_at = self.since + (if self.whole { dictation_batch_max_ms } else { dictation_live_max_ms })
+  if self.at == LiveAt::LiveWaiting {
+    if self.url is None {
+      self.ticket_by = self.since + dictation_ticket_ms
+    } else {
+      self.connect()
+    }
+  }
+  self.arm()
+}
+
+// The socket opened with the ticket that came; none, or no socket's address: it fails.
+fn DictationLive::connect(self : DictationLive) -> Unit {
+  let url = self.url.unwrap_or("")
+  // nosem: javascript.lang.security.detect-insecure-websocket -- the server builds this URL from its own origin (https gives wss://)
+  if !(url.starts_with("wss://") || url.starts_with("ws://")) {
+    self.fail()
+    return
+  }
+  self.open_by = (self.now)() + dictation_connect_ms.to_int64()
+  if !self.worker.send(QcWsCmd::Compose(self.gen, url, self.tap.out, self.tap.queued, self.latest, self.intr)) {
+    self.fail()
+  }
+}
+
+// What the socket's worker said; of a dictation before this one, nothing.
+fn DictationLive::heard(self : DictationLive, ev : QcDictEv) -> Unit {
+  match ev {
+    QcDictEv::ModeLive(_, gen) =>
+      if gen == self.gen && self.at == LiveAt::LiveWaiting {
+        self.at = LiveAt::LiveOn
+        self.open_by = 0L
+        self.arm()
+      }
+    QcDictEv::LivePartial(_, gen, seg, words, _) | QcDictEv::LiveFinal(_, gen, seg, words, _) =>
+      if gen == self.gen && self.at == LiveAt::LiveOn {
+        self.segments.set(seg, words)
+        self.bridge.dictation_heard(self.words())
+      }
+    QcDictEv::LiveDone(_, gen) =>
+      if gen == self.gen && self.at == LiveAt::LiveOn {
+        self.close(LiveAt::LiveDone)
+        self.settle()
+      }
+    QcDictEv::LiveDropped(_, gen) => if gen == self.gen { self.fail() }
+    _ => ()
+  }
+}
+
+///|
+/// The words heard so far, each stretch of speech as the server last said it, in order (`mergeDictationSegments`: a
+/// space only between two Latin words or numbers).
+pub fn DictationLive::words(self : DictationLive) -> String {
+  let mut out = ""
+  for k in qc_sorted_int_keys(self.segments) {
+    let part = self.segments.get(k).unwrap_or("").trim(" \t\r\n").to_string()
+    if part != "" {
+      let apart = out != "" && ascii_word_unit(out.code_unit_at(out.length() - 1)) && ascii_word_unit(part.code_unit_at(0))
+      out = out + (if apart { " " } else { "" }) + part
+    }
+  }
+  out
+}
+
+fn ascii_word_unit(c : Int) -> Bool {
+  (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+}
+
+// The stream over: its ticket and socket given up, no more put in it, no more waited for of it.
+fn DictationLive::close(self : DictationLive, to : LiveAt) -> Unit {
+  self.at = to
+  self.tap.off.store(1)
+  self.intr.fire()
+  self.bridge.cancel_dictation_ticket(self.ticket_id())
+  self.ticket_by = 0L
+  self.open_by = 0L
+  self.done_by = 0L
+}
+
+///|
+/// The stream failed, however it did (`#handleLiveFailure`): still recording, the recording goes on up to a minute in
+/// all, past it already it is confirmed; confirmed, the words heard are what there is, or the recording where none.
+pub fn DictationLive::fail(self : DictationLive) -> Unit {
+  if self.at != LiveAt::LiveWaiting && self.at != LiveAt::LiveOn {
+    return
+  }
+  self.failed = true
+  self.close(LiveAt::LiveOff)
+  if self.confirmed {
+    self.settle()
+    return
+  }
+  self.whole = true
+  if self.since >= 0L {
+    self.confirm_at = self.since + dictation_batch_max_ms
+    self.poll()
+  }
+}
+
+///|
+/// Confirmed, the capture about to stop. A stream not open yet is given up: the recording is transcribed at once.
+pub fn DictationLive::confirm(self : DictationLive) -> Unit {
+  if self.at == LiveAt::LiveNone || self.confirmed {
+    return
+  }
+  self.confirmed = true
+  self.confirm_at = 0L
+  match self.at {
+    LiveAt::LiveWaiting => {
+      self.whole = true
+      self.close(LiveAt::LiveOff)
+    }
+    LiveAt::LiveOn => self.done_by = (self.now)() + dictation_finalize_ms
+    _ => ()
+  }
+  self.arm()
+}
+
+///|
+/// The capture over, `wav` its recording ("" of it: it could not be read). False where that is what is transcribed,
+/// now; else its words are the stream's, or it is transcribed (`on_batch`) once they are known not to come.
+pub fn DictationLive::kept(self : DictationLive, wav : Bytes) -> Bool {
+  if self.at == LiveAt::LiveNone || self.whole {
+    self.let_go()
+    return false
+  }
+  self.held = Some(wav)
+  self.settle()
+  true
+}
+
+// Confirmed, the recording kept and the stream over (`#finalizeLiveOrFallback`): the words heard; none, the recording
+// where the stream had failed, else nothing was said.
+fn DictationLive::settle(self : DictationLive) -> Unit {
+  let wav = match self.held {
+    Some(b) if self.at == LiveAt::LiveDone || self.at == LiveAt::LiveOff => b
+    _ => return
+  }
+  let words = self.words()
+  let failed = self.failed
+  self.let_go()
+  if words == "" && failed {
+    (self.batch)(wav)
+  } else {
+    self.bridge.dictation_said(words)
+  }
+}
+
+///|
+/// All of it let go: given up, over, or the app quitting. Nothing it asked for says anything any more.
+pub fn DictationLive::let_go(self : DictationLive) -> Unit {
+  if self.at == LiveAt::LiveNone {
+    return
+  }
+  self.close(LiveAt::LiveNone)
+  self.latest.store(self.gen + 1)
+  self.failed = false
+  self.whole = false
+  self.confirmed = false
+  self.held = None
+  self.url = None
+  self.segments.clear()
+  self.since = -1L
+  self.confirm_at = 0L
+}
+
+///|
+/// Each frame: what was waited for long enough. The socket not done in time: the words it did say are what there is.
+pub fn DictationLive::poll(self : DictationLive) -> Unit {
+  if self.at == LiveAt::LiveNone {
+    return
+  }
+  let now = (self.now)()
+  let over = fn(by : Int64) { by > 0L && now >= by }
+  if over(self.ticket_by) || over(self.open_by) {
+    self.fail()
+  } else if over(self.done_by) {
+    // (no word of it in all that time: the recording has them)
+    self.failed = true
+    self.close(LiveAt::LiveOff)
+    self.settle()
+  } else if over(self.confirm_at) {
+    self.confirm_at = 0L
+    self.bridge.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Dictate(comma_app_state::DictationEvent::Stop)))
+  }
+  self.arm()
+}
+
+// The frames woken for the first of the times waited to.
+fn DictationLive::arm(self : DictationLive) -> Unit {
+  let mut next = 0L
+  for by in [self.ticket_by, self.open_by, self.done_by, self.confirm_at] {
+    if by > 0L && (next == 0L || by < next) {
+      next = by
+    }
+  }
+  if next > 0L {
+    (self.wake_at)(next)
+  }
+}

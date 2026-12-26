@@ -1,0 +1,79 @@
+// The person's words in Home a Task was delegated for, through the bridge (ConversationView.tsx `originMessages`,
+// useConversationThread.ts `originFileSourceContext`): told for each Task shown, their files read where they were said.
+
+import "comma_app_state"
+import "comma_core"
+import "signals"
+
+fn tob_detail(task : String, origin : String) -> String {
+  "{\"group_id\":\"g_1\",\"id\":\"\{task}\",\"kind\":\"agent_task\",\"status\":\"active\",\"title\":\"Task \{task}\",\"updated_at\":42,\"message_count\":1,\"messages\":[" +
+  fc_msg("\{task}-1", 1, "agent", "Look into it") + "]" + (if origin == "" { "" } else { ",\"parent_conversation_id\":\"cnv_home\",\"parent_messages\":[" + origin + "]" }) + "}"
+}
+
+let TOB_SAID : String = "{\"message_id\":\"o1\",\"seq\":7,\"created_at\":1720000000,\"kind\":\"message\",\"actor_type\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Check the logs\"},{\"type\":\"image\",\"file_name\":\"alert.png\",\"mime_type\":\"image/png\",\"size\":40},{\"type\":\"file\",\"file_name\":\"plan.md\",\"mime_type\":\"text/markdown\",\"size\":40}],\"metadata\":{\"client_source\":\"iphone\"}}"
+
+fn tob_words(b : Bridge, task : String) -> Bool {
+  said(signals::untracked(fn() { b.model.task_origin(task) }), "Check the logs")
+}
+
+fn tob_read(host : comma_core::FakeHost, b : Bridge, settle : () -> Unit, key : String) -> String {
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::LoadMedia(key))))
+  settle()
+  for s in host.sent { if s.req.path.contains("/o1/") { return s.req.path } }
+  ""
+}
+
+test "task origin P-520: the open Task tells what it was delegated for, apart from its own messages; gone with it" {
+  let (host, b, settle) = fc_open()
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t_1"))))
+  settle()
+  debug_assert(host.respond("GET", "/v1/comma/groups/g_1/conversations/t_1", 200, tob_detail("t_1", TOB_SAID)), "read:" + waiting_paths(host))
+  settle()
+  let m = b.model
+  debug_assert(tob_words(b, "t_1") && !fc_says(b, "t_1", "Check the logs"), "over the Task's, none of its own")
+  debug_assert(m.task_origin("t_1")[0].at_ms == 1720000000000L, "when it was said")
+  debug_assert(m.files_of("o1").length() == 2, "its files: \{m.files_of("o1").length()}")
+  debug_assert(!m.can_reply_to("t_1", "o1") && m.can_reply_to("t_1", "t_1-1"), "no message of the Task's to reply to")
+  let mut sent_from = ""
+  for x in m.more.chat_sources.get() { if x.message == "o1" { sent_from = sent_from + x.client_source } }
+  debug_assert(sent_from == "iphone", "the app it was sent from, once: \{sent_from}")
+  // (its plan opened: found where it was said)
+  let mut from = ""
+  for s in m.more.document_sources.get() { if s.0 == "o1" { from = s.1 + "/" + s.2 } }
+  debug_assert(from == "g_1/cnv_home", "the document's conversation: \{from}")
+  let at = tob_read(host, b, settle, "att:o1:1")
+  debug_assert(at.contains("/conversations/cnv_home/"), "its picture read in Home: \{at}")
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t_2"))))
+  settle()
+  debug_assert(host.respond("GET", "/v1/comma/groups/g_1/conversations/t_2", 200, tob_detail("t_2", "")), "the other Task read")
+  settle()
+  debug_assert(!tob_words(b, "t_2") && m.more.task_origins.get().length() == 0 && m.files_of("o1").length() == 0, "another Task shows none of it")
+  b.assert_current()
+}
+
+test "task origin P-520: a Task beside the page tells its own, its files read in Home too; none left once signed out" {
+  let (host, b, settle) = fc_open()
+  fc_column(b, settle, "t_1", true)
+  debug_assert(host.respond("GET", "/v1/comma/groups/g_1/conversations/t_1", 200, tob_detail("t_1", TOB_SAID)), "read:" + waiting_paths(host))
+  settle()
+  debug_assert(tob_words(b, "t_1") && b.model.files_of("o1").length() == 2, "beside the page")
+  let at = tob_read(host, b, settle, "att:o1:1")
+  debug_assert(at.contains("/conversations/cnv_home/"), "its picture read in Home: \{at}")
+  (b.ports.dispatch)(comma_core::CoreCmd::SignOut)
+  settle()
+  debug_assert(b.model.more.task_origins.get().length() == 0 && b.model.files_of("o1").length() == 0, "signed out")
+}
+
+test "task origin P-520: where Home shows the same message, its files and the app it was sent from are listed once" {
+  let (host, b, settle) = fc_open()
+  fc_column(b, settle, "t_1", true)
+  fc_column(b, settle, "t_2", true)
+  debug_assert(host.respond("GET", "/v1/comma/groups/g_1/conversations/t_1", 200, tob_detail("t_1", TOB_SAID)), "one")
+  debug_assert(host.respond("GET", "/v1/comma/groups/g_1/conversations/t_2", 200, tob_detail("t_2", TOB_SAID)), "two, of the same words")
+  settle()
+  debug_assert(tob_words(b, "t_1") && tob_words(b, "t_2"), "over both")
+  debug_assert(b.model.files_of("o1").length() == 2, "each file once: \{b.model.files_of("o1").length()}")
+  let mut sent = 0
+  for x in b.model.more.chat_sources.get() { if x.message == "o1" { sent += 1 } }
+  debug_assert(sent == 1, "and the app it was sent from: \{sent}")
+}

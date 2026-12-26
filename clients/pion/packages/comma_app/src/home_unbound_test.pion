@@ -1,0 +1,106 @@
+// Home's composer while it has no chat to attach files to (RouteScreens.tsx `isBound`): files pasted into it are not
+// taken while the words copied with them are put in, and files held over it light nothing.
+
+import "comma_app_state"
+import "ui"
+import "view"
+
+fn hu_attached(fx : Array[comma_app_state::Effect]) -> Int {
+  let mut n = 0
+  for e in fx { if e is comma_app_state::Effect::More(comma_app_state::MoreCmd::Attach(_, _, _)) { n = n + 1 } }
+  n
+}
+
+fn hu_paste(t : ui::Tester, files : Array[(String, Bytes)], text : String) -> Unit {
+  // (what the field reads, and what is read again for its words)
+  t.clipboard_gives_files(files, text~)
+  t.key(ui::key_of_char('v'), mods=ui::mod_cmd)
+  t.frame(ms=16.0)
+  t.clipboard_gives_files(files, text~)
+  t.run_for(200.0)
+}
+
+test "P-705: files pasted into Home's composer while it has no chat are not taken, their words are; once it has one they are" {
+  let m = mention_home()
+  let fx = effects_of(m)
+  let t = page(m)
+  t.run_for(400.0)
+  m.act(comma_app_state::AppAction::HomeChatSaid("loading"))
+  t.click(view::Role::TextField, label=msg("chat_composer_placeholder"))
+  t.type_text("see ab")
+  t.key(ui::key_code_left)
+  hu_paste(t, [("notes.md", "x".to_bytes())], "notes.md")
+  debug_assert(hu_attached(fx) == 0, "no file")
+  debug_assert(composer_value(t) == "see anotes.mdb", "its words where the caret is: " + composer_value(t))
+  t.type_text("!")
+  debug_assert(composer_value(t) == "see anotes.md!b", "the caret after them: " + composer_value(t))
+  hu_paste(t, [("notes.md", "x".to_bytes())], "")
+  debug_assert(hu_attached(fx) == 0 && composer_value(t) == "see anotes.md!b", "no words: nothing")
+  m.act(comma_app_state::AppAction::HomeChatSaid("ready"))
+  t.clipboard_gives_files([("notes.md", "x".to_bytes())], text="notes.md")
+  t.key(ui::key_of_char('v'), mods=ui::mod_cmd)
+  t.run_for(200.0)
+  debug_assert(hu_attached(fx) == 1 && composer_value(t) == "see anotes.md!b", "the file, not its words")
+  t.dispose()
+}
+
+test "P-705: a long text copied with files goes as a text card where the files are not taken" {
+  let m = mention_home()
+  let t = page(m)
+  t.run_for(400.0)
+  m.act(comma_app_state::AppAction::HomeChatSaid("loading"))
+  t.click(view::Role::TextField, label=msg("chat_composer_placeholder"))
+  let mut long = ""
+  for _i in 0..<1000 { long = long + "word " }
+  hu_paste(t, [("notes.md", "x".to_bytes())], long)
+  debug_assert(composer_value(t) == "" && m.snippets_for("home").length() == 1, "a card of it")
+  t.dispose()
+}
+
+test "P-705: files held over Home light its composer only while it has a chat to take them" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let t = hd_page(m)
+  let (x, y, w, _) = t.get(view::Role::TextField, label=msg("chat_composer_placeholder")).rect
+  let lit = fn(said : String) -> Bool {
+    m.act(comma_app_state::AppAction::HomeChatSaid(said))
+    m.act(comma_app_state::AppAction::FilesHeld(Some((x + w / 2.0, y - 200.0))))
+    t.run_shown(250.0)
+    let on = hd_shows(t, msg("ui_ai_drop_anything_here"))
+    m.act(comma_app_state::AppAction::FilesHeld(None))
+    t.run_shown(250.0)
+    on
+  }
+  for said in ["idle", "loading", "provisioning", "failed", "hidden", "unauthorized"] { debug_assert(!lit(said), "not lit: " + said) }
+  debug_assert(lit("ready"), "lit")
+  t.dispose()
+}
+
+test "P-720: a camera photo waiting to go is a picture's tile: on its way, then a Retry when it cannot be made a JPEG" {
+  let m = mention_home()
+  let fx = effects_of(m)
+  let t = page(m)
+  t.set_a11y(true)
+  t.run_for(400.0)
+  let said = fn(status : comma_app_state::AttachmentStatus) {
+    let a = comma_app_state::Attachments::{ items: [comma_app_state::DraftAttachment::{ key: "preparing-1", name: "IMG_1.HEIC", size: 1200L, pasted: false, disk: false, status }], refused: None }
+    m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Attachments(comma_app_state::ThreadAttachments::new().with("home", a)))))
+    t.run_for(500.0)
+  }
+  said(comma_app_state::AttachmentStatus::Uploading)
+  let (_, _, w, h) = t.get(view::Role::Status, label=msg("ui_ai_uploading_named", args=[("name", "IMG_1.HEIC")])).rect
+  debug_assert(w == staged_tile_height && h == staged_tile_height, "a square tile: \{w} x \{h}")
+  said(comma_app_state::AttachmentStatus::AttachFailed("x"))
+  debug_assert(att_button(t, "ui_ai_send_message", true), "the send arrow, off till it is taken away or made")
+  t.click(view::Role::Button, label=msg("ui_ai_upload_retry_named", args=[("name", "IMG_1.HEIC")]))
+  let mut asked = false
+  for e in fx { if e is comma_app_state::Effect::More(comma_app_state::MoreCmd::RetryAttachment("preparing-1")) { asked = true } }
+  debug_assert(asked, "Retry asks for it again")
+  // (one that goes by its path is a file's card, with its name: twice as wide)
+  let end = fn() { t.get(view::Role::Button, label=msg("ui_ai_remove_attachment", args=[("name", "IMG_1.HEIC")])).rect.0 }
+  let tile = end()
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Attachments(comma_app_state::ThreadAttachments::new()))))
+  t.run_for(500.0)
+  said(comma_app_state::AttachmentStatus::LocalPath("/fixture/IMG_1.HEIC"))
+  debug_assert(end() == tile + staged_tile_height, "a file's card: \{end()} \{tile}")
+  t.dispose()
+}

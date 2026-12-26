@@ -101,7 +101,7 @@ test "chat document: an earlier version shown, compared with and restored as the
   t.click(view::Role::MenuItem, label=msg("file_preview_document_compare"))
   t.run_for(300.0)
   debug_assert(t.query(view::Role::Group, label="document-diff") is Some(_), "the two compared")
-  debug_assert(shows(t, "Ship on Monday.") && shows(t, "Ship on Friday."), "both lines")
+  debug_assert(t.query(view::Role::Text, label="Ship on MondayFriday.") is Some(_), "the taken word, then the added one")
   cd_audit(t, "chat-document-compare")
   t.click(view::Role::Button, label=msg("file_preview_document_compare_done"))
   t.run_for(300.0)
@@ -133,9 +133,25 @@ test "chat document: an earlier version shown, compared with and restored as the
 }
 
 test "chat document: carried only where the message has room beside its own files" {
-  let docs = [("k", "plan.md", "# P")]
+  let doc = comma_app_state::DocCarry::{ key: "k", reference: "", name: "plan.md", markdown: "# P", pictures: [] }
+  let docs = [doc]
   debug_assert(doc_carry_fit(docs, 7).length() == 1, "eight in all fit")
+  let pictured = [comma_app_state::DocCarry::{ ..doc, pictures: [("a.png", "x".to_bytes())] }]
+  debug_assert(doc_carry_fit(pictured, 6).length() == 1 && doc_carry_fit(pictured, 7).length() == 0, "its pictures take room too")
   debug_assert(doc_carry_fit(docs, 8).length() == 0, "no room: it waits for the next message")
+  // (of two that are more than a message together: the first with all its pictures, then the other; one too large for
+  // the room left holds up none after it)
+  let seven : Array[(String, Bytes)] = []
+  for i in 0..<7 { seven.push(("p\{i}.png", "x".to_bytes())) }
+  let large = comma_app_state::DocCarry::{ ..doc, key: "large", pictures: seven }
+  let keys = fn(docs : Array[comma_app_state::DocCarry], files : Int) -> String {
+    let out : Array[String] = []
+    for d in doc_carry_fit(docs, files) { out.push(d.key) }
+    out.join(",")
+  }
+  debug_assert(keys([large, doc], 0) == "large" && keys([doc], 0) == "k", "one message each")
+  debug_assert(keys([large, doc], 1) == "k" && keys([doc, large], 0) == "k", "what fits goes, in their order")
+  debug_assert(keys([doc, comma_app_state::DocCarry::{ ..doc, key: "j" }, comma_app_state::DocCarry::{ ..doc, key: "i" }], 6) == "k,j", "what is taken counts")
 }
 
 test "sidebar Markdown moves to its own window and comes back on close" {
@@ -364,9 +380,47 @@ test "chat document: an earlier version that starts with a byte order mark is co
   t.run_for(300.0)
   t.click(view::Role::MenuItem, label=msg("file_preview_document_compare"))
   t.run_for(300.0)
-  debug_assert(shows(t, "Ship on Monday.") && shows(t, "Ship on Friday."), "the changed line both ways")
-  for d in t.drawn() {
-    debug_assert(!d.words.contains("\u{FEFF}"), "no mark shown: \{d.words}")
+  debug_assert(t.query(view::Role::Heading, label="Launch plan") is Some(_) && t.query(view::Role::Text, label="Ship on MondayFriday.") is Some(_), "only the day is told")
+  t.dispose()
+}
+
+test "chat document: one cut short is read only and says so, and is neither restored nor restored over" {
+  let (m, k1, k2) = cd_model()
+  // (another test's, left open)
+  doc_editing_close("chat-doc:" + comma_app_state::doc_edit_key("t-doc", k1, "plan.md"))
+  let v1 = comma_app_state::ChatFile::{ message: "m-1", index: 0, kind: "file", name: "plan.md", mime: "text/markdown", size: 12000000L, local: false, path: "", hosted: false }
+  let v2 = comma_app_state::ChatFile::{ ..v1, message: "m-2", index: 1, size: 40L }
+  more_fed(m, comma_app_state::MoreFeed::ChatFiles([v1, v2]))
+  let long = StringBuilder::new()
+  long.write_string("# Launch plan\n\n")
+  // (few paragraphs, long ones: the page draws them all)
+  for _i in 0..<8 {
+    for _k in 0..<2500 { long.write_string("Ship on Monday. ") }
+    long.write_string("\n\n")
   }
+  let head = long.to_string().to_bytes().slice(0, text_preview_max + 1)
+  more_fed(m, comma_app_state::MoreFeed::Media(k1, comma_app_state::MediaState::MediaHere(head, "text/markdown")))
+  preview_in_sidebar(m, k1)
+  let t = page(m, w=1280.0, h=800.0)
+  t.run_for(300.0)
+  debug_assert(doc_editing("chat-doc:" + comma_app_state::doc_edit_key("t-doc", k1, "plan.md")) is None, "no editor of its start")
+  debug_assert(shows(t, msg("file_preview_text_truncated")), "said cut short")
+  let restore = fn() {
+    t.click(view::Role::Button, label=msg("file_preview_document_restore"))
+    t.run_for(300.0)
+    t.click(view::Role::Button, label=msg("file_preview_document_restore_confirm"))
+    t.run_for(300.0)
+  }
+  restore()
+  let latest = comma_app_state::doc_edit_key("t-doc", k2, "plan.md")
+  debug_assert(m.doc_edit(latest) is None, "its start is not restored as the whole of it")
+  debug_assert(shows(t, msg("file_preview_document_restore_failed")), "said")
+  // (the other way round: a short version is not compared with the start of the newest either)
+  more_fed(m, comma_app_state::MoreFeed::ChatFiles([comma_app_state::ChatFile::{ ..v1, size: 40L }, comma_app_state::ChatFile::{ ..v2, size: 12000000L }]))
+  more_fed(m, comma_app_state::MoreFeed::Media(k1, comma_app_state::MediaState::MediaHere("Short.".to_bytes(), "text/markdown")))
+  more_fed(m, comma_app_state::MoreFeed::Media(k2, comma_app_state::MediaState::MediaHere(head, "text/markdown")))
+  t.run_for(300.0)
+  restore()
+  debug_assert(m.doc_edit(latest) is None, "not restored over a version only its start is here of")
   t.dispose()
 }

@@ -7,6 +7,7 @@
 import "comma_app_state"
 import "comma_tokens"
 import "comma_ui"
+import "hostapi"
 import "signals"
 import "view"
 
@@ -56,11 +57,38 @@ fn document_frame(parent : view::View, name : String, text : String, body : (vie
 /// The document `name` read in `parent`: its Markdown `text` on its page; `open_link` opens a link of it that is pressed.
 /// The page as it is read, for its headings (`DocEditing::headings`, `shows_heading`). A video of it plays over `layer`; with
 /// none its words stand for it.
-pub fn document_reader_node(parent : view::View, name : String, text : String, open_link~ : (String) -> Unit, cut~ : Bool = false, file~ : String = "", layer? : comma_ui::Layer) -> DocEditing {
+pub fn document_reader_node(parent : view::View, name : String, text : String, open_link~ : (String) -> Unit, cut~ : Bool = false, file~ : String = "", layer? : comma_ui::Layer, pictures? : ChatPictures) -> DocEditing {
   let e = doc_editing_made(file, text, "", fn(_m : String) { () }, true)
+  e.pictures = pictures
   e.open_link = open_link
   e.name = name
   let frame = document_frame(parent, name, text, fn(page : view::View) { document_canvas_node(page, layer, e) }, cut~)
+  e.frame.v = Some(frame)
+  e
+}
+
+///|
+/// Two versions of the document `name` as one page (DocumentDiffView), laid out as either is read: `after` with the words
+/// and blocks it added to `before` and those it took away marked; said so over it where nothing differs.
+pub fn document_compared_node(parent : view::View, name : String, before : String, after : String, open_link~ : (String) -> Unit, cut~ : Bool = false) -> DocEditing {
+  let (doc, changed) = comma_app_state::document_compared(before, after, fn(t : String, at : Int) -> Int { hostapi::word_at(t, at).1 })
+  let e = doc_editing_made("", "", "", fn(_m : String) { () }, true, page=doc)
+  e.compared = true
+  e.open_link = open_link
+  e.name = name
+  let frame = document_frame(parent, name, after, fn(page : view::View) {
+    let _ = page.box(fn(both : view::View) -> Unit {
+      let _ = both.says(view::Live::Is(Some(view::said(view::Role::Group, label="document-diff"))))
+      if !changed {
+        // (`.comma-document-note`)
+        let _ = both.box(fn(note : view::View) -> Unit {
+          let _ = note.padding(view::Live::Is((0.0, comma_tokens::space_3xl, 0.0, 0.0)))
+          let _ = words_node(note, fn() { msg("file_preview_document_no_changes") }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true)
+        })
+      }
+      document_canvas_node(both, None, e)
+    })
+  }, cut~)
   e.frame.v = Some(frame)
   e
 }
@@ -76,8 +104,23 @@ pub fn document_writer_node(parent : view::View, layer : comma_ui::Layer, name :
 }
 
 ///|
-/// Tells `reveal` the heading at `pos` as it is drawn, nothing selected (the outline of a page that is read).
+/// Tells `reveal` the heading at `pos` once it is drawn, whatever folds it away shown first; the caret and what is selected
+/// stay (the outline).
 pub fn DocEditing::shows_heading(self : DocEditing, pos : Int, reveal : (view::View) -> Unit) -> Unit {
+  // (of a version being typed in: that heading as far as the page has it)
+  let mut pos = pos
+  match self.whole {
+    Some(w) => {
+      let drawn = headings_in(self.ed.doc)
+      let mut at = -1
+      for i, h in headings_in(w) { if h.0 == pos && i < drawn.length() { at = drawn[i].0 } }
+      if at < 0 {
+        return
+      }
+      pos = at
+    }
+    None => ()
+  }
   // (one in a section folded away is shown first)
   let folds = signals::untracked(fn() { self.folds.get() })
   let next = self.ed.doc.folds_without(folds, pos + 1)

@@ -1,0 +1,151 @@
+// A local file copied into the snapshots' store (src/local_file_snapshot.pion `snapshot_file`), as the Electron app's
+// snapshot-store.ts `snapshot` copies one: a chunk at a time, refused where it changes under the copy, an empty file
+// taken, and nothing left behind by an attempt that fails.
+
+import "comma_net"
+import "crypto"
+
+// (`n` bytes told apart by their place, so a chunk lost, doubled or out of its order shows in the hash)
+fn lfp_bytes(n : Int) -> Bytes {
+  let b = Bytes::new(n)
+  for i in 0..<n {
+    b[i] = ((i * 31 + i / 251) & 0xFF).to_byte()
+  }
+  b
+}
+
+// (a file being copied written over by another program: opened shared on Windows, as an editor opens one.
+// `native_write_private` asks for it alone there, which the copy's own handle refuses)
+fn lfp_rewrite(w : World, path : String, n : Int) -> Unit {
+  debug_assert(fs_write_bytes(w, path, lfp_bytes(n)) is Ok(_), "written over: " + path)
+}
+
+fn lfp_left(store : LocalFileSnapshotStore) -> (Int, Int, Int) {
+  let n = fn(sub : String) { ls_fs_list_dir_whole(store.root + "/" + sub).unwrap_or([]).length() }
+  (n("tmp"), n("objects"), n("entries"))
+}
+
+test "local files P-530: a file is copied a chunk at a time, its object, size and SHA-256 its own (snapshot-store.ts:199-225)" {
+  let dir = lfc_dir()
+  let store = LocalFileSnapshotStore::new(dir)
+  let bytes = lfp_bytes(2 * 262144 + 7)
+  let src = dir + "/big.bin"
+  debug_assert(native_write_private(src, bytes), "the source written")
+  let steps : Array[Int64] = []
+  match store.snapshot_file(src, "big.bin", "", "u_1", 1000L, copied=fn(n : Int64) { steps.push(n) }) {
+    Ok(e) => {
+      debug_assert(steps == [262144L, 524288L, 524295L], "never more than a chunk held: " + steps.length().to_string())
+      debug_assert(e.size == 524295L && e.sha256 == bytes_to_hex(crypto::sha256(bytes)), "its size and hash: " + e.sha256)
+      let kept = ls_fs_read_bytes(store.root + "/objects/" + e.object_id).unwrap_or(Bytes::new(0))
+      debug_assert(kept == bytes, "the object is the file")
+      debug_assert(lfp_left(store) == (0, 1, 1), "nothing staged left")
+    }
+    Err(e) => debug_assert(false, "taken: " + e)
+  }
+}
+
+test "local files P-530: an empty file is taken, registered and bound like any other" {
+  let dir = lfc_dir()
+  let store = LocalFileSnapshotStore::new(dir)
+  let src = dir + "/empty.txt"
+  debug_assert(native_write_private(src, Bytes::new(0)), "the source written")
+  match store.snapshot_file(src, "empty.txt", "text/plain", "u_1", 1000L) {
+    Ok(e) => {
+      debug_assert(e.size == 0L && e.sha256 == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "nothing in it: " + e.sha256)
+      debug_assert(store.mark_state(e.local_file_ref, "registered", now_ms=2000L) is Ok(_), "registered")
+      debug_assert(store.mark_state(e.local_file_ref, "bound", now_ms=3000L) is Ok(_), "bound")
+    }
+    Err(e) => debug_assert(false, "taken: " + e)
+  }
+}
+
+test "local files P-530: a file that changes while it is copied is refused, and nothing of it is kept (snapshot-store.ts sameSourceSnapshot)" (w : World) {
+  let dir = lfc_dir()
+  let store = LocalFileSnapshotStore::new(dir)
+  let src = dir + "/live.log"
+  let refused = fn(what : String, change : () -> Unit) {
+    debug_assert(native_write_private(src, lfp_bytes(262144 + 9)), "the source written")
+    let once = [true]
+    let r = store.snapshot_file(src, "live.log", "text/plain", "u_1", 1000L, copied=fn(_n : Int64) {
+      if once[0] {
+        once[0] = false
+        change()
+      }
+    })
+    debug_assert(match r { Err("source_changed") => true; _ => false }, what + ": " + (match r { Err(e) => e; Ok(_) => "taken" }))
+    debug_assert(lfp_left(store) == (0, 0, 0), what + ": nothing left")
+  }
+  // (longer, past what is read; shorter; and as long as it was, its times alone told apart)
+  refused("grown", fn() { lfp_rewrite(w, src, 262144 + 10) })
+  refused("cut short", fn() { lfp_rewrite(w, src, 262144 + 1) })
+  refused("touched", fn() { debug_assert(ls_fs_copy_mtime("/", src), "touched") })
+  // (left alone, the same file is taken)
+  debug_assert(store.snapshot_file(src, "live.log", "text/plain", "u_1", 1000L) is Ok(_), "still, it is taken")
+}
+
+test "local files P-530: one past the bound, as opened or as it grows under the copy, is refused, and nothing of it is kept" (w : World) {
+  let dir = lfc_dir()
+  let store = LocalFileSnapshotStore::new(dir)
+  let src = dir + "/a.bin"
+  let most = 262144L + 8L
+  let told = fn(r : Result[LocalFileSnapshotEntry, String]) { match r { Ok(_) => "taken"; Err(e) => e } }
+  debug_assert(native_write_private(src, lfp_bytes(262144 + 9)), "the source written")
+  let read : Array[Int64] = []
+  debug_assert(told(store.snapshot_file(src, "a.bin", "", "u_1", 1000L, max_bytes=most, copied=fn(n : Int64) { read.push(n) })) == "file_too_large" && read.length() == 0, "one byte past, never read")
+  debug_assert(native_write_private(src, lfp_bytes(262144 + 8)), "the source written")
+  debug_assert(told(store.snapshot_file(src, "a.bin", "", "u_1", 1000L, max_bytes=most, copied=fn(n : Int64) { if n == 262144L { lfp_rewrite(w, src, 262144 + 9) } })) == "file_too_large", "grown past it")
+  debug_assert(lfp_left(store) == (0, 0, 0), "nothing left")
+  debug_assert(native_write_private(src, lfp_bytes(262144 + 8)), "the source written")
+  debug_assert(told(store.snapshot_file(src, "a.bin", "", "u_1", 1000L, max_bytes=most)) == "taken", "as large as the bound: taken")
+}
+
+test "local files P-530: an attempt whose record cannot be written takes its object away again" {
+  let dir = lfc_dir()
+  let store = LocalFileSnapshotStore::new(dir)
+  let kept = lfc_snap(store, dir, "kept.txt", 1000L)
+  let src = dir + "/a.txt"
+  debug_assert(native_write_private(src, "abc".to_bytes()), "the source written")
+  // (as the last of it is copied, a file takes the place of the records' directory)
+  let entries = store.root + "/entries"
+  let r = store.snapshot_file(src, "a.txt", "text/plain", "u_1", 1000L, copied=fn(_n : Int64) {
+    debug_assert(ls_fs_rename(entries, dir + "/aside") && native_write_private(entries, "x".to_bytes()), "no directory for the record")
+  })
+  debug_assert(match r { Err("entry_write_failed") => true; _ => false }, "refused: " + (match r { Err(e) => e; Ok(_) => "taken" }))
+  debug_assert(ls_fs_list_dir_whole(store.root + "/objects") == Some([kept.object_id]), "its object gone, the other one's kept")
+  debug_assert(lfp_left(store).0 == 0, "nothing staged left")
+}
+
+test "local files P-530: a copy is its owner's alone from its first byte on, and never made over a file already there" {
+  let dir = lfc_dir()
+  let src = dir + "/plan.txt"
+  debug_assert(native_write_private(src, "plan".to_bytes()), "the source written")
+  let dst = dir + "/copy"
+  // (its mode is asked of `ls`: Windows has neither)
+  let posix = desktop_os() != DesktopOs::Windows
+  let modes : Array[String] = []
+  let mode = fn() {
+    if !posix {
+      return
+    }
+    let (_, out, _) = native_exec_capture_posix(["ls", "-l", dst])
+    modes.push(if out.length() > 10 { out.slice(0, 10).to_string() } else { out })
+  }
+  debug_assert(lfs_copy(src, dst, 100L, fn(_n : Int64) { mode() }) is Ok(_), "copied")
+  mode()
+  if posix {
+    debug_assert(modes == ["-rw-------", "-rw-------"], "private while it is written and after: " + modes.join(" "))
+  }
+  debug_assert(native_write_private(src, "another".to_bytes()), "the source written again")
+  debug_assert(match lfs_copy(src, dst, 100L, fn(_n : Int64) { () }) { Err("object_write_failed") => true; _ => false }, "refused over it")
+}
+
+test "local files P-530: what is not a plain file is refused, and nothing of it is kept" {
+  let dir = lfc_dir()
+  let store = LocalFileSnapshotStore::new(dir)
+  let r = store.snapshot_file(dir, "folder", "", "u_1", 1000L)
+  debug_assert(match r { Err("source_read_failed") => true; _ => false }, "a folder")
+  // (a device reads as an empty file would; Windows' `NUL` is refused as one, or as no file at all where it says so)
+  let win = desktop_os() == DesktopOs::Windows
+  debug_assert(match store.snapshot_file(if win { "NUL" } else { "/dev/null" }, "null", "", "u_1", 1000L) { Err("source_read_failed") => true; Err("source_not_found") => win; _ => false }, "a device")
+  debug_assert(lfp_left(store) == (0, 0, 0), "nothing left")
+}

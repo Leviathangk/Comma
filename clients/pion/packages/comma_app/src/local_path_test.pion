@@ -1,0 +1,235 @@
+// Files of this computer a message names by their path: in the composer (Composer.tsx, AttachmentChip.tsx
+// `FileAttachment`), as sent (index.ts `composeMessageWithAttachments`) and on the message (AttachmentPill.tsx).
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_protocol"
+import "comma_ui"
+import "ui"
+import "view"
+
+let lpt_path : String = "/Users/lin/Downloads/2026-launch/project-assets/brief.zip"
+
+fn lpt_staged(m : comma_app_state::AppModel, uploads : Array[(String, Bool)]) -> Unit {
+  let files : Array[(String, String, Int64)] = []
+  for u in uploads { files.push(("k-" + u.0, u.0, 2048L)) }
+  let (a0, _) = comma_app_state::Attachments::new().add(files, false)
+  let mut a = a0
+  for u in uploads {
+    if u.1 { a = a.uploaded("k-" + u.0, Ok("/uploads/" + u.0)) }
+  }
+  let (b, _) = a.add_local_paths([("p-1", "brief.zip", lpt_path, 2048L), ("p-2", "table.parquet", "/data/table.parquet", 10L)], room=50)
+  more_fed(m, comma_app_state::MoreFeed::Attachments(comma_app_state::ThreadAttachments::new().with("home", b)))
+}
+
+fn lpt_removed(fx : Array[comma_app_state::Effect]) -> Array[String] {
+  let out : Array[String] = []
+  for e in fx {
+    match e {
+      comma_app_state::Effect::More(comma_app_state::MoreCmd::RemoveAttachment(k)) => out.push(k)
+      _ => ()
+    }
+  }
+  out
+}
+
+test "local directory: the folder a file is in, the home folder as ~, a root with its separator" {
+  for c in [
+    ("/Users/lin/Downloads/a.zip", "~/Downloads"), ("/Users/lin/a.zip", "~/"), ("/home/lin/w/a.zip", "~/w"), ("/a.zip", "/"),
+    ("/data/x/a.zip", "/data/x"), ("C:\\Users\\lin\\Desktop\\a.zip", "~\\Desktop"), ("C:\\Users\\lin\\a.zip", "~\\"), ("D:\\a.zip", "D:\\"),
+    ("D:\\w\\a.zip", "D:\\w"), ("/Usersx/lin/a.zip", "/Usersx/lin"), ("a.zip", "a.zip"), ("/Users/lin/odd\\name/a.zip", "~/odd\\name"),
+  ] {
+    debug_assert(local_directory(c.0) == c.1, c.0 + " -> " + local_directory(c.0))
+  }
+}
+
+test "composer: files named by their path go at once, listed by path, before what is uploaded; their tiles go with them" {
+  // (alone, with no words: a message)
+  let (m, fx, t) = cg_home()
+  lpt_staged(m, [])
+  t.run_for(200.0)
+  t.key(ui::key_enter)
+  t.run_for(100.0)
+  let want = comma_protocol::compose_message_with_local_files("", [("brief.zip", lpt_path), ("table.parquet", "/data/table.parquet")])
+  debug_assert(cg_sends(fx) == [want], "sent by their path: " + cg_sends(fx).join("|"))
+  debug_assert(lpt_removed(fx) == ["p-1", "p-2"], "the tiles taken away: " + lpt_removed(fx).join(","))
+  t.dispose()
+  // (with words and a file already uploaded)
+  let (m2, fx2, t2) = cg_home()
+  lpt_staged(m2, [("notes.md", true)])
+  t2.type_text("read these")
+  t2.key(ui::key_enter)
+  t2.run_for(100.0)
+  let local2 = comma_protocol::compose_message_with_local_files("read these", [("brief.zip", lpt_path), ("table.parquet", "/data/table.parquet")])
+  debug_assert(cg_sends(fx2) == [comma_app_state::compose_with_attachments(local2, [("notes.md", "/uploads/notes.md")])], cg_sends(fx2).join("|"))
+  debug_assert(lpt_removed(fx2).length() == 3, "all three taken away")
+  t2.dispose()
+  // (with a file still uploading: held for that one alone, the paths in its words)
+  let (m3, fx3, t3) = cg_home()
+  lpt_staged(m3, [("big.mp4", false)])
+  t3.type_text("read these")
+  t3.key(ui::key_enter)
+  t3.run_for(100.0)
+  let held : Array[(String, Array[(String, String)])] = []
+  for e in fx3 {
+    match e {
+      comma_app_state::Effect::SendAfterUploads(_, words, files) => held.push((words, files))
+      _ => ()
+    }
+  }
+  debug_assert(held.length() == 1 && held[0].0 == local2 && held[0].1 == [("big.mp4", "k-big.mp4")], "only the upload is waited for")
+  debug_assert(lpt_removed(fx3).length() == 3, "all three taken away")
+  t3.dispose()
+}
+
+test "composer: a file named by its path says its folder, its end kept; resting on it, its whole path and size" {
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  let (m, _fx, t) = cg_home()
+  lpt_staged(m, [])
+  t.run_for(300.0)
+  debug_assert(w2_find_drawn(t, "~/Downloads/2026-launch/project-assets") is None, "too long for the tile")
+  match w2_find_drawn(t, "t-assets") {
+    Some(d) => {
+      debug_assert(d.words.starts_with("~/") && d.words.contains("…") && d.w <= comma_ui::tw(40.0), "its start and its end: " + d.words)
+      t.move_to(d.x + 4.0, d.y + 4.0)
+      t.run_for(500.0)
+      debug_assert(w2_find_drawn(t, lpt_path) is Some(_) && t.all(view::Role::Group, label=lpt_path).length() == 1, "the whole path on hover")
+      debug_assert(w2_find_drawn(t, comma_app_state::size_label(2048L)) is Some(_), "and its size")
+    }
+    None => debug_assert(false, "the folder is on the tile")
+  }
+  debug_assert(w2_find_drawn(t, "/data") is Some(_), "a short folder whole")
+  ui::set_pointing(None)
+  t.dispose()
+}
+
+test "message: a file named by its path shows its folder beside its name" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let file = comma_app_state::ChatFile::{ message: "u1", index: 0, name: "brief.zip", mime: "", kind: "file", path: lpt_path, size: 0L, local: true, hosted: false }
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let layer = comma_ui::Layer::new()
+    comma_ui::layer_node(root, layer)
+    set_chat_layer(layer)
+    attachment_pills(root, m, [file, comma_app_state::ChatFile::{ ..file, index: 1, name: "table.parquet", path: "/data/table.parquet" }], true)
+  }, w=600.0, h=300.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(300.0)
+  match w2_find_drawn(t, "t-assets") {
+    Some(d) => debug_assert(d.words.starts_with("~/Down") && d.words.contains("…") && d.w <= 140.5, "at most 140, its end kept: \{d.words} \{d.w}")
+    None => debug_assert(false, "the folder is on the pill")
+  }
+  debug_assert(w2_find_drawn(t, "/data") is Some(_), "a short folder whole")
+  t.dispose()
+}
+
+test "composer: a file left out for a reason of no words of its own is said as not taken, never as empty" {
+  set_locale(comma_i18n::Locale::En)
+  let (m, _fx, t) = cg_home()
+  more_fed(m, comma_app_state::MoreFeed::Attachments(comma_app_state::ThreadAttachments::new().with("home", comma_app_state::Attachments::{ items: [], refused: Some("unheard_of") })))
+  t.run_for(300.0)
+  debug_assert(w2_find_drawn(t, "Attachment admission failed.") is Some(_), "the general words")
+  t.dispose()
+}
+
+// (files picked just now for Home's message, the host still looking at them; then what came of it)
+fn lpt_intake(m : comma_app_state::AppModel, a : comma_app_state::NearbyAct) -> Unit {
+  m.act(comma_app_state::AppAction::Nearby(a))
+}
+
+test "composer: a send waits for files named by their path the host still looks at, then goes with them, once" {
+  let look = comma_app_state::look_intake(1)
+  let (m, fx, t) = cg_home()
+  lpt_intake(m, comma_app_state::NearbyAct::IntakeHeld(look, "home"))
+  t.type_text("read these")
+  t.key(ui::key_enter)
+  t.run_for(300.0)
+  debug_assert(cg_sends(fx).length() == 0 && cg_field(t).value == "read these", "waits, its words kept")
+  lpt_staged(m, [])
+  lpt_intake(m, comma_app_state::NearbyAct::IntakeEnded(look))
+  t.run_for(300.0)
+  let want = comma_protocol::compose_message_with_local_files("read these", [("brief.zip", lpt_path), ("table.parquet", "/data/table.parquet")])
+  debug_assert(cg_sends(fx) == [want], "gone with the files: " + cg_sends(fx).join("|"))
+  debug_assert(cg_field(t).value == "", "its words gone from the composer")
+  t.dispose()
+}
+
+test "composer: a send that waited for files named by their path stays where one was left out, or its words were changed" {
+  let look = comma_app_state::look_intake(1)
+  let (m, fx, t) = cg_home()
+  lpt_intake(m, comma_app_state::NearbyAct::IntakeHeld(look, "home"))
+  t.type_text("read these")
+  t.key(ui::key_enter)
+  t.run_for(100.0)
+  lpt_intake(m, comma_app_state::NearbyAct::IntakeFailed(look))
+  t.run_for(300.0)
+  debug_assert(cg_sends(fx).length() == 0 && cg_field(t).value == "read these", "one left out: the words stay")
+  // (sent again by the person, it goes; changed while it waits, it does not)
+  let next = comma_app_state::look_intake(2)
+  lpt_intake(m, comma_app_state::NearbyAct::IntakeHeld(next, "home"))
+  t.key(ui::key_enter)
+  t.run_for(100.0)
+  t.type_text(" now")
+  lpt_intake(m, comma_app_state::NearbyAct::IntakeEnded(next))
+  t.run_for(300.0)
+  debug_assert(cg_sends(fx).length() == 0 && cg_field(t).value == "read these now", "changed since: the words stay")
+  t.key(ui::key_enter)
+  t.run_for(300.0)
+  debug_assert(cg_sends(fx) == ["read these now"], "sent again: " + cg_sends(fx).join("|"))
+  t.dispose()
+  // (what AirDrop brings is waited for by the person)
+  let (m2, fx2, t2) = cg_home()
+  lpt_intake(m2, comma_app_state::NearbyAct::IntakeHeld("incoming", "home"))
+  lpt_intake(m2, comma_app_state::NearbyAct::IntakeHeld(look, "home"))
+  t2.type_text("see")
+  t2.key(ui::key_enter)
+  lpt_intake(m2, comma_app_state::NearbyAct::IntakeEnded(look))
+  lpt_intake(m2, comma_app_state::NearbyAct::IntakeEnded("incoming"))
+  t2.run_for(300.0)
+  debug_assert(cg_sends(fx2).length() == 0 && cg_field(t2).value == "see", "AirDrop's: not sent by itself")
+  t2.dispose()
+}
+
+test "composer: a send waits twenty seconds for the files, then says so and stays; another conversation's files do not keep it" {
+  let (m, fx, t) = cg_home()
+  let look = comma_app_state::look_intake(1)
+  let other = comma_app_state::look_intake(2)
+  let said = "Selected files are still being attached. Try sending again in a moment."
+  lpt_intake(m, comma_app_state::NearbyAct::IntakeHeld(look, "home"))
+  t.type_text("read these")
+  t.key(ui::key_enter)
+  t.run_for(19500.0)
+  debug_assert(w2_find_drawn(t, said) is None, "still waits")
+  t.run_for(1000.0)
+  debug_assert(w2_find_drawn(t, said) is Some(_), "said after twenty seconds")
+  lpt_intake(m, comma_app_state::NearbyAct::IntakeEnded(look))
+  t.run_for(300.0)
+  debug_assert(cg_sends(fx).length() == 0 && cg_field(t).value == "read these", "not sent by itself after that")
+  // (another conversation's file left out while this one waits)
+  lpt_intake(m, comma_app_state::NearbyAct::IntakeHeld(look, "home"))
+  lpt_intake(m, comma_app_state::NearbyAct::IntakeHeld(other, "c-other"))
+  t.key(ui::key_enter)
+  t.run_for(100.0)
+  lpt_intake(m, comma_app_state::NearbyAct::IntakeFailed(other))
+  lpt_intake(m, comma_app_state::NearbyAct::IntakeEnded(look))
+  t.run_for(300.0)
+  debug_assert(cg_sends(fx) == ["read these"], "sent: " + cg_sends(fx).join("|"))
+  // (the same words written again and more files looked at: sent only as the person sends them)
+  t.type_text("read these")
+  lpt_intake(m, comma_app_state::NearbyAct::IntakeHeld(look, "home"))
+  t.run_for(100.0)
+  lpt_intake(m, comma_app_state::NearbyAct::IntakeEnded(look))
+  t.run_for(300.0)
+  debug_assert(cg_sends(fx).length() == 1 && cg_field(t).value == "read these", "once")
+  // (a wait that ended in time says nothing later)
+  lpt_intake(m, comma_app_state::NearbyAct::IntakeHeld(look, "home"))
+  t.key(ui::key_enter)
+  t.run_for(100.0)
+  lpt_intake(m, comma_app_state::NearbyAct::IntakeEnded(look))
+  t.run_for(300.0)
+  t.type_text("more")
+  lpt_intake(m, comma_app_state::NearbyAct::IntakeHeld(other, "home"))
+  t.run_for(10000.0)
+  t.key(ui::key_enter)
+  t.run_for(12000.0)
+  debug_assert(cg_sends(fx).length() == 2 && w2_find_drawn(t, said) is None, "each wait its own twenty seconds")
+  t.dispose()
+}

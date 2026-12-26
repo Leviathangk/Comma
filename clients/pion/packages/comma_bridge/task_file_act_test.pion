@@ -1,0 +1,171 @@
+// A Task's file copied, opened or revealed from its panel's menu (TaskFileMenu.tsx over fileClipboard.ts `copySavedFile`
+// and fileOpenActions.ts): saved without a word, said in its own words, its failures under one notice, let go of with
+// the panel; a message's card of the same file, or a video's copy, told nothing of it.
+
+import "comma_app_state"
+import "comma_core"
+import "hostapi"
+import "signals"
+import "ui"
+import "view"
+
+fn tfa_do(b : Bridge, c : comma_app_state::MoreCmd) -> Unit {
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(c)))
+}
+
+fn tfa_said(b : Bridge) -> (String, String, String) {
+  match b.model.ui.notice.get() {
+    Some(n) => (n.said, n.detail, n.key)
+    None => ("", "", "")
+  }
+}
+
+fn tfa_clear(b : Bridge) -> Unit {
+  b.model.ui.notice.set(None)
+}
+
+fn tfa_tester() -> ui::Tester {
+  let t = ui::Tester::tree(fn(_root : view::View) { () }, w=100.0, h=100.0)
+  t.clipboard_files_supported(true)
+  t
+}
+
+let TFA_FAILED : String = "task-file-action-failed"
+
+test "a Task's file copied: saved without a word, on the clipboard as a file, said a file; again, from where it is" {
+  let t = tfa_tester()
+  let (host, b, settle) = dl_synced_fake(comma_app_state::Platform::MacOS)
+  tfa_clear(b)
+  let took = hostapi::host().clipboard_set_files_then
+  let writes = signals::ref_new(0)
+  hostapi::host().clipboard_set_files_then = fn(ps : Array[String], done : (Bool) -> Unit, ms : Int64) {
+    writes.v += 1
+    took(ps, done, ms)
+  }
+  let copy = comma_app_state::MoreCmd::CopyTaskFile(OF_KEY, "clip.mp4")
+  tfa_do(b, copy)
+  tfa_do(b, copy)
+  debug_assert(of_asked(host) == 1 && tfa_said(b).0 == "", "asked for once, nothing said: \{of_asked(host)} \{tfa_said(b).0}")
+  debug_assert(host.respond_bytes("GET", OF_AT, 200, Bytes::new(64)), "the file asked for")
+  settle()
+  debug_assert(writes.v == 1, "pressed twice, put there once: \{writes.v}")
+  hostapi::host().clipboard_set_files_then = took
+  debug_assert(t.clipboard_files().length() == 1 && t.clipboard_files()[0].ends_with("clip.mp4"), "on the clipboard")
+  debug_assert(tfa_said(b) == ("file_copied", comma_app::msg("video_context_file_copied_description", args=[("name", "clip.mp4")]), "file-file-copy"), "said: \{tfa_said(b).0} \{tfa_said(b).1}")
+  tfa_clear(b)
+  tfa_do(b, copy)
+  settle()
+  debug_assert(of_asked(host) == 1 && tfa_said(b).0 == "file_copied", "copied again, not read again")
+  t.dispose()
+}
+
+test "a Task's file that cannot be saved, or the clipboard refuses, says so, and is saved anew the next time" {
+  let t = tfa_tester()
+  let (host, b, settle) = dl_synced_fake(comma_app_state::Platform::MacOS)
+  tfa_clear(b)
+  let copy = comma_app_state::MoreCmd::CopyTaskFile(OF_KEY, "clip.mp4")
+  tfa_do(b, copy)
+  debug_assert(host.fail("GET", OF_AT, "network"), "the file asked for")
+  settle()
+  debug_assert(tfa_said(b) == ("task_panel_file_copy_failed", "", TFA_FAILED), "not saved: \{tfa_said(b).0}")
+  let took = hostapi::host().clipboard_set_files_then
+  hostapi::host().clipboard_set_files_then = fn(_ps : Array[String], done : (Bool) -> Unit, _ms : Int64) { done(false) }
+  tfa_clear(b)
+  tfa_do(b, copy)
+  debug_assert(host.respond_bytes("GET", OF_AT, 200, Bytes::new(64)), "asked for again")
+  settle()
+  debug_assert(tfa_said(b).0 == "task_panel_file_copy_failed", "refused: \{tfa_said(b).0}")
+  hostapi::host().clipboard_set_files_then = took
+  tfa_do(b, copy)
+  debug_assert(host.respond_bytes("GET", OF_AT, 200, Bytes::new(64)), "saved anew")
+  settle()
+  debug_assert(tfa_said(b).0 == "file_copied", "copied: \{tfa_said(b).0}")
+  // (one no one here can read: said at the press)
+  tfa_clear(b)
+  tfa_do(b, comma_app_state::MoreCmd::CopyTaskFile(sf_station_file(b), "clip.mp4"))
+  debug_assert(tfa_said(b).0 == "task_panel_file_copy_failed", "at once: \{tfa_said(b).0}")
+  // (one no message names any more: said at each press, never left under way)
+  for _i in 0..<2 {
+    tfa_clear(b)
+    tfa_do(b, comma_app_state::MoreCmd::CopyTaskFile("att:gone:0", "clip.mp4"))
+    debug_assert(tfa_said(b) == ("task_panel_file_copy_failed", "", TFA_FAILED), "gone: \{tfa_said(b).0}")
+  }
+  t.dispose()
+}
+
+test "a Task's file opened in an app or shown in Finder: each failure said in its own words, a card of the same file told nothing" {
+  let (host, b, settle) = dl_synced_fake(comma_app_state::Platform::MacOS)
+  let takes = signals::ref_new(true)
+  let got = of_host(b, takes)
+  tfa_clear(b)
+  let card = fn() { b.model.file_open_of(OF_KEY) }
+  of_press(b, OF_KEY, "app.words", said=true)
+  debug_assert(card() == comma_app_state::FileOpen::OpenIdle, "the card is not Opening…")
+  debug_assert(host.respond_bytes("GET", OF_AT, 200, Bytes::new(64)), "the file asked for")
+  settle()
+  debug_assert(got.length() == 1 && got[0].1 == "app.words" && tfa_said(b).0 == "", "opened without a word: \{tfa_said(b).0}")
+  takes.v = false
+  of_press(b, OF_KEY, "app.words", said=true)
+  debug_assert(tfa_said(b) == ("file_download_open_failed_title", "", TFA_FAILED), "not opened: \{tfa_said(b).0}")
+  debug_assert(card() == comma_app_state::FileOpen::OpenIdle, "no failure on the card")
+  // (saved anew, and that refused: shown in Finder it is a download that failed)
+  tfa_clear(b)
+  of_press(b, OF_KEY, "", said=true)
+  debug_assert(host.fail("GET", OF_AT, "network"), "asked for again")
+  settle()
+  debug_assert(tfa_said(b) == ("file_download_failed_title", comma_app::msg("file_download_failed_description", args=[("fileName", "clip.mp4")]), TFA_FAILED), "not revealed: \{tfa_said(b).0} \{tfa_said(b).1}")
+}
+
+test "a Task's file and a card's Open in, a copy and a Download of it share one save, each told as it is" {
+  let t = tfa_tester()
+  let (host, b, settle) = dl_synced_fake(comma_app_state::Platform::MacOS)
+  let got = of_host(b, signals::ref_new(true))
+  tfa_clear(b)
+  of_press(b, OF_KEY, "app.card")
+  of_press(b, OF_KEY, "app.words", said=true)
+  tfa_do(b, comma_app_state::MoreCmd::CopyTaskFile(OF_KEY, "clip.mp4"))
+  debug_assert(of_asked(host) == 1 && tfa_said(b).0 == "" && b.model.chat_download_of(OF_KEY) == comma_app_state::ChatDownload::DownloadIdle, "one read, no download said: \{of_asked(host)} \{tfa_said(b).0}")
+  debug_assert(b.model.file_open_of(OF_KEY) == comma_app_state::FileOpen::OpenBusy, "the card's own under way")
+  debug_assert(host.respond_bytes("GET", OF_AT, 200, Bytes::new(64)), "the file asked for")
+  settle()
+  let apps : Array[String] = []
+  for g in got {
+    apps.push(g.1)
+  }
+  debug_assert(apps.contains("app.card") && apps.contains("app.words") && apps.length() == 2 && t.clipboard_files().length() == 1, "both opened, and copied: \{apps.join(",")}")
+  debug_assert(b.model.file_open_of(OF_KEY) == comma_app_state::FileOpen::OpenIdle, "the card done")
+  t.dispose()
+}
+
+test "a Task's panel gone: its file is neither copied nor opened and nothing is said; the video and the card asked too go on" {
+  let t = tfa_tester()
+  let (host, b, settle) = dl_synced_fake(comma_app_state::Platform::MacOS)
+  let got = of_host(b, signals::ref_new(true))
+  tfa_clear(b)
+  tfa_do(b, comma_app_state::MoreCmd::CopyTaskFile(OF_KEY, "clip.mp4"))
+  of_press(b, OF_KEY, "app.words", said=true)
+  tfa_do(b, comma_app_state::MoreCmd::StopTaskFile(OF_KEY))
+  debug_assert(host.respond_bytes("GET", OF_AT, 200, Bytes::new(64)), "its save goes on")
+  settle()
+  debug_assert(got.length() == 0 && t.clipboard_files().length() == 0 && tfa_said(b).0 == "", "nothing: \{tfa_said(b).0}")
+  // (asked again: from where it was saved)
+  tfa_do(b, comma_app_state::MoreCmd::CopyTaskFile(OF_KEY, "clip.mp4"))
+  settle()
+  debug_assert(of_asked(host) == 1 && tfa_said(b).0 == "file_copied", "copied: \{tfa_said(b).0}")
+  t.dispose()
+  // (a video's copy and a card's Open in of the same file stand)
+  let u = tfa_tester()
+  let (host2, c, settle2) = dl_synced_fake(comma_app_state::Platform::MacOS)
+  let got2 = of_host(c, signals::ref_new(true))
+  tfa_do(c, comma_app_state::MoreCmd::CopyChatFile(OF_KEY, "clip.mp4"))
+  of_press(c, OF_KEY, "app.card")
+  tfa_do(c, comma_app_state::MoreCmd::StopTaskFile(OF_KEY))
+  debug_assert(host2.respond_bytes("GET", OF_AT, 200, Bytes::new(64)), "the file asked for")
+  settle2()
+  debug_assert(got2.length() == 1 && u.clipboard_files().length() == 1, "both done")
+  u.dispose()
+}
+
+test "a saved file is said by the name it was saved under" {
+  debug_assert(saved_name("/Users/lin/Downloads/notes (1).md") == "notes (1).md" && saved_name("C:\\Users\\lin\\Downloads\\notes.md") == "notes.md" && saved_name("notes.md") == "notes.md", "the last part of its path")
+}

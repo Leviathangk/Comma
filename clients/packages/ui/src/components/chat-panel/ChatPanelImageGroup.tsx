@@ -46,6 +46,7 @@ export interface ChatPanelImageGroupImage {
   /** True while this slot's preview is still loading: renders an equal-sized non-interactive placeholder card. */
   loading?: boolean;
   onContextMenu?: (event: ReactMouseEvent<HTMLElement>) => void;
+  onDragStart?: (event: React.DragEvent<HTMLElement>) => void;
   onCopy?: () => Promise<boolean | void> | boolean | void;
   download?: ChatPanelMediaDownloadAction;
   src: string;
@@ -955,6 +956,8 @@ export const ChatPanelImageGroup = ({
                 key={index}
                 {...pressFeedback}
                 data-media-context-menu={image.onContextMenu ? "true" : undefined}
+                draggable={Boolean(image.onDragStart)}
+                onDragStart={image.onDragStart}
                 onContextMenu={image.onContextMenu}
                 onClick={openPreview(index)}
                 ref={(element) => {

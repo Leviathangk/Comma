@@ -217,6 +217,35 @@ defmodule SalixIM.TaskWorkerWatch do
   def quiet_wake?(_message), do: false
 
   @doc false
+  def stopped_for_worker?(message, worker),
+    do:
+      get_in(message, ["metadata", "message_type"]) == @notify_type and
+        watch_for_worker?(message, worker)
+
+  def pending_loop_wake?(record, messages, worker) do
+    quiet = get_in(record, ["metadata", @quiet_key, worker]) || 0
+
+    settled =
+      Enum.reduce(messages, quiet, fn m, acc ->
+        reply =
+          m["participant_id"] == worker and
+            not SalixIM.ConversationMilestone.only_milestones?(m["content"])
+
+        stopped =
+          stopped_for_worker?(m, worker)
+
+        if reply or stopped, do: max(acc, m["seq"]), else: acc
+      end)
+
+    # Leave five minutes for delivery jitter before the next two-hour tick.
+    cutoff = now() - 6_900_000
+
+    Enum.any?(messages, fn m ->
+      quiet_wake?(m) and m["seq"] > settled and (timestamp_ms(m["created_at"]) || 0) > cutoff
+    end)
+  end
+
+  @doc false
   # A follow-up of the Task's Router `router_agent_id` the Worker may settle
   # silently once it has published a result: a Message the Router wrote
   # itself, which carries no `message_type`. Typed Messages under the
@@ -822,7 +851,8 @@ defmodule SalixIM.TaskWorkerWatch do
       msg_tail = tail_of(messages)
 
       if (Conversations.task_request_task?(conversation) or
-            Conversations.quick_cua_task?(conversation)) and is_integer(conv_tail) and
+            Conversations.quick_cua_task?(conversation) or
+            Conversations.proactive_reflection_task?(conversation)) and is_integer(conv_tail) and
            msg_tail > conv_tail do
         retry_later(state, ref, version, kind, issue)
       else
@@ -1087,6 +1117,20 @@ defmodule SalixIM.TaskWorkerWatch do
             )
         end
 
+      Conversations.proactive_reflection_task?(conversation) ->
+        decide_proactive_reflection_stop(
+          state,
+          messages,
+          ids,
+          worker,
+          activity,
+          effective_kind,
+          effective_issue,
+          version,
+          conv_tail,
+          msg_tail
+        )
+
       true ->
         case decide_stop(messages, ids, effective_kind, effective_issue, version) do
           {:same_version_nudge, epoch, nudge} ->
@@ -1163,6 +1207,54 @@ defmodule SalixIM.TaskWorkerWatch do
 
   defp iso_ms(v) do
     with {:ok, dt, _} <- DateTime.from_iso8601(v), do: DateTime.to_unix(dt, :millisecond)
+  end
+
+  defp decide_proactive_reflection_stop(
+         state,
+         messages,
+         ids,
+         worker,
+         activity,
+         effective_kind,
+         effective_issue,
+         version,
+         conv_tail,
+         msg_tail
+       ) do
+    case decide_stop(messages, ids, effective_kind, effective_issue, version) do
+      :none ->
+        {:none, msg_tail}
+
+      {:review, _epoch, _result_seq, _result_at} = review ->
+        {review, msg_tail}
+
+      decision ->
+        epoch = elem(decision, 1)
+
+        case worker_consumed_status(state, worker, activity, epoch) do
+          :consumed ->
+            {status, reason} =
+              case decision do
+                {:notify, ^epoch, "worker_task_failure"} ->
+                  {"failed", "worker_task_failure"}
+
+                {:notify, ^epoch, issue}
+                when effective_kind == :error and effective_issue in @blocking_failure_issues ->
+                  {"failed", to_string(issue)}
+
+                _other ->
+                  {"completed", "quiet_reflection"}
+              end
+
+            {{:quiet_reflection_settle, epoch, status, reason, conv_tail}, conv_tail}
+
+          :retry ->
+            :retry
+
+          _not_consumed_or_unavailable ->
+            {:none, conv_tail}
+        end
+    end
   end
 
   defp decide_tracked_external_stop(
@@ -2000,6 +2092,37 @@ defmodule SalixIM.TaskWorkerWatch do
 
   # `:ok`, `:none` or `:error`; only `:error` leaves the stage open.
   defp act(_state, _ref, _worker, :none, _version, _issue, _activity, _loop_result), do: :none
+
+  defp act(
+         state,
+         _ref,
+         _worker,
+         {:quiet_reflection_settle, _epoch, status, reason, tail_seq},
+         _version,
+         _issue,
+         _activity,
+         _loop_result
+       ) do
+    case ConversationActor.proactive_reflection_worker_stopped(state.owner, tail_seq, status) do
+      {:ok, ^status} ->
+        if status == "failed" do
+          Logger.warning(
+            "task worker watch #{state.conversation_id}: proactive reflection failed quietly (#{reason})"
+          )
+        end
+
+        :ok
+
+      {:ok, "active"} ->
+        :stale
+
+      {:ok, _other_terminal} ->
+        :none
+
+      {:error, _reason} ->
+        :error
+    end
+  end
 
   defp act(
          state,

@@ -148,8 +148,8 @@ export const InboxRow = memo(function InboxRow({
   const rowLabel = [layout.kind === "collab" ? speakerName : undefined, message, where];
   const menuActions: InboxItemMenuAction[] = [
     unread ? "mark-read" : "mark-unread",
-    ...(onArchive ? (["archive"] as const) : []),
     "delete",
+    ...(onArchive ? (["archive"] as const) : []),
   ];
 
   return (

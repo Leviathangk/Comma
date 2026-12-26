@@ -119,10 +119,14 @@ test "P1-094: mini app message card auto-probes, opens pinned version, shows ove
     }
   }
   debug_assert(opened_v3, "clicking mini app card emitted RunMiniAppVersion(a-standup, 3)")
+  debug_assert(m.sidebar_view().active() == "app:a-standup" && t.query(view::Role::Group, label="mini-app-chrome:a-standup") is Some(_), "the app beside the chat, in the sidebar: " + m.sidebar_view().active())
 
   // Overflow `...` menu contains Settings, Publish (real review_version=7), and Report (P1-9).
-  t.click(view::Role::Button, label=msg("mini_app_actions"))
+  t.click(view::Role::Button, label=msg("mini_app_actions"), within=t.get(view::Role::Group, label="Standup Board"))
   t.run_for(300.0)
+  let more = t.get(view::Role::Button, label=msg("mini_app_actions"), within=t.get(view::Role::Group, label="Standup Board")).rect
+  let menu = t.get(view::Role::Menu, label=msg("mini_app_actions")).rect
+  debug_assert((menu.0 + menu.2 - more.0 - more.2).abs() < 1.0, "the menu ends where its button does")
   debug_assert(shows(t, msg("mini_app_settings")), "overflow menu shows Settings")
   debug_assert(shows(t, msg("mini_app_publish")), "overflow menu shows Publish for NeedsReview task with review_version=7")
   debug_assert(shows(t, msg("mini_app_report")), "overflow menu always shows Report")
@@ -319,4 +323,134 @@ test "P1-302: personal credit warning is toast-only with dismiss CTA, team stop 
   m.act(comma_app_state::AppAction::Rich(comma_app_state::RichCardAct::SetCreditWarning(Some(comma_app_state::CreditWarningState::{ threshold: 5, percent: 4, exhaustion_scope: "" }))))
   m.act(comma_app_state::AppAction::SignedOut)
   debug_assert(m.credit_warning().is_none(), "SignedOut clears credit warning")
+}
+
+test "P-618: an app card's App settings and Report open over the chat it is in and close back to it, also once the chat beside it is gone" {
+  let card = comma_app_state::MiniAppCard::{
+    id: "mini-app:m-app:a-standup:3",
+    app_id: "a-standup",
+    version: 3L,
+    name: "Standup Board",
+    summary: "",
+    conversation_id: "t-app",
+    group_id: "g-1",
+    review_version: 0L,
+    collab_group: "",
+    collab_task: "",
+    gone: "",
+  }
+  let now = comma_app_state::fixture_now_ms
+  let said = fn(id : String, part : comma_app_state::Part) { comma_app_state::Message::{ id, from: "Worker", at_ms: now - 5000L, parts: [part] } }
+  let route = comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-app"))
+  let task = fn(id : String, title : String) { comma_app_state::TaskItem::{ ..comma_app_state::fixture_tasks()[0], id, title } }
+  let m = comma_app_state::AppModel::new(
+    route~,
+    tasks=[task("t-app", "Build Standup"), task("t-side", "Release QA")],
+    threads=[("t-app", [said("m-app", comma_app_state::Part::Card(comma_app_state::Card::MiniApp(card)))]), ("t-side", [said("m-side", comma_app_state::Part::Markdown("All checks passed."))])],
+  )
+  m.apps.set([comma_app_state::MiniApp::{ id: "a-standup", name: "Standup Board", state: "", about: "Daily updates", runnable: true }])
+  let (t, _) = rich_test_page(m)
+  t.run_for(300.0)
+  let choose = fn(item : String) {
+    t.click(view::Role::Button, label=msg("mini_app_actions"))
+    t.run_for(300.0)
+    t.click(view::Role::MenuItem, label=msg(item))
+    t.run_for(400.0)
+  }
+  let settings = fn() { t.query(view::Role::Group, label="mini-app-settings:a-standup") is Some(_) }
+  let round = fn(when : String) {
+    choose("mini_app_settings")
+    debug_assert(settings() && t.query(view::Role::Dialog, label="Standup Board") is Some(_), when + ": its settings: " + drawn_words(t).join(" | "))
+    debug_assert(m.route.get() == route && shows(t, msg("mini_app_cover_version", args=[("version", "3")])), when + ": over the chat")
+    t.key(ui::key_escape)
+    t.run_for(400.0)
+    debug_assert(!settings() && m.route.get() == route, when + ": closed, still in the chat")
+    choose("mini_app_report")
+    debug_assert(t.query(view::Role::Dialog, label=msg("mini_app_report_title", args=[("name", "Standup Board")])) is Some(_), when + ": Report")
+    t.key(ui::key_escape)
+    t.run_for(400.0)
+  }
+  round("alone")
+  m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenTask("t-side")))
+  t.run_for(500.0)
+  debug_assert(shows(t, "All checks passed."), "a second chat beside it")
+  round("beside another")
+  m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::CloseTab(m.sidebar_view().active())))
+  t.run_for(500.0)
+  debug_assert(!shows(t, "All checks passed."), "the second chat gone")
+  round("alone again")
+  t.dispose()
+}
+
+test "P-618: with two chats side by side, a card's App settings and Report are its own chat's: they go when that chat does, not when the other does" {
+  let card = fn(app_id : String, name : String, conversation_id : String) {
+    comma_app_state::Part::Card(comma_app_state::Card::MiniApp(comma_app_state::MiniAppCard::{
+      id: "mini-app:" + app_id,
+      app_id,
+      version: 3L,
+      name,
+      summary: "",
+      conversation_id,
+      group_id: "g-1",
+      review_version: 0L,
+      collab_group: "",
+      collab_task: "",
+      gone: "",
+    }))
+  }
+  let now = comma_app_state::fixture_now_ms
+  let said = fn(id : String, part : comma_app_state::Part) { [comma_app_state::Message::{ id, from: "Worker", at_ms: now - 5000L, parts: [part] }] }
+  let task = fn(id : String, title : String) { comma_app_state::TaskItem::{ ..comma_app_state::fixture_tasks()[0], id, title } }
+  let m = comma_app_state::AppModel::new(
+    route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-app")),
+    tasks=[task("t-app", "Build Standup"), task("t-side", "Build Lunch")],
+    threads=[("t-app", said("m-app", card("a-standup", "Standup Board", "t-app"))), ("t-side", said("m-side", card("a-lunch", "Lunch Picker", "t-side")))],
+  )
+  m.apps.set([
+    comma_app_state::MiniApp::{ id: "a-standup", name: "Standup Board", state: "", about: "Daily updates", runnable: true },
+    comma_app_state::MiniApp::{ id: "a-lunch", name: "Lunch Picker", state: "", about: "Lunch votes", runnable: true },
+  ])
+  let (t, _) = rich_test_page(m)
+  t.run_for(300.0)
+  let kept = card_dialogs.v.length()
+  let open_side = fn() {
+    m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenTask("t-side")))
+    t.run_for(500.0)
+  }
+  let close_side = fn() {
+    m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::CloseTab(m.sidebar_view().active())))
+    t.run_for(500.0)
+  }
+  // (the page's card is left of the Chat Sidebar's)
+  let choose = fn(side : Bool, item : String) {
+    let at = t.all(view::Role::Button, label=msg("mini_app_actions"))
+    debug_assert(at.length() == 2, "a card in each chat: " + at.length().to_string())
+    let first_left = at[0].rect.0 < at[1].rect.0
+    let (x, y, w, h) = at[if side == first_left { 1 } else { 0 }].rect
+    t.tap(x + w / 2.0, y + h / 2.0)
+    t.run_for(300.0)
+    t.click(view::Role::MenuItem, label=msg(item))
+    t.run_for(400.0)
+  }
+  let shown = fn(item : String, name : String) {
+    let label = if item == "mini_app_report" { msg("mini_app_report_title", args=[("name", name)]) } else { name }
+    t.query(view::Role::Dialog, label~) is Some(_)
+  }
+  for item in ["mini_app_settings", "mini_app_report"] {
+    open_side()
+    debug_assert(card_dialogs.v.length() == kept + 1, item + ": the second chat keeps its own")
+    choose(true, item)
+    debug_assert(shown(item, "Lunch Picker"), item + ": of the chat beside")
+    close_side()
+    debug_assert(!shown(item, "Lunch Picker"), item + ": gone with its chat")
+    debug_assert(card_dialogs.v.length() == kept, item + ": nothing kept of the closed chat")
+    open_side()
+    choose(false, item)
+    debug_assert(shown(item, "Standup Board"), item + ": of the page's chat")
+    close_side()
+    debug_assert(shown(item, "Standup Board"), item + ": stays, its chat is still there")
+    t.key(ui::key_escape)
+    t.run_for(400.0)
+  }
+  t.dispose()
 }

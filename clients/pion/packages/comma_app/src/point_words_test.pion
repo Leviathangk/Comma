@@ -1,0 +1,132 @@
+// The words a dictation hears live, in Point to Ask (PointToAskWindow.tsx `voiceTranscript`, AiInputShell.tsx
+// `ai-input-voice-preview`): over the strip in its pill and in its card, which grow for them; once it ends, in the
+// question. Old behavior: none were shown before it was over.
+
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+// (`kind`: 2 the pill, 3 the pill with words, 4 the card)
+fn pwt_open(kind : Int) -> (ui::Tester, comma_app_state::AppModel) {
+  let (t, m, _fx) = vh_open(kind)
+  t.key(key_d, mods=ui::mod_ctrl)
+  lwt_do(m, comma_app_state::DictationEvent::Ticket)
+  t.run_for(400.0)
+  (t, m)
+}
+
+fn pwt_value(t : ui::Tester) -> String {
+  t.get(view::Role::TextField, label=msg("point_to_ask_question")).value
+}
+
+// (the card's composer as it is drawn, with its corner)
+fn pwt_composer(t : ui::Tester) -> (Double, Double, Double, Double, Double) {
+  let mut best = (0.0, 0.0, 0.0, 0.0, 0.0)
+  for r in t.drawn_rect_corners() {
+    if r.4 == comma_ui::colors().ai_input_panel_bg_input && r.2 * r.3 > best.2 * best.3 { best = (r.0, r.1, r.2, r.3, r.5.0) }
+  }
+  best
+}
+
+test "point words: over the strip as they are spoken, in the pill, over its words and in the card; then in the question" {
+  for kind in 2..<5 {
+    let (t, m) = pwt_open(kind)
+    let strip = fn() { t.get(view::Role::Button, label=msg("ui_ai_cancel_voice_recording")).rect }
+    let before = pa_face(t)
+    // (from the end of the pill, or of the composer in the card)
+    let end = fn() { let b = t.get(view::Role::Button, label=msg("ui_ai_confirm_voice_recording")).rect; let f = pa_face(t); f.0 + f.2 - b.0 - b.2 - (if kind == 4 { comma_tokens::space_xl + comma_tokens::border_width_default } else { 0.0 }) }
+    debug_assert((end() - 5.0).abs() < 1.1, "off the edge: \{end()}")
+    lwt_do(m, comma_app_state::DictationEvent::Heard("ship", false))
+    t.run_for(600.0)
+    let (x, y, _, h) = lwt_shown(t, "ship").unwrap_or((0.0, 0.0, 0.0, 0.0))
+    let face = pa_face(t)
+    debug_assert(lwt_drawn(t, "ship") == 1 && y + h <= strip().1 && y >= face.1 && x >= face.0, "drawn over the strip (\{kind}): \{y} \{h} \{strip().1}")
+    debug_assert(strip().1 + strip().3 <= face.1 + face.3 && face.3 > before.3 + 30.0, "all of it on the panel, grown (\{kind}): \{before.3} \{face.3}")
+    if kind == 2 { debug_assert((face.3 - 88.0).abs() < 1.0 && face.4 == comma_tokens::radius_3xl, "two lines and the strip, the composer's corner: \{face.3} \{face.4}") }
+    if kind == 4 { debug_assert((pwt_composer(t).4, pwt_composer(t).3 > 60.0) == (comma_tokens::radius_3xl, true), "the composer's ground round them, its corner a tall one's: \{pwt_composer(t).4} \{pwt_composer(t).3}") }
+    if kind == 3 {
+      let mut faint = 0
+      for d in t.drawn() { if d.words == "hi" && (d.alpha - 0.7).abs() < 0.01 { faint += 1 } }
+      debug_assert(faint == 1, "the question's own words paler")
+    }
+    if kind == 3 { debug_assert((face.3 - 119.0).abs() < 1.0, "the question's two lines, a line between them and these: \{face.3}") }
+    debug_assert((end() - 5.0).abs() < 1.1, "off the edge with words: \{end()}")
+    debug_assert(lwt_drawn(t, "hi") == (if kind == 3 { 1 } else { 0 }), "the question's words over them")
+    lwt_do(m, comma_app_state::DictationEvent::Heard("ship it now", false))
+    t.key(ui::key_enter)
+    t.run_for(200.0)
+    debug_assert(lwt_drawn(t, "ship it now") == 1 && shows(t, msg("ui_ai_transcribing")), "Enter confirms; there while it transcribes (\{kind})")
+    lwt_do(m, comma_app_state::DictationEvent::Transcribed("Ship it now."))
+    t.run_for(600.0)
+    debug_assert(pwt_value(t) == (if kind == 3 { "hi " } else { "" }) + "Ship it now." && lwt_shown(t, "ship it now") is None, "in the question, once (\{kind}): " + pwt_value(t))
+    debug_assert((pa_face(t).3 - before.3).abs() < 1.0, "as tall as it was (\{kind}): \{pa_face(t).3} \{before.3}")
+    t.dispose()
+  }
+}
+
+test "point words: Escape takes them away and leaves the panel; cut short, they are kept and it is said" {
+  let (t, m) = pwt_open(3)
+  lwt_do(m, comma_app_state::DictationEvent::Heard("spoken", false))
+  t.run_for(300.0)
+  t.key(ui::key_escape)
+  t.run_for(400.0)
+  debug_assert(m.more.dictation.get() == comma_app_state::Dictation::DictationIdle && pwt_value(t) == "hi" && lwt_shown(t, "spoken") is None, "given up: " + pwt_value(t))
+  t.key(key_d, mods=ui::mod_ctrl)
+  lwt_do(m, comma_app_state::DictationEvent::Ticket)
+  lwt_do(m, comma_app_state::DictationEvent::Heard("words", false))
+  lwt_do(m, comma_app_state::DictationEvent::Stop)
+  lwt_do(m, comma_app_state::DictationEvent::TranscribeFailed("timeout"))
+  t.run_for(400.0)
+  debug_assert(pwt_value(t) == "hi words" && t.query(view::Role::Alert, label=msg("chat_dictation_interrupted")) is Some(_), "kept, and said: " + pwt_value(t))
+  t.type_text("x")
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::Alert, label=msg("chat_dictation_interrupted")) is None, "typed, no longer said")
+  t.dispose()
+}
+
+test "point words: more than the screen has room for scroll, the latest in sight and the strip on the panel" {
+  for way in [(true, false), (true, true), (false, false)] {
+    let (first, typed) = way
+    let m = comma_app_state::AppModel::new(route=.Home, platform=.MacOS)
+    let place = signals::signal(Some(PointPlace::{ card: (64.0, 40.0, 420.0), overlay: (0.0, 0.0), room: (548.0, 700.0), tallest: 600.0 }))
+    let tall = signals::ref_new(0.0)
+    let state = signals::signal(if first { point_ask_closed_ui } else { point_ask_closed_ui.asks("Why?").answered("ans-1", "Because.") })
+    let opened = signals::signal(0)
+    let t = ui::Tester::tree(fn(root) {
+      point_ask_panel_node(root, state, fn(_) { () }, fn() { () }, fn() { () }, model=Some(m), place~, opened~, fitted=fn(h) { tall.v = h })
+    }, w=548.0, h=700.0)
+    state.set(PointAskUiState::{ ..state.untracked(), input_top: Some(40.0) })
+    opened.set(1)
+    t.run_for(1200.0)
+    t.click(view::Role::TextField, label=msg("point_to_ask_question"))
+    if typed { t.type_text("hi") }
+    t.key(key_d, mods=ui::mod_ctrl)
+    lwt_do(m, comma_app_state::DictationEvent::Ticket)
+    let mut said = ""
+    for i in 0..<600 { said = said + "word" + i.to_string() + " " }
+    lwt_do(m, comma_app_state::DictationEvent::Heard(said + "last", false))
+    t.run_for(800.0)
+    let words = lwt_shown(t, said + "last").unwrap_or((0.0, 0.0, 0.0, 0.0))
+    let strip = t.get(view::Role::Button, label=msg("ui_ai_cancel_voice_recording")).rect
+    debug_assert(tall.v <= 600.0 && strip.1 + strip.3 <= 40.0 + tall.v && strip.1 > 0.0, "the strip on the panel, the panel on the screen: \{tall.v} \{strip.1}")
+    if first { debug_assert(pa_face(t).4 == comma_tokens::radius_3xl, "the composer's corner, under its target too: \{pa_face(t).4}") }
+    debug_assert(words.3 > tall.v && (words.1 + words.3 - strip.1).abs() < 20.0, "the latest over the strip: \{words.1} \{words.3} \{strip.1}")
+    t.dispose()
+  }
+}
+
+test "point words: what another composer's dictation hears is not shown" {
+  let (t, m, _fx) = vh_open(2)
+  let before = pa_face(t)
+  m.more.dictation_for.set(-7)
+  lwt_do(m, comma_app_state::DictationEvent::Start)
+  lwt_do(m, comma_app_state::DictationEvent::Ticket)
+  lwt_do(m, comma_app_state::DictationEvent::Heard("elsewhere", false))
+  t.run_for(600.0)
+  debug_assert(m.more.dictation.get().words() == "elsewhere", "heard there")
+  debug_assert(lwt_shown(t, "elsewhere") is None && lwt_drawn(t, "elsewhere") == 0 && (pa_face(t).3 - before.3).abs() < 1.0, "not here: \{pa_face(t).3} \{before.3}")
+  t.dispose()
+}

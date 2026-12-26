@@ -1,7 +1,9 @@
 defmodule SalixAgent.Tools.PersonalIMSend do
   @moduledoc """
-  Tool (`personal_im.send_message`) that lets a sole-owner Workspace owner send
-  a Feishu, Lark, or Slack message as their own signed-in user account.
+  Tools that let a sole-owner Workspace owner act as their own signed-in user
+  account: `personal_im.send_message` sends a Feishu, Lark, or Slack message
+  (with an image on Feishu and Lark), and `personal_im.join_chat` joins a public
+  Feishu or Lark group. Both pass the same owner, origin and policy checks.
 
   Policy split by Workspace kind (`SalixAgent.PersonalIMSendPort.workspace_policy_mode/2`):
     * **Active sole-owner personal Workspaces (`:personal`, `kind in ["standard", "guest"]`)**:
@@ -89,13 +91,20 @@ defmodule SalixAgent.Tools.PersonalIMSend do
   def defs do
     [
       {"personal_im.send_message",
-       "Send or reply to a Feishu, Lark, or Slack text message as the signed-in Workspace owner's own personal account. " <>
+       "Send or reply to a Feishu, Lark, or Slack message as the signed-in Workspace owner's own personal account. " <>
+         "Pass text, and for Feishu or Lark optionally image_path (absolute agent VFS path, up to 10 MB) to send an image, alone or with the text; Slack takes text only. " <>
          "In active sole-owner personal Workspaces (`standard` / `guest`), this is available in both the Router and owner Workers across Comma App, linked personal 1:1 channels (WeChat, Telegram, iMessage, Line, etc.), and owner-created schedules/loops, and sends directly without a confirmation card, allowlist, or attribution suffix (still refusing unattributed turns, multi-person group chats, foreign users, creator-less/foreign schedules, passive proactive handoffs, collaboration/task-request/triage/meeting-preparation tasks, and privacy Groups). " <>
          "In Team Workspaces (`team`), this is Router-only, enforces org admin `im_speak` and directory-email policy, and sends directly (applying the org attribution suffix when enabled). " <>
          "For Slack, use target_type \"chat_id\" with a channel/DM ID (C.../G.../D...) or \"open_id\" with a Slack user ID (U.../W...), and pass a Slack message ts as reply_to_message_id to reply in a thread. " <>
          "If a Feishu/Lark account lacks `im_speak` permission, call oauth.request_authorization with capabilities: [\"im_speak\"] first; " <>
          "if a Slack account lacks `chat:write`, call oauth.request_authorization(provider: \"slack\", alias: \"slack\", scopes: [\"chat:write\"], ...) first.",
        schema(), &__MODULE__.send_message/2, @user_interaction_auto_wait_seconds,
+       [safety: "write", runtimes: [:internal]]},
+      {"personal_im.join_chat",
+       "Join a public Feishu or Lark group as the signed-in Workspace owner's own personal account, under the same rules as personal_im.send_message. " <>
+         "Use it only when the owner asks to join that group. Find chat_id with im_api.<provider>.search_chats. " <>
+         "A private group cannot be joined this way: one of its members must add the owner.",
+       join_schema(), &__MODULE__.join_chat/2, @user_interaction_auto_wait_seconds,
        [safety: "write", runtimes: [:internal]]}
     ]
   end
@@ -104,17 +113,55 @@ defmodule SalixAgent.Tools.PersonalIMSend do
     %{
       "type" => "object",
       "additionalProperties" => false,
-      "required" => ["provider", "target_type", "target_id", "text"],
+      "required" => ["provider", "target_type", "target_id"],
       "properties" => %{
         "provider" => %{"type" => "string", "enum" => ["feishu", "lark", "slack"]},
         "target_type" => %{"type" => "string", "enum" => ["chat_id", "open_id"]},
         "target_id" => %{"type" => "string", "minLength" => 1, "maxLength" => 256},
-        "text" => %{"type" => "string", "minLength" => 1, "maxLength" => 16_000},
+        "text" => %{
+          "type" => "string",
+          "maxLength" => 16_000,
+          "description" => "Required unless image_path is given."
+        },
+        "image_path" => %{
+          "type" => "string",
+          "maxLength" => 1024,
+          "description" => "Feishu and Lark only: absolute agent VFS path of one image."
+        },
         "recipient" => %{"type" => "string", "maxLength" => 256},
         "reply_to_message_id" => %{"type" => "string", "maxLength" => 256},
         "reply_in_thread" => %{"type" => "boolean"}
       }
     }
+  end
+
+  def join_schema do
+    %{
+      "type" => "object",
+      "additionalProperties" => false,
+      "required" => ["provider", "chat_id"],
+      "properties" => %{
+        "provider" => %{"type" => "string", "enum" => ["feishu", "lark"]},
+        "chat_id" => %{"type" => "string", "minLength" => 1, "maxLength" => 256}
+      }
+    }
+  end
+
+  def join_chat(args, ctx) do
+    with :ok <- ensure_enabled(),
+         :ok <- SalixAgent.Tools.validate_schema(args, join_schema()),
+         {:ok, %{tenant: tenant, group_id: group_id, actor_principal: actor_principal}} <-
+           authorize_owner(ctx),
+         {:ok, joined} <- PersonalIMSendPort.join_chat(tenant, group_id, actor_principal, args) do
+      Jason.encode!(%{
+        "status" => "joined",
+        "provider" => args["provider"],
+        "chat_id" => joined["chat_id"]
+      })
+    else
+      {:error, reason} when is_binary(reason) -> failure("personal_im_join_failed", reason)
+      {:error, reason} -> map_error(reason, args)
+    end
   end
 
   def send_message(args, ctx) do
@@ -202,6 +249,7 @@ defmodule SalixAgent.Tools.PersonalIMSend do
           group_id,
           actor_principal,
           prepared,
+          ctx[:agent_id] || ctx["agent_id"],
           session_id,
           tool_call_id,
           args,
@@ -216,51 +264,50 @@ defmodule SalixAgent.Tools.PersonalIMSend do
   defp prepare_for_send(args, ctx) do
     with :ok <- ensure_enabled(),
          :ok <- SalixAgent.Tools.validate_schema(args, schema()),
-         {:ok, %{tenant: tenant, group_id: group_id}} <- resolve_agent_context(ctx),
-         {:ok, params} <- normalize_params(args) do
-      policy_mode = PersonalIMSendPort.workspace_policy_mode(tenant, group_id)
-
-      if policy_mode == :personal do
-        case resolve_sole_owner(tenant, group_id) do
-          {:sole_owner, owner_uid} when is_binary(owner_uid) and owner_uid != "" ->
-            with {:ok, actor_principal, _surface} <-
-                   verify_personal_workspace_access(ctx, tenant, group_id, owner_uid),
-                 {:ok, prepared} <-
-                   PersonalIMSendPort.prepare_send(tenant, group_id, actor_principal, params) do
-              {:ok,
-               %{
-                 tenant: tenant,
-                 group_id: group_id,
-                 actor_principal: actor_principal,
-                 prepared: prepared
-               }}
-            end
-
-          _ ->
-            {:error, :not_sole_owner}
-        end
-      else
-        case resolve_sole_owner(tenant, group_id) do
-          :not_sole_owner ->
-            {:error, :not_sole_owner}
-
-          {_ownership, expected_owner_uid} ->
-            with :ok <- ensure_router_not_task(ctx),
-                 {:ok, actor_principal, _surface} <-
-                   verify_owner_router_context(ctx, tenant, group_id, expected_owner_uid),
-                 {:ok, prepared} <-
-                   PersonalIMSendPort.prepare_send(tenant, group_id, actor_principal, params) do
-              {:ok,
-               %{
-                 tenant: tenant,
-                 group_id: group_id,
-                 actor_principal: actor_principal,
-                 prepared: prepared
-               }}
-            end
-        end
-      end
+         {:ok, params} <- normalize_params(args),
+         {:ok, %{tenant: tenant, group_id: group_id, actor_principal: actor_principal} = owner} <-
+           authorize_owner(ctx),
+         {:ok, prepared} <-
+           PersonalIMSendPort.prepare_send(tenant, group_id, actor_principal, params) do
+      {:ok, Map.put(owner, :prepared, prepared)}
     end
+  end
+
+  # The owner this turn may act as, or why it may not. Every personal_im tool
+  # passes here before it reaches the port.
+  defp authorize_owner(ctx) do
+    with {:ok, %{tenant: tenant, group_id: group_id}} <- resolve_agent_context(ctx),
+         policy_mode = PersonalIMSendPort.workspace_policy_mode(tenant, group_id),
+         {:ok, actor_principal} <-
+           authorize_owner(
+             policy_mode,
+             resolve_sole_owner(tenant, group_id),
+             ctx,
+             tenant,
+             group_id
+           ) do
+      {:ok, %{tenant: tenant, group_id: group_id, actor_principal: actor_principal}}
+    end
+  end
+
+  defp authorize_owner(:personal, {:sole_owner, owner_uid}, ctx, tenant, group_id)
+       when is_binary(owner_uid) and owner_uid != "" do
+    with {:ok, actor_principal, _surface} <-
+           verify_personal_workspace_access(ctx, tenant, group_id, owner_uid),
+         do: {:ok, actor_principal}
+  end
+
+  defp authorize_owner(:personal, _ownership, _ctx, _tenant, _group_id),
+    do: {:error, :not_sole_owner}
+
+  defp authorize_owner(_strict, :not_sole_owner, _ctx, _tenant, _group_id),
+    do: {:error, :not_sole_owner}
+
+  defp authorize_owner(_strict, {_ownership, expected_owner_uid}, ctx, tenant, group_id) do
+    with :ok <- ensure_router_not_task(ctx),
+         {:ok, actor_principal, _surface} <-
+           verify_owner_router_context(ctx, tenant, group_id, expected_owner_uid),
+         do: {:ok, actor_principal}
   end
 
   defp resolve_sole_owner(tenant, group_id) do
@@ -285,6 +332,30 @@ defmodule SalixAgent.Tools.PersonalIMSend do
 
   defp map_error(reason, args) do
     case reason do
+      {:missing_member_scope, provider, scope} ->
+        failure(
+          "missing_member_scope",
+          "The #{provider} personal account is missing the #{scope} permission. " <>
+            "Ask the owner to reconnect the #{provider} plugin in Comma, then retry."
+        )
+
+      :image_unsupported ->
+        failure(
+          "image_unsupported",
+          "image_path works only for Feishu and Lark. Nothing was sent; send text for #{args["provider"]}."
+        )
+
+      {:invalid_image, detail} ->
+        failure("invalid_image", "Nothing was sent: #{detail}.")
+
+      {:image_upload_failed, detail} ->
+        detail = if is_binary(detail), do: detail, else: format_reason(detail)
+
+        failure(
+          "image_upload_failed",
+          "The image upload failed, so nothing was sent and it is safe to retry: #{detail}"
+        )
+
       reason when is_binary(reason) ->
         failure("invalid_arguments", reason)
 
@@ -925,8 +996,8 @@ defmodule SalixAgent.Tools.PersonalIMSend do
       target_id == "" ->
         {:error, "target_id must not be blank"}
 
-      String.trim(text) == "" ->
-        {:error, "text must not be blank"}
+      String.trim(text) == "" and is_nil(blank_to_nil(args["image_path"])) ->
+        {:error, "text must not be blank unless image_path is given"}
 
       Regex.match?(~r/[\x00-\x08\x0B\x0C\x0E-\x1F]/u, text) ->
         {:error, "text must not contain control characters"}
@@ -938,6 +1009,7 @@ defmodule SalixAgent.Tools.PersonalIMSend do
            "target_type" => args["target_type"],
            "target_id" => target_id,
            "text" => text,
+           "image_path" => blank_to_nil(args["image_path"]),
            "recipient" => blank_to_nil(args["recipient"]),
            "reply_to_message_id" => blank_to_nil(args["reply_to_message_id"]),
            "reply_in_thread" => args["reply_in_thread"] == true
@@ -950,6 +1022,7 @@ defmodule SalixAgent.Tools.PersonalIMSend do
          group_id,
          actor_principal,
          prepared,
+         agent_id,
          session_id,
          tool_call_id,
          args,
@@ -961,6 +1034,7 @@ defmodule SalixAgent.Tools.PersonalIMSend do
       prepared
       |> Map.put("approval_mode", approval_mode)
       |> Map.put("idempotency_key", scoped_key)
+      |> Map.put("agent_id", agent_id)
 
     case PersonalIMSendPort.execute_send(tenant, group_id, actor_principal, send_spec) do
       {:ok, sent} ->

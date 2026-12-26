@@ -1,0 +1,127 @@
+// A picture's own size on its card and in the preview (ChatPanelImageGroup's single card, ChatPanelImageFilmstrip's
+// `naturalWidth` with FALLBACK_IMAGE_WIDTH/_HEIGHT, `object-fit: contain`): the size given with it, else its decode's
+// once it is ready; never drawn stretched.
+
+import "signals"
+import "ui"
+import "view"
+
+// The lightbox open over `imgs` at `at`, each picture's true size told to the host.
+fn msz_box(imgs : Array[GroupImage], real : Array[(String, Int, Int)], at~ : Int = 0) -> ui::Tester {
+  let open = signals::signal(false)
+  let index = signals::signal(at)
+  let t = layered(fn(_p : view::View, layer : Layer) { lightbox_node(layer, fn() { imgs }, open, index, title="Photos") })
+  for r in real {
+    t.add_image(r.0, r.1, r.2)
+  }
+  open.set(true)
+  t
+}
+
+// `im` alone in a group, made once the host knows its picture (`w` by `h`) and that it takes `ms` to decode.
+fn msz_card(im : GroupImage, w : Int, h : Int, ms : Double) -> ui::Tester {
+  let made = signals::signal(false)
+  let t = layered(fn(p : view::View, _layer : Layer) { p.show(fn() { made.get() }, fn(g : view::View) -> Unit { let _ = image_group_node(g, [im]) }) })
+  t.add_image(im.src, w, h)
+  t.decode_after(im.src, ms)
+  made.set(true)
+  t
+}
+
+fn msz_is(t : ui::Tester, src : String, want : (Double, Double, Double, Double), what : String) -> Unit {
+  match drawn_picture(t, src) {
+    Some(d) => {
+      debug_assert(near(d.x, want.0) && near(d.y, want.1) && near(d.w, want.2) && near(d.h, want.3), "\{what}: \{d.x},\{d.y} \{d.w}×\{d.h}, wanted \{r4(want)}")
+      debug_assert(d.image_contain && !d.image_cover, "\{what}: whole at its own ratio in it")
+    }
+    None => debug_assert(false, "\{what}: not drawn")
+  }
+}
+
+fn msz_at(sizes : Array[(Double, Double)], i : Int) -> (Double, Double, Double, Double) {
+  let (sx, sy, sw, sh, most) = filmstrip_stage(900.0, 700.0)
+  let f = filmstrip_fits(sizes, sw, sh, most)[i]
+  (sx + f.x, sy + f.y, f.w, f.h)
+}
+
+test "picture sizes: a lone card is 4:3 till its picture is decoded, then its own ratio within 320, never enlarged" {
+  for c in [("tall", 400, 1600, 80.0, 320.0), ("wide", 1600, 400, 320.0, 80.0), ("small", 60, 30, 60.0, 30.0)] {
+    let t = msz_card(group_image(c.0, "Photo"), c.1, c.2, 300.0)
+    t.run_shown(100.0)
+    let (_, _, w0, h0) = rect_of(t, view::Role::Button, "Photo")
+    debug_assert(near(w0, 320.0) && near(h0, 240.0), "\{c.0}, not decoded: \{w0}×\{h0}")
+    t.run_shown(500.0)
+    let (_, _, w, h) = rect_of(t, view::Role::Button, "Photo")
+    debug_assert(near(w, c.3) && near(h, c.4), "\{c.0}: \{w}×\{h}")
+    t.dispose()
+  }
+}
+
+test "picture sizes: a card given its picture's size has it before the picture is decoded" {
+  let t = msz_card(group_image("t", "Photo", width=400.0, height=1600.0), 400, 1600, 5000.0)
+  t.run_shown(50.0)
+  let (_, _, w, h) = rect_of(t, view::Role::Button, "Photo")
+  debug_assert(near(w, 80.0) && near(h, 320.0), "at once: \{w}×\{h}")
+  t.dispose()
+}
+
+test "picture sizes: the preview lays a picture out by its decode's size where none was given" {
+  let imgs = [group_image("tall", "Tall"), group_image("wide", "Wide")]
+  let real = [("tall", 400, 1600), ("wide", 1600, 400)]
+  let sizes = [(400.0, 1600.0), (1600.0, 400.0)]
+  let t = msz_box(imgs, real)
+  t.run_shown(800.0)
+  msz_is(t, "tall", msz_at(sizes, 0), "tall")
+  t.key(ui::key_code_right)
+  t.run_shown(800.0)
+  msz_is(t, "wide", msz_at(sizes, 1), "wide")
+  t.dispose()
+}
+
+test "picture sizes: a picture given a wrong size is shown whole in it, not stretched to it" {
+  let t = msz_box([group_image("p", "Photo", width=1200.0, height=900.0)], [("p", 400, 1600)])
+  t.run_shown(800.0)
+  msz_is(t, "p", msz_at([(1200.0, 900.0)], 0), "given")
+  t.dispose()
+}
+
+test "picture sizes: one with no source has none; half a size is none" {
+  debug_assert(group_image("", "x").sides() is None, "no source")
+  debug_assert(group_image("nowhere", "x", width=10.0).sides() is None && group_image("nowhere", "x", height=10.0).sides() is None, "one side is no size")
+  debug_assert(group_image("", "x", width=10.0, height=20.0).sides() == Some((10.0, 20.0)), "given")
+}
+
+test "picture sizes: a small picture's Copy reaches past its card and stays under the pointer; its place alone never brings it" {
+  let asked : Array[String] = []
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let _ = image_group_node(p, [group_image("pic", "Photo", width=20.0, height=20.0)], start=true, copy=image_copy(p, fn(src : String, done : (Bool) -> Unit) { asked.push(src); done(true) }), layer~)
+  })
+  let (cx, cy, cw, ch) = rect_of(t, view::Role::Button, "Photo")
+  debug_assert(near(cw, 20.0) && near(ch, 20.0), "as small as it is: \{cw}×\{ch}")
+  let (bx, by, bw, bh) = rect_of(t, view::Role::Button, "Copy image")
+  let out = (bx + 2.0, by + bh - 2.0)
+  debug_assert(out.0 < cx || out.1 > cy + ch, "past the card")
+  // (come to from elsewhere: nothing there)
+  t.move_to(out.0, out.1)
+  t.run_shown(400.0)
+  t.tap(out.0, out.1)
+  t.run_shown(100.0)
+  debug_assert(asked.length() == 0, "not shown, it takes nothing: \{asked.length()}")
+  // (by way of the card: shown, and there while the pointer is on it)
+  t.move_to(cx + cw - 1.0, cy + 1.0)
+  t.run_shown(300.0)
+  t.move_to(out.0, out.1)
+  t.run_shown(600.0)
+  t.tap(out.0, out.1)
+  t.run_shown(100.0)
+  debug_assert(asked == ["pic"], "still there: \{asked.length()}")
+  // (off both, gone)
+  t.move_to(cx + 300.0, cy + 200.0)
+  t.run_shown(400.0)
+  t.move_to(out.0, out.1)
+  t.run_shown(400.0)
+  t.tap(out.0, out.1)
+  t.run_shown(100.0)
+  debug_assert(asked.length() == 1, "gone with the pointer: \{asked.length()}")
+  t.dispose()
+}

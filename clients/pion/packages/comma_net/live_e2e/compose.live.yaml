@@ -1,0 +1,64 @@
+# run.sh's part over compose.yaml and selfhost/compose.test.yaml: the server from the image CI built of `main` (nothing is
+# built), on ports and a subnet of its own. Every service has a fixed address and its names in /etc/hosts, so it also runs
+# on a rootless Podman without aardvark-dns.
+x-hosts: &hosts
+  - "postgres:${COMMA_LIVE_NET:?}.10"
+  - "redis:${COMMA_LIVE_NET}.11"
+  - "minio:${COMMA_LIVE_NET}.12"
+  - "clickhouse:${COMMA_LIVE_NET}.13"
+  - "mailpit:${COMMA_LIVE_NET}.14"
+  - "llm-mock:${COMMA_LIVE_NET}.15"
+  - "comma:${COMMA_LIVE_NET}.16"
+
+networks:
+  default:
+    ipam:
+      config: [{ subnet: "${COMMA_LIVE_NET}.0/24" }]
+
+services:
+  postgres: { networks: { default: { ipv4_address: "${COMMA_LIVE_NET}.10" } } }
+  redis: { networks: { default: { ipv4_address: "${COMMA_LIVE_NET}.11" } } }
+  # (selfhost builds MinIO from its source, for its release; here a published build of it stands in)
+  minio:
+    image: ${COMMA_LIVE_MINIO_IMAGE:-cgr.dev/chainguard/minio:latest-dev}
+    build: !reset null
+    entrypoint: ["/bin/sh", "-ec"]
+    command: ['export HOME=/tmp MINIO_ROOT_USER=comma MINIO_ROOT_PASSWORD="$$(cat /config/storage-password)"; exec minio server /data']
+    cap_drop: !reset []
+    healthcheck:
+      test: !override ["CMD-SHELL", "wget -qO- http://127.0.0.1:9000/minio/health/live || curl -fsS http://127.0.0.1:9000/minio/health/live"]
+      timeout: 3s
+    networks: { default: { ipv4_address: "${COMMA_LIVE_NET}.12" } }
+  buckets:
+    image: ${COMMA_LIVE_MC_IMAGE:-cgr.dev/chainguard/minio-client:latest-dev}
+    build: !reset null
+    user: "0:0"
+    environment: { HOME: /tmp }
+    extra_hosts: *hosts
+  clickhouse: { networks: { default: { ipv4_address: "${COMMA_LIVE_NET}.13" } } }
+  mailpit: { networks: { default: { ipv4_address: "${COMMA_LIVE_NET}.14" } } }
+  # (`init` needs catatonit, which a rootless Podman may lack; the containers are killed at the end)
+  llm-mock: { init: false, networks: { default: { ipv4_address: "${COMMA_LIVE_NET}.15" } } }
+  # (between the app and the server, for one part of the probes: gate.mjs)
+  gate:
+    image: node:24-alpine
+    command: ["node", "/gate.mjs"]
+    volumes: ["./gate.mjs:/gate.mjs:ro"]
+    extra_hosts: *hosts
+    ports: ["127.0.0.1:${COMMA_LIVE_GATE_PORT:?}:4300"]
+    networks: { default: { ipv4_address: "${COMMA_LIVE_NET}.17" } }
+  migrate:
+    image: ${COMMA_LIVE_IMAGE:?}
+    build: !reset null
+    init: false
+    extra_hosts: *hosts
+  comma:
+    image: ${COMMA_LIVE_IMAGE}
+    build: !reset null
+    init: false
+    extra_hosts: *hosts
+    ports: ["127.0.0.1:${COMMA_LIVE_PORT:?}:4200"]
+    networks: { default: { ipv4_address: "${COMMA_LIVE_NET}.16" } }
+    depends_on:
+      llm-mock: { condition: service_started }
+      mailpit: { condition: service_started }

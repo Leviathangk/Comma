@@ -1,0 +1,198 @@
+// What a running Mini App asks the viewer for (packages/ui mini-apps/MiniAppSheets.tsx, MiniAppFrame.tsx's prompts): a
+// capability's grant (once) or an op's confirm (each time), a dialog over all of the window the app is in, one at a
+// time. Every way out of it answers the one it shows: its buttons, Escape or a press on the scrim (not allowed); the
+// host takes back what a page that is gone asked (its place let go of, its window closed, the app stopped or removed).
+// A press answers only the ask it was made on (its number), so a second one never answers the next.
+
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "view"
+
+///|
+/// Where an ask is shown: over the main window, over the app's own window, or over the app while it is full screen.
+#derive(Eq)
+pub enum AppPromptPlace {
+  InMainWindow
+  InAppWindow
+  OverApp
+}
+
+///|
+/// A grant or a confirm asked now: its number (each its own), its app and where that is, the dialog's title, words and
+/// allow button; a grant's capabilities, the one asked for among them and the hosts the app's data may go to; a
+/// confirm's detail (the whole link, the Task's words), "" none.
+#derive(Eq)
+pub struct AppPrompt {
+  pub n : Int
+  pub app : String
+  pub place : AppPromptPlace
+  pub title : String
+  pub words : String
+  pub allow : String
+  pub grant : Bool
+  pub detail : String
+  pub capabilities : Array[String]
+  pub asked : String
+  pub egress : Array[String]
+}
+
+///|
+/// The grant or confirm asked now, and where.
+pub fn app_prompt_shown() -> Option[AppPrompt] {
+  match apps_host.v {
+    Some(h) => (h.prompt)()
+    None => None
+  }
+}
+
+fn answer_prompt(n : Int, allow : Bool) -> Unit {
+  match apps_host.v {
+    Some(h) => (h.answer)(n, allow)
+    None => ()
+  }
+}
+
+///|
+/// The grant or confirm the running app asks for now: its title, words and the allow button's words. For the phone's run
+/// sheet, which draws its own over the same host.
+pub fn app_host_prompt() -> Option[(String, String, String)] {
+  match app_prompt_shown() {
+    Some(p) => Some((p.title, p.words, p.allow))
+    None => None
+  }
+}
+
+///|
+/// The running app's question answered (allowed or not).
+pub fn answer_app_prompt(allow : Bool) -> Unit {
+  match signals::untracked(app_prompt_shown) {
+    Some(p) => answer_prompt(p.n, allow)
+    None => ()
+  }
+}
+
+///|
+/// The asks that are `here` as dialogs in `layer`, as long as `owner` lives.
+pub fn app_prompt_node(owner : view::View, layer : comma_ui::Layer, here : (AppPrompt) -> Bool) -> Unit {
+  let now = fn() {
+    match app_prompt_shown() {
+      Some(p) if here(p) => Some(p)
+      _ => None
+    }
+  }
+  let open = signals::signal(false)
+  // (the ask shown, kept while its dialog fades; whether it has its answer, or needs none from here)
+  let shown : signals::Signal[Option[AppPrompt]] = signals::signal(None)
+  let settled = signals::ref_new(true)
+  // (the dialog is there, or fading: the next ask has one of its own, once this one's is gone)
+  let made = signals::ref_new(false)
+  let number = fn() { match shown.untracked() { Some(p) => p.n; None => -1 } }
+  let settle = fn(allow : Bool) {
+    if !settled.v {
+      settled.v = true
+      answer_prompt(number(), allow)
+    }
+  }
+  let present = fn() {
+    match signals::untracked(now) {
+      Some(p) => {
+        settled.v = false
+        shown.set(Some(p))
+        comma_ui::cause(fn() { open.set(true) })
+      }
+      None => ()
+    }
+  }
+  owner.reacts(now, fn(p : Option[AppPrompt]) {
+    if open.untracked() {
+      match p {
+        // (what is known of its app grew: said in the same dialog)
+        Some(q) if q.n == number() => shown.set(p)
+        _ => {
+          // (taken back, answered, or asked elsewhere now: no answer from here)
+          settled.v = true
+          comma_ui::cause(fn() { open.set(false) })
+          if !made.v {
+            present()
+          }
+        }
+      }
+    } else if !made.v {
+      present()
+    }
+  })
+  // (closed by the viewer without an answer: MiniAppSheets' `onOpenChange(false)`)
+  owner.reacts(fn() { open.get() }, fn(on : Bool) { if !on { settle(false) } }, at_start=false)
+  let text = fn(f : (AppPrompt) -> String) { match shown.get() { Some(p) => f(p); None => "" } }
+  comma_ui::dialog_node(layer, open, owner=owner, fn() { text(fn(p : AppPrompt) { p.title }) }, description=fn() { text(fn(p : AppPrompt) { p.words }) }, body=fn(b : view::View) {
+    made.v = true
+    b.switch_by(fn() { shown.get() }, fn(v : view::View, p : Option[AppPrompt]) -> Unit {
+      let _ = v.gap(view::Live::Is(comma_tokens::space_md))
+      match p {
+        Some(p) => {
+          let _ = v.says(view::Live::Is(Some(view::said(view::Role::Group, label="mini-app-prompt:" + p.app))))
+          if p.grant {
+            grant_lists(v, p)
+          } else if p.detail != "" {
+            confirm_detail(v, p.detail)
+          }
+        }
+        None => ()
+      }
+    })
+  }, actions=fn(f : view::View) {
+    let _ = comma_ui::dialog_action_node(f, fn() { text(fn(p : AppPrompt) { if p.grant { msg("mini_app_grant_deny") } else { msg("mini_app_cancel") } }) }, fn() { settle(false) })
+    let _ = comma_ui::dialog_action_node(f, fn() { text(fn(p : AppPrompt) { p.allow }) }, fn() { settle(true) }, hierarchy=comma_ui::Hierarchy::Primary)
+  }, on_closed=fn() {
+    made.v = false
+    present()
+  })
+}
+
+// (MiniAppGrantSheet's body (`flex-col gap-md`): what the app asks for (`text-sm text-secondary`) over its capabilities
+// (`flex-col gap-xxs text-sm text-primary`, the one asked for now `font-semibold`), `gap-xs` apart; then where its data
+// may go (`flex items-start gap-sm rounded-lg bg-tertiary px-md py-sm`: CircleInfo `mt-xxs size-4 text-fg-quaternary`,
+// the hosts `text-sm text-secondary`))
+fn grant_lists(body : view::View, p : AppPrompt) -> Unit {
+  if p.capabilities.length() > 0 {
+    let _ = body.box(fn(l : view::View) -> Unit {
+      let _ = l.gap(view::Live::Is(comma_tokens::space_xs)).says(view::Live::Is(Some(view::said(view::Role::Group, label="mini-app-grant-capabilities"))))
+      let _ = words_node(l, fn() { msg("mini_app_grant_requested") }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary })
+      let _ = l.box(fn(ul : view::View) -> Unit {
+        let _ = ul.gap(view::Live::Is(comma_tokens::space_xxs))
+        for c in p.capabilities {
+          let _ = words_node(ul, fn() { c }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=if c == p.asked { comma_tokens::weight_semibold } else { comma_tokens::weight_regular }, wrap=true)
+        }
+      })
+    })
+  }
+  if p.egress.length() > 0 {
+    let _ = body.box(fn(e : view::View) -> Unit {
+      let _ = e.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_sm))).radius(view::Live::Is(comma_tokens::radius_lg)).ground(view::Live::By(fn() { comma_ui::colors().bg_tertiary })).says(view::Live::Is(Some(view::said(view::Role::Group, label="mini-app-grant-egress"))))
+      let _ = e.box(fn(i : view::View) -> Unit {
+        let _ = i.shrink(view::Live::Is(0.0)).padding(view::Live::Is((0.0, comma_tokens::space_xxs, 0.0, 0.0)))
+        let _ = comma_ui::icon_node(i, ic("CircleInfoIcon"), comma_ui::tw(4.0), fn() { comma_ui::colors().fg_quaternary })
+      })
+      let words = msg("mini_app_grant_egress", args=[("hosts", p.egress.join(", "))])
+      let _ = e.box(fn(w : view::View) -> Unit {
+        let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+        let _ = words_node(w, fn() { words }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true)
+      })
+    })
+  }
+}
+
+// (MiniAppConfirmSheet's detail (`max-h-60 overflow-auto rounded-lg bg-tertiary px-md py-sm text-sm break-words
+// whitespace-pre-wrap text-secondary`): the whole of it, its lines kept, scrolling in its box)
+fn confirm_detail(body : view::View, detail : String) -> Unit {
+  let _ = body.box(fn(outer : view::View) -> Unit {
+    let _ = outer.max_height(view::Live::Is(Some(comma_ui::tw(60.0)))).clips(view::Live::Is(true)).radius(view::Live::Is(comma_tokens::radius_lg)).ground(view::Live::By(fn() { comma_ui::colors().bg_tertiary })).says(view::Live::Is(Some(view::said(view::Role::ScrollArea, label="mini-app-confirm-detail"))))
+    let _ = outer.scrolls(view::Scroll::new(), fn(d : view::View) {
+      let _ = d.padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_sm)))
+      let _ = words_node(d, fn() { detail }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true)
+    })
+    // (cut sharply where the box ends, as `overflow-auto` is: Invar fades a scroller's ends unless told not to)
+    let _ = outer.fades(view::Live::Is((0.0, 0.0, 0.0, 0.0)))
+  })
+}

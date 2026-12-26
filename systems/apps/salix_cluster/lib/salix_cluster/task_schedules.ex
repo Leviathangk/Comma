@@ -43,6 +43,25 @@ defmodule SalixCluster.TaskSchedules do
 
   def create_task_conversation(group_id, delegator_agent_id, target_agent_id, attrs)
       when is_map(attrs) do
+    create_task(group_id, delegator_agent_id, target_agent_id, attrs, :ordinary)
+  end
+
+  def create_preset_reflection_task(
+        group,
+        router,
+        worker,
+        %{
+          "loop" => %{"cadence" => %{}},
+          "conversation_metadata" => %{
+            "proactive_reflection" => %{"preset" => true, "cadence" => cadence}
+          }
+        } = attrs
+      )
+      when cadence in ["2h", "daily"] do
+    create_task(group, router, worker, attrs, initial_delivery: :context)
+  end
+
+  defp create_task(group_id, delegator_agent_id, target_agent_id, attrs, opts) do
     {upload_source_agent_id, attrs} = Map.pop(attrs, "carry_uploads_from_agent_id")
     attrs = stringify(attrs)
 
@@ -86,7 +105,7 @@ defmodule SalixCluster.TaskSchedules do
              attrs
              |> Map.put("schedule", schedule)
              |> Map.put("initial_message_attrs", initial_message),
-             initial_delivery_opts(attrs)
+             if(opts == :ordinary, do: initial_delivery_opts(attrs), else: opts)
            ) do
         {:ok, result} ->
           finish_task_create(

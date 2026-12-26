@@ -1348,6 +1348,19 @@ defmodule Comma.Collaborations do
   defp changed(user_id),
     do: Phoenix.PubSub.broadcast(pubsub(), topic(user_id), :collaborations_changed)
 
+  defp broadcast_whiteboard_revoked(%TaskCollaborator{} = row) do
+    if SystemsRuntime.Proc.whereis(SalixWeb.PubSub) != nil do
+      Phoenix.PubSub.broadcast(
+        SalixWeb.PubSub,
+        Comma.Whiteboards.revocation_topic(row.group_id, row.conversation_id),
+        {:collaboration_revoked,
+         %{user_id: row.user_id || "guest:" <> row.id, collaborator_id: row.id}}
+      )
+    end
+
+    :ok
+  end
+
   defp topic(user_id), do: "collaborations:" <> user_id
   defp pubsub, do: SystemsRuntime.get_env(:comma_core, :pubsub_server, CommaWeb.PubSub)
 
@@ -1361,6 +1374,7 @@ defmodule Comma.Collaborations do
          |> Repo.update_all(set: [status: to, decided_at: now, updated_at: now]) do
       {1, [row]} ->
         changed(row.user_id)
+        if to in ~w(removed left), do: broadcast_whiteboard_revoked(row)
         announce(row)
         {:ok, row}
 

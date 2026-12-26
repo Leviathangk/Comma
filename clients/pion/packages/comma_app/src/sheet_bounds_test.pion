@@ -1,0 +1,275 @@
+// What a workbook made to hold its reader up comes to (sheet_read.pion's bounds): long formats, long words, many sheets, a
+// reading let go of; and the edges of what a cell says and links to.
+
+import "comma_i18n"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+import "zip"
+
+fn sbt_again(s : String, n : Int) -> String {
+  let sb = StringBuilder()
+  for _i in 0..<n {
+    sb.write_string(s)
+  }
+  sb.to_string()
+}
+
+// (the styles whose cell style 1 has `format`, written as XML has it)
+fn sbt_style(format : String) -> String {
+  "<numFmts><numFmt numFmtId=\"164\" formatCode=\"" + format + "\"/></numFmts><cellXfs><xf numFmtId=\"0\"/><xf numFmtId=\"164\"/></cellXfs>"
+}
+
+// (a workbook's sheets as far as `cells` and `parts` go; none where it is not read)
+fn sbt_read(book : Bytes, cells~ : Int = book_cells_max, parts~ : Int = book_parts_max) -> Array[SheetGrid] {
+  match zip::ZipReader::open(book) {
+    Ok(z) => read_sheets(z, never, sheet_rows_max, sheet_cols_max, false, cells~, parts~).unwrap_or([])
+    Err(_) => []
+  }
+}
+
+fn sbt_row(n : Int, cells : String) -> String {
+  "<row r=\"\{n}\">" + cells + "</row>"
+}
+
+test "P-623 a format past 255 characters is read as General, as Excel takes none; one of 255 is used" {
+  // (a character is one of `é` too: two bytes)
+  for unit in ["x", "é"] {
+    let shown = fn(n : Int) -> String { osh_one("<sheetData>" + sbt_row(1, osh_num("A1", "7", s=1)) + "</sheetData>", styles=sbt_style("&quot;" + sbt_again(unit, n - 3) + "&quot;0")).rows[0][0] }
+    debug_assert(shown(255) == sbt_again(unit, 252) + "7", "255 of \{unit}: \{shown(255).length()}")
+    debug_assert(shown(256) == "7", "256 of \{unit}: \{shown(256).length()}")
+  }
+}
+
+test "P-623 a cell keeps the first 4,096 bytes of its words, whatever makes them, and no part of a character" {
+  let long = "a" + sbt_again("é", 5000)
+  let many = sbt_again("@", 255)
+  let book = op_package([
+    ("xl/workbook.xml", "<workbook " + op_ns + "><sheets><sheet name=\"One\" r:id=\"rId1\"/></sheets></workbook>"),
+    ("xl/_rels/workbook.xml.rels", "<Relationships><Relationship Id=\"rId1\" Type=\"w\" Target=\"worksheets/sheet1.xml\"/></Relationships>"),
+    ("xl/styles.xml", "<styleSheet>" + sbt_style(many) + "</styleSheet>"),
+    ("xl/sharedStrings.xml", "<sst><si><t>" + long + "</t></si><si><t>0123456789012345678901234567890123456789</t></si></sst>"),
+    ("xl/worksheets/sheet1.xml", "<worksheet><sheetData>" + sbt_row(1, "<c r=\"A1\" t=\"s\"><v>0</v></c>" + osh_text("B1", long) + "<c r=\"C1\" t=\"str\"><v>" + long + "</v></c><c r=\"D1\" t=\"e\"><v>" + long + "</v></c><c r=\"E1\"><v>" + long + "</v></c><c r=\"F1\" t=\"s\" s=\"1\"><v>1</v></c><c r=\"G1\" t=\"str\" s=\"1\"><v>" + long + "</v></c>" + osh_num("H1", "1234.5", s=1)) + "</sheetData></worksheet>"),
+  ])
+  let row = osh_sheets(book)[0].rows[0]
+  for i in 0..<5 {
+    debug_assert(row[i] == "a" + sbt_again("é", 2047), "cell \{i}: \{row[i].length()} bytes")
+  }
+  debug_assert(row[5].length() == 4096 && row[5].starts_with("01234567890123456789"), "a short string set in 255 times: \{row[5].length()}")
+  debug_assert(row[6] == "a" + sbt_again("é", 2047) + "a", "a long one, then the start of the next: \{row[6].length()}")
+  // (no more is made than is kept, and the last put in)
+  let made = format_text(many, sbt_again("a", 4096)).unwrap_or("")
+  debug_assert(made.length() >= 4096 && made.length() <= 2 * 4096, "255 times 4,096 is not made: \{made.length()}")
+  debug_assert(row[7] == "1234.5", "a number in a format of words alone is as in General: \{row[7].length()}")
+}
+
+test "P-623 a workbook past what its cells may take is cut in the sheet they run out in; the sheets after it say they are not shown" {
+  let rows = StringBuilder()
+  for i in 1..<21 {
+    rows.write_string(sbt_row(i, osh_text("A\{i}", "row \{i}")))
+  }
+  let inside = "<sheetData>" + rows.to_string() + "</sheetData>"
+  let book = osh_book([("One", "", inside), ("Two", "", "<dimension ref=\"A1:A20\"/>" + inside), ("Three", "", inside)])
+  let of = fn(cells : Int, parts : Int) -> Array[SheetGrid] { sbt_read(book, cells~, parts~) }
+  let whole = of(book_cells_max, book_parts_max)
+  debug_assert(whole.length() == 3 && !whole[2].cut && !whole[2].unread && whole[2].rows.length() == 20, "all of it where there is room")
+  // (a cell takes its words and 64: 20 of the first sheet's, 5 of the second's)
+  let part = of(25 * 70, book_parts_max)
+  debug_assert(!part[0].cut && part[0].rows.length() == 20, "the first whole")
+  let two = part[1]
+  debug_assert(two.cut && !two.unread && two.rows.length() > 3 && two.rows.length() < 8 && two.used == (two.rows.length(), 1) && two.full.0 == two.rows.length(), "the second as far as there is room: \{two.rows.length()}, \{two.used.0} of \{two.full.0}")
+  debug_assert(part[2].unread && part[2].rows.length() == 0 && part[2].name == "Three", "the third not at all")
+  debug_assert(sheet_heard(part[2].sent()) == part[2] && sheet_heard(two.sent()) == two, "the same on the other thread")
+  // (a number takes its format too: 1 and 64, and 255)
+  let cells = StringBuilder()
+  for i in 1..<21 {
+    cells.write_string(sbt_row(i, osh_num("A\{i}", "7", s=1)))
+  }
+  let long = sbt_read(osh_book([("One", "", "<sheetData>" + cells.to_string() + "</sheetData>")], styles=sbt_style("0" + sbt_again(" ", 254))), cells=5 * (255 + 255 + 64))
+  debug_assert(long[0].cut && long[0].rows.length() == 5 && long[0].rows[4][0] == "7" + sbt_again(" ", 254), "numbers in a long format: \{long[0].rows.length()}")
+  // (its parts' bytes run out the same way)
+  let short = of(book_cells_max, 100)
+  debug_assert(!short[0].unread && short[1].unread && short[2].unread, "no part read once they are gone through")
+  // (what is said of each)
+  let words = fn(sheet : SheetGrid) -> ui::Tester {
+    let t = ui::Tester::tree(fn(root : view::View) { let _ = root.box(fn(v : view::View) -> Unit { let _ = v.fill(); sheet_book_node(v, [sheet], fn(_u : String) { () }) }) }, w=600.0, h=400.0, theme=comma_ui::ui_theme, platform=0)
+    t.run_for(100.0)
+    t
+  }
+  set_locale(comma_i18n::Locale::En)
+  let t = words(part[2])
+  debug_assert(shows(t, msg("file_preview_sheet_unread")) && !shows(t, msg("file_preview_sheet_empty")), "not said to be empty")
+  t.dispose()
+  let t = words(two)
+  debug_assert(shows(t, msg("file_preview_sheet_cut", args=[("rows", "\{two.rows.length()}"), ("columns", "1")])), "the rows there are")
+  t.dispose()
+}
+
+test "P-623 a sheet read from its start again, for more of it, takes its cells' room once" {
+  // (2 MB: more than is read of it at first)
+  let words = sbt_again("a", 4000)
+  let rows = StringBuilder()
+  for i in 1..<(sheet_rows_max + 1) {
+    rows.write_string(sbt_row(i, osh_text("A\{i}", words)))
+  }
+  let sheet = "<sheetData>" + rows.to_string() + "</sheetData>"
+  debug_assert(sheet.length() > part_step, "read in more than one step: \{sheet.length()}")
+  let g = sbt_read(osh_book([("One", "", sheet)]), cells=(sheet_rows_max + 2) * (4000 + 64))[0]
+  debug_assert(!g.cut && g.rows.length() == sheet_rows_max && g.rows[sheet_rows_max - 1][0] == words, "all of it where there is just room: \{g.rows.length()} rows")
+}
+
+test "P-623 a chat card's cover reads the first sheet shown, none of those after it" {
+  let rows = StringBuilder()
+  for i in 1..<101 {
+    rows.write_string(sbt_row(i, osh_text("A\{i}", "row \{i}")))
+  }
+  let inside = "<sheetData>" + rows.to_string() + "</sheetData>"
+  let read = fn(more : Int) -> (Int, String) {
+    let sheets = [("Hidden", "hidden", inside), ("One", "", "<sheetData>" + sbt_row(1, osh_text("A1", "here")) + "</sheetData>")]
+    for i in 0..<more {
+      sheets.push(("More \{i}", "", inside))
+    }
+    let asked = signals::ref_new(0)
+    match zip::ZipReader::open(osh_book(sheets)) {
+      Ok(z) => match read_sheet_cover(z, fn() { asked.v = asked.v + 1; false }) {
+        Some(c) => (asked.v, c.rows[0].1[0].words)
+        None => (-1, "")
+      }
+      Err(_) => (-1, "")
+    }
+  }
+  let (alone, words) = read(0)
+  debug_assert(alone > 0 && words == "here", "the first shown: \{words}")
+  debug_assert(read(5) == (alone, words), "asked \{read(5).0} times with five more, \{alone} without")
+}
+
+test "P-623 a text's format is not laid out again where there is no room for its words: the string its cells share shows" {
+  let cells = StringBuilder()
+  for i in 1..<11 {
+    cells.write_string(sbt_row(i, "<c r=\"A\{i}\" t=\"s\" s=\"1\"><v>0</v></c>"))
+  }
+  let book = op_package([
+    ("xl/workbook.xml", "<workbook " + op_ns + "><sheets><sheet name=\"One\" r:id=\"rId1\"/></sheets></workbook>"),
+    ("xl/_rels/workbook.xml.rels", "<Relationships><Relationship Id=\"rId1\" Type=\"w\" Target=\"worksheets/sheet1.xml\"/></Relationships>"),
+    ("xl/styles.xml", "<styleSheet>" + sbt_style("&quot;No. &quot;@") + "</styleSheet>"),
+    ("xl/sharedStrings.xml", "<sst><si><t>seven</t></si></sst>"),
+    ("xl/worksheets/sheet1.xml", "<worksheet><sheetData>" + cells.to_string() + "</sheetData></worksheet>"),
+  ])
+  let g = sbt_read(book, cells=10 * 64 + 3 * 73)[0]
+  debug_assert(g.rows.length() == 10 && g.rows[0][0] == "No. seven" && g.rows[2][0] == "No. seven" && g.rows[3][0] == "seven" && g.rows[9][0] == "seven" && !g.cut, "\{g.rows[2][0]}, then \{g.rows[3][0]}")
+}
+
+test "P-623 a workbook let go of is read no further: not its next row, its next string, its next link" {
+  let rows = StringBuilder()
+  let strings = StringBuilder()
+  let links = StringBuilder()
+  for i in 1..<401 {
+    rows.write_string(sbt_row(i, if i == 400 { "<c r=\"A\{i}\" t=\"s\"><v>399</v></c>" } else { osh_num("A\{i}", "\{i}") }))
+    strings.write_string("<si><t>s</t></si>")
+    links.write_string("<hyperlink ref=\"A\{i}\" r:id=\"rId1\"/>")
+  }
+  let book = op_package([
+    ("xl/workbook.xml", "<workbook " + op_ns + "><sheets><sheet name=\"One\" r:id=\"rId1\"/></sheets></workbook>"),
+    ("xl/_rels/workbook.xml.rels", "<Relationships><Relationship Id=\"rId1\" Type=\"w\" Target=\"worksheets/sheet1.xml\"/></Relationships>"),
+    ("xl/sharedStrings.xml", "<sst>" + strings.to_string() + "</sst>"),
+    ("xl/worksheets/sheet1.xml", "<worksheet " + op_ns + "><sheetData>" + rows.to_string() + "</sheetData><hyperlinks>" + links.to_string() + "</hyperlinks></worksheet>"),
+  ])
+  // (how often a whole reading asks, and that one let go of at each of its thirds ends there: asked no more than its few
+  // steps out need)
+  let asked = signals::ref_new(0)
+  let read = fn(most : Int) -> Bool {
+    asked.v = 0
+    match zip::ZipReader::open(book) {
+      Ok(z) => read_sheets(z, fn() { asked.v = asked.v + 1; asked.v > most }, sheet_rows_max, sheet_cols_max, false) is Some(_)
+      Err(_) => false
+    }
+  }
+  debug_assert(read(1000000), "read whole")
+  let whole = asked.v
+  debug_assert(whole > 1200, "asked at each row, link and string: \{whole}")
+  for at in [100, 600, 1000] {
+    debug_assert(!read(at) && asked.v < at + 12, "let go of at \{at}: asked \{asked.v} times")
+  }
+}
+
+test "P-623 a workbook of more than 1,000 sheets is not read; one of 1,000 is" {
+  let of = fn(n : Int) -> OfficeDoc {
+    let names = StringBuilder()
+    for i in 0..<n {
+      names.write_string("<sheet name=\"S\{i}\" r:id=\"rId1\"/>")
+    }
+    read_office("many.xlsx", op_package([
+      ("xl/workbook.xml", "<workbook " + op_ns + "><sheets>" + names.to_string() + "</sheets></workbook>"),
+      ("xl/_rels/workbook.xml.rels", "<Relationships><Relationship Id=\"rId1\" Type=\"w\" Target=\"worksheets/sheet1.xml\"/></Relationships>"),
+      ("xl/worksheets/sheet1.xml", "<worksheet><sheetData><row><c><v>1</v></c></row></sheetData></worksheet>"),
+    ]))
+  }
+  debug_assert(match of(1000) { OfficeDoc::SheetDoc(s) => s.length() == 1000 && s[999].rows[0][0] == "1"; _ => false }, "1,000")
+  debug_assert(of(1001) == OfficeDoc::OfficeUnread(msg("file_preview_failed")), "1,001")
+}
+
+test "P-623 columns of no width under a merged cell share its words' width; the cells after it show" {
+  let t = osh_open(osh_book([("One", "", "<cols><col min=\"1\" max=\"2\" width=\"0.01\"/></cols><sheetData>" + sbt_row(1, osh_text("A1", "merged words") + osh_text("C1", "after") + osh_text("D1", "last")) + sbt_row(2, osh_text("C2", "below")) + "</sheetData><mergeCells><mergeCell ref=\"A1:B1\"/></mergeCells>")]))
+  let over = osh_cell(t, "merged words")
+  let after = osh_cell(t, "after")
+  debug_assert(over.2 > 30.0 && osh_near(after.0, over.0 + over.2), "C1 after it: \{after.0}, \{over.0} + \{over.2}")
+  debug_assert(osh_near(osh_cell(t, "last").0, after.0 + 64.0) && osh_near(osh_cell(t, "below").0, after.0), "D1 and C2")
+  t.dispose()
+}
+
+test "P-623 what a workbook writes as `_x000D_` is the character it stands for" {
+  let g = osh_one("<sheetData>" + sbt_row(1, osh_text("A1", "a_x000D__x000A_b") + osh_text("B1", "_x0041_BC") + osh_text("C1", "_x005F_x000D_") + osh_text("D1", "_xD83D__xDE00_!") + osh_text("E1", "_xD83D_!") + osh_text("F1", "_x00G1_ _x41_ x_") + "<c r=\"G1\" t=\"str\"><v>_x0042_</v></c>" + osh_num("H1", "2", s=1)) + "</sheetData>", styles=sbt_style("0_x0078_"))
+  let r = g.rows[0]
+  debug_assert(r[0] == "a\nb" && r[1] == "ABC" && r[2] == "_x000D_" && r[3] == "😀!" && r[4] == "\u{FFFD}!" && r[5] == "_x00G1_ _x41_ x_" && r[6] == "B" && r[7] == "2x", r.join(" | "))
+  debug_assert(book_words("_x0043_ell") == "Cell", "a sheet's name")
+  let shared = osh_sheets(op_package([
+    ("xl/workbook.xml", "<workbook " + op_ns + "><sheets><sheet name=\"One\" r:id=\"rId1\"/></sheets></workbook>"),
+    ("xl/_rels/workbook.xml.rels", "<Relationships><Relationship Id=\"rId1\" Type=\"w\" Target=\"worksheets/sheet1.xml\"/></Relationships>"),
+    ("xl/sharedStrings.xml", "<sst><si><t>a_x000A_b</t></si><si><r><t>_x0041_</t></r><r><t>BC</t></r></si></sst>"),
+    ("xl/worksheets/sheet1.xml", "<worksheet><sheetData>" + sbt_row(1, "<c r=\"A1\" t=\"s\"><v>0</v></c><c r=\"B1\" t=\"s\"><v>1</v></c>") + "</sheetData></worksheet>"),
+  ]))[0].rows[0]
+  debug_assert(shared[0] == "a\nb" && shared[1] == "ABC", "in the strings cells share too: " + shared.join(" | "))
+}
+
+test "P-623 a cell's link is one by its scheme at its very start, opened as a browser has it" {
+  let cases : Array[(String, Option[String])] = [
+    ("https://example.com/a", Some("https://example.com/a")),
+    ("HTTP://example.com", Some("HTTP://example.com")),
+    ("mailto:lin@example.com", Some("mailto:lin@example.com")),
+    (" https://example.com", None),
+    ("https://example.com/a b", Some("https://example.com/a%20b")),
+    ("https://example.com/a ", Some("https://example.com/a")),
+    ("http://", Some("http://")),
+    ("https://example.com/a\nb", Some("https://example.com/ab")),
+    ("javascript:alert(1)", None),
+    ("file:///a", None),
+    ("httpss://a", None),
+    ("", None),
+  ]
+  for c in cases {
+    debug_assert(sheet_link(c.0) == c.1, "'\{c.0}': \{sheet_link(c.0).unwrap_or("none")}")
+  }
+  let g = osh_one("<sheetData>" + sbt_row(1, osh_text("A1", "a") + osh_text("B1", "b")) + "</sheetData><hyperlinks><hyperlink ref=\"A1\" r:id=\"rId9\" location=\"x y\"/><hyperlink ref=\"B1\" r:id=\"rId8\"/></hyperlinks>", links=[("rId9", "https://example.com/p q"), ("rId8", " https://example.com")])
+  debug_assert(g.links == [(0, "https://example.com/p%20q#x%20y")], "\{g.links.length()} links")
+}
+
+test "P-623 a sheet's links are no more than its cells and what there is room for; an address past 8,192 bytes is no link" {
+  let sheet = fn(links : String) -> (String, String, String) { ("S", "", "<sheetData>" + sbt_row(1, osh_text("A1", "a")) + "</sheetData><hyperlinks>" + links + "</hyperlinks>") }
+  let all = "<hyperlink ref=\"A1:AX500\" r:id=\"ok\"/>"
+  let to = "https://example.com/"
+  let long = to + sbt_again("a", 8192 - to.length())
+  let one = fn(url : String) -> Int { osh_sheets(osh_book([sheet("<hyperlink ref=\"A1\" r:id=\"ok\"/>")], links=[("ok", url)]))[0].links.length() }
+  debug_assert(one(long) == 1 && one(long + "a") == 0, "8,192 and one more")
+  let asked = signals::ref_new(0)
+  let book = osh_book([sheet(sbt_again(all, 300))], links=[("ok", to)])
+  let got = match zip::ZipReader::open(book) {
+    Ok(z) => read_sheets(z, fn() { asked.v = asked.v + 1; false }, sheet_rows_max, sheet_cols_max, false).unwrap_or([])
+    Err(_) => []
+  }
+  // (each of the 300 is asked about as it is read, and none gone through once every cell has one)
+  debug_assert(got.length() == 1 && got[0].links.length() == 25000 && asked.v < 330, "\{asked.v} times")
+  // (a sheet's links end where the room for its workbook does)
+  let few = sbt_read(osh_book([sheet("<hyperlink ref=\"A1\" r:id=\"ok\"/><hyperlink ref=\"A2\" r:id=\"ok\"/><hyperlink ref=\"A3\" r:id=\"ok\"/>")], links=[("ok", to)]), cells=65 + 85)
+  debug_assert(few[0].links.length() == 2, "room for two: \{few[0].links.length()}")
+}

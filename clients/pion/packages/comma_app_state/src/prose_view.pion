@@ -41,6 +41,20 @@ pub struct PageCell {
   align : String
   from : Int
   to : Int
+  // Whether it, or its row, came (1) or went (-1) from one version to the other (`diff_of`).
+  diff : Int
+}
+
+///|
+/// The ground of a block a comparison of two versions marks whole, on one row of it: how many of the rings around the row
+/// are outside it, whether it is a list's item, whether it came (or went), and whether the row is its first and its last.
+#derive(Eq)
+pub struct PageWash {
+  rings : Int
+  item : Bool
+  added : Bool
+  opens : Bool
+  closes : Bool
 }
 
 ///|
@@ -68,6 +82,7 @@ pub struct PageRow {
   mut shape : String
   mut cells : Array[Array[PageCell]]
   mut lines : Array[PageLine]
+  mut wash : Option[PageWash]
   // Told as its joint, its numbers or its shape changes.
   told : signals::Signal[Int]
 }
@@ -110,12 +125,15 @@ struct RawRow {
   // (its lines among all of them)
   from : Int
   to : Int
+  mut wash : Option[PageWash]
 }
 
 struct PageWalk {
   lines : Array[RawLine]
   rows : Array[RawRow]
   mut top : Int
+  // (the block marked whole its rows are in now)
+  mut wash : Option[PageWash]
 }
 
 // --- The rows of a document --------------------------------------------------------------------------------------
@@ -140,7 +158,31 @@ fn rings_closed(rings : Array[PageRing]) -> Array[PageRing] {
   out
 }
 
+// (the rows `make` makes of `n`, on one ground where a comparison marks it whole; `rings` are outside it)
+fn PageWalk::washed(self : PageWalk, n : PmNode, rings : Int, make : () -> Unit) -> Unit {
+  let how = diff_of(n.marks)
+  if how == 0 || self.wash is Some(_) {
+    make()
+    return
+  }
+  let from = self.rows.length()
+  self.wash = Some(PageWash::{ rings, item: n.kind == PmKind::PmItem, added: how > 0, opens: false, closes: false })
+  make()
+  self.wash = None
+  let to = self.rows.length() - 1
+  for i in from..<(to + 1) {
+    match self.rows[i].wash {
+      Some(w) => self.rows[i].wash = Some(PageWash::{ ..w, opens: i == from, closes: i == to })
+      None => ()
+    }
+  }
+}
+
 fn PageWalk::kid(self : PageWalk, k : PmNode, at : Int, joint : PageJoint, rings : Array[PageRing]) -> Unit {
+  self.washed(k, rings.length(), fn() { self.kid_rows(k, at, joint, rings) })
+}
+
+fn PageWalk::kid_rows(self : PageWalk, k : PmNode, at : Int, joint : PageJoint, rings : Array[PageRing]) -> Unit {
   match k.kind {
     PmKind::PmQuote => {
       let inner = rings.copy()
@@ -159,7 +201,7 @@ fn PageWalk::kid(self : PageWalk, k : PmNode, at : Int, joint : PageJoint, rings
         let task = item.kind == PmKind::PmTask
         inner.push(PageRing::{ kind: if task { PmKind::PmTasks } else { k.kind }, opens: true, number: if task { item.num } else if k.kind == PmKind::PmNumbers { k.num + i } else { 0 }, level })
         let j = if i == 0 { joint } else { joint_of(Some(k.kids[i - 1]), item, k.kind, false, self.ends_in_rule()) }
-        self.kids(item, pos + 1, j, inner)
+        self.washed(item, inner.length(), fn() { self.kids(item, pos + 1, j, inner) })
         pos += item.node_size()
       }
     }
@@ -182,14 +224,15 @@ fn PageWalk::kid(self : PageWalk, k : PmNode, at : Int, joint : PageJoint, rings
             q += block.node_size()
           }
           let b = self.lines.length() - from
-          line.push(PageCell::{ head: cell.kind == PmKind::PmHead, align: cell.word, from: a, to: b })
+          let diff = diff_of(cell.marks)
+          line.push(PageCell::{ head: cell.kind == PmKind::PmHead, align: cell.word, from: a, to: b, diff: if diff != 0 { diff } else { diff_of(row.marks) } })
           sb.write_string((if cell.kind == PmKind::PmHead { "h" } else { "c" }) + cell.word + "\{b - a}")
           p += cell.node_size()
         }
         cells.push(line)
         pos += row.node_size()
       }
-      self.rows.push(RawRow::{ node: k, rel: at, top: self.top, joint, rings, shape: sb.to_string(), cells, from, to: self.lines.length() })
+      self.rows.push(RawRow::{ node: k, rel: at, top: self.top, joint, rings, shape: sb.to_string(), cells, from, to: self.lines.length(), wash: self.wash })
     }
     _ => {
       let n = self.lines.length()
@@ -198,7 +241,7 @@ fn PageWalk::kid(self : PageWalk, k : PmNode, at : Int, joint : PageJoint, rings
       rings_shape(rings, sb)
       sb.write_string(match k.kind { PmKind::PmHeading => "h\{k.num}"; PmKind::PmCode => "c"; PmKind::PmRule => "r"; PmKind::PmRaw => "k"; _ => "p" })
       let joint = if k.kind == PmKind::PmRule { PageJoint::{ ..joint, rule_below: true } } else { joint }
-      self.rows.push(RawRow::{ node: k, rel: at, top: self.top, joint, rings, shape: sb.to_string(), cells: [], from: n, to: n + 1 })
+      self.rows.push(RawRow::{ node: k, rel: at, top: self.top, joint, rings, shape: sb.to_string(), cells: [], from: n, to: n + 1, wash: self.wash })
     }
   }
 }
@@ -254,7 +297,7 @@ pub fn PageView::update(self : PageView, doc : PmNode, maps : Array[Array[(Int, 
     tail += 1
   }
   self.doc = doc
-  let walk = PageWalk::{ lines: [], rows: [], top: 0 }
+  let walk = PageWalk::{ lines: [], rows: [], top: 0, wash: None }
   let tops : Array[PageTop] = []
   let mut pos = 0
   let ends_in_rule = fn(i : Int) -> Bool {
@@ -348,7 +391,7 @@ pub fn PageView::update(self : PageView, doc : PmNode, maps : Array[Array[(Int, 
       None => {
         moved = true
         let key = if raw.cells.length() > 0 { self.name() } else { mine[0].key }
-        let r = PageRow::{ key, node: raw.node, top, rel: raw.rel, joint: raw.joint, rings: raw.rings, shape: raw.shape, cells: raw.cells, lines: mine, told: signals::signal(0) }
+        let r = PageRow::{ key, node: raw.node, top, rel: raw.rel, joint: raw.joint, rings: raw.rings, shape: raw.shape, cells: raw.cells, lines: mine, wash: raw.wash, told: signals::signal(0) }
         self.rows.set(key, r)
         r
       }
@@ -357,7 +400,7 @@ pub fn PageView::update(self : PageView, doc : PmNode, maps : Array[Array[(Int, 
     if ri < was_rows.length() && was_rows[ri].key != r.key {
       moved = true
     }
-    let mut changed = r.joint != raw.joint || r.shape != raw.shape || r.rings != raw.rings || r.lines.length() != mine.length()
+    let mut changed = r.joint != raw.joint || r.shape != raw.shape || r.rings != raw.rings || r.wash != raw.wash || r.lines.length() != mine.length()
     // (a table's lines in another order: its rows moved)
     for i in 0..<mine.length() {
       changed = changed || r.lines[i].key != mine[i].key
@@ -370,6 +413,7 @@ pub fn PageView::update(self : PageView, doc : PmNode, maps : Array[Array[(Int, 
     r.shape = raw.shape
     r.cells = raw.cells
     r.lines = mine
+    r.wash = raw.wash
     for l in mine {
       l.row = r
     }
@@ -431,6 +475,7 @@ fn page_no_row() -> PageRow {
     shape: "",
     cells: [],
     lines: [],
+    wash: None,
     told: signals::signal(0),
   }
 }
@@ -545,6 +590,16 @@ fn PageView::top_at(self : PageView, pos : Int) -> Int {
     if self.tops[mid].at <= pos { lo = mid } else { hi = mid - 1 }
   }
   lo
+}
+
+///|
+/// The names of the rows of the page's block that holds a place of the document.
+pub fn PageView::block_rows(self : PageView, pos : Int) -> Array[String] {
+  let out : Array[String] = []
+  if self.tops.length() > 0 {
+    for r in self.tops[self.top_at(pos)].rows { out.push(r.key) }
+  }
+  out
 }
 
 ///|

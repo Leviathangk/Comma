@@ -1,0 +1,507 @@
+// The conversations kept on the device and shown nowhere, kept current from their Groups' change feeds
+// (kept_follow.pion; persist.test.ts), through `FakeHost`: the server's scripted answers and streams, the test clock.
+
+import "comma_protocol"
+import "json"
+
+fn kf_feed(group : String) -> String {
+  "/v1/comma/groups/" + group + "/conversations/events?changes=1"
+}
+
+fn kf_path(group : String, conv : String) -> String {
+  "/v1/comma/groups/" + group + "/conversations/" + conv
+}
+
+// (Lin signed in, with workspaces ws_1..ws_n of Groups g_1..g_n, ws_1 worked in, on a device that kept `kept`)
+fn kf_host(n : Int, kept~ : Array[(String, String)] = []) -> FakeHost {
+  let h = FakeHost::new(test_host_info())
+  for e in kept { h.store.set(e.0, e.1) }
+  h.start()
+  h.cmd(CoreCmd::RequestEmailCode("lin@example.com"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\"}"), "login asked")
+  h.cmd(CoreCmd::VerifyEmailCode("123456"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/verify", 200, lv_session("s_1", "bearer-1")), "verify asked")
+  debug_assert(h.respond("GET", "/v1/comma/me/profile", 200, LV_PROFILE), "profile asked")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, kf_workspaces(n)), "workspaces asked")
+  debug_assert(h.respond("POST", "/v1/comma/me/bootstrap", 200, LV_BOOTSTRAP), "bootstrap asked")
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 200, "{\"data\":[]}"), "task list asked")
+  h
+}
+
+fn kf_workspaces(n : Int) -> String {
+  let rows : Array[String] = []
+  for i in 1..<(n + 1) {
+    let s = i.to_string()
+    rows.push("{\"group_id\":\"g_" + s + "\",\"id\":\"ws_" + s + "\",\"name\":\"Workspace " + s + "\",\"status\":\"ready\"}")
+  }
+  "{\"data\":[" + rows.join(",") + "]}"
+}
+
+fn kf_kept_by(h : FakeHost) -> Array[(String, String)] {
+  let kept : Array[(String, String)] = []
+  for k in h.store.keys() { if h.store.get(k) is Some(v) { kept.push((k, v)) } }
+  kept
+}
+
+// (what `f` asks of the core itself, outside an input, carried out)
+fn kf_do(h : FakeHost, f : (Core) -> Unit) -> Unit {
+  h.core.out = []
+  f(h.core)
+  let asked = h.core.out
+  h.core.out = []
+  for e in asked { h.run(e) }
+  h.pump()
+}
+
+// (a Task kept with one message, m1, read with the validator rev1)
+fn kf_task(h : FakeHost, group : String, conv : String) -> Unit {
+  let v = match comma_protocol::parse_body(("{\"messages\":[" + nt_router("m1", 1, "Report") + "],\"ranges\":[[1,1]],\"title\":\"Project\",\"status\":\"active\",\"activity\":\"\",\"updated\":42.0,\"review\":0,\"etag\":\"rev1\",\"run\":null,\"origin\":null}").to_bytes()) { Some(v) => v; None => panic() }
+  kf_do(h, fn(c : Core) {
+    c.save_snapshot(c.task_key(group, conv), Some(v))
+    c.kept_sync()
+  })
+}
+
+fn kf_host_with(tasks : Array[String]) -> FakeHost {
+  let h = kf_host(1)
+  for t in tasks { kf_task(h, "g_1", t) }
+  debug_assert(h.stream_accept(kf_feed("g_1"), 200, ""), "the Group's feed open")
+  h
+}
+
+fn kf_said(h : FakeHost, conv : String, change : String, group~ : String = "g_1", feed~ : String = "g_1") -> Unit {
+  debug_assert(h.stream_push(kf_feed(feed), "event: conversation_changed\ndata: {\"type\":\"conversation_changed\",\"group_id\":\"" + group + "\",\"conversation_id\":\"" + conv + "\",\"kind\":\"agent_task\",\"change\":\"" + change + "\",\"version\":\"v\"}\n\n"), "fed")
+}
+
+fn kf_resync(h : FakeHost, group : String) -> Unit {
+  debug_assert(h.stream_push(kf_feed(group), "event: conversation_changes_resync_required\ndata: {\"type\":\"conversation_changes_resync_required\",\"group_id\":\"" + group + "\",\"version\":\"v\"}\n\n"), "fed")
+}
+
+fn kf_answer(conv : String, after : Int, rows : Array[String], more~ : String = "", kind~ : String = "agent_task") -> String {
+  "{\"group_id\":\"g_1\",\"id\":\"" + conv + "\",\"kind\":\"" + kind + "\",\"status\":\"active\",\"title\":\"Renamed\",\"updated_at\":43,\"after_seq\":" + after.to_string() + ",\"message_count\":" + (after + rows.length()).to_string() + ",\"messages\":[" + rows.join(",") + "]" + more + "}"
+}
+
+// (the messages kept of a Task, "none" where nothing is)
+fn kf_kept(h : FakeHost, group : String, conv : String) -> String {
+  match h.core.snapshot(h.core.task_key(group, conv), touch=false) {
+    Some(v) => {
+      let ids : Array[String] = []
+      for m in kept_messages(v.get("messages")) { ids.push(m.message_id) }
+      ids.join(",")
+    }
+    None => "none"
+  }
+}
+
+fn kf_feeds(h : FakeHost) -> Array[String] {
+  let out : Array[String] = []
+  for id in h.streams.keys() {
+    if h.streams.get(id) is Some(p) && p.contains("changes=1") { out.push(p) }
+  }
+  out
+}
+
+// (the reads asked for and not answered yet)
+fn kf_asked(h : FakeHost) -> Array[Int] {
+  let ids : Array[Int] = []
+  for r in h.waiting() { if r.req.method == "GET" && r.req.path.contains("?after_seq=") { ids.push(r.id) } }
+  ids
+}
+
+fn kf_reading(h : FakeHost) -> Int { kf_asked(h).length() }
+
+fn kf_reads(h : FakeHost, conv : String) -> Int {
+  lv_count(h, "GET", kf_path("g_1", conv) + "?after_seq=")
+}
+
+// (nothing of these is left running: no stream, read or wait)
+fn kf_idle(h : FakeHost) -> Bool {
+  let k = h.core.kept_follow
+  for id in h.core.timers.keys() { if h.core.timers.get(id) is Some(Timer::KeptFollow) { return false } }
+  kf_feeds(h).length() == 0 && kf_reading(h) == 0 && k.feeds.length() == 0 && k.flights.length() == 0 && k.queue.length() == 0 && k.timer == -1
+}
+
+test "kept: a Task no window shows is read on from what is kept as it changes, and a restart shows it" {
+  let h = kf_host_with(["t1", "t2"])
+  let order = fn(x : FakeHost) {
+    let keys : Array[String] = []
+    for s in x.core.snapshot_slots() { keys.push(s.0) }
+    keys
+  }
+  let before = order(h)
+  debug_assert(kf_feeds(h).length() == 1, "one feed for the Group")
+  kf_said(h, "t1", "message")
+  let at = kf_path("g_1", "t1") + "?after_seq=1"
+  debug_assert(kf_reads(h, "t2") == 0 && mx_header(h, "GET", at, "if-none-match") == "rev1", "it alone, from its newest message, with its validator")
+  debug_assert(h.respond_with("GET", at, 200, [("ETag", "rev2")], kf_answer("t1", 1, [nt_router("m2", 2, "More")])), "read")
+  debug_assert(kf_kept(h, "g_1", "t1") == "m1,m2" && kf_kept(h, "g_1", "t2") == "m1", kf_kept(h, "g_1", "t1"))
+  debug_assert(order(h) == before && h.core.open_chats().length() == 0, "no more lately used than it was, and shown nowhere")
+  let r = kf_host(1, kept=kf_kept_by(h))
+  r.cmd(.OpenTaskIn("g_1", "t1"))
+  debug_assert(rl_ids(r, "t1") == ["m1", "m2"] && r.core.chat_title("t1") == "Renamed", "shown before the network")
+  debug_assert(mx_header(r, "GET", kf_path("g_1", "t1") + "?after_seq=2", "if-none-match") == "rev2", "and gone on from there")
+}
+
+test "kept: a feed opening reads the Group's kept ones again; unchanged or unreadable answers leave what is kept" {
+  for answer in [(304, ""), (500, "{\"error\":{\"code\":\"internal\"}}"), (200, "[]"), (200, kf_answer("another", 1, [nt_router("m2", 2, "More")])), (200, kf_answer("t1", 1, [nt_router("m2", 2, "More")], kind="user_chat")), (200, "{\"group_id\":\"g_1\",\"id\":\"t1\",\"kind\":\"agent_task\",\"status\":\"active\",\"title\":\"\",\"message_count\":0,\"messages\":[]}")] {
+    let h = kf_host_with(["t1", "t2"])
+    let held = fn() { match h.core.snapshot(h.core.task_key("g_1", "t1"), touch=false) { Some(v) => comma_protocol::encode(v); None => "none" } }
+    let before = held()
+    kf_resync(h, "g_1")
+    debug_assert(kf_reads(h, "t1") == 1 && kf_reads(h, "t2") == 1, "both read")
+    debug_assert(h.respond("GET", kf_path("g_1", "t1"), answer.0, answer.1), "answered")
+    debug_assert(held() == before, "\{answer.0}: \{held()}")
+    h.advance(20000L)
+    debug_assert(kf_reads(h, "t1") == 1 && kf_feeds(h).length() == 1, "no read again by itself")
+  }
+}
+
+test "kept: one that changes all the time is read once in 5 s, the last change never missed" {
+  let h = kf_host_with(["t1"])
+  for _ in 0..<20 { kf_said(h, "t1", "message") }
+  debug_assert(kf_reads(h, "t1") == 1, "one read at a time")
+  debug_assert(h.respond("GET", kf_path("g_1", "t1"), 200, kf_answer("t1", 1, [nt_router("m2", 2, "More")])), "read")
+  for _ in 0..<20 { kf_said(h, "t1", "upsert"); h.advance(100L) }
+  h.advance(2999L)
+  debug_assert(kf_reads(h, "t1") == 1, "not before 5 s")
+  h.advance(1L)
+  debug_assert(kf_reads(h, "t1") == 2 && h.respond("GET", kf_path("g_1", "t1") + "?after_seq=2", 200, kf_answer("t1", 2, [nt_router("m3", 3, "Last")])), "then once")
+  debug_assert(kf_kept(h, "g_1", "t1") == "m1,m2,m3", kf_kept(h, "g_1", "t1"))
+  h.advance(60000L)
+  debug_assert(kf_reads(h, "t1") == 2 && h.core.kept_follow.timer == -1, "and no more")
+}
+
+test "kept: a read slower than 5 s is not asked for again beside itself" {
+  let h = kf_host_with(["t1"])
+  kf_said(h, "t1", "message")
+  h.advance(6000L)
+  kf_said(h, "t1", "message")
+  debug_assert(kf_reads(h, "t1") == 1, "still the one")
+  debug_assert(h.respond("GET", kf_path("g_1", "t1"), 304, "") && kf_reads(h, "t1") == 2, "again as it ends")
+}
+
+test "kept: a Task read for the first time is followed from then on" {
+  let h = kf_host(1)
+  debug_assert(kf_feeds(h).length() == 0, "nothing kept, nothing followed")
+  h.cmd(.OpenTaskIn("g_1", "t1"))
+  debug_assert(h.respond("GET", kf_path("g_1", "t1"), 200, ahead_detail("t1")) && kf_feeds(h) == [kf_feed("g_1")], "followed")
+}
+
+test "kept: two reads at once and eight feeds, whatever is kept" {
+  let h = kf_host(10)
+  for i in 1..<11 { kf_task(h, "g_" + i.to_string(), "t" + i.to_string()) }
+  let feeds = kf_feeds(h)
+  debug_assert(feeds.length() == 8 && feeds.contains(kf_feed("g_1")) && feeds.contains(kf_feed("g_10")) && !feeds.contains(kf_feed("g_2")), "the workspace worked in and the last kept: " + feeds.join(" "))
+  let one = kf_host_with(["a", "b", "c", "d", "e"])
+  kf_resync(one, "g_1")
+  for left in [5, 4, 3, 2, 1] {
+    debug_assert(kf_reading(one) == (if left > 2 { 2 } else { left }), "\{left} left: \{kf_reading(one)}")
+    let asked = kf_asked(one)
+    one.answer_id(asked[0], 304, [], "".to_bytes())
+  }
+  debug_assert(kf_reading(one) == 0 && kf_reads(one, "a") + kf_reads(one, "b") + kf_reads(one, "c") + kf_reads(one, "d") + kf_reads(one, "e") == 5, "each read once")
+}
+
+test "kept: one shown keeps itself current; let go, it is read again" {
+  let h = kf_host_with(["t1"])
+  h.cmd(.OpenTaskIn("g_1", "t1"))
+  debug_assert(h.respond("GET", kf_path("g_1", "t1"), 304, ""), "its own read")
+  let n = kf_reads(h, "t1")
+  kf_said(h, "t1", "message")
+  h.advance(6000L)
+  debug_assert(kf_reads(h, "t1") == n, "not read a second time")
+  h.cmd(.CloseChat("t1"))
+  h.advance(31000L)
+  let after = kf_reads(h, "t1")
+  kf_said(h, "t1", "message")
+  debug_assert(kf_reads(h, "t1") == after + 1, "read once no view holds it")
+  debug_assert(h.respond("GET", kf_path("g_1", "t1") + "?after_seq=1", 200, kf_answer("t1", 1, [nt_router("m2", 2, "More")])), "read")
+  debug_assert(kf_kept(h, "g_1", "t1") == "m1,m2", "kept")
+  h.cmd(.OpenTaskIn("g_1", "t1"))
+  debug_assert(rl_ids(h, "t1") == ["m1", "m2"], "and shown as it opens")
+}
+
+test "kept: a deleted conversation is let go with its draft and unsent messages, and its feed with the last of them" {
+  let h = kf_host_with(["t1", "t2"])
+  for t in ["t1", "t2"] {
+    kf_do(h, fn(c : Core) { c.put_kept("draft:" + t, comma_protocol::jstr("later")) })
+    kf_do(h, fn(c : Core) { c.put_kept("sends:" + t, json::Json::Array([])) })
+  }
+  kf_said(h, "t1", "message")
+  let late = match h.find("GET", kf_path("g_1", "t1")) { Some(r) => r.id; None => -1 }
+  kf_said(h, "t1", "delete")
+  debug_assert(kf_reading(h) == 0 && kf_kept(h, "g_1", "t1") == "none" && kf_kept(h, "g_1", "t2") == "m1", "it alone, its read too")
+  h.answer_id(late, 200, [], kf_answer("t1", 1, [nt_router("m2", 2, "More")]).to_bytes())
+  debug_assert(kf_kept(h, "g_1", "t1") == "none", "a late answer brings nothing back")
+  for k in h.store.keys() { debug_assert(!k.ends_with(":t1"), "left: " + k) }
+  debug_assert(h.store.get("acct:u_1:draft:t2").is_some() && kf_feeds(h).length() == 1, "the other's stays")
+  kf_said(h, "t2", "delete")
+  debug_assert(kf_idle(h), "nothing kept, nothing followed")
+}
+
+test "kept: one refused or archived is let go, its draft kept; a Group refused lets go of all of its own" {
+  for answer in [(403, "{\"error\":{\"code\":\"forbidden\"}}"), (404, "{\"error\":{\"code\":\"not_found\"}}"), (200, kf_answer("t1", 1, [], more=",\"archived_at\":44"))] {
+    let h = kf_host_with(["t1", "t2"])
+    kf_do(h, fn(c : Core) { c.put_kept("draft:t1", comma_protocol::jstr("later")) })
+    kf_said(h, "t1", "upsert")
+    debug_assert(h.respond("GET", kf_path("g_1", "t1"), answer.0, answer.1), "answered")
+    debug_assert(kf_kept(h, "g_1", "t1") == "none" && kf_kept(h, "g_1", "t2") == "m1" && h.store.get("acct:u_1:draft:t1").is_some(), "\{answer.0}")
+  }
+  for status in [403, 404] {
+    let h = kf_host(2)
+    kf_task(h, "g_1", "t1")
+    kf_task(h, "g_2", "t2")
+    debug_assert(h.stream_accept(kf_feed("g_2"), status, "{}"), "refused")
+    debug_assert(kf_kept(h, "g_2", "t2") == "none" && kf_kept(h, "g_1", "t1") == "m1", "its own alone")
+    h.advance(60000L)
+    debug_assert(kf_feeds(h) == [kf_feed("g_1")], "and not asked again")
+  }
+}
+
+test "kept: a feed that ends, fails or says what is not read is opened again after longer waits, till one stays" {
+  let h = kf_host(1)
+  kf_task(h, "g_1", "t1")
+  let waits = [1000L, 2000L, 4000L, 8000L, 15000L, 15000L]
+  for i, wait in waits {
+    if i % 3 == 0 {
+      debug_assert(h.stream_accept(kf_feed("g_1"), 200, "") && h.stream_end(kf_feed("g_1"), None), "ended")
+    } else if i % 3 == 1 {
+      debug_assert(h.stream_accept(kf_feed("g_1"), 503, "{}"), "failed")
+    } else {
+      debug_assert(h.stream_accept(kf_feed("g_1"), 200, "") && h.stream_push(kf_feed("g_1"), "data: {\"type\":\"other\"}\n\n"), "unread")
+    }
+    h.advance(wait - 1L)
+    debug_assert(kf_feeds(h).length() == 0, "not before \{wait} ms")
+    h.advance(1L)
+    debug_assert(kf_feeds(h).length() == 1, "open after \{wait} ms")
+  }
+  debug_assert(h.stream_accept(kf_feed("g_1"), 200, ""), "open")
+  h.advance(30000L)
+  debug_assert(h.stream_end(kf_feed("g_1"), None), "ended after a while")
+  h.advance(1000L)
+  debug_assert(kf_feeds(h).length() == 1, "the waits start over")
+}
+
+test "kept: signing out and a refused session leave no stream, read or wait, wherever each was" {
+  let stages : Array[(String, (FakeHost) -> Unit)] = [
+    ("following", fn(_h : FakeHost) -> Unit { () }),
+    ("reading", fn(h : FakeHost) -> Unit { kf_said(h, "t1", "message") }),
+    ("waiting to read", fn(h : FakeHost) -> Unit {
+      kf_said(h, "t1", "message")
+      debug_assert(h.respond("GET", kf_path("g_1", "t1"), 304, ""), "read")
+      kf_said(h, "t1", "message")
+      debug_assert(h.core.kept_follow.timer >= 0, "waits")
+    }),
+    ("waiting to open", fn(h : FakeHost) -> Unit { debug_assert(h.stream_end(kf_feed("g_1"), None), "ended") }),
+  ]
+  for stage in stages {
+    for how in ["sign out", "refused"] {
+      let h = kf_host_with(["t1"])
+      (stage.1)(h)
+      let late = match h.find("GET", kf_path("g_1", "t1")) { Some(r) => r.id; None => -1 }
+      if how == "sign out" {
+        h.cmd(.SignOut)
+      } else {
+        kf_do(h, fn(c : Core) { c.request_workspaces() })
+        debug_assert(h.respond("GET", "/v1/comma/workspaces", 401, "{\"error\":\"unauthorized\"}"), "refused")
+      }
+      debug_assert(h.core.lease().is_none() && kf_idle(h), "\{stage.0}, \{how}")
+      if late >= 0 { h.answer_id(late, 200, [], kf_answer("t1", 1, [nt_router("m2", 2, "More")]).to_bytes()) }
+      h.advance(60000L)
+      debug_assert(kf_idle(h), "\{stage.0}, \{how}: nor later")
+    }
+  }
+}
+
+test "kept: a 401 on the feed or on a read ends the session" {
+  let h = kf_host(1)
+  kf_task(h, "g_1", "t1")
+  debug_assert(h.stream_accept(kf_feed("g_1"), 401, "{\"error\":\"unauthorized\"}") && phase(h) == "signed_out" && kf_idle(h), "the feed's")
+  let r = kf_host_with(["t1"])
+  kf_said(r, "t1", "message")
+  debug_assert(r.respond("GET", kf_path("g_1", "t1"), 401, "{\"error\":\"unauthorized\"}") && phase(r) == "signed_out" && kf_idle(r), "a read's")
+}
+
+test "kept: only the account's own Groups are followed, and only while they are" {
+  let h = kf_host(2)
+  kf_task(h, "g_host", "t9")
+  debug_assert(kf_feeds(h).length() == 0, "another's Group is not asked for")
+  kf_task(h, "g_2", "t2")
+  debug_assert(h.stream_accept(kf_feed("g_2"), 200, ""), "its own is")
+  // (what its feed says of a Task hosted in the other's)
+  kf_said(h, "t9", "message", group="g_host", feed="g_2")
+  debug_assert(lv_count(h, "GET", "/v1/comma/collaborations/g_host/t9") + lv_count(h, "GET", kf_path("g_host", "t9")) == 1, "read where it is hosted")
+  // (one not kept, and one of the same name elsewhere)
+  kf_said(h, "t7", "message", group="g_2", feed="g_2")
+  kf_said(h, "t2", "delete", group="g_1", feed="g_2")
+  debug_assert(lv_count(h, "GET", kf_path("g_2", "t7")) == 0 && kf_kept(h, "g_2", "t2") == "m1", "neither asked for nor let go")
+  kf_do(h, fn(c : Core) { c.request_workspaces() })
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, kf_workspaces(1)), "ws_2 left")
+  debug_assert(kf_feeds(h).length() == 0 && h.core.kept_follow.feeds.length() == 0, "followed no more")
+}
+
+test "kept: a main chat's folded answers read in the background answer its questions as it opens" {
+  let h = signed_in_host()
+  let ev_path = qa_main_chat(h)
+  let _ = h.stream_push(ev_path, qa_snap([qa_q("q1", 1)], []))
+  let r = FakeHost::new(test_host_info())
+  for e in kf_kept_by(h) { r.store.set(e.0, e.1) }
+  r.seed_credential("bearer-1", "s_1", "u_1", "lin@example.com")
+  r.start()
+  debug_assert(r.stream_accept(kf_feed(GROUP), 200, ""), "a chat's Group is followed too")
+  kf_said(r, CONV, "message")
+  let q = qa_last(r, "/" + CONV + "?")
+  debug_assert(q.contains("after_seq=1"), "read on: " + q)
+  debug_assert(r.respond("GET", kf_path(GROUP, CONV) + "?", 200, kf_answer(CONV, 1, [qa_ans("a1", 2, "q1", "q1"), qa_q("q3", 3)], kind="user_chat")), "read")
+  let s = qa_restart(r, true, drop=[])
+  debug_assert(qa_card(s, "q1") == "answered:c1" && qa_card(s, "q3") == "open", "q1 \{qa_card(s, "q1")}, q3 \{qa_card(s, "q3")}")
+  kf_said(r, CONV, "delete")
+  for k in r.store.keys() { debug_assert(!k.ends_with(":" + CONV), "left: " + k) }
+  debug_assert(kf_idle(r), "followed no more")
+}
+
+test "kept: a chat kept before its questions' deciders were is not read on from" {
+  let r = kf_main_chat(":chat_qd:")
+  kf_said(r, CONV, "message")
+  debug_assert(!qa_any(r, "after_seq="), "read whole as it opens instead")
+}
+
+test "kept: the chats kept are bounded, the one kept longest ago let go first" {
+  let h = kf_host(1)
+  for i in 0..<(KEPT_CHATS_MAX + 2) {
+    let id = "c" + i.to_string()
+    kf_do(h, fn(c : Core) { c.put_kept("chat:" + id, json::Json::Array([])) })
+    kf_do(h, fn(c : Core) { c.remember_kept_chat("g_1", id) })
+  }
+  kf_do(h, fn(c : Core) {
+    c.remember_kept_chat("g_1", "c2")
+    c.remember_kept_chat("g_1", "new")
+  })
+  let chats = h.core.kept_chats()
+  debug_assert(chats.length() == KEPT_CHATS_MAX && chats[0].1 == "new" && chats[1].1 == "c2", "\{chats.length()}")
+  debug_assert(h.store.get("acct:u_1:chat:c3").is_none() && h.store.get("acct:u_1:chat:c2").is_some() && h.store.get("acct:u_1:chat:c4").is_some(), "its rows with it")
+}
+
+test "kept: switched to another account, nothing of the first is followed; switched back, it is again" {
+  let h = pb_host()
+  kf_task(h, "g_1", "t1")
+  debug_assert(h.stream_accept(kf_feed("g_1"), 200, ""), "followed")
+  kf_said(h, "t1", "message")
+  let late = match h.find("GET", kf_path("g_1", "t1")) { Some(r) => r.id; None => -1 }
+  h.cmd(CoreCmd::Extra(ExtraCmd::AddAccount))
+  debug_assert(late >= 0 && kf_idle(h), "set aside")
+  pb_signed_in(h, "u_2", "kai@example.com", "bearer-2")
+  h.answer_id(late, 200, [], kf_answer("t1", 1, [nt_router("m2", 2, "More")]).to_bytes())
+  h.advance(60000L)
+  debug_assert(pb_email(h) == "kai@example.com" && kf_idle(h) && kf_kept(h, "g_1", "t1") == "none", "the second keeps nothing of the first's")
+  h.cmd(CoreCmd::Extra(ExtraCmd::SwitchAccount("u_1")))
+  debug_assert(pb_email(h) == "lin@example.com" && kf_feeds(h) == [kf_feed("g_1")] && kf_kept(h, "g_1", "t1") == "m1", "followed again, as it was kept")
+}
+
+test "kept: a guest's conversations are not followed" {
+  let g = cs2_guest_host()
+  cs2_guest_sign_in(g, "g_r", "44444444-4444-4444-8444-444444444450")
+  kf_do(g, fn(c : Core) {
+    c.remember_kept_chat("g_1", "c1")
+    c.kept_sync()
+  })
+  debug_assert(g.core.kept_chats().length() == 1 && kf_feeds(g).length() == 0, "one kept, no feed")
+}
+
+test "kept: a resync reads its own Group's alone" {
+  let h = kf_host(2)
+  kf_task(h, "g_1", "t1")
+  kf_task(h, "g_2", "t2")
+  debug_assert(h.stream_accept(kf_feed("g_1"), 200, ""), "open")
+  kf_resync(h, "g_1")
+  debug_assert(kf_reads(h, "t1") == 1 && lv_count(h, "GET", kf_path("g_2", "t2")) == 0, "g_1's")
+}
+
+test "kept: what came before a frame that does not read is still read; a frame not JSON ends the feed too" {
+  let changed = "data: {\"type\":\"conversation_changed\",\"group_id\":\"g_1\",\"conversation_id\":\"t1\",\"kind\":\"agent_task\",\"change\":\"CHANGE\",\"version\":\"v\"}\n\n"
+  for bad in ["data: {\"type\":\"other\"}\n\n", "data: {not json\n\n"] {
+    let h = kf_host_with(["t1"])
+    debug_assert(h.stream_push(kf_feed("g_1"), changed.replace("CHANGE", "message") + bad), "fed")
+    debug_assert(kf_reads(h, "t1") == 1 && kf_feeds(h).length() == 0, "read, the feed over")
+    h.advance(1000L)
+    debug_assert(kf_feeds(h).length() == 1, "opened again")
+    // (the last kept let go, then the same: no feed is left to wait for)
+    let g = kf_host_with(["t1"])
+    debug_assert(g.stream_push(kf_feed("g_1"), changed.replace("CHANGE", "delete") + bad) && kf_idle(g), "nothing left waiting")
+  }
+}
+
+test "kept: one with a message on its way is left alone" {
+  let h = kf_host_with(["t1"])
+  h.cmd(.OpenTaskIn("g_1", "t1"))
+  debug_assert(h.respond("GET", kf_path("g_1", "t1"), 304, ""), "its own read")
+  h.cmd(CoreCmd::SetComposer("t1", "never taken"))
+  h.cmd(CoreCmd::Send("t1"))
+  h.cmd(.CloseChat("t1"))
+  h.advance(31000L)
+  debug_assert(match h.core.chats.get("t1") { Some(c) => !chat_held(c) && c.sends.length() == 1; None => false }, "let go, the message still its own")
+  let n = kf_reads(h, "t1")
+  kf_said(h, "t1", "message")
+  debug_assert(kf_reads(h, "t1") == n, "not read")
+}
+
+test "kept: one in memory whose transcript is not the server's is read on from what the store keeps" {
+  let h = kf_host_with(["t1"])
+  h.cmd(.OpenTaskIn("g_1", "t1"))
+  debug_assert(h.respond("GET", kf_path("g_1", "t1"), 304, ""), "its own read")
+  h.cmd(.CloseChat("t1"))
+  h.advance(31000L)
+  match h.core.chats.get("t1") {
+    Some(c) => {
+      c.canonical = false
+      c.messages = []
+      c.coverage = []
+    }
+    None => debug_assert(false, "in memory")
+  }
+  let n = kf_reads(h, "t1")
+  kf_said(h, "t1", "message")
+  debug_assert(kf_reads(h, "t1") == n + 1 && h.has_request("GET", kf_path("g_1", "t1") + "?after_seq=1"), "from m1")
+}
+
+test "kept: a Task gone while it is shown is followed no more" {
+  let h = kf_host_with(["t1"])
+  h.cmd(.OpenTaskIn("g_1", "t1"))
+  debug_assert(h.respond("GET", kf_path("g_1", "t1"), 304, ""), "read")
+  kf_do(h, fn(c : Core) { c.forget_task_snapshot("g_1", "t1") })
+  debug_assert(kf_feeds(h).length() == 0 && h.core.kept_follow.feeds.length() == 0, "its feed over")
+}
+
+// (a restart of a device that kept a main chat with question q1, its keys holding `drop` lost, its feed open)
+fn kf_main_chat(drop : String) -> FakeHost {
+  let h = signed_in_host()
+  let ev_path = qa_main_chat(h)
+  let _ = h.stream_push(ev_path, qa_snap([qa_q("q1", 1)], []))
+  let r = FakeHost::new(test_host_info())
+  for e in kf_kept_by(h) { if drop == "" || !e.0.contains(drop) { r.store.set(e.0, e.1) } }
+  r.seed_credential("bearer-1", "s_1", "u_1", "lin@example.com")
+  r.start()
+  debug_assert(r.stream_accept(kf_feed(GROUP), 200, ""), "followed")
+  r
+}
+
+test "kept: a chat kept before its scope was is not read on from" {
+  let r = kf_main_chat(":chat_scope:")
+  kf_said(r, CONV, "message")
+  debug_assert(!qa_any(r, "after_seq="), "read whole as it opens instead")
+}
+
+test "kept: folded answers after a gap decide nothing: what lies between may have" {
+  let r = kf_main_chat("")
+  kf_said(r, CONV, "message")
+  debug_assert(r.respond("GET", kf_path(GROUP, CONV) + "?", 200, kf_answer(CONV, 1, [qa_ans("a5", 5, "q1", "q1"), qa_q("q6", 6)], kind="user_chat")), "read, 2 to 4 missed")
+  let s = qa_restart(r, true, drop=[])
+  debug_assert(!qa_card(s, "q1").starts_with("answered"), "q1 " + qa_card(s, "q1"))
+}
+
+test "kept: a chat shown is not let go for the bound" {
+  let h = nt_home([nt_router("m1", 1, "Hello")])
+  debug_assert(h.core.kept_chats().length() == 1 && h.store.get("acct:u_1:chat:r_1").is_some(), "Home kept, shown")
+  for i in 0..<(KEPT_CHATS_MAX + 2) { kf_do(h, fn(c : Core) { c.remember_kept_chat("g_1", "c" + i.to_string()) }) }
+  debug_assert(h.store.get("acct:u_1:chat:r_1").is_some() && h.core.kept_item("g_1", "r_1").is_some(), "still kept")
+}

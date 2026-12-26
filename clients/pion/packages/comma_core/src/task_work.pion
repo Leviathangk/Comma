@@ -18,6 +18,7 @@
 // only where its file's size changed or this client wrote it; the latest 32 ends told; a Task's history keeps only its
 // latest read's answer and reads one earlier page at a time.
 
+import "comma_board"
 import "comma_protocol"
 import "comma_workspace"
 import "json"
@@ -64,6 +65,16 @@ pub enum TaskWorkCmd {
   StopLink(String, String)
   // A proactive message the person used (the message, `copied` or `link_opened`: verification_codes.pion).
   ProactiveUsed(String, String)
+  // Whiteboard CRUD, attachment pinning, crop upload, and per-edit AI worker tasks.
+  LoadBoard(String)
+  SaveBoard(String, String, String, String)
+  PinBoardFile(String, String, String, Int)
+  // (board, placeholder node, client_request_id, the Task, action, source node, source file path, source title)
+  BoardImageOp(String, String, String, String, String, String, String, String)
+  UploadBoardFile(String, String, ImmArray[Byte])
+  UploadBoardFileStream(String, String, String, ImmArray[Byte])
+  NormalizeBoardMedia(String, String, String, String, String, ImmArray[Byte])
+  ExportBoardVideo(String, String, String, String, String, Int, Int, Bool, Double)
 }
 
 enum WorkReq {
@@ -96,6 +107,14 @@ enum WorkReq {
   Stored(String)
   // (workspace, ticket, key)
   Link(String, Int, String)
+  WbLoad(String)
+  WbSave(String, String, String, Bool)
+  WbPin(String)
+  // (board, client_request_id)
+  WbImageOp(String, String)
+  WbUpload(String)
+  WbNormalize(String)
+  WbVideoExport(String, String)
 }
 
 ///|
@@ -1086,6 +1105,19 @@ fn Core::on_task_work_cmd(self : Core, cmd : TaskWorkCmd) -> Unit {
   }
   let ws = self.work.workspace
   if ws == "" {
+    match cmd {
+      // (nowhere to read it from: known as none at once, never a wait nothing ends; asked for again it is read)
+      TaskWorkCmd::ReadLink(href, source, _) => {
+        let key = link_key(href, source)
+        self.work.links_live.set(key, (href, source))
+        self.work.links.set(key, LinkTabState::LinkMissing)
+        self.work.links_expires.set(key, self.now)
+        self.work.links_kept = touch_kept(self.work.links_kept, key)
+        self.evict_links()
+        self.bump_work()
+      }
+      _ => ()
+    }
     return
   }
   match cmd {
@@ -1217,6 +1249,112 @@ fn Core::on_task_work_cmd(self : Core, cmd : TaskWorkCmd) -> Unit {
       self.start_link_read(ws, key, href, source)
     }
     TaskWorkCmd::StopLink(_, _) => ()
+    TaskWorkCmd::LoadBoard(board_id) => {
+      let group = self.current_group()
+      if group == "" || !self.work_request("GET", comma_protocol::whiteboard_path(group, board_id), None, WorkReq::WbLoad(board_id)) {
+        self.work_done("wb_load", "", board_id, false, code="signed_out")
+      }
+    }
+    TaskWorkCmd::SaveBoard(board_id, revision, board_json, base_json) => {
+      let group = self.current_group()
+      let body = match comma_board::decode_board(board_json) {
+        Ok(doc) => Some(comma_protocol::whiteboard_put_body(doc))
+        Err(_) => None
+      }
+      // SSOT v2: PUT MUST always carry If-Match ("none" for atomic create, "<64-hex-revision>" for atomic CAS).
+      let if_match = if revision != "" { "\"" + revision + "\"" } else { "\"none\"" }
+      let extra : Array[(String, String)] = [("If-Match", if_match)]
+      if group == "" || body is None || !self.work_request("PUT", comma_protocol::whiteboard_path(group, board_id), body, WorkReq::WbSave(board_id, board_json, base_json, false), extra~) {
+        self.work_done("wb_save", "", board_id, false, code="signed_out")
+      }
+    }
+    TaskWorkCmd::PinBoardFile(pin_key, task, message, index) => {
+      let group = self.work_group(task)
+      if group == "" || !self.work_request("POST", comma_protocol::workspace_file_path(group, task, message, index), Some(comma_protocol::jobj([])), WorkReq::WbPin(pin_key)) {
+        self.work_done("wb_pin", task, pin_key, false, code="signed_out")
+      }
+    }
+    TaskWorkCmd::BoardImageOp(board_id, _node_id, client_request_id, task_conversation_id, action, source_node_id, source_file_path, source_title) => {
+      let body = comma_protocol::whiteboard_image_op_body(comma_protocol::WhiteboardImageOpBody::{
+        client_request_id,
+        task_conversation_id,
+        action,
+        source_node_id,
+        source_file_path,
+        source_title,
+      })
+      // (an image model's turn: far longer than a plain request's)
+      if ws == "" || !self.work_request("POST", comma_protocol::whiteboard_image_ops_path(ws, board_id), Some(body), WorkReq::WbImageOp(board_id, client_request_id), timeout=comma_protocol::WHITEBOARD_IMAGE_OP_TIMEOUT_MS) {
+        self.work_done("wb_image_op", board_id, client_request_id, false, code="signed_out")
+      }
+    }
+    TaskWorkCmd::UploadBoardFile(upload_key, filename, data) => {
+      let group = self.current_group()
+      match self.lease() {
+        Some(lease) if group != "" && data.length() > 0 => {
+          let boundary = "----comma-wb-" + self.random_id("up")
+          let body = multipart_file(boundary, filename, data)
+          let id = self.fresh_id()
+          let headers = self.base_headers()
+          headers.push(("content-type", "multipart/form-data; boundary=" + boundary))
+          let timeout = comma_protocol::REQUEST_TIMEOUT_MS + (body.length() / 32768 + 1).to_int64() * 1000L
+          self.pending.set(id, Pending::Work(self.lease_gen(), WorkReq::WbUpload(upload_key)))
+          let t = self.set_timer(Timer::RequestTimeout(id), timeout)
+          self.timeouts.set(id, t)
+          self.emit(Effect::Http(id, HttpRequest::{ method: "POST", path: group_files_path(group), headers, body: Some(body.to_string()), lease: Some(lease), credential: None }, timeout))
+        }
+        _ => self.work_done("wb_upload", "", upload_key, false, code="signed_out")
+      }
+    }
+    TaskWorkCmd::UploadBoardFileStream(upload_key, filename, mime_type, data) => {
+      let group = self.current_group()
+      match self.lease() {
+        Some(lease) if group != "" && data.length() > 0 => {
+          let raw = Bytes::new(data.length())
+          for i in 0..<data.length() { raw[i] = data[i] }
+          let id = self.fresh_id()
+          let headers = self.base_headers()
+          headers.push(("content-type", if mime_type != "" { mime_type } else { "application/octet-stream" }))
+          let timeout = comma_protocol::REQUEST_TIMEOUT_MS + (raw.length() / 32768 + 1).to_int64() * 1000L
+          self.pending.set(id, Pending::Work(self.lease_gen(), WorkReq::WbUpload(upload_key)))
+          let t = self.set_timer(Timer::RequestTimeout(id), timeout)
+          self.timeouts.set(id, t)
+          self.emit(Effect::Http(id, HttpRequest::{ method: "PUT", path: comma_protocol::group_files_stream_path(group, filename, raw.length().to_int64()), headers, body: Some(raw.to_string()), lease: Some(lease), credential: None }, timeout))
+        }
+        _ => self.work_done("wb_upload", "", upload_key, false, code="signed_out")
+      }
+    }
+    TaskWorkCmd::NormalizeBoardMedia(upload_key, board_id, task_conversation_id, filename, mime_type, data) => {
+      match self.lease() {
+        Some(lease) if ws != "" && data.length() > 0 => {
+          let raw = Bytes::new(data.length())
+          for i in 0..<data.length() { raw[i] = data[i] }
+          let id = self.fresh_id()
+          let headers = self.base_headers()
+          headers.push(("content-type", if mime_type != "" { mime_type } else { "image/heic" }))
+          let timeout = comma_protocol::REQUEST_TIMEOUT_MS + 60000L
+          self.pending.set(id, Pending::Work(self.lease_gen(), WorkReq::WbNormalize(upload_key)))
+          let t = self.set_timer(Timer::RequestTimeout(id), timeout)
+          self.timeouts.set(id, t)
+          self.emit(Effect::Http(id, HttpRequest::{ method: "POST", path: comma_protocol::whiteboard_media_normalize_path(ws, board_id, task_conversation_id, filename), headers, body: Some(raw.to_string()), lease: Some(lease), credential: None }, timeout))
+        }
+        _ => self.work_done("wb_upload", "", upload_key, false, code="signed_out")
+      }
+    }
+    TaskWorkCmd::ExportBoardVideo(export_key, board_id, task_conversation_id, source_file_path, source_title, trim_start_ms, trim_end_ms, muted, playback_rate) => {
+      let body = comma_protocol::whiteboard_video_export_body(comma_protocol::WhiteboardVideoExportBody::{
+        task_conversation_id,
+        source_file_path,
+        source_title,
+        trim_start_ms,
+        trim_end_ms,
+        muted,
+        playback_rate,
+      })
+      if ws == "" || !self.work_request("POST", comma_protocol::whiteboard_video_export_path(ws, board_id), Some(body), WorkReq::WbVideoExport(board_id, export_key), timeout=comma_protocol::WHITEBOARD_VIDEO_EXPORT_TIMEOUT_MS) {
+        self.work_done("wb_video_export", board_id, export_key, false, code="signed_out")
+      }
+    }
   }
 }
 
@@ -1636,5 +1774,132 @@ fn Core::on_work_http(self : Core, gen : Int, req : WorkReq, r : HttpResult, tim
         put(LinkTabState::LinkMissing, if e.status == Some(404) { LINK_MISSING_KEEP_MS } else { 0L })
       })
     }
+    WorkReq::WbLoad(board_id) => {
+      let fail = fn(e : comma_protocol::ApiError) { refused("wb_load", "", board_id, e) }
+      let etag = wb_http_etag(r)
+      done(fn(v : json::Json) {
+        match comma_protocol::decode_whiteboard_doc_reply(v, etag) {
+          Ok((doc, rev)) => self.work_done("wb_load", "", board_id, true, says=[("board", comma_board::encode_board(doc)), ("revision", rev)])
+          Err(_) => fail(bad)
+        }
+      }, fail)
+    }
+    WorkReq::WbSave(board_id, local_json, base_json, retried) => {
+      let fail = fn(e : comma_protocol::ApiError) {
+        if !retried && e.status == Some(412) {
+          match r {
+            HttpResult::Answered(_, headers, body) =>
+              match comma_protocol::parse_body(body) {
+                Some(v) =>
+                  match (comma_protocol::decode_whiteboard_doc_reply(v, wb_header_etag(headers)), comma_board::decode_board(local_json), comma_board::decode_board(base_json)) {
+                    (Ok((remote_doc, remote_rev)), Ok(local_doc), Ok(base_doc)) => {
+                      let merged = comma_board::merge_boards(base_doc, local_doc, remote_doc)
+                      let merged_json = comma_board::encode_board(merged)
+                      let if_match = if remote_rev != "" { "\"" + remote_rev + "\"" } else { "\"none\"" }
+                      let extra = [("If-Match", if_match)]
+                      let group = self.current_group()
+                      if group != "" && self.work_request("PUT", comma_protocol::whiteboard_path(group, board_id), Some(comma_protocol::whiteboard_put_body(merged)), WorkReq::WbSave(board_id, merged_json, comma_board::encode_board(remote_doc), true), extra~) {
+                        return
+                      }
+                    }
+                    _ => ()
+                  }
+                None => ()
+              }
+            _ => ()
+          }
+        }
+        refused("wb_save", "", board_id, e)
+      }
+      let etag = wb_http_etag(r)
+      done(fn(v : json::Json) {
+        match comma_protocol::decode_whiteboard_doc_reply(v, etag) {
+          Ok((doc, rev)) => self.work_done("wb_save", "", board_id, true, says=[("board", comma_board::encode_board(doc)), ("revision", rev)])
+          Err(_) => fail(bad)
+        }
+      }, fail)
+    }
+    WorkReq::WbPin(pin_key) => {
+      let fail = fn(e : comma_protocol::ApiError) { refused("wb_pin", "", pin_key, e) }
+      done(fn(v : json::Json) {
+        match (v.get_str("path"), v.get_str("name")) {
+          (Some(p), Some(n)) => self.work_done("wb_pin", "", pin_key, true, says=[("path", p), ("name", n)])
+          (Some(p), None) => self.work_done("wb_pin", "", pin_key, true, says=[("path", p), ("name", "")])
+          _ => fail(bad)
+        }
+      }, fail)
+    }
+    WorkReq::WbImageOp(board_id, req_id) => {
+      let fail = fn(e : comma_protocol::ApiError) { refused("wb_image_op", board_id, req_id, e) }
+      done(fn(v : json::Json) {
+        match comma_protocol::decode_whiteboard_image_op_reply(v) {
+          Ok(rep) => self.work_done("wb_image_op", board_id, req_id, true, says=[("file_path", rep.file_path), ("mime_type", rep.mime_type), ("name", rep.name), ("source_node_id", rep.source_node_id)])
+          Err(_) => fail(bad)
+        }
+      }, fail)
+    }
+    WorkReq::WbUpload(upload_key) => {
+      let fail = fn(e : comma_protocol::ApiError) { refused("wb_upload", "", upload_key, e) }
+      done(fn(v : json::Json) {
+        match v.get_str("path") {
+          Some(p) if p != "" => self.work_done("wb_upload", "", upload_key, true, says=[("path", p)])
+          _ =>
+            match v.get_str("file_path") {
+              Some(p) if p != "" => self.work_done("wb_upload", "", upload_key, true, says=[("path", p)])
+              _ => fail(bad)
+            }
+        }
+      }, fail)
+    }
+    WorkReq::WbNormalize(upload_key) => {
+      let fail = fn(e : comma_protocol::ApiError) { refused("wb_upload", "", upload_key, e) }
+      done(fn(v : json::Json) {
+        match comma_protocol::decode_whiteboard_media_normalize_reply(v) {
+          Ok(rep) =>
+            self.work_done("wb_upload", "", upload_key, true, says=[
+              ("path", rep.file_path),
+              ("mime_type", rep.mime_type),
+              ("natural_w", rep.natural_w.to_string()),
+              ("natural_h", rep.natural_h.to_string()),
+            ])
+          Err(_) => fail(bad)
+        }
+      }, fail)
+    }
+    WorkReq::WbVideoExport(board_id, export_key) => {
+      let fail = fn(e : comma_protocol::ApiError) { refused("wb_video_export", board_id, export_key, e) }
+      done(fn(v : json::Json) {
+        match comma_protocol::decode_whiteboard_video_export_reply(v) {
+          Ok(rep) =>
+            self.work_done("wb_video_export", board_id, export_key, true, says=[
+              ("file_path", rep.file_path),
+              ("mime_type", rep.mime_type),
+              ("duration_ms", rep.duration_ms.to_string()),
+            ])
+          Err(_) => fail(bad)
+        }
+      }, fail)
+    }
+  }
+}
+
+fn wb_header_etag(headers : Array[(String, String)]) -> String {
+  for h in headers {
+    if h.0 == "etag" || h.0 == "ETag" || h.0 == "Etag" || h.0 == "ETAG" {
+      let mut v = h.1.trim(" \t\r\n").to_string()
+      if v.starts_with("W/") { v = v.slice(2, v.length()).to_string() }
+      if v.length() >= 2 && v.starts_with("\"") && v.ends_with("\"") {
+        v = v.slice(1, v.length() - 1).to_string()
+      }
+      return v
+    }
+  }
+  ""
+}
+
+fn wb_http_etag(r : HttpResult) -> String {
+  match r {
+    HttpResult::Answered(_, headers, _) => wb_header_etag(headers)
+    _ => ""
   }
 }

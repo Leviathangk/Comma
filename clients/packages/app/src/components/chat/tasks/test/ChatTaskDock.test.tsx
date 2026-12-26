@@ -254,4 +254,42 @@ describe("ChatTaskDock beside Router threads", () => {
     });
     expect(dock.revealMessage).not.toHaveBeenCalled();
   });
+
+  it("dismisses skipBehavior=dismiss questions via onDismissQuestion and leaves decide questions non-dismissible", async () => {
+    const onDismissQuestion = vi.fn();
+    const dismissibleQ = (messageId: string, prompt: string): ChatQuestionPart => ({
+      ...question(messageId, prompt),
+      skipBehavior: "dismiss",
+    });
+    const messages = [
+      chatMessage("u1", "user", "Check updates"),
+      chatMessage("q_decide", "assistant", "Pick region", {
+        parts: [question("q_decide", "Pick region")],
+      }),
+      chatMessage("q_1", "assistant", "Need follow-up?", {
+        parts: [dismissibleQ("q_1", "Need follow-up?")],
+      }),
+      chatMessage("q_2", "assistant", "Is this yours?", {
+        parts: [dismissibleQ("q_2", "Is this yours?")],
+      }),
+    ];
+    const dock = renderDock({ messages, onDismissQuestion });
+
+    // Newest card leads the focus strip and exposes Dismiss.
+    await userEvent.click(
+      await screen.findByTestId("chat-dock-card-dismiss-question:q_2")
+    );
+    expect(onDismissQuestion).toHaveBeenCalledExactlyOnceWith("q_2");
+    expect(dock.openReplyThread).not.toHaveBeenCalled();
+    expect(dock.revealMessage).not.toHaveBeenCalled();
+    onDismissQuestion.mockClear();
+
+    // Opening the popover lets the user dismiss all dismissible questions while skipping the decide question.
+    await userEvent.click(screen.getByTestId("chat-dock-attention-toggle"));
+    expect(
+      screen.queryByTestId("chat-dock-card-row-dismiss-question:q_decide")
+    ).toBeNull();
+    await userEvent.click(screen.getByTestId("chat-dock-attention-dismiss-all"));
+    expect(onDismissQuestion.mock.calls).toEqual([["q_2"], ["q_1"]]);
+  });
 });

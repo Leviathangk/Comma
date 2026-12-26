@@ -116,6 +116,7 @@ void *comma_pac_proxies(const char *target, const char *script, int32_t timeout_
 #else
 #include <CFNetwork/CFNetwork.h>
 #include <stdio.h>
+#include <time.h>
 
 typedef struct {
     CFArrayRef proxies;
@@ -154,6 +155,13 @@ static CFURLRef pac_detected(CFURLRef target) {
     return found ? found : url_of("http://wpad/wpad.dat");
 }
 
+// `n`, what snprintf said of the room from `*at` to `cap`, taken: whether all of it is there.
+static int pac_put(size_t *at, size_t cap, int n) {
+    if (n < 0 || (size_t)n >= cap - *at) return 0;
+    *at += (size_t)n;
+    return 1;
+}
+
 // CFNetwork's answer as a proxy script writes it ("PROXY a:8080;SOCKS5 b:1080;DIRECT"), malloc'ed. Its HTTPS proxy is
 // the one HTTPS tunnels through with CONNECT, not one spoken to over TLS.
 static char *pac_text(CFArrayRef list, int64_t *out_len) {
@@ -167,7 +175,7 @@ static char *pac_text(CFArrayRef list, int64_t *out_len) {
         CFTypeRef type = CFDictionaryGetValue(p, kCFProxyTypeKey);
         if (!type) continue;
         if (CFEqual(type, kCFProxyTypeNone)) {
-            at += (size_t)snprintf(out + at, cap - at, "DIRECT;");
+            if (!pac_put(&at, cap, snprintf(out + at, cap - at, "DIRECT;"))) { free(out); return NULL; }
             continue;
         }
         const char *kind = CFEqual(type, kCFProxyTypeSOCKS) ? "SOCKS5" : (CFEqual(type, kCFProxyTypeHTTP) || CFEqual(type, kCFProxyTypeHTTPS)) ? "PROXY" : NULL;
@@ -178,11 +186,21 @@ static char *pac_text(CFArrayRef list, int64_t *out_len) {
         int n = 0;
         if (port && CFGetTypeID(port) == CFNumberGetTypeID()) CFNumberGetValue((CFNumberRef)port, kCFNumberIntType, &n);
         int bare6 = strchr(name, ':') != NULL && name[0] != '[';
-        at += (size_t)snprintf(out + at, cap - at, "%s %s%s%s", kind, bare6 ? "[" : "", name, bare6 ? "]" : "");
-        at += (size_t)(n > 0 ? snprintf(out + at, cap - at, ":%d;", n) : snprintf(out + at, cap - at, ";"));
+        if (!pac_put(&at, cap, snprintf(out + at, cap - at, "%s %s%s%s", kind, bare6 ? "[" : "", name, bare6 ? "]" : "")) ||
+            !pac_put(&at, cap, n > 0 ? snprintf(out + at, cap - at, ":%d;", n) : snprintf(out + at, cap - at, ";"))) {
+            free(out);
+            return NULL;
+        }
     }
     *out_len = (int64_t)at;
     return out;
+}
+
+// (a clock nobody sets: the wall clock put back would hold the asker past its time)
+static double pac_now(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec + (double)t.tv_nsec / 1e9;
 }
 
 // Runs the proxy script at `script` ("" for the one the network names) for `target` on this thread's run loop, in a
@@ -190,7 +208,7 @@ static char *pac_text(CFArrayRef list, int64_t *out_len) {
 void *comma_pac_proxies(const char *target, const char *script, int32_t timeout_ms, int64_t *out_len) {
     *out_len = -1;
     if (timeout_ms <= 0) return NULL;
-    CFAbsoluteTime until = CFAbsoluteTimeGetCurrent() + timeout_ms / 1000.0;
+    double until = pac_now() + timeout_ms / 1000.0;
     CFURLRef url = url_of(target);
     CFURLRef at = url ? (script[0] ? url_of(script) : pac_detected(url)) : NULL;
     char *out = NULL;
@@ -202,7 +220,7 @@ void *comma_pac_proxies(const char *target, const char *script, int32_t timeout_
             CFStringRef mode = CFSTR("surf.comma.pac");
             CFRunLoopAddSource(CFRunLoopGetCurrent(), source, mode);
             while (!run.done) {
-                double left = until - CFAbsoluteTimeGetCurrent();
+                double left = until - pac_now();
                 if (left <= 0 || CFRunLoopRunInMode(mode, left, true) == kCFRunLoopRunFinished) break;
             }
             // (no answer comes once it is invalid: `run` may go)

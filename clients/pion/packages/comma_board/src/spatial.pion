@@ -1,0 +1,186 @@
+// O(k) 256px spatial hash grid, viewport culling, top-most node hit testing,
+// zoom-invariant 8x8 corner handle hit testing, and marquee rectangle intersection.
+
+///|
+pub let spatial_cell_size : Double = 256.0
+
+///|
+#derive(Eq)
+pub struct WorldRect {
+  pub x : Double
+  pub y : Double
+  pub w : Double
+  pub h : Double
+}
+
+///|
+pub fn WorldRect::from_points(x0 : Double, y0 : Double, x1 : Double, y1 : Double) -> WorldRect {
+  let lx = min_d(x0, x1)
+  let ty = min_d(y0, y1)
+  WorldRect::{ x: lx, y: ty, w: abs_d(x1 - x0), h: abs_d(y1 - y0) }
+}
+
+///|
+pub fn WorldRect::intersects(self : WorldRect, other : WorldRect) -> Bool {
+  self.x <= other.x + other.w &&
+  self.x + self.w >= other.x &&
+  self.y <= other.y + other.h &&
+  self.y + self.h >= other.y
+}
+
+///|
+#derive(Eq)
+pub enum CornerHandle {
+  TopLeft
+  TopRight
+  BottomRight
+  BottomLeft
+}
+
+///|
+pub struct SpatialGrid {
+  cell_size : Double
+  cells : Map[Int64, Array[Int]]
+}
+
+///|
+pub fn SpatialGrid::new(cell_size~ : Double = spatial_cell_size) -> SpatialGrid {
+  SpatialGrid::{ cell_size, cells: Map::new() }
+}
+
+fn cell_key(cx : Int, cy : Int) -> Int64 {
+  let ux = cx.to_int64() & 0xFFFFFFFFL
+  let uy = cy.to_int64() & 0xFFFFFFFFL
+  (ux << 32) | uy
+}
+
+fn cell_coord(v : Double, size : Double) -> Int {
+  (v / size).floor().to_int()
+}
+
+///|
+pub fn SpatialGrid::rebuild(self : SpatialGrid, nodes : Array[BoardNode]) -> Unit {
+  self.cells.clear()
+  for idx, n in nodes {
+    let x0 = cell_coord(n.x, self.cell_size)
+    let y0 = cell_coord(n.y, self.cell_size)
+    let x1 = cell_coord(n.x + n.w, self.cell_size)
+    let y1 = cell_coord(n.y + n.h, self.cell_size)
+    // Cap huge nodes to avoid flooding cells on pathological inputs.
+    let cx1 = if x1 - x0 > 64 { x0 + 64 } else { x1 }
+    let cy1 = if y1 - y0 > 64 { y0 + 64 } else { y1 }
+    let mut cy = y0
+    while cy <= cy1 {
+      let mut cx = x0
+      while cx <= cx1 {
+        let k = cell_key(cx, cy)
+        match self.cells.get(k) {
+          Some(bucket) => bucket.push(idx)
+          None => self.cells.set(k, [idx])
+        }
+        cx += 1
+      }
+      cy += 1
+    }
+  }
+}
+
+///|
+/// Returns unique node indices intersecting `rect` (O(k) over covered cells).
+pub fn SpatialGrid::query_indices(self : SpatialGrid, nodes : Array[BoardNode], rect : WorldRect) -> Array[Int] {
+  let out : Array[Int] = []
+  let seen : Map[Int, Bool] = Map::new()
+  let x0 = cell_coord(rect.x, self.cell_size)
+  let y0 = cell_coord(rect.y, self.cell_size)
+  let x1 = cell_coord(rect.x + rect.w, self.cell_size)
+  let y1 = cell_coord(rect.y + rect.h, self.cell_size)
+  // If viewport spans too many cells (extreme zoom-out), scan nodes directly in O(N).
+  let span_x = x1 - x0 + 1
+  let span_y = y1 - y0 + 1
+  if span_x <= 0 || span_y <= 0 || span_x > 128 || span_y > 128 || span_x * span_y > 4096 {
+    for idx, n in nodes {
+      if rect.intersects(WorldRect::{ x: n.x, y: n.y, w: n.w, h: n.h }) {
+        out.push(idx)
+      }
+    }
+    return out
+  }
+  let mut cy = y0
+  while cy <= y1 {
+    let mut cx = x0
+    while cx <= x1 {
+      match self.cells.get(cell_key(cx, cy)) {
+        Some(bucket) => {
+          for idx in bucket {
+            if !seen.contains(idx) && idx >= 0 && idx < nodes.length() {
+              seen.set(idx, true)
+              let n = nodes[idx]
+              if rect.intersects(WorldRect::{ x: n.x, y: n.y, w: n.w, h: n.h }) {
+                out.push(idx)
+              }
+            }
+          }
+        }
+        None => ()
+      }
+      cx += 1
+    }
+    cy += 1
+  }
+  out
+}
+
+///|
+/// Returns indices of visible nodes in ascending `z_index` order for painting.
+pub fn SpatialGrid::visible_sorted(self : SpatialGrid, nodes : Array[BoardNode], viewport : WorldRect) -> Array[Int] {
+  let hits = self.query_indices(nodes, viewport)
+  // Insertion sort (nearly sorted, small k in viewport).
+  for i in 1..<hits.length() {
+    let key = hits[i]
+    let kz = nodes[key].z_index
+    let mut j = i - 1
+    while j >= 0 && (nodes[hits[j]].z_index > kz || (nodes[hits[j]].z_index == kz && hits[j] > key)) {
+      hits[j + 1] = hits[j]
+      j -= 1
+    }
+    hits[j + 1] = key
+  }
+  hits
+}
+
+///|
+/// Top-most node index containing world point `(wx, wy)`.
+pub fn SpatialGrid::hit_top_node(self : SpatialGrid, nodes : Array[BoardNode], wx : Double, wy : Double) -> Option[Int] {
+  let probe = WorldRect::{ x: wx, y: wy, w: 0.0, h: 0.0 }
+  let hits = self.query_indices(nodes, probe)
+  let mut best : Option[Int] = None
+  let mut best_z = -2147483647
+  for idx in hits {
+    let n = nodes[idx]
+    if wx >= n.x && wx <= n.x + n.w && wy >= n.y && wy <= n.y + n.h {
+      if n.z_index >= best_z {
+        best_z = n.z_index
+        best = Some(idx)
+      }
+    }
+  }
+  best
+}
+
+///|
+/// Hit-tests the 4 zoom-invariant square corner handles of `rect` (8x8 screen px visual, 14x14 screen px hit target).
+pub fn hit_corner_handle(rect : WorldRect, wx : Double, wy : Double, zoom : Double) -> Option[CornerHandle] {
+  let half = 7.0 / max_d(zoom, board_min_zoom)
+  let corners : Array[(CornerHandle, Double, Double)] = [
+    (CornerHandle::TopLeft, rect.x, rect.y),
+    (CornerHandle::TopRight, rect.x + rect.w, rect.y),
+    (CornerHandle::BottomRight, rect.x + rect.w, rect.y + rect.h),
+    (CornerHandle::BottomLeft, rect.x, rect.y + rect.h),
+  ]
+  for c in corners {
+    if abs_d(wx - c.1) <= half && abs_d(wy - c.2) <= half {
+      return Some(c.0)
+    }
+  }
+  None
+}

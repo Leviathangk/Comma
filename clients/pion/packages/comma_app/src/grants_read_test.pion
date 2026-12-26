@@ -1,0 +1,139 @@
+// When the pages that show the system's grants have them read (useComputerUsePermissions.ts `active`,
+// systemPermissions.ts), and what follows an answer that takes its time: the onboarding's wait, Settings' rows.
+
+import "comma_app_state"
+import "comma_i18n"
+import "ui"
+import "view"
+
+fn grants_reads(fx : Array[comma_app_state::Effect]) -> Int {
+  let mut n = 0
+  for e in fx {
+    if e == comma_app_state::Effect::ReadHostPermissions {
+      n = n + 1
+    }
+  }
+  n
+}
+
+fn away_and_back(t : ui::Tester) -> Unit {
+  t.app_state(true, false)
+  t.run_for(500.0)
+  t.app_state(true, true)
+  t.run_for(200.0)
+}
+
+test "M-34 onboarding: the grants are read as the card comes up and at each return, waited for or not" {
+  let g = grant_card()
+  g.up.set(false)
+  g.t.run_for(300.0)
+  g.up.set(true)
+  g.t.run_for(300.0)
+  debug_assert(g.reads == 1, "as it comes up: \{g.reads}")
+  away_and_back(g.t)
+  debug_assert(g.reads == 2, "back in front: \{g.reads}")
+  g.t.app_state(false, false)
+  g.t.run_for(300.0)
+  g.t.app_state(true, false)
+  g.t.run_for(300.0)
+  debug_assert(g.reads == 3, "seen again: \{g.reads}")
+  g.up.set(false)
+  g.t.run_for(300.0)
+  away_and_back(g.t)
+  debug_assert(g.reads == 3, "put away: no more")
+  g.t.dispose()
+}
+
+test "M-34 onboarding: back in Comma, a row waits until the helper has answered" {
+  let g = grant_card()
+  g.allow(ax)
+  g.t.app_state(true, false)
+  g.t.run_for(500.0)
+  g.t.app_state(true, true)
+  g.says(comma_app_state::HostPermissions::{ ..grants_unasked, reading: true })
+  g.t.run_for(8000.0)
+  debug_assert(g.waits(), "the read is still under way")
+  g.says(comma_app_state::HostPermissions::{ ..grants_unasked, reading: true, microphone: comma_app_state::PermStatus::PermGranted })
+  debug_assert(g.waits(), "another grant told meanwhile answers nothing")
+  g.says(grants_unasked)
+  debug_assert(!g.waits() && g.offers(ax), "read, not given: Allow again")
+  // (given, told by the read)
+  g.allow(ax)
+  g.t.app_state(true, false)
+  g.t.run_for(500.0)
+  g.t.app_state(true, true)
+  g.says(comma_app_state::HostPermissions::{ ..grants_unasked, reading: true })
+  g.t.run_for(3000.0)
+  g.says(comma_app_state::HostPermissions::{ ..grants_unasked, accessibility: comma_app_state::PermStatus::PermGranted })
+  debug_assert(!g.waits() && g.allowed(), "given: Allowed")
+  // (one asked for while the read of an earlier return is under way waits for its own)
+  g.says(grants_unasked)
+  g.allow(ax)
+  g.t.app_state(true, false)
+  g.t.run_for(500.0)
+  g.t.app_state(true, true)
+  g.says(comma_app_state::HostPermissions::{ ..grants_unasked, reading: true })
+  g.t.run_for(2000.0)
+  g.allow(sr)
+  g.says(grants_unasked)
+  debug_assert(g.waits(), "the second window is still up")
+  g.t.dispose()
+}
+
+test "M-34 Settings: Permissions reads the grants while it is open, at each return" {
+  set_locale(comma_i18n::Locale::En)
+  let (m, t, fx) = opened(comma_app_state::SettingsTab::Permissions)
+  t.app_state(true, true)
+  t.run_for(200.0)
+  let first = grants_reads(fx)
+  debug_assert(first >= 1, "as it opens")
+  away_and_back(t)
+  debug_assert(grants_reads(fx) == first + 1, "back in front: \{grants_reads(fx)}")
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Notifications))
+  t.run_for(500.0)
+  let left = grants_reads(fx)
+  away_and_back(t)
+  debug_assert(grants_reads(fx) == left, "another page: no more")
+  t.dispose()
+}
+
+test "M-34 Settings: an Allow that opened nothing says so on its row until the next press" {
+  set_locale(comma_i18n::Locale::En)
+  let (m, t, fx) = opened(comma_app_state::SettingsTab::Permissions)
+  let yes = comma_app_state::PermStatus::PermGranted
+  m.act(comma_app_state::AppAction::HostPermissionsLoaded(comma_app_state::HostPermissions::{ ..comma_app_state::host_permissions_default, available: true, location: yes, notifications: yes, calendar: yes, camera: yes }))
+  t.run_for(200.0)
+  let failed = fn() { t.query(view::Role::Alert, label=msg("settings_permission_open_failed")) }
+  let answer = fn(id : String, opened : Bool) {
+    m.act(comma_app_state::AppAction::HostPermissionAsked(id, opened))
+    t.run_for(300.0)
+  }
+  // (one asked for elsewhere is not this page's to say)
+  answer("computerUse", false)
+  debug_assert(failed() is None, "not asked here")
+  let allow = fn(last : Bool) {
+    let all = t.all(view::Role::Button, label=msg("settings_permission_allow"))
+    debug_assert(all.length() == 2, "the microphone's and Computer Use's")
+    let r = all[if last { 1 } else { 0 }].rect
+    t.tap_once(r.0 + r.2 / 2.0, r.1 + r.3 / 2.0)
+    t.run_for(100.0)
+  }
+  allow(true)
+  debug_assert(fx.contains(comma_app_state::Effect::RequestHostPermission("computerUse")) && failed() is None, "asked for")
+  answer("computerUse", false)
+  match failed() {
+    Some(n) => {
+      let all = t.all(view::Role::Button, label=msg("settings_permission_allow"))
+      debug_assert(n.rect.1 > all[1].rect.1 && n.rect.1 > all[0].rect.1 + all[0].rect.3, "under its own row")
+    }
+    None => debug_assert(false, "said")
+  }
+  allow(true)
+  debug_assert(failed() is None, "pressed again: gone")
+  answer("computerUse", true)
+  debug_assert(failed() is None, "opened: nothing to say")
+  allow(false)
+  answer("microphone", false)
+  debug_assert(failed() is Some(_), "another row's too")
+  t.dispose()
+}

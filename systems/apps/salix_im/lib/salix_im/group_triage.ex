@@ -925,7 +925,7 @@ defmodule SalixIM.GroupTriage do
       "#{batch.provider} group messages in #{text(batch.chat_name)} (#{batch.chat_id}) that did not mention you, oldest first:"
 
     footer =
-      "Group triage handed these to you without replying. Follow the team-proactive skill to decide whether to #{router_handoff_choices(adapter)}; post only a new verified finding (never a placeholder or access request). Public silence is independent of updating shared team memory (knowledge.*).#{bot_note}"
+      "Group triage handed these to you without replying. Follow the team-proactive skill to decide whether to #{router_handoff_choices(adapter)} (never post an empty placeholder; if blocked with verified progress, follow team-proactive to ask the right internal owner). Public silence is independent of updating shared team memory (knowledge.*).#{bot_note}"
 
     budget = max(@max_prompt_bytes - byte_size(header) - byte_size(footer) - 3, 0)
     messages = router_content_messages(batch, adapter, connect, recent_context, budget)

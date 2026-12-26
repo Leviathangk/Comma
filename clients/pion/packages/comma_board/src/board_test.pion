@@ -1,0 +1,851 @@
+// Comprehensive deterministic tests for comma_board (pure 240Hz whiteboard kernel).
+
+fn sample_asset(path : String) -> BoardAsset {
+  BoardAsset::{
+    file_path: path,
+    mime_type: "image/png",
+    source_conversation_id: "cnv1_demo",
+    source_message_id: "msg_1",
+    source_attachment_index: 0,
+  }
+}
+
+fn sample_doc() -> BoardDoc {
+  let doc = BoardDoc::new("wb_01JTEST", "白板", "cnv1_demo", 1798218202000L)
+  let n1 = BoardNode::new_image("n_1", "斗篷外套-奶白色柔和版", 100.0, 100.0, 200.0, 200.0, 2048, 2048, 1, sample_asset("/uploads/aaaaaaaaaaaaaaaaaaaaaa-cloak.png"), 1798218202000L)
+  let n2 = BoardNode::new_image("n_2", "商品图B", 433.0, 100.0, 200.0, 200.0, 1024, 1024, 2, sample_asset("/uploads/bbbbbbbbbbbbbbbbbbbbbb-item.png"), 1798218202000L)
+  BoardDoc::{ ..doc, nodes: [n1, n2] }
+}
+
+test "cboard json v1 encode decode roundtrip and validation" {
+  let doc = sample_doc()
+  debug_assert(validate_board(doc) is Ok(_), "valid sample doc")
+  let encoded = encode_board(doc)
+  match decode_board(encoded) {
+    Ok(back) => {
+      debug_assert(back.schema_version == 1, "schema_version == 1")
+      debug_assert(back.id == "wb_01JTEST", "board id roundtrip")
+      debug_assert(back.nodes.length() == 2, "2 nodes roundtrip")
+      debug_assert(back.nodes[0].title == "斗篷外套-奶白色柔和版", "utf8 title roundtrip")
+      debug_assert(back.nodes[0].natural_w == 2048, "natural_w roundtrip")
+      debug_assert(back.nodes[0].asset.file_path == "/uploads/aaaaaaaaaaaaaaaaaaaaaa-cloak.png", "asset path roundtrip")
+    }
+    Err(e) => debug_assert(false, "decode failed: \{e}")
+  }
+  let bad = BoardDoc::{ ..doc, id: "x" }
+  debug_assert(validate_board(bad) is Err(_), "short board id rejected")
+}
+
+test "etag cas node-level 3-way merge preserves local edits and remote additions" {
+  let base = sample_doc()
+  let local_n1 = BoardNode::{ ..base.nodes[0], x: 250.0, updated_at_ms: 1798218203000L }
+  let local_new = BoardNode::new_image("n_local", "Local", 50.0, 50.0, 100.0, 100.0, 512, 512, 3, sample_asset("/uploads/cccccccccccccccccccccc-local.png"), 1798218203100L)
+  let local = BoardDoc::{ ..base, nodes: [local_n1, base.nodes[1], local_new], updated_at_ms: 1798218203100L }
+
+  let remote_n2 = BoardNode::{ ..base.nodes[1], y: 300.0, updated_at_ms: 1798218203200L }
+  let remote_new = BoardNode::new_image("n_remote", "Remote", 600.0, 50.0, 100.0, 100.0, 512, 512, 4, sample_asset("/uploads/dddddddddddddddddddddd-remote.png"), 1798218203300L)
+  let remote = BoardDoc::{ ..base, nodes: [base.nodes[0], remote_n2, remote_new], updated_at_ms: 1798218203300L }
+
+  let merged = merge_boards(base, local, remote)
+  debug_assert(merged.nodes.length() == 4, "merged keeps all 4 nodes: \{merged.nodes.length()}")
+  let mut found_local_edit = false
+  let mut found_remote_edit = false
+  for n in merged.nodes {
+    if n.id == "n_1" && abs_d(n.x - 250.0) < 0.01 { found_local_edit = true }
+    if n.id == "n_2" && abs_d(n.y - 300.0) < 0.01 { found_remote_edit = true }
+  }
+  debug_assert(found_local_edit, "local n_1 edit preserved")
+  debug_assert(found_remote_edit, "remote n_2 edit preserved")
+}
+
+test "logarithmic cursor-anchored zoom and sidebar resize center lock" {
+  let eng = BoardEngine::new(sample_doc())
+  let (w_before_x, w_before_y) = eng.screen_to_world(320.0, 240.0)
+  eng.wheel_zoom(320.0, 240.0, -120.0)
+  debug_assert(eng.doc.camera.zoom > 1.0, "zoomed in")
+  let (w_after_x, w_after_y) = eng.screen_to_world(320.0, 240.0)
+  debug_assert(abs_d(w_after_x - w_before_x) < 1.0e-6, "cursor anchor x invariant")
+  debug_assert(abs_d(w_after_y - w_before_y) < 1.0e-6, "cursor anchor y invariant")
+
+  // Clamp zoom bounds
+  for _ in 0..<200 { eng.wheel_zoom(100.0, 100.0, -500.0) }
+  debug_assert(abs_d(eng.doc.camera.zoom - board_max_zoom) < 1.0e-6, "zoom clamped to 64.0")
+  for _ in 0..<400 { eng.wheel_zoom(100.0, 100.0, 500.0) }
+  debug_assert(abs_d(eng.doc.camera.zoom - board_min_zoom) < 1.0e-6, "zoom clamped to 0.02")
+
+  // Sidebar resize locks viewport center world x
+  let old_w = 440.0
+  let new_w = 600.0
+  let (center_before, _) = eng.screen_to_world(old_w * 0.5, 300.0)
+  eng.lock_center_on_resize(old_w, new_w)
+  let (center_after, _) = eng.screen_to_world(new_w * 0.5, 300.0)
+  debug_assert(abs_d(center_after - center_before) < 1.0e-6, "sidebar resize keeps viewport center")
+}
+
+test "analytical spring progresses deterministically and interrupts on frame 0" {
+  let eng = BoardEngine::new(sample_doc())
+  eng.animate_camera(200.0, -100.0, 2.0, 1000.0)
+  debug_assert(eng.tick_spring(1000.0), "running at t=0")
+  debug_assert(abs_d(eng.doc.camera.x - 0.0) < 1.0e-6, "at t=0 starts at origin")
+  debug_assert(eng.tick_spring(1110.0), "running at t=110ms")
+  debug_assert(eng.doc.camera.x > 100.0 && eng.doc.camera.x < 200.0, "smoothly approaching target")
+  // Interrupt immediately via wheel_zoom
+  eng.wheel_zoom(100.0, 100.0, -10.0)
+  debug_assert(eng.spring is None, "spring interrupted immediately on frame 0")
+  debug_assert(!eng.tick_spring(1150.0), "no further ticks after interrupt")
+}
+
+test "alt drag live mid-drag toggle commits exactly 1 undo command" {
+  let eng = BoardEngine::new(sample_doc())
+  // Pointer down on n_1 (100..300, 100..300)
+  eng.pointer_down(150.0, 150.0, false, 1000L)
+  debug_assert(eng.selected == ["n_1"], "n_1 selected")
+  // Move without Alt
+  eng.pointer_move(250.0, 200.0, 1010L)
+  debug_assert(eng.clone_nodes.length() == 0, "no clone before Alt")
+  // Press Alt mid-drag WITHOUT moving pointer!
+  eng.set_modifiers(true, false, false, 1020L)
+  debug_assert(eng.clone_nodes.length() == 1, "clone appears immediately on Alt press")
+  debug_assert(abs_d(eng.doc.nodes[0].x - 100.0) < 0.01, "original stays at start")
+  // Release Alt mid-drag -> clone disappears
+  eng.set_modifiers(false, false, false, 1030L)
+  debug_assert(eng.clone_nodes.length() == 0, "clone removed on Alt release")
+  // Press Alt again and release pointer -> commits 1 Undo entry with 3 total nodes
+  eng.set_modifiers(true, false, false, 1040L)
+  debug_assert(eng.clone_nodes.length() == 1, "clone restored on second Alt press")
+  let committed = eng.pointer_up(1050L)
+  debug_assert(committed, "pointer_up committed")
+  debug_assert(eng.doc.nodes.length() == 3, "3 nodes after Alt+Drag clone")
+  debug_assert(eng.undo_stack.length() == 1, "exactly 1 Undo entry")
+  debug_assert(abs_d(eng.doc.nodes[0].x - 100.0) < 0.01, "original untouched")
+  // Single Undo reverts entire clone
+  debug_assert(eng.undo(1060L), "undo succeeds")
+  debug_assert(eng.doc.nodes.length() == 2, "back to 2 nodes after 1 undo")
+  debug_assert(eng.selected == ["n_1"], "selection restored")
+}
+
+test "figma 5px smart snap equal spacing 133 and alt hover distance" {
+  // n1: [100..300], n2: [433..633] -> gap = 133. Place moving node near 766 (within 3px -> snaps to 766!)
+  let a = WorldRect::{ x: 100.0, y: 100.0, w: 200.0, h: 200.0 }
+  let b = WorldRect::{ x: 433.0, y: 100.0, w: 200.0, h: 200.0 }
+  let moving = WorldRect::{ x: 769.0, y: 102.0, w: 200.0, h: 200.0 }
+  let res = compute_snap(moving, [a, b], 1.0, false)
+  debug_assert(abs_d(res.dx - (-3.0)) < 0.01, "snapped to equal gap 133: dx=\{res.dx}")
+  debug_assert(abs_d(res.dy - (-2.0)) < 0.01, "snapped top edge y=100: dy=\{res.dy}")
+  debug_assert(res.gaps.length() >= 2 && res.gaps[0].dist == 133, "equal spacing pill 133 emitted")
+  debug_assert(res.lines.length() > 0 && res.crosses.length() > 0, "snap lines and crosses emitted")
+
+  // Cmd/Ctrl bypasses snap
+  let bypassed = compute_snap(moving, [a, b], 1.0, true)
+  debug_assert(bypassed.dx == 0.0 && bypassed.dy == 0.0 && bypassed.lines.length() == 0, "cmd bypasses snap")
+
+  // Alt-hover distance with non-overlapping edges emits dashed projection line
+  let sel = WorldRect::{ x: 100.0, y: 300.0, w: 150.0, h: 150.0 }
+  let hov = WorldRect::{ x: 355.0, y: 50.0, w: 150.0, h: 150.0 }
+  let segs = measure_hover_distance(sel, hov)
+  let mut has_105 = false
+  let mut has_dashed = false
+  for s in segs {
+    if s.label == Some(105) { has_105 = true }
+    if s.dashed { has_dashed = true }
+  }
+  debug_assert(has_105, "horizontal distance 105 measured")
+  debug_assert(has_dashed, "dashed projection line emitted for non-overlapping edges")
+}
+
+test "uv crop image_in math lod tiers cmd_d nudge and xml context" {
+  let eng = BoardEngine::new(sample_doc())
+  eng.selected = ["n_1"]
+  // Crop to [0.25..0.75, 0.10..0.60] -> du=0.5, dv=0.5
+  debug_assert(eng.enter_crop("n_1"), "enter crop")
+  let c = BoardCrop::{ u0: 0.25, v0: 0.10, u1: 0.75, v1: 0.60 }
+  debug_assert(eng.set_working_crop(c), "set working crop")
+  debug_assert(eng.commit_crop(2000L), "commit crop")
+  let (ix, iy, iw, ih) = image_in_rect(c, 200.0, 200.0)
+  debug_assert(abs_d(ix - (-100.0)) < 0.01, "image_in x = -u0*W/du")
+  debug_assert(abs_d(iy - (-40.0)) < 0.01, "image_in y = -v0*H/dv")
+  debug_assert(abs_d(iw - 400.0) < 0.01, "image_in w = W/du")
+  debug_assert(abs_d(ih - 400.0) < 0.01, "image_in h = H/dv")
+
+  // 4-tier LOD
+  debug_assert(lod_max_px(100.0, 80.0, 2.0) == 256, "lod 256")
+  debug_assert(lod_max_px(400.0, 300.0, 2.0) == 1024, "lod 1024")
+  debug_assert(lod_max_px(900.0, 700.0, 2.0) == 2048, "lod 2048")
+  debug_assert(lod_max_px(1400.0, 1200.0, 2.0) == 0, "lod 0 full")
+
+  // Cmd+D & arrow nudge
+  debug_assert(eng.duplicate_selected(2010L), "cmd+d duplicates")
+  debug_assert(eng.doc.nodes.length() == 3, "3 nodes after cmd+d")
+  debug_assert(eng.nudge_selected(1, 0, true, 2020L), "shift+right nudges 10px")
+  let xml = format_selection_context(eng.doc, ["n_1"])
+  debug_assert(xml.contains("<whiteboard_selection_context board_id=\"wb_01JTEST\""), "xml header")
+  debug_assert(xml.contains("crop=\"0.25,0.10,0.75,0.60\""), "xml crop formatted")
+}
+
+test "1000 nodes spatial hash grid viewport query" {
+  let doc = BoardDoc::new("wb_BENCH", "Bench", "cnv1_b", 1000L)
+  let nodes : Array[BoardNode] = []
+  for i in 0..<1000 {
+    let col = i % 50
+    let row = i / 50
+    nodes.push(BoardNode::new_image(
+      "n_" + i.to_string(),
+      "Img " + i.to_string(),
+      col.to_double() * 260.0,
+      row.to_double() * 260.0,
+      200.0,
+      200.0,
+      1024,
+      1024,
+      i + 1,
+      sample_asset("/uploads/aaaaaaaaaaaaaaaaaaaaaa-bench.png"),
+      1000L,
+    ))
+  }
+  let eng = BoardEngine::new(BoardDoc::{ ..doc, nodes })
+  let vis = eng.grid.visible_sorted(eng.doc.nodes, WorldRect::{ x: 0.0, y: 0.0, w: 600.0, h: 600.0 })
+  debug_assert(vis.length() == 9, "3x3 visible nodes in 600x600 viewport: \{vis.length()}")
+  match eng.grid.hit_top_node(eng.doc.nodes, 300.0, 300.0) {
+    Some(idx) => debug_assert(idx == 51, "hit node (1,1) = index 51: \{idx}")
+    None => debug_assert(false, "expected hit")
+  }
+}
+
+test "validate_board rejects duplicate node IDs and delete_selected_ids allows deleting running pending_task while skipping locked" {
+  let a = sample_asset("/uploads/aaaaaaaaaaaaaaaaaaaaaa-a.png")
+  let n1 = BoardNode::new_image("dup_1", "A", 0.0, 0.0, 100.0, 100.0, 200, 200, 1, a, 1000L)
+  let n2 = BoardNode::new_image("dup_1", "B", 200.0, 0.0, 100.0, 100.0, 200, 200, 2, a, 1000L)
+  let dup_doc = BoardDoc::{ ..BoardDoc::new("wb_DUP1", "Dup", "c1", 1000L), nodes: [n1, n2] }
+  match validate_board(dup_doc) {
+    Err(msg) => debug_assert(msg.contains("duplicate"), "duplicate node id rejected: \{msg}")
+    Ok(_) => debug_assert(false, "expected duplicate node id error")
+  }
+
+  let running_node = BoardNode::{
+    ..BoardNode::new_image("run_1", "Running", 150.0, 0.0, 100.0, 100.0, 200, 200, 2, a, 1000L),
+    pending_task: Some(PendingTask::{ task_id: "task_1", action: "upscale", status: "running", prompt: None, error: None }),
+  }
+  let locked_node = BoardNode::{
+    ..BoardNode::new_image("lock_1", "Locked", 300.0, 0.0, 100.0, 100.0, 200, 200, 3, a, 1000L),
+    locked: true,
+  }
+  let eng = BoardEngine::new(BoardDoc::{ ..BoardDoc::new("wb_RUN1", "Run", "c1", 1000L), nodes: [n1, running_node, locked_node] })
+  eng.selected = ["dup_1", "run_1", "lock_1"]
+  let removed = eng.delete_selected_ids(2000L)
+  debug_assert(removed.length() == 2 && removed.contains("dup_1") && removed.contains("run_1"), "running pending_task is deletable, locked is skipped")
+  debug_assert(eng.doc.nodes.length() == 1 && eng.doc.nodes[0].id == "lock_1", "only locked node remains")
+}
+
+test "is_valid_upload_path enforces strict /uploads/<22-char-token>-<name> and update_node_natural_size preserves 16:9" {
+  debug_assert(is_valid_upload_path("/uploads/aaaaaaaaaaaaaaaaaaaaaa-hero.png"), "valid upload path accepted")
+  debug_assert(!is_valid_upload_path("media:msg_1:0"), "raw media key rejected")
+  debug_assert(!is_valid_upload_path("/uploads/short-name.png"), "short token rejected")
+  debug_assert(!is_valid_upload_path("/uploads/aaaaaaaaaaaaaaaaaaaaaa-../etc/passwd"), "traversal rejected")
+
+  let a = sample_asset("/uploads/aaaaaaaaaaaaaaaaaaaaaa-wide.png")
+  let n = BoardNode::new_image("wide_1", "Wide", 0.0, 0.0, 320.0, 320.0, 0, 0, 1, a, 1000L)
+  let eng = BoardEngine::new(BoardDoc::{ ..BoardDoc::new("wb_WIDE", "Wide", "c1", 1000L), nodes: [n] })
+  debug_assert(eng.update_node_natural_size("wide_1", 1920, 1080, 1100L), "natural size backfilled")
+  match eng.find_node("wide_1") {
+    Some(updated) => {
+      debug_assert(updated.natural_w == 1920 && updated.natural_h == 1080, "natural dims updated")
+      let ratio = updated.w / updated.h
+      let expected = 1920.0 / 1080.0
+      debug_assert((ratio - expected).abs() < 0.01, "16:9 aspect ratio preserved: \{ratio} vs \{expected}")
+      debug_assert((updated.w - updated.h).abs() > 50.0, "not squished to 1:1 square")
+    }
+    None => debug_assert(false, "expected wide_1")
+  }
+}
+
+test "pinch_zoom magnification (1 + mag) zooms in/out anchored + logarithmic spring zoom" {
+  let doc = BoardDoc::new("wb_PINCH", "Pinch", "c1", 1000L)
+  let eng = BoardEngine::new(doc)
+  let (wx0, wy0) = eng.screen_to_world(200.0, 150.0)
+  // Positive magnification (+0.2 -> factor 1.2) zooms IN
+  eng.pinch_zoom(200.0, 150.0, 1.0 + 0.2, 0.0, 0.0)
+  debug_assert(eng.doc.camera.zoom > 1.19 && eng.doc.camera.zoom < 1.21, "positive mag zooms in to 1.2")
+  let (wx1, wy1) = eng.screen_to_world(200.0, 150.0)
+  debug_assert((wx1 - wx0).abs() < 1.0e-6 && (wy1 - wy0).abs() < 1.0e-6, "pinch zoom-in preserves anchor")
+
+  // Negative magnification (-0.15 -> factor 0.85) zooms OUT
+  let z_before = eng.doc.camera.zoom
+  eng.pinch_zoom(200.0, 150.0, 1.0 - 0.15, 0.0, 0.0)
+  debug_assert(eng.doc.camera.zoom < z_before, "negative mag zooms out")
+  let (wx2, wy2) = eng.screen_to_world(200.0, 150.0)
+  debug_assert((wx2 - wx0).abs() < 1.0e-6 && (wy2 - wy0).abs() < 1.0e-6, "pinch zoom-out preserves anchor")
+
+  // Logarithmic spring interpolation: from 1.0 to 4.0, geometric midpoint is strictly < linear midpoint (2.5)
+  let eng2 = BoardEngine::new(BoardDoc::new("wb_LOGZ", "LogZ", "c1", 1000L))
+  eng2.animate_camera(0.0, 0.0, 4.0, 0.0)
+  let _ = eng2.tick_spring(55.0)
+  let mid_z = eng2.doc.camera.zoom
+  let p = spring_progress(55.0, spring_duration_ms)
+  let linear_z = 1.0 + (4.0 - 1.0) * p
+  debug_assert(mid_z < linear_z && mid_z > 1.0, "logarithmic spring zoom \{mid_z} < linear \{linear_z}")
+}
+
+test "node-level delta undo preserves remote merged nodes after loading" {
+  // Start with empty board (Loading), add 1 local node
+  let eng = BoardEngine::new(BoardDoc::new("wb_DELTA", "Delta", "c1", 1000L))
+  let a = sample_asset("/uploads/aaaaaaaaaaaaaaaaaaaaaa-local.png")
+  let local_node = BoardNode::new_image("n_local", "Local", 20.0, 20.0, 120.0, 120.0, 400, 400, 1, a, 1000L)
+  let _ = eng.add_node(local_node, select=true, 1000L)
+  debug_assert(eng.doc.nodes.length() == 1, "1 local node before wb_load")
+
+  // Simulate wb_load merging 3 remote nodes into eng.doc
+  let r1 = BoardNode::new_image("n_r1", "R1", 200.0, 20.0, 100.0, 100.0, 200, 200, 2, a, 900L)
+  let r2 = BoardNode::new_image("n_r2", "R2", 340.0, 20.0, 100.0, 100.0, 200, 200, 3, a, 901L)
+  let r3 = BoardNode::new_image("n_r3", "R3", 480.0, 20.0, 100.0, 100.0, 200, 200, 4, a, 902L)
+  eng.doc = BoardDoc::{ ..eng.doc, nodes: [r1, r2, r3, local_node] }
+  eng.rebuild_grid()
+
+  // Cmd+Z undoes ONLY n_local; all 3 remote nodes MUST remain intact!
+  debug_assert(eng.undo(1200L), "delta undo succeeds")
+  debug_assert(eng.doc.nodes.length() == 3, "3 remote nodes preserved after delta undo: \{eng.doc.nodes.length()}")
+  debug_assert(eng.find_node("n_local") is None, "local node undone")
+  debug_assert(eng.find_node("n_r1") is Some(_) && eng.find_node("n_r2") is Some(_) && eng.find_node("n_r3") is Some(_), "all 3 remote nodes intact")
+
+  // Redo restores n_local alongside the 3 remote nodes
+  debug_assert(eng.redo(1300L), "delta redo succeeds")
+  debug_assert(eng.doc.nodes.length() == 4 && eng.find_node("n_local") is Some(_), "redo restores local node without touching remote nodes")
+}
+
+test "board canvas defaults, codec roundtrip and invalid background fallback" {
+  let doc = sample_doc()
+  debug_assert(doc.canvas == BoardCanvas::{ background: "default", show_grid: true }, "new board: default grey canvas with grid on")
+  // Missing `canvas` (older files) decodes to the defaults.
+  match decode_board("{\"schema_version\":1,\"id\":\"wb_01JTEST\",\"nodes\":[]}") {
+    Ok(d) => debug_assert(d.canvas == BoardCanvas::default(), "missing canvas -> defaults")
+    Err(e) => debug_assert(false, "decode failed: \{e}")
+  }
+  // Every preset and a hex roundtrips, along with show_grid=false.
+  for bg in ["default", "white", "warm", "cool", "slate", "charcoal", "#12aBEf"] {
+    let d = BoardDoc::{ ..doc, canvas: BoardCanvas::{ background: bg, show_grid: false } }
+    match decode_board(encode_board(d)) {
+      Ok(back) => {
+        let want = if bg == "#12aBEf" { "#12ABEF" } else { bg }
+        debug_assert(back.canvas.background == want, "background roundtrip \{bg}: \{back.canvas.background}")
+        debug_assert(!back.canvas.show_grid, "show_grid=false roundtrip")
+      }
+      Err(e) => debug_assert(false, "decode failed: \{e}")
+    }
+  }
+  debug_assert(encode_board(doc).contains("\"canvas\":{\"background\":\"default\",\"show_grid\":true}"), "canvas encoded as shared object")
+  // Invalid values fall back to `default`; a non-bool show_grid stays on.
+  for bad in ["#12345", "#1234567", "red", "#GG0000", "", "DEFAULT"] {
+    let raw = "{\"schema_version\":1,\"id\":\"wb_01JTEST\",\"canvas\":{\"background\":\"" + bad + "\",\"show_grid\":\"no\"},\"nodes\":[]}"
+    match decode_board(raw) {
+      Ok(d) => {
+        debug_assert(d.canvas.background == "default", "invalid bg \{bad} -> default")
+        debug_assert(d.canvas.show_grid, "non-bool show_grid -> true")
+      }
+      Err(e) => debug_assert(false, "decode failed: \{e}")
+    }
+  }
+  match decode_board("{\"schema_version\":1,\"id\":\"wb_01JTEST\",\"canvas\":7,\"nodes\":[]}") {
+    Ok(d) => debug_assert(d.canvas == BoardCanvas::default(), "non-object canvas -> defaults")
+    Err(e) => debug_assert(false, "decode failed: \{e}")
+  }
+}
+
+test "canvas background presets, hex resolve and luma-driven grid colour" {
+  debug_assert(resolve_canvas_bg("default", false) == 0xEFEFF2FFL, "default light is a slight grey")
+  debug_assert(resolve_canvas_bg("default", true) == 0x1A1B1EFFL, "default dark")
+  debug_assert(resolve_canvas_bg("white", true) == 0xFBFBFBFFL, "white")
+  debug_assert(resolve_canvas_bg("warm", false) == 0xF3EFE8FFL, "warm")
+  debug_assert(resolve_canvas_bg("cool", false) == 0xE7EBF0FFL, "cool")
+  debug_assert(resolve_canvas_bg("slate", false) == 0x2A2C30FFL, "slate")
+  debug_assert(resolve_canvas_bg("charcoal", false) == 0x141517FFL, "charcoal")
+  debug_assert(resolve_canvas_bg("#12aBEf", false) == 0x12ABEFFFL, "hex either case")
+  debug_assert(resolve_canvas_bg("junk", false) == 0xEFEFF2FFL, "junk -> default light")
+  for bg in ["white", "warm", "cool"] {
+    debug_assert(is_light_color(resolve_canvas_bg(bg, true)), "\{bg} is light")
+  }
+  for bg in ["slate", "charcoal"] {
+    debug_assert(!is_light_color(resolve_canvas_bg(bg, false)), "\{bg} is dark")
+  }
+  debug_assert(is_light_color(resolve_canvas_bg("default", false)) && !is_light_color(resolve_canvas_bg("default", true)), "default follows theme")
+  // Mid grey #808080 has luma 0.502 -> light; #7F7F7F 0.498 -> dark.
+  debug_assert(is_light_color(0x808080FFL) && !is_light_color(0x7F7F7FFFL), "luma threshold at 0.5")
+  debug_assert(canvas_grid_color(0xEFEFF2FFL) == 0x11182729L, "light ground -> rgba(17,24,39,0.16)")
+  debug_assert(canvas_grid_color(0x2A2C30FFL) == 0xFFFFFF24L, "dark ground -> rgba(255,255,255,0.14)")
+}
+
+test "canvas grid step keeps 14..36px spacing and bounded dot count" {
+  let mut z = board_min_zoom
+  while z <= board_max_zoom {
+    let step = canvas_grid_step(z)
+    let px = step * z
+    debug_assert(px >= canvas_grid_min_px - 1.0e-9 && px <= canvas_grid_max_px + 1.0e-9, "zoom \{z}: \{px}px")
+    // A 2560x1600 viewport never needs more than 2500 dots.
+    let cols = (2560.0 / px).to_int() + 2
+    let rows = (1600.0 / px).to_int() + 2
+    debug_assert(cols * rows < 25000, "dot count bounded at zoom \{z}")
+    z = z * 1.07
+  }
+  debug_assert(canvas_grid_step(1.0) == 24.0, "100% uses the 24pt base step")
+  // Any viewport stays under 2500 dots; a typical sidebar keeps the 14..36px spacing.
+  let mut z2 = board_min_zoom
+  while z2 <= board_max_zoom {
+    for vp in [(520.0, 860.0), (720.0, 1100.0), (2560.0, 1600.0)] {
+      let (vw, vh) = vp
+      let step = canvas_grid_step_for(z2, vw, vh)
+      let n = canvas_grid_dot_count(step, z2, vw, vh)
+      debug_assert(n < canvas_grid_max_dots, "dots < 2500 at zoom \{z2} \{vw}x\{vh}: \{n}")
+    }
+    let px = canvas_grid_step_for(z2, 440.0, 760.0) * z2
+    debug_assert(px >= canvas_grid_min_px - 1.0e-9 && px <= canvas_grid_max_px + 1.0e-9, "440x760 spacing \{px}px at zoom \{z2}")
+    z2 = z2 * 1.07
+  }
+}
+
+test "412 merge keeps canvas settings and engine canvas setters persist without undo" {
+  let base = sample_doc()
+  let local = BoardDoc::{ ..base, canvas: BoardCanvas::{ background: "slate", show_grid: false } }
+  let remote = BoardDoc::{ ..base, title: "Remote title" }
+  let m1 = merge_boards(base, local, remote)
+  debug_assert(m1.canvas == local.canvas, "local canvas change survives the merge")
+  debug_assert(m1.title == "Remote title", "remote title still merged")
+  let remote2 = BoardDoc::{ ..base, canvas: BoardCanvas::{ background: "#F3EFE8", show_grid: true } }
+  let m2 = merge_boards(base, base, remote2)
+  debug_assert(m2.canvas == remote2.canvas, "remote canvas change taken when local is unchanged")
+
+  // Concurrent edits of different fields both survive; the same field changed on both sides goes to the newer doc.
+  let a_bg = BoardDoc::{ ..base, canvas: BoardCanvas::{ ..base.canvas, background: "warm" }, updated_at_ms: 2000L }
+  let b_grid = BoardDoc::{ ..base, canvas: BoardCanvas::{ ..base.canvas, show_grid: false }, updated_at_ms: 3000L }
+  let m3 = merge_boards(base, a_bg, b_grid)
+  debug_assert(m3.canvas.background == "warm" && !m3.canvas.show_grid, "background (local) and grid (remote) both kept")
+  let m4 = merge_boards(base, b_grid, a_bg)
+  debug_assert(m4.canvas.background == "warm" && !m4.canvas.show_grid, "the same either way round")
+  let a_slate = BoardDoc::{ ..base, canvas: BoardCanvas::{ ..base.canvas, background: "slate" }, updated_at_ms: 2000L }
+  let b_cool = BoardDoc::{ ..base, canvas: BoardCanvas::{ ..base.canvas, background: "cool" }, updated_at_ms: 3000L }
+  debug_assert(merge_boards(base, a_slate, b_cool).canvas.background == "cool", "both changed: newer remote wins")
+  debug_assert(merge_boards(base, b_cool, a_slate).canvas.background == "cool", "both changed: newer local wins")
+  let b_cool_tie = BoardDoc::{ ..b_cool, updated_at_ms: 2000L }
+  debug_assert(merge_boards(base, a_slate, b_cool_tie).canvas.background == "slate", "a tie keeps local")
+
+  let eng = BoardEngine::new(sample_doc())
+  debug_assert(eng.set_canvas_background("#f3efe8", 4L) && eng.doc.canvas.background == "#F3EFE8", "hex stored upper case")
+  debug_assert(eng.set_canvas_background("warm", 5L), "background changed")
+  debug_assert(eng.dirty && eng.doc.canvas.background == "warm" && eng.doc.updated_at_ms == 5L, "background stored")
+  debug_assert(!eng.set_canvas_background("warm", 6L), "same background is a no-op")
+  debug_assert(eng.set_canvas_background("nope", 7L) && eng.doc.canvas.background == "default", "invalid -> default")
+  debug_assert(eng.set_show_grid(false, 8L) && !eng.doc.canvas.show_grid, "grid hidden")
+  debug_assert(!eng.set_show_grid(false, 9L), "same grid state is a no-op")
+  debug_assert(eng.undo_stack.length() == 0, "canvas presentation is not an undo entry")
+}
+
+test "hud zoom steps land on 100 and zoom_about_center keeps the centre" {
+  debug_assert(zoom_step(0.8, true) == 1.0, "zoom in through 100% snaps to 100%")
+  debug_assert(zoom_step(1.2, false) == 1.0, "zoom out through 100% snaps to 100%")
+  debug_assert(abs_d(zoom_step(1.0, true) - 1.4142135623730951) < 1.0e-9, "sqrt2 step")
+  debug_assert(zoom_step(board_max_zoom, true) == board_max_zoom, "clamped at max")
+  let eng = BoardEngine::new(sample_doc())
+  let (wx, wy) = eng.screen_to_world(300.0, 200.0)
+  eng.zoom_about_center(600.0, 400.0, 2.0, 0.0)
+  ignore(eng.tick_spring(10000.0))
+  let (ax, ay) = eng.screen_to_world(300.0, 200.0)
+  debug_assert(abs_d(eng.doc.camera.zoom - 2.0) < 1.0e-9, "zoom reached")
+  debug_assert(abs_d(ax - wx) < 1.0e-6 && abs_d(ay - wy) < 1.0e-6, "viewport centre fixed")
+}
+
+test "reset_node_crop restores the full image as one undo entry" {
+  let eng = BoardEngine::new(sample_doc())
+  debug_assert(!eng.reset_node_crop("n_1", 1L), "full image: nothing to reset")
+  debug_assert(eng.enter_crop("n_1"), "enter crop")
+  ignore(eng.set_working_crop(BoardCrop::{ u0: 0.1, v0: 0.1, u1: 0.8, v1: 0.9 }))
+  debug_assert(eng.commit_crop(2L), "crop committed")
+  let undo_before = eng.undo_stack.length()
+  debug_assert(eng.reset_node_crop("n_1", 3L), "crop reset")
+  match eng.find_node("n_1") {
+    Some(n) => debug_assert(n.crop.is_full(), "full crop restored")
+    None => debug_assert(false, "n_1 missing")
+  }
+  debug_assert(eng.undo_stack.length() == undo_before + 1, "one undo entry")
+}
+
+test "focus_node centres one node by spring, neighbor_node wraps, scrub ticks sample evenly" {
+  let eng = BoardEngine::new(sample_doc())
+  let first = eng.doc.nodes[0]
+  debug_assert(eng.focus_node(first.id, 800.0, 600.0, 0.0), "focus a known node")
+  ignore(eng.tick_spring(10000.0))
+  debug_assert(eng.selected == [first.id], "the focused node is selected alone")
+  let r = eng.effective_rect(first)
+  let (sx, sy) = eng.world_to_screen(r.x + r.w * 0.5, r.y + r.h * 0.5)
+  debug_assert(abs_d(sx - 400.0) < 1.0e-6 && abs_d(sy - 300.0) < 1.0e-6, "centred: \{sx}, \{sy}")
+  debug_assert(!eng.focus_node("nope", 800.0, 600.0, 0.0), "unknown node")
+  let n = eng.doc.nodes.length()
+  debug_assert(eng.neighbor_node(1) == Some(eng.doc.nodes[1 % n].id), "next after the first")
+  debug_assert(eng.neighbor_node(-1) == Some(eng.doc.nodes[n - 1].id), "previous of the first wraps to the last")
+  eng.selected = []
+  debug_assert(eng.neighbor_node(1) == Some(eng.doc.nodes[0].id) && eng.neighbor_node(-1) == Some(eng.doc.nodes[n - 1].id), "no selection: ends")
+  debug_assert(scrub_ticks(5) == [0, 1, 2, 3, 4], "few nodes: one tick each")
+  let many = scrub_ticks(100)
+  debug_assert(many.length() == 24 && many[0] == 0 && many[23] == 99, "many nodes: 24 ticks from first to last")
+  debug_assert(scrub_tick_at(3.0, 8.0, 8.0, 5) == 0 && scrub_tick_at(27.0, 8.0, 8.0, 5) == 2 && scrub_tick_at(400.0, 8.0, 8.0, 5) == 4, "tick under a point, clamped")
+}
+
+test "canvas colour: HSV round-trips through RGB and #RRGGBB for the picker" {
+  // Pure hues at full strength.
+  debug_assert(hsv_to_color(0.0, 1.0, 1.0) == 0xFF0000FFL, "red")
+  debug_assert(hsv_to_color(120.0, 1.0, 1.0) == 0x00FF00FFL, "green")
+  debug_assert(hsv_to_color(240.0, 1.0, 1.0) == 0x0000FFFFL, "blue")
+  debug_assert(hsv_to_color(360.0, 1.0, 1.0) == 0xFF0000FFL, "360 wraps to red")
+  debug_assert(hsv_to_color(-60.0, 1.0, 1.0) == 0xFF00FFFFL, "negative hue wraps to magenta")
+  debug_assert(hsv_to_color(200.0, 0.0, 1.0) == 0xFFFFFFFFL, "no saturation is white at full value")
+  debug_assert(hsv_to_color(200.0, 0.7, 0.0) == 0x000000FFL, "no value is black")
+  debug_assert(hsv_to_color(30.0, 2.0, -1.0) == 0x000000FFL, "out-of-range saturation and value are clamped")
+  // HSV read back from colours.
+  let (h, s, v) = color_to_hsv(0x33415CFFL)
+  debug_assert((h - 219.5).abs() < 0.5 && (s - 0.4457).abs() < 0.001 && (v - 0.3608).abs() < 0.001, "#33415C is h \{h} s \{s} v \{v}")
+  let (gh, gs, gv) = color_to_hsv(0x808080FFL)
+  debug_assert(gh == 0.0 && gs == 0.0 && (gv - 0.502).abs() < 0.001, "a grey has no hue or saturation")
+  // Every preset and some customs survive colour -> HSV -> colour -> hex exactly.
+  let samples : Array[Int64] = [0xEFEFF2FFL, 0x1A1B1EFFL, 0xFBFBFBFFL, 0xF3EFE8FFL, 0xE7EBF0FFL, 0x2A2C30FFL, 0x141517FFL, 0x33415CFFL, 0x0D99FFFFL, 0x010203FFL]
+  for c in samples {
+    let (ch, cs, cv) = color_to_hsv(c)
+    let back = hsv_to_color(ch, cs, cv)
+    debug_assert(back == c, "round trip \{canvas_hex_of(c)} -> \{canvas_hex_of(back)}")
+    let hex = canvas_hex_of(back)
+    debug_assert(is_canvas_hex(hex) && normalize_canvas_bg(hex) == hex, "\{hex} is an upper-case #RRGGBB")
+    debug_assert(resolve_canvas_bg(hex, false) == c, "\{hex} resolves to the same colour")
+  }
+  debug_assert(canvas_hex_of(0x0d99ffffL) == "#0D99FF", "hex is upper case without alpha")
+}
+
+test "smart placement: derived vertical stack (max 3), collision shift, split_layers horizontal row, standalone 3.5x wrap" {
+  let asset = BoardAsset::{
+    file_path: "/uploads/aaaaaaaaaaaaaaaaaaaaaa-img.png",
+    mime_type: "image/png",
+    source_conversation_id: "t1",
+    source_message_id: "m1",
+    source_attachment_index: 0,
+  }
+  let src = BoardNode::new_image("src", "Hero", 0.0, 0.0, 200.0, 120.0, 400, 240, 1, asset, 1000L)
+  let nodes : Array[BoardNode] = [src]
+
+  // 1st derived: top-aligned at col_x = src.x + src.w + 32 = 232, y = 0
+  let (x1, y1) = place_derived_node(src, 200.0, 120.0, nodes)
+  debug_assert((x1 - 232.0).abs() < 0.01 && (y1 - 0.0).abs() < 0.01, "1st derived top-aligned: (\{x1}, \{y1})")
+  let c1 = BoardNode::{
+    ..BoardNode::new_image("c1", "V1", x1, y1, 200.0, 120.0, 400, 240, 2, asset, 1001L),
+    lineage: BoardLineage::{ parent_node_id: Some("src"), source_task_id: Some("t1"), action: Some("remove_bg"), prompt: None },
+  }
+  nodes.push(c1)
+
+  // 2nd derived: stacked vertically below c1 (y = 120 + 32 = 152)
+  let (x2, y2) = place_derived_node(src, 200.0, 120.0, nodes)
+  debug_assert((x2 - 232.0).abs() < 0.01 && (y2 - 152.0).abs() < 0.01, "2nd derived stacked: (\{x2}, \{y2})")
+  let c2 = BoardNode::{
+    ..BoardNode::new_image("c2", "V2", x2, y2, 200.0, 120.0, 400, 240, 3, asset, 1002L),
+    lineage: BoardLineage::{ parent_node_id: Some("src"), source_task_id: Some("t1"), action: Some("upscale"), prompt: None },
+  }
+  nodes.push(c2)
+
+  // 3rd derived: stacked vertically below c2 (y = 272 + 32 = 304)
+  let (x3, y3) = place_derived_node(src, 200.0, 120.0, nodes)
+  debug_assert((x3 - 232.0).abs() < 0.01 && (y3 - 304.0).abs() < 0.01, "3rd derived stacked: (\{x3}, \{y3})")
+  let c3 = BoardNode::{
+    ..BoardNode::new_image("c3", "V3", x3, y3, 200.0, 120.0, 400, 240, 4, asset, 1003L),
+    lineage: BoardLineage::{ parent_node_id: Some("src"), source_task_id: Some("t1"), action: Some("quick_edit"), prompt: None },
+  }
+  nodes.push(c3)
+
+  // 4th derived: exceeds MAX_COLUMN_STACK=3 -> shifts right to next column (232 + 200 + 32 = 464), y = 0
+  let (x4, y4) = place_derived_node(src, 200.0, 120.0, nodes)
+  debug_assert((x4 - 464.0).abs() < 0.01 && (y4 - 0.0).abs() < 0.01, "4th derived shifts right: (\{x4}, \{y4})")
+
+  // Collision avoidance: obstacle sitting right on (232, 0) pushes first derived below obstacle
+  let obs = BoardNode::new_image("obs", "Blocker", 220.0, -10.0, 180.0, 100.0, 180, 100, 2, asset, 1001L)
+  let (ox, oy) = place_derived_node(src, 200.0, 120.0, [src, obs])
+  debug_assert((ox - 232.0).abs() < 0.01 && (oy - 122.0).abs() < 0.01, "blocked slot shifts below blocker: (\{ox}, \{oy})")
+
+  // split_layers: layer 0 uses place_derived_node, layers 1..2 expand rightward along y = layer0.y avoiding obstacles
+  let split_obs = BoardNode::new_image("sobs", "SplitBlocker", 460.0, 0.0, 100.0, 120.0, 100, 120, 2, asset, 1001L)
+  let layers = place_split_layers_nodes(src, [(200.0, 120.0), (200.0, 120.0), (150.0, 120.0)], [src, split_obs])
+  debug_assert(layers.length() == 3, "3 layer positions")
+  debug_assert((layers[0].0 - 232.0).abs() < 0.01 && (layers[0].1 - 0.0).abs() < 0.01, "layer 0 at (232, 0)")
+  debug_assert((layers[1].0 - 592.0).abs() < 0.01 && (layers[1].1 - 0.0).abs() < 0.01, "layer 1 jumps obstacle to (592, 0), got (\{layers[1].0}, \{layers[1].1})")
+  debug_assert((layers[2].0 - 824.0).abs() < 0.01 && (layers[2].1 - 0.0).abs() < 0.01, "layer 2 right of layer 1: (\{layers[2].0}, \{layers[2].1})")
+
+  // Standalone placement: empty -> (0, 0); appends right until > max(avg_w, 240) * 3.5 -> wraps to new row
+  let (s0x, s0y) = place_standalone_node(300.0, 200.0, [])
+  debug_assert(s0x == 0.0 && s0y == 0.0, "empty board places at (0, 0)")
+  let mut st_nodes : Array[BoardNode] = [BoardNode::new_image("s0", "S0", 0.0, 0.0, 300.0, 200.0, 300, 200, 1, asset, 1000L)]
+  let (s1x, s1y) = place_standalone_node(300.0, 200.0, st_nodes)
+  debug_assert((s1x - 332.0).abs() < 0.01 && (s1y - 0.0).abs() < 0.01, "2nd standalone right of 1st")
+  st_nodes.push(BoardNode::new_image("s1", "S1", s1x, s1y, 300.0, 200.0, 300, 200, 2, asset, 1001L))
+  let (s2x, s2y) = place_standalone_node(300.0, 200.0, st_nodes)
+  debug_assert((s2x - 664.0).abs() < 0.01 && (s2y - 0.0).abs() < 0.01, "3rd standalone right of 2nd")
+  st_nodes.push(BoardNode::new_image("s2", "S2", s2x, s2y, 300.0, 200.0, 300, 200, 3, asset, 1002L))
+  // 4th would reach 996 + 300 = 1296 > 300 * 3.5 = 1050 -> wraps to (0, 232)
+  let (s3x, s3y) = place_standalone_node(300.0, 200.0, st_nodes)
+  debug_assert((s3x - 0.0).abs() < 0.01 && (s3y - 232.0).abs() < 0.01, "4th standalone wraps to new row: (\{s3x}, \{s3y})")
+}
+
+test "ensure_pair_in_view: still when safe, 300ms zoom-out when zoomed fullscreen, frame-0 interrupt, resolve reveals without moving camera" {
+  let asset = BoardAsset::{
+    file_path: "/uploads/aaaaaaaaaaaaaaaaaaaaaa-img.png",
+    mime_type: "image/png",
+    source_conversation_id: "t1",
+    source_message_id: "m1",
+    source_attachment_index: 0,
+  }
+  let doc = BoardDoc::new("wb_pair", "Pair", "t1", 1000L)
+  let eng = BoardEngine::new(doc)
+  let src = BoardNode::new_image("src", "Hero", 80.0, 120.0, 200.0, 120.0, 400, 240, 1, asset, 1000L)
+  let _ = eng.add_node(src, select=true, 1000L)
+  let (px, py) = place_derived_node(src, 200.0, 120.0, eng.doc.nodes)
+  let dst = BoardNode::{
+    ..BoardNode::new_image("dst", "Var", px, py, 200.0, 120.0, 400, 240, 2, BoardAsset::{ ..asset, file_path: "" }, 1001L),
+    pending_task: Some(PendingTask::{ task_id: "req1", action: "remove_bg", status: "running", prompt: None, error: None }),
+  }
+  let _ = eng.add_node(dst, select=true, 1001L)
+
+  // Already inside safe viewport (800x600 at zoom=1): camera must NOT move.
+  debug_assert(!eng.ensure_pair_in_view("src", "dst", 800.0, 600.0, 1000.0), "camera stays still when new_node is inside safe viewport")
+  debug_assert(eng.spring is None, "no spring started")
+
+  // Zoomed fullscreen on source (zoom=2.8, pan so src fills viewport -> dst is off right edge): triggers 300ms spring!
+  eng.doc = BoardDoc::{ ..eng.doc, camera: BoardCamera::{ x: -160.0, y: -200.0, zoom: 2.8 } }
+  debug_assert(eng.ensure_pair_in_view("src", "dst", 600.0, 500.0, 2000.0), "zoomed-in edit triggers pair spring")
+  match eng.spring {
+    Some(sp) => {
+      debug_assert((sp.duration_ms - 300.0).abs() < 0.01, "pair spring is 300ms")
+      debug_assert(sp.to_zoom <= 1.0 && sp.to_zoom < 2.8, "zooms out to <= min(cam.zoom, 1.0): \{sp.to_zoom}")
+    }
+    None => debug_assert(false, "spring must exist")
+  }
+  // Frame-0 interrupt by wheel zoom
+  eng.wheel_zoom(300.0, 250.0, -20.0)
+  debug_assert(eng.spring is None, "wheel interrupts pair spring on frame 0")
+
+  // Re-trigger and settle to completion, then resolve_pending_task: camera must NOT move on async completion!
+  debug_assert(eng.ensure_pair_in_view("src", "dst", 600.0, 500.0, 3000.0), "re-trigger pair spring")
+  ignore(eng.tick_animations(3400.0))
+  debug_assert(eng.spring is None, "spring settled after 300ms")
+  let cam_before_resolve = eng.doc.camera
+  debug_assert(eng.resolve_pending_task("req1", Some("/uploads/bbbbbbbbbbbbbbbbbbbbbb-out.png"), "image/png", 400, 240, None, 4000L), "resolve ok")
+  debug_assert(eng.spring is None && eng.doc.camera == cam_before_resolve, "async completion NEVER moves camera")
+  debug_assert(eng.has_reveal_anim("dst"), "resolve starts 1150ms reveal anim")
+  match eng.reveal_state("dst") {
+    Some((rs, ra)) => debug_assert((rs - 0.985).abs() < 0.01 && ra < 0.05, "reveal starts at scale=0.985 opacity=0")
+    None => debug_assert(false, "reveal_state should be active")
+  }
+  debug_assert(eng.tick_animations(4600.0) && eng.has_reveal_anim("dst"), "prism reveal still running at 600ms")
+  match eng.reveal_progress("dst") {
+    Some(rp) => debug_assert((rp - 600.0 / 1150.0).abs() < 0.001, "reveal progress is linear")
+    None => debug_assert(false, "reveal_progress should be active")
+  }
+  debug_assert(!eng.tick_animations(5200.0), "reveal finishes after 1150ms")
+  debug_assert(!eng.has_reveal_anim("dst") && !eng.has_active_animations(), "animations cleared cleanly")
+  eng.reduced_motion = true
+  eng.start_reveal_anim("dst", 6000.0)
+  debug_assert(eng.tick_animations(6100.0), "reduced-motion fade still running at 100ms")
+  debug_assert(!eng.tick_animations(6200.0) && eng.reveal_progress("dst") is None, "reduced-motion reveal is a 180ms fade")
+}
+
+test "video node schema roundtrip, is_edited, 3-way merge, trim, split and single atomic undo" {
+  let meta = BoardVideoMeta::{
+    duration_ms: 12400,
+    trim_start_ms: Some(1500),
+    trim_end_ms: Some(8200),
+    poster_path: Some("/uploads/dddddddddddddddddddddd-poster.png"),
+    muted: true,
+    playback_rate: 1.5,
+    loop_play: false,
+  }
+  debug_assert(meta.is_trimmed() && meta.is_edited(), "trimmed+muted+1.5x is edited")
+  debug_assert(!BoardVideoMeta::new(10000).is_edited(), "fresh video is not edited")
+
+  let vnode = BoardNode::new_video(
+    "v1",
+    "IMG_4821.mov",
+    40.0,
+    80.0,
+    480.0,
+    270.0,
+    1920,
+    1080,
+    1,
+    BoardAsset::{ ..BoardAsset::empty(), file_path: "/uploads/aaaaaaaaaaaaaaaaaaaaaa-IMG_4821.mov", mime_type: "video/quicktime" },
+    meta,
+    1000L,
+  )
+  let doc = BoardDoc::{ ..BoardDoc::new("wb_vid", "Video Board", "t1", 1000L), nodes: [vnode] }
+  debug_assert(validate_board(doc) is Ok(_), "valid video board")
+  let raw = encode_board(doc)
+  let decoded = match decode_board(raw) {
+    Ok(d) => d
+    Err(e) => {
+      debug_assert(false, "decode video board failed: \{e}")
+      doc
+    }
+  }
+  debug_assert(decoded.nodes.length() == 1 && decoded.nodes[0].is_video(), "kind=video preserved")
+  debug_assert(decoded.nodes[0].video == Some(meta), "video meta round-trips 100% faithfully")
+
+  // 3-way merge preserves video fields when local trims and remote adds another node
+  let base = doc
+  let local_v = BoardNode::{
+    ..vnode,
+    video: Some(BoardVideoMeta::{ ..meta, trim_start_ms: Some(2600), trim_end_ms: Some(11000) }),
+    updated_at_ms: 2000L,
+  }
+  let local = BoardDoc::{ ..base, nodes: [local_v], updated_at_ms: 2000L }
+  let remote_img = BoardNode::new_image("img2", "ref.png", 600.0, 80.0, 240.0, 160.0, 800, 600, 2, BoardAsset::empty(), 1500L)
+  let remote = BoardDoc::{ ..base, nodes: [vnode, remote_img], updated_at_ms: 1500L }
+  let merged = merge_boards(base, local, remote)
+  debug_assert(merged.nodes.length() == 2, "merge keeps both video and remote image")
+  let mut found_v : Option[BoardNode] = None
+  for n in merged.nodes {
+    if n.id == "v1" { found_v = Some(n) }
+  }
+  match found_v {
+    Some(n) => debug_assert(n.video == local_v.video, "merge keeps newer local video trim")
+    None => debug_assert(false, "v1 present after merge")
+  }
+
+  // Engine trim + reset + split with single atomic Undo
+  let v0 = BoardNode::new_video(
+    "v1",
+    "clip.mp4",
+    0.0,
+    0.0,
+    400.0,
+    225.0,
+    1920,
+    1080,
+    1,
+    BoardAsset::{ ..BoardAsset::empty(), file_path: "/uploads/aaaaaaaaaaaaaaaaaaaaaa-clip.mp4", mime_type: "video/mp4" },
+    BoardVideoMeta::new(10000),
+    1000L,
+  )
+  let eng = BoardEngine::new(BoardDoc::{ ..BoardDoc::new("wb_vop", "V", "t1", 1000L), nodes: [v0] })
+  debug_assert(eng.apply_video_trim("v1", 2000, 8000, 1100L), "apply trim")
+  match eng.find_node("v1") {
+    Some(n) =>
+      match n.video {
+        Some(vm) => debug_assert(vm.effective_trim() == (2000, 8000), "trimmed to [2000, 8000]")
+        None => debug_assert(false, "video meta exists")
+      }
+    None => debug_assert(false, "v1 exists")
+  }
+  // Split too close to boundary (<200ms) is rejected
+  debug_assert(eng.split_video_node("v1", 2100, 1200L) is None, "reject split <200ms from trim_start")
+  debug_assert(eng.split_video_node("v1", 7900, 1200L) is None, "reject split <200ms from trim_end")
+  // Valid split at 5000ms creates right clip placed via place_derived_node with birth anim
+  let right_id = match eng.split_video_node("v1", 5000, 1300L, vw=800.0, vh=600.0, anim_now_ms=1300.0) {
+    Some(rid) => rid
+    None => {
+      debug_assert(false, "valid split at 5000ms succeeds")
+      ""
+    }
+  }
+  debug_assert(eng.doc.nodes.length() == 2, "split produced 2 video nodes")
+  let left = eng.find_node("v1").unwrap_or(v0)
+  let right = eng.find_node(right_id).unwrap_or(v0)
+  debug_assert(left.video.unwrap_or(BoardVideoMeta::new(0)).effective_trim() == (2000, 5000), "left clip [2000, 5000]")
+  debug_assert(right.video.unwrap_or(BoardVideoMeta::new(0)).effective_trim() == (5000, 8000), "right clip [5000, 8000]")
+  debug_assert(right.asset.file_path == left.asset.file_path, "split shares asset.file_path")
+  debug_assert((right.x - (left.x + left.w + node_gap)).abs() < 0.01, "right clip placed at +32pt gap")
+  debug_assert(eng.has_birth_anim(right_id), "split triggers 280ms birth anim")
+  // Single atomic Undo restores original left clip and removes right clip!
+  debug_assert(eng.undo(1400L), "single undo after split")
+  debug_assert(eng.doc.nodes.length() == 1, "undo removes right clip")
+  debug_assert(eng.find_node("v1").unwrap_or(v0).video.unwrap_or(BoardVideoMeta::new(0)).effective_trim() == (2000, 8000), "undo restores left clip bounds")
+  // Reset trim
+  debug_assert(eng.reset_video_trim("v1", 1500L), "reset trim")
+  debug_assert(!eng.find_node("v1").unwrap_or(v0).video.unwrap_or(BoardVideoMeta::new(0)).is_trimmed(), "untrimmed after reset")
+}
+
+test "video timeline: ruler ticks never collide, pill stays on the track, trim drags keep their bounds, no NaN anywhere" {
+  // Ruler: the shortest step with labels >= 64pt apart; nothing to rule without length or width.
+  debug_assert(compute_ruler_ticks(0, 600.0) == [], "no length: no ticks")
+  debug_assert(compute_ruler_ticks(-5, 600.0) == [], "negative length: no ticks")
+  debug_assert(compute_ruler_ticks(12400, 0.0) == [], "no width: no ticks")
+  debug_assert(compute_ruler_ticks(12400, -3.0) == [], "negative width: no ticks")
+  debug_assert(compute_ruler_ticks(12400, 0.0 / 0.0) == [], "NaN width: no ticks")
+  debug_assert(video_ruler_step_ms(12400, 700.0) == 2000, "12.4s over 700pt steps by 2s, got \{video_ruler_step_ms(12400, 700.0)}")
+  debug_assert(compute_ruler_ticks(12400, 700.0) == [0, 2000, 4000, 6000, 8000, 10000, 12000], "12.4s ticks")
+  debug_assert(video_ruler_step_ms(41000, 700.0) == 5000, "41s over 700pt steps by 5s")
+  debug_assert(video_ruler_step_ms(150, 700.0) == 1000, "a short clip steps by 1s: one label at 0")
+  debug_assert(compute_ruler_ticks(150, 700.0) == [0], "a short clip labels its start only")
+  for dur in [500, 4100, 12400, 41000, 125000, 3600000, 36000000] {
+    for w in [40.0, 312.0, 700.0, 1400.0] {
+      let ticks = compute_ruler_ticks(dur, w)
+      let step = video_ruler_step_ms(dur, w)
+      debug_assert(ticks.length() >= 1 && ticks[0] == 0, "starts at 0 (\{dur}, \{w})")
+      if ticks.length() > 1 {
+        let gap = step.to_double() / dur.to_double() * w
+        debug_assert(gap >= 64.0, "labels \{gap}pt apart for \{dur}ms over \{w}pt")
+      }
+      debug_assert(ticks[ticks.length() - 1] <= dur, "never past the end")
+    }
+  }
+  // Pill: centred on the playhead, kept on the track, 0 for a track narrower than it or a NaN.
+  debug_assert(clamp_timecode_pill_x(0.5, 600.0, 56.0) == 272.0, "centred")
+  debug_assert(clamp_timecode_pill_x(0.0, 600.0, 56.0) == 0.0, "at the start: flush left")
+  debug_assert(clamp_timecode_pill_x(1.0, 600.0, 56.0) == 544.0, "at the end: flush right")
+  debug_assert(clamp_timecode_pill_x(3.0, 600.0, 56.0) == 544.0, "past the end: flush right")
+  debug_assert(clamp_timecode_pill_x(0.5, 40.0, 56.0) == 0.0, "track narrower than the pill: 0")
+  debug_assert(clamp_timecode_pill_x(0.0 / 0.0, 600.0, 56.0) == 0.0, "NaN frac: 0")
+  debug_assert(clamp_timecode_pill_x(0.5, 0.0 / 0.0, 56.0) == 0.0, "NaN width: 0")
+  // Trim drag: in within [0, end - min], out within [start + min, dur], playhead within the trim.
+  debug_assert(resolve_trim_drag(TrimPart::TrimIn, 0.25, 0, 12400, 12400) == (3100, 12400, 3100), "in handle to 25%")
+  debug_assert(resolve_trim_drag(TrimPart::TrimIn, 0.99, 0, 6000, 12400) == (5800, 6000, 5800), "in handle stops min before out")
+  debug_assert(resolve_trim_drag(TrimPart::TrimIn, -1.0, 2000, 6000, 12400) == (0, 6000, 0), "in handle stops at 0")
+  debug_assert(resolve_trim_drag(TrimPart::TrimOut, 0.5, 0, 12400, 12400) == (0, 6200, 6200), "out handle to 50%")
+  debug_assert(resolve_trim_drag(TrimPart::TrimOut, 0.0, 3000, 12400, 12400) == (3000, 3200, 3200), "out handle stops min after in")
+  debug_assert(resolve_trim_drag(TrimPart::TrimOut, 9.0, 0, 6000, 12400) == (0, 12400, 12400), "out handle stops at the end")
+  debug_assert(resolve_trim_drag(TrimPart::TrimHead, 0.1, 3000, 9000, 12400) == (3000, 9000, 3000), "playhead clamped into the trim (low)")
+  debug_assert(resolve_trim_drag(TrimPart::TrimHead, 0.95, 3000, 9000, 12400) == (3000, 9000, 9000), "playhead clamped into the trim (high)")
+  debug_assert(resolve_trim_drag(TrimPart::TrimHead, 0.5, 3000, 9000, 12400) == (3000, 9000, 6200), "playhead inside")
+  debug_assert(resolve_trim_drag(TrimPart::TrimIn, 0.5, 0, 0, 0) == (0, 0, 0), "no length: nothing")
+  debug_assert(resolve_trim_drag(TrimPart::TrimOut, 0.0 / 0.0, 0, 12400, 12400) == (0, 200, 200), "NaN frac reads as 0")
+  debug_assert(resolve_trim_drag(TrimPart::TrimIn, 0.9, 0, 150, 150) == (0, 150, 0), "shorter than min: keeps all of itself")
+  debug_assert(resolve_trim_drag(TrimPart::TrimOut, 0.1, 0, 150, 150) == (0, 150, 150), "shorter than min: out stays at the end")
+  debug_assert(resolve_trim_drag(TrimPart::TrimIn, 0.5, 9000, 4000, 12400) == (6200, 9200, 6200), "an inverted trim is mended first")
+}
+
+test "compute_video_editor_focus_camera: safe stage framing, narrow margins, zoom cap, invalid viewport None, bottom_inset pair framing" {
+  // Desktop 760x640, editor_bar_h=128 -> safe_top=96, safe_bottom=484 (avail_h=388), safe_left=40 (avail_w=680).
+  let cam = match compute_video_editor_focus_camera(40.0, 520.0, 300.0, 169.0, 760.0, 640.0, editor_bar_h=128.0) {
+    Some(c) => c
+    None => { debug_assert(false, "valid desktop viewport must return Some"); BoardCamera::default() }
+  }
+  debug_assert(cam.zoom > 0.5 && cam.zoom <= 1.5, "zoom capped at 1.5, got \{cam.zoom}")
+  let sy0 = 520.0 * cam.zoom + cam.y
+  let sy1 = (520.0 + 169.0) * cam.zoom + cam.y
+  let sx0 = 40.0 * cam.zoom + cam.x
+  let sx1 = (40.0 + 300.0) * cam.zoom + cam.x
+  debug_assert(sy0 >= 96.0 && sy1 <= 484.0, "video clears top toolbar and bottom editor bar: \{sy0}..\{sy1}")
+  debug_assert(((sx0 + sx1) * 0.5 - 380.0).abs() < 0.5, "horizontally centred in stage")
+  debug_assert(((sy0 + sy1) * 0.5 - 290.0).abs() < 0.5, "vertically centred in stage")
+
+  // Narrow viewport (< 480): safe_top=84, safe_left=20.
+  let ncam = match compute_video_editor_focus_camera(0.0, 0.0, 320.0, 180.0, 380.0, 600.0, editor_bar_h=128.0) {
+    Some(c) => c
+    None => { debug_assert(false, "narrow viewport returns Some"); BoardCamera::default() }
+  }
+  let nsy0 = 0.0 * ncam.zoom + ncam.y
+  let nsy1 = 180.0 * ncam.zoom + ncam.y
+  debug_assert(nsy0 >= 84.0 && nsy1 <= 600.0 - 156.0, "narrow video clears safe stage: \{nsy0}..\{nsy1}")
+
+  // Invalid / tiny / NaN inputs return None (never NaN).
+  let nan = 0.0 / 0.0
+  debug_assert(compute_video_editor_focus_camera(0.0, 0.0, 0.0, 100.0, 800.0, 600.0) is None, "zero width -> None")
+  debug_assert(compute_video_editor_focus_camera(0.0, 0.0, 100.0, 100.0, 800.0, 200.0, editor_bar_h=128.0) is None, "tiny avail_h -> None")
+  debug_assert(compute_video_editor_focus_camera(nan, 0.0, 100.0, 100.0, 800.0, 600.0) is None, "NaN -> None")
+
+  // ensure_pair_in_view honors bottom_inset so split/extracted clips never land behind the open Video Editor Bar.
+  let eng = BoardEngine::new(BoardDoc::new("b_inset", "Inset", "t1", 1000L))
+  let s = BoardNode::new_image("s", "S", 40.0, 360.0, 200.0, 120.0, 200, 120, 1, BoardAsset::empty(), 1000L)
+  let d = BoardNode::new_image("d", "D", 272.0, 360.0, 200.0, 120.0, 200, 120, 2, BoardAsset::empty(), 1000L)
+  let _ = eng.add_node(s, select=false, 1000L)
+  let _ = eng.add_node(d, select=false, 1000L)
+  // At 800x600, bottom of d is 480: safe for default pad_bottom=88 (<=512), but behind editor bar (bottom_inset=156 -> <=444).
+  debug_assert(!eng.ensure_pair_in_view("s", "d", 800.0, 600.0, 1000.0), "default pad_bottom keeps camera still")
+  debug_assert(eng.ensure_pair_in_view("s", "d", 800.0, 600.0, 1000.0, bottom_inset=156.0), "editor bottom_inset springs pair clear of bar")
+}

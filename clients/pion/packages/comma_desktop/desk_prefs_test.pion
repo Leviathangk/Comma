@@ -1,5 +1,5 @@
 // The desktop's own choices (`desktop-prefs.json`) and the core's preferences fill one table of the model: neither order
-// of their coming, a Notch that cannot start, nor a change made before the file is read writes over what the file holds.
+// of their coming, a Notch that cannot start, no Notch at all, nor a change made before the file is read writes over what the file holds.
 
 import "comma_app"
 import "comma_app_state"
@@ -34,8 +34,8 @@ struct DpRig {
 }
 
 // (the desktop started over `files`, its worker's commands held; `before`: the file read before the window, as main.pion
-// does, or not readable then)
-fn dp_start(files : Map[String, String], before~ : Bool = true) -> DpRig {
+// does, or not readable then; `dir`: where it keeps them, "" nowhere)
+fn dp_start(files : Map[String, String], before~ : Bool = true, dir~ : String = MB_DIR) -> DpRig {
   let b = signed_in_bridge()
   let (updates, _update_ctx) : (ui::Worker[UpdateCmd, UpdateEv], ui::WorkerCtx[UpdateCmd, UpdateEv]) = ui::Worker::pair()
   let held : Array[() -> Unit] = []
@@ -55,7 +55,7 @@ fn dp_start(files : Map[String, String], before~ : Bool = true) -> DpRig {
     let prefs = desk_prefs_of(if before { files.get(DP_FILE).unwrap_or("") } else { "" })
     let mini = comma_host::install_mini_app_host(b, windows=false)
     let sh = install_shell(b, comma_protocol::CommaChannel::Staging, "", updates, mini, prefs~)
-    let desk = DeskHost::new(b, worker, MB_DIR, script_book([], []), prefs~)
+    let desk = DeskHost::new(b, worker, dir, script_book([], []), prefs~)
     sh.attach(desk~)
     // (as main.pion does on every system: the Notch's follower runs where there is no Notch too)
     sh.notch = Some(NotchHost::new(None, supported=false))
@@ -128,7 +128,7 @@ test "desktop choices: whichever comes first, the file or the core's preferences
   }
 }
 
-test "desktop choices: a Notch that cannot start turns off Show in Notch alone, heard before the file is read or after" {
+test "desktop choices: a Notch that cannot start writes nothing and leaves Show in Notch on, heard before the file is read or after" {
   for early in [true, false] {
     let r = dp_start(dp_taken())
     if !early {
@@ -136,13 +136,10 @@ test "desktop choices: a Notch that cannot start turns off Show in Notch alone, 
     }
     r.desk.notch_said("", false)
     r.t.frame(ms=16.0)
-    if early {
-      debug_assert(!r.asked.contains("save"), "nothing written before the file is read")
-    }
     dp_core(r, [])
     dp_work(r)
-    debug_assert(dp_kept(r) == DeskPrefs::{ ..desk_prefs_of(DP_TAKEN), show_in_notch: false }, "the rest kept: " + r.files.get(DP_FILE).unwrap_or("-"))
-    debug_assert(dp_shown(r) == "Drill computer|false|200|true|false", "shown " + dp_shown(r))
+    debug_assert(!r.asked.contains("save") && r.files.get(DP_FILE) == Some(DP_TAKEN), "written: " + r.files.get(DP_FILE).unwrap_or("-"))
+    debug_assert(dp_shown(r) == "Drill computer|false|200|true|true", "shown " + dp_shown(r))
     (r.end)()
   }
 }
@@ -169,7 +166,7 @@ test "desktop choices: a reset brings them back to the defaults, shown too, a fi
     dp_work(r)
     debug_assert(r.asked == ["set false"], "keep-awake let go once, nothing kept before asked again: " + r.asked.join(", "))
     debug_assert(r.files.get(DP_FILE) is None && signals::untracked(fn() { r.desk.prefs.get() }) == default_desk_prefs(), "nothing kept: " + r.files.get(DP_FILE).unwrap_or("-"))
-    debug_assert(dp_shown(r) == "|true|156|false|false", "shown " + dp_shown(r))
+    debug_assert(dp_shown(r) == "|true|156|false|true", "shown " + dp_shown(r))
     (r.end)()
   }
 }
@@ -204,4 +201,19 @@ test "desktop choices: as Comma starts keep-awake is taken up again where it was
   dp_work(r)
   debug_assert(r.asked == ["refresh true"], "asked: " + r.asked.join(", "))
   (r.end)()
+}
+
+test "desktop choices: Show in Notch turned off for the first time is told to the desktop, and kept where it keeps anything" {
+  // (with nowhere to keep them it says none of its choices, so the shell goes by the default)
+  for dir in [MB_DIR, ""] {
+    let r = dp_start(Map::new(), dir~)
+    let on = fn() { signals::untracked(fn() { r.desk.prefs.get().show_in_notch }) }
+    debug_assert(on() && dp_shown(r).ends_with(if dir == "" { "|-" } else { "|true" }), "on at first: " + dp_shown(r))
+    dp_set(r, "showInNotch", "false")
+    debug_assert(!on(), "the desktop told: '" + dir + "'")
+    dp_work(r)
+    debug_assert(!on() && dp_shown(r).ends_with("|false"), "it stays off: " + dp_shown(r))
+    if dir != "" { debug_assert(!dp_kept(r).show_in_notch && r.files.get(DP_FILE) is Some(_), "kept") }
+    (r.end)()
+  }
 }

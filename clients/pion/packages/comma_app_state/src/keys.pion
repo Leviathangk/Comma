@@ -427,24 +427,62 @@ pub fn sidebar_key(press : KeyPress, platform : Platform) -> Option[SidebarKey] 
 }
 
 ///|
+/// Whether `s`'s chord `press` runs from a text field by itself, on every platform (useAppShortcutListener `onKeyDown`,
+/// before its `isEditableTarget`): Search's whatever its modifiers, New Task's and the floating Comma chat's on the
+/// primary modifier. Settings' too where there is no application menu to run it (`menu` false).
+fn runs_in_text(s : Shortcut, press : KeyPress, platform : Platform, menu : Bool) -> Bool {
+  let primary_held = if platform == Platform::MacOS { press.meta } else { press.control }
+  s == Shortcut::GoSearch || (primary_held && (s == Shortcut::NewTask || s == Shortcut::ToggleCommaChat || (s == Shortcut::GoSettings && !menu)))
+}
+
+///|
+/// Whether a text field edits with `press` on `platform`, so that no menu accelerator takes it. macOS: as Electron
+/// 45.0.0 does with a US keyboard (the Edit menu's ⌘ keys, the text system's ⌃ keys; ⌥ alone writes a character).
+/// Elsewhere: Chromium's editing keys (editing_behavior.cc `kKeyboardCodeKeyDownEntries`).
+pub fn text_keeps(press : KeyPress, platform : Platform) -> Bool {
+  let keys = if platform == Platform::MacOS {
+    if press.meta {
+      if press.control || press.alt { "" } else if press.shift { "Z" } else { "ACVXZ" }
+    } else if press.control {
+      if press.alt { "BF" } else if press.shift { "ABEFNPV" } else { "ABDEFHKNOPTVWY" }
+    } else {
+      return true
+    }
+  } else if press.control && !press.alt && !press.meta {
+    if press.shift { "VZ" } else { "ACVXYZ" }
+  } else {
+    ""
+  }
+  press.code.starts_with("Key") && keys.contains(code_cap(press.code))
+}
+
+///|
+/// What an application menu accelerator does (application-menu.ts): a shortcut's command, or its `close` and `minimize`
+/// roles.
+#derive(Eq)
+pub enum MenuKey {
+  MenuRuns(Shortcut)
+  MenuCloses
+  MenuMinimizes
+}
+
+///|
 /// What `press` at `now_ms` does on `platform` from `state`: the shortcut it completes (if one), and the state after.
-/// `typing` (the focus in a field) lets only chords through: a letter typed is never a sequence's start
-/// (useAppShortcutListener). `palette`: the command palette is open, whose field has the keys.
+/// `typing` (the focus in a field) lets only `runs_in_text`'s chords through: a letter typed is never a sequence's start
+/// (useAppShortcutListener). `palette`: the command palette is open, whose field has the keys. `menu`: the host has an
+/// application menu, whose accelerators run the other chords from a field (`AppModel::menu_key`).
 /// `bindings` the shortcuts' keys (`shortcut_bindings`; empty: the defaults).
-pub fn key_step(state : KeyState, press : KeyPress, now_ms : Double, platform : Platform, typing~ : Bool = false, palette~ : Bool = false, bindings~ : Array[(Shortcut, Binding)] = []) -> (Option[Shortcut], KeyState) {
+pub fn key_step(state : KeyState, press : KeyPress, now_ms : Double, platform : Platform, typing~ : Bool = false, palette~ : Bool = false, menu~ : Bool = false, bindings~ : Array[(Shortcut, Binding)] = []) -> (Option[Shortcut], KeyState) {
   if press.code == "Escape" && !press.meta && !press.control && !press.alt {
     return (Some(Shortcut::Escape), keys_idle)
   }
   let table = if bindings.length() == 0 { shortcut_bindings("", platform) } else { bindings }
   if press.meta || press.control || press.alt {
-    let primary_held = if platform == Platform::MacOS { press.meta } else { press.control }
     for e in table {
       match e.1 {
         Binding::Chord(k) =>
-          // (while typing, only whitelisted primary-modifier chords are allowed. Like the macOS Settings shortcut, ⌘, /
-          // Ctrl+, never edits text.)
           if k == press {
-            if !typing || (primary_held && (e.0 == Shortcut::GoSettings || e.0 == Shortcut::GoSearch || e.0 == Shortcut::NewTask || e.0 == Shortcut::ToggleCommaChat)) {
+            if !typing || runs_in_text(e.0, press, platform, menu) {
               return (Some(e.0), keys_idle)
             }
           }

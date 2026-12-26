@@ -11,6 +11,7 @@ import "comma_i18n"
 import "comma_icons"
 import "comma_tokens"
 import "comma_ui"
+import "hostapi"
 import "pixels"
 import "signals"
 import "text"
@@ -19,58 +20,73 @@ import "view"
 
 // --- A file's menu --------------------------------------------------------------------------------------------------
 
-// (the picture to copy once its bytes are here: its key, "" none)
-let copying_picture : signals::Signal[String] = signals::signal("")
-
-// (a picture put on the clipboard as soon as it is read, said either way: as the system answers the write)
-fn copies_pictures(owner : view::View, m : comma_app_state::AppModel) -> Unit {
-  let said = fn(ok : Bool) {
-    m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(msg(if ok { "drive_preview_copied_title" } else { "task_panel_file_copy_failed" }), "", if ok { comma_app_state::NoticeTone::NoticeDone } else { comma_app_state::NoticeTone::NoticeFailed })))
-  }
-  owner.reacts(fn() { let k = copying_picture.get(); if k == "" { None } else { m.media_of(k) } }, fn(st : Option[comma_app_state::MediaState]) {
-    match st {
-      Some(comma_app_state::MediaState::MediaHere(b, _)) => {
-        copying_picture.set("")
-        ui::clipboard_set_image_then(b, said)
-      }
-      Some(comma_app_state::MediaState::MediaRefused(_)) => {
-        copying_picture.set("")
-        said(false)
-      }
-      _ => ()
-    }
-  })
+// What the menus of one Task's files share: the model, and the files a copy or an open was asked of here.
+struct TaskFileActs {
+  model : comma_app_state::AppModel
+  asked : Array[String]
 }
 
-///|
-/// A Task's file's menu (TaskFileMenu.tsx): Add to Context (the composer of `thread`; "" where there is no message to add
-/// it to), Copy (the picture itself, or its name), then Open in with the apps the host lists for it, and Download.
-pub fn task_file_menu(m : comma_app_state::AppModel, thread : String, task : String, fl : comma_app_state::TaskFileRow) -> Array[comma_ui::ContextEntry] {
-  let copy_name = comma_ui::menu_item(msg("task_panel_file_copy_name"), fn() {
-    ui::clipboard_set(fl.name)
-    m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(msg("task_panel_file_name_copied"), fl.name, comma_app_state::NoticeTone::NoticeDone)))
-  })
-  let apps = open_in_apps(fl.name, fn(app : String) { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::OpenChatFile(fl.key, fl.name, app, true)))) })
-  if apps.length() == 0 {
-    apps.push(comma_ui::menu_item(msg("ui_file_open_in_unavailable"), fn() { () }, disabled=true))
+// (`lifetime`: an action outlives its menu, not the panel `owner`: that gone, a file still being saved is neither copied
+// nor opened, and nothing is said)
+fn TaskFileActs::new(model : comma_app_state::AppModel, owner : view::View) -> TaskFileActs {
+  let acts = TaskFileActs::{ model, asked: [] }
+  let _ = owner.when_active(fn() {
+    fn() {
+      for k in acts.asked {
+        acts.run(comma_app_state::MoreCmd::StopTaskFile(k))
+      }
+      acts.asked.clear()
+    }
+  }, while_covered=true)
+  acts
+}
+
+fn TaskFileActs::run(self : TaskFileActs, c : comma_app_state::MoreCmd) -> Unit {
+  self.model.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(c)))
+}
+
+// (`c` asked for file `key`, let go of with the panel)
+fn TaskFileActs::ask(self : TaskFileActs, key : String, c : comma_app_state::MoreCmd) -> Unit {
+  if !self.asked.contains(key) {
+    self.asked.push(key)
   }
-  [
+  self.run(c)
+}
+
+// A Task's file's menu (TaskFileMenu.tsx): Add to Context (the composer of `thread`; "" where there is no message to add
+// it to); Copy, with the file itself and its name, where the host puts files on the clipboard (`canCopyFile`), else Copy
+// name alone; on the macOS app Open in, its apps listed as it opens, and Reveal in Finder (`createFileOpenInAction`),
+// elsewhere Download.
+fn task_file_menu(acts : TaskFileActs, thread : String, task : String, fl : comma_app_state::TaskFileRow) -> Array[comma_ui::ContextEntry] {
+  let m = acts.model
+  let copy_name = comma_ui::menu_item(msg("task_panel_file_copy_name"), fn() {
+    ui::clipboard_set_then(fl.name, fn(ok : Bool) {
+      if ok {
+        m.say("", said="task_panel_file_name_copied", detail=fl.name, tone=comma_app_state::NoticeTone::NoticeDone, key="task-file-name-copy")
+      } else {
+        m.say("", said="task_panel_file_name_copy_failed", tone=comma_app_state::NoticeTone::NoticeFailed, key="task-file-action-failed")
+      }
+    })
+  })
+  let open_in = fn(app : String) { acts.ask(fl.key, comma_app_state::MoreCmd::OpenChatFile(fl.key, fl.name, app, true)) }
+  let out = [
     comma_ui::context_row(comma_ui::menu_item(msg("image_context_add"), fn() { m.attach_task_file(thread, task, fl) }, disabled=thread == "")),
-    // (only a picture goes to the clipboard as itself here: any other file copies its name)
-    if fl.image {
+    if hostapi::host().clipboard_files_supported() {
       comma_ui::context_submenu(msg("common_copy"), [
-        comma_ui::menu_item(msg("session_action_copy"), fn() {
-          copying_picture.set(fl.key)
-          m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::LoadMedia(fl.key))))
-        }),
+        comma_ui::menu_item(msg("session_action_copy"), fn() { acts.ask(fl.key, comma_app_state::MoreCmd::CopyTaskFile(fl.key, fl.name)) }),
         copy_name,
       ])
     } else {
-      comma_ui::context_submenu(msg("common_copy"), [copy_name])
+      comma_ui::context_row(copy_name)
     },
-    comma_ui::context_submenu(msg("ui_file_open_in"), apps, divided=true),
-    comma_ui::context_row(comma_ui::menu_item(msg("drive_file_menu_download"), fn() { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::DownloadChatFile(fl.key, fl.name)))) })),
   ]
+  if m.platform == comma_app_state::Platform::MacOS && open_with_port.v is Some(_) {
+    out.push(comma_ui::context_submenu_by(msg("ui_file_open_in"), fn() { open_in_apps(fl.name, open_in) }, divided=true))
+    out.push(comma_ui::context_row(comma_ui::menu_item(msg("file_download_reveal_in_finder"), fn() { open_in("") })))
+  } else {
+    out.push(comma_ui::context_row(comma_ui::menu_item(msg("drive_file_menu_download"), fn() { acts.run(comma_app_state::MoreCmd::DownloadChatFile(fl.key, fl.name)) }, divided=true)))
+  }
+  out
 }
 
 // --- A file's hover card ----------------------------------------------------------------------------------------------
@@ -158,50 +174,41 @@ fn task_file_card(card : view::View, m : comma_app_state::AppModel, fl : comma_a
   })
 }
 
-// (a file's menu and card hung on its row: a right press opens the menu at the pointer)
-fn file_row_hangs(row : view::View, f : Frame, thread : String, task : String, fl : comma_app_state::TaskFileRow, side~ : view::Side = view::Side::Left) -> comma_ui::ContextMenu {
-  let cm = comma_ui::ContextMenu::new()
+// (file `fl`'s menu `cm` on its row: a right press opens it at the pointer, the keys at the row's foot)
+fn task_file_menu_on(row : view::View, f : Frame, cm : comma_ui::ContextMenu, acts : TaskFileActs, thread : String, task : String, fl : comma_app_state::TaskFileRow) -> Unit {
   let _ = comma_ui::context_menu_on(row, cm)
-  comma_ui::context_menu_node(f.layer, row, cm, fn() { task_file_menu(f.model, thread, task, fl) }, label=msg("task_panel_file_menu", args=[("name", fl.name)]), ground_first=true)
-  comma_ui::hover_card_node(f.layer, row, fn(card : view::View) { task_file_card(card, f.model, fl) }, label=fl.name, side~)
-  cm
+  comma_ui::context_menu_node(f.layer, row, cm, fn() { task_file_menu(acts, thread, task, fl) }, label=msg("task_panel_file_menu", args=[("name", fl.name)]), ground_first=true)
 }
 
-///|
-/// A Task's file as a row: its type's icon, its name and size, opening it in the sidebar's preview; its menu from a right
-/// press or its `…`, its card under the pointer. `thread`: the conversation whose message its menu adds it to.
-pub fn task_file_row_node(parent : view::View, f : Frame, thread : String, task : String, fl : comma_app_state::TaskFileRow) -> view::View {
-  let m = f.model
-  parent.box(fn(row : view::View) -> Unit {
-    let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xxs))
-    let hold = signals::ref_new(row)
-    let _ = row.box(fn(p : view::View) -> Unit {
-      let _ = p.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-      hold.v = panel_pill(p, fn(g : view::View) { let _ = file_type_icon_node(g, fl.name, mime=fl.mime, size=comma_tokens::space_xl) }, fn() { fl.name }, press=fn() { m.open_task_row(fl) }, label=msg("task_panel_file_open", args=[("name", fl.name)]), trail=if fl.size > 0L { comma_app_state::attachment_size_label(fl.size) } else { "" })
-    })
-    let cm = file_row_hangs(hold.v, f, thread, task, fl)
-    let _ = row.box(fn(slot : view::View) -> Unit {
-      let _ = slot.shrink(view::Live::Is(0.0)).alpha(view::Live::By(fn() { if cm.is_open() || row.focus_within() || (ui::pointing() == ui::Pointing::Mouse && row.pointed_in()) || ui::pointing() == ui::Pointing::Finger { 1.0 } else { 0.0 } }))
-      let _ = more_button(slot, "MoreHorizontalIcon", fn() { msg("task_panel_file_menu", args=[("name", fl.name)]) }, fn() {
-        // (at the row's end, under the `…`)
-        let (w, _) = row.laid_size()
-        let (_, h) = hold.v.laid_size()
-        cm.open_at(w, h)
-      }, on=fn() { cm.is_open() })
-    })
+// (a line of the list, `li`: its pill `inline-flex max-w-full` hangs `xs + xxs` past the leading edge, so its far end stops
+// as much short of the other; set on the text's baseline, the pill leaves `xxs` of the line under it)
+fn file_line(list : view::View, build : (view::View) -> Unit) -> Unit {
+  let _ = list.box(fn(li : view::View) -> Unit {
+    let _ = li.padding(view::Live::Is((0.0, 0.0, comma_tokens::space_xs + comma_tokens::space_xxs, comma_tokens::space_xxs)))
+    build(li)
   })
+}
+
+// A Task's file as a row (TaskFilesSection.tsx: one pill, nothing beside it): its type's icon, its name and size, opening
+// it in the sidebar's preview; its menu from a right press, the pill lit while that is open (`data-menu-open`); its card
+// under the pointer. `thread`: the conversation whose message its menu adds it to.
+fn task_file_row_node(parent : view::View, f : Frame, acts : TaskFileActs, thread : String, task : String, fl : comma_app_state::TaskFileRow) -> Unit {
+  let cm = comma_ui::ContextMenu::new()
+  let pill = panel_pill(parent, fn(g : view::View) { let _ = file_type_icon_node(g, fl.name, mime=fl.mime, size=comma_tokens::space_xl) }, fn() { fl.name }, press=fn() { f.model.open_task_row(fl) }, on=fn() { cm.is_open() }, label=msg("task_panel_file_open", args=[("name", fl.name)]), trail=if fl.size > 0L { comma_app_state::attachment_size_label(fl.size) } else { "" })
+  task_file_menu_on(pill, f, cm, acts, thread, task, fl)
+  comma_ui::hover_card_node(f.layer, pill, fn(card : view::View) { task_file_card(card, f.model, fl) }, label=fl.name, side=view::Side::Left)
 }
 
 // --- Snapshots --------------------------------------------------------------------------------------------------------
 
 // (`.comma-task-panel-snapshot`: a two-line pill `rounded-lg`, its glyph (turning while it is refreshed or removed), its
-// title with its size, and facts under it; its menu at its end)
-fn snapshot_row(parent : view::View, f : Frame, label : String, title : String, size : String, glyph : (view::View) -> Unit, facts : (view::View) -> Unit, busy : Bool, open : () -> Unit, menu_label : String, rows : () -> Array[comma_ui::MenuRow]) -> view::View {
+// title with its size, and facts under it; its menu at its end; lit while `on` too)
+fn snapshot_row(parent : view::View, f : Frame, label : String, title : String, size : String, glyph : (view::View) -> Unit, facts : (view::View) -> Unit, busy : Bool, open : () -> Unit, menu_label : String, rows : () -> Array[comma_ui::MenuRow], on~ : () -> Bool = fn() { false }) -> view::View {
   let made = signals::ref_new(parent)
   let _ = parent.box(fn(row : view::View) -> Unit {
     let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Start))).gap(view::Live::Is(comma_tokens::space_xxs))
     made.v = plain_button(row, fn() { label }, open, fn(b : view::View) {
-      let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+      let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { true }) || on() }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
       let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Start))).gap(view::Live::Is(comma_tokens::space_xs)).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).margin(view::Live::Is((-(comma_tokens::space_xs + comma_tokens::space_xxs), 0.0, 0.0, 0.0))).padding(view::Live::Is((comma_tokens::space_xs, comma_tokens::space_xxs, comma_tokens::space_md, comma_tokens::space_xxs))).radius(view::Live::Is(comma_tokens::radius_lg)).ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().bg_quaternary_hover, hand.shown(b)) }))
       comma_ui::press_scale(b, comma_tokens::motion_scale_tactile_pressed)
       let _ = b.box(fn(g : view::View) -> Unit {
@@ -768,8 +775,8 @@ pub fn task_files_section(p : view::View, f : Frame, id : String) -> Unit {
     }
     was.v = now
   }, at_start=false)
-  let closed = fn() { match comma_app_state::find_task(m.tasks.get(), id) { Some(t) => t.state == comma_app_state::TaskState::Cancelled; None => false } }
-  copies_pictures(p, m)
+  let closed = fn() { m.task_archived(id) || match comma_app_state::find_task(m.tasks.get(), id) { Some(t) => t.state == comma_app_state::TaskState::Cancelled; None => false } }
+  let acts = TaskFileActs::new(m, p)
   repo_import_dialog(p, f, id, importing)
   doc_import_dialog(p, f, id, doc_importing)
   change_dialog(p, f, id, reviewing)
@@ -819,6 +826,7 @@ pub fn task_files_section(p : view::View, f : Frame, id : String) -> Unit {
         let _ = list.gap(view::Live::Is(comma_tokens::space_xs))
         for r in x.repos {
           let name = r.name()
+          let cm = comma_ui::ContextMenu::new()
           let b = snapshot_row(list, f, msg("task_panel_snapshot_open", args=[("name", name)]), name, comma_app_state::size_label(r.size), github_mark, fn(w : view::View) {
             fact(w, "BranchIcon", r.reference)
             fact(w, "", if r.sha.length() > 7 { r.sha.slice(0, 7) } else { r.sha }, mono=true)
@@ -829,13 +837,11 @@ pub fn task_files_section(p : view::View, f : Frame, id : String) -> Unit {
               rows.push(comma_ui::menu_item(msg("task_panel_snapshot_remove"), fn() { m.ask_work(comma_app_state::WorkCmd::RemoveRepo(id, r)) }))
             }
             rows
-          })
-          let cm = comma_ui::ContextMenu::new()
-          let _ = comma_ui::context_menu_on(b, cm)
-          comma_ui::context_menu_node(f.layer, b, cm, fn() { task_file_menu(m, id, id, r.file) }, label=msg("task_panel_file_menu", args=[("name", name)]), ground_first=true)
+          }, on=fn() { cm.is_open() })
+          task_file_menu_on(b, f, cm, acts, id, id, r.file)
         }
         if x.repos.length() > 0 && x.changes.length() > 0 {
-          quiet_pill(list, "PullRequestIcon", msg("repo_snapshot_pr_entry"), fn() { comma_ui::cause(fn() { reviewing.set(true) }) })
+          file_line(list, fn(li : view::View) { quiet_pill(li, "PullRequestIcon", msg("repo_snapshot_pr_entry"), fn() { comma_ui::cause(fn() { reviewing.set(true) }) }) })
         }
         for d in x.docs {
           let title = if d.title != "" { d.title } else { msg("doc_snapshot_untitled") }
@@ -862,16 +868,16 @@ pub fn task_files_section(p : view::View, f : Frame, id : String) -> Unit {
         }
         let shown = if !k.2 && x.files.length() > comma_app_state::task_files_whole { comma_app_state::task_files_head } else { x.files.length() }
         for i in 0..<shown {
-          let _ = task_file_row_node(list, f, id, id, x.files[i])
+          file_line(list, fn(li : view::View) { task_file_row_node(li, f, acts, id, id, x.files[i]) })
         }
         let hidden = x.files.length() - shown
         if hidden > 0 {
-          quiet_pill(list, "MoreHorizontalIcon", msg("task_panel_files_more", args=[("count", hidden.to_string()), ("formattedCount", counted(hidden))]), fn() { comma_ui::cause(fn() { all.set(true) }) })
+          file_line(list, fn(li : view::View) { quiet_pill(li, "MoreHorizontalIcon", msg("task_panel_files_more", args=[("count", hidden.to_string()), ("formattedCount", counted(hidden))]), fn() { comma_ui::cause(fn() { all.set(true) }) }) })
         }
         if x.team {
-          quiet_pill(list, "PlusSmallIcon", msg("task_panel_snapshot_import"), fn() { comma_ui::cause(fn() { importing.set(true) }) })
+          file_line(list, fn(li : view::View) { quiet_pill(li, "PlusSmallIcon", msg("task_panel_snapshot_import"), fn() { comma_ui::cause(fn() { importing.set(true) }) }) })
           if !k.3 {
-            quiet_pill(list, "PlusSmallIcon", msg("doc_import_open"), fn() { comma_ui::cause(fn() { doc_importing.set(true) }) })
+            file_line(list, fn(li : view::View) { quiet_pill(li, "PlusSmallIcon", msg("doc_import_open"), fn() { comma_ui::cause(fn() { doc_importing.set(true) }) }) })
           }
         }
       })
@@ -946,9 +952,8 @@ pub fn doc_import_prompt(parent : view::View, f : Frame, id : String) -> Unit {
 /// the import's access as the Files section's Import).
 pub fn doc_imports_open(m : comma_app_state::AppModel, id : String) -> Bool {
   let live = match comma_app_state::find_task(m.tasks.get(), id) { Some(t) => t.state != comma_app_state::TaskState::Cancelled; None => false }
-  let archived = match m.task_detail_of(id) { Some(d) => d.status == "archived"; None => false }
   let team = match m.task_files_view(id) { Some(v) => v.team; None => false }
-  live && !archived && team
+  live && !m.task_archived(id) && team
 }
 
 // (`at` the place `id` says of `n` options, each named by its place)

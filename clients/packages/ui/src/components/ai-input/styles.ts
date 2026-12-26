@@ -356,6 +356,16 @@ export const aiInputSelectionPicture =
 
 export const aiInputSelectionNote = `line-clamp-3 min-w-0 flex-1 ${aiInputAttachmentCloseClearance} text-xs leading-[18px] text-ai-input-panel-text-attachment-primary [overflow-wrap:anywhere]`;
 
+/** Compact rounded pill for whiteboard node selections: [24x24 thumb] <title> [×]. */
+export const aiInputWhiteboardAttachment =
+  "relative flex h-9 max-w-[220px] shrink-0 items-center gap-2 rounded-full border border-black/10 bg-white pl-1.5 pr-2 shadow-[0_1px_2px_rgba(0,0,0,0.04)] dark:border-white/15 dark:bg-[#22252C]";
+
+export const aiInputWhiteboardPicture =
+  "flex size-6 shrink-0 items-center justify-center overflow-hidden rounded-md bg-panel-bg-file text-ai-input-header-text-secondary [&>img]:size-full [&>img]:object-cover [&>svg]:size-3.5";
+
+export const aiInputWhiteboardTitle =
+  "min-w-0 flex-1 truncate text-[13px] font-normal text-ai-input-panel-text-attachment-primary";
+
 /** The file chip's icon surface; a brand mark sits on it at glyph size. */
 export const aiInputSnippetIconSurface = aiInputFileIconSurface;
 

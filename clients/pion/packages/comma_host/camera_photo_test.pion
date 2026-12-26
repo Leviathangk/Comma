@@ -1,0 +1,366 @@
+// A camera's photo (HEIC, HEIF) put on a message, as Electron has it (ConversationView.tsx `attachFiles`,
+// useTaskAttachments.ts `attach`, image-transcoder.ts): made a JPEG where the app makes them, else left out and said
+// once while the files beside it go on; New task takes none whatever the host.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_bridge"
+import "comma_core"
+import "hostapi"
+import "signals"
+import "ui"
+
+// (a photo's bytes here: "photo", which `made_here` makes a JPEG of; anything else it cannot read)
+fn cph_photo() -> Bytes {
+  "photo".to_bytes()
+}
+
+fn made_here(b : Bytes) -> Option[Bytes] {
+  if b.to_string() == "photo" { Some("jpeg".to_bytes()) } else { None }
+}
+
+fn cph_read(path : String, _size : Int64) -> Result[Bytes, String] {
+  if path.contains("gone") { Err("gone") } else if path.contains("bad") { Ok("bad".to_bytes()) } else { Ok(cph_photo()) }
+}
+
+// (every ask the worker holds from `from` on answered in turn, as the desktop's loop does)
+fn HeldWorker::run_photos(self : HeldWorker, t : ui::Tester, from~ : Int = 0) -> Unit {
+  let mut i = from
+  while i < self.held.length() {
+    let (c, emit) = self.held[i]
+    files_step_with(cph_read, c, emit, jpeg=made_here)
+    i = i + 1
+    frames(t, 3)
+  }
+  frames(t, 3)
+}
+
+// (the notices said since `b` began: each one's message and words)
+fn cph_said(b : comma_bridge::Bridge) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  for n in signals::untracked(fn() { b.model.ui.notice_queue.get() }) { out.push((n.said, n.title)) }
+  out
+}
+
+let cph_left_out : (String, String) = ("chat_heic_unsupported_browser", "")
+
+// (each file of `thread`'s message in the order its tiles stand, one refused with a "!")
+fn cph_names(b : comma_bridge::Bridge, thread : String) -> Array[String] {
+  let left : Array[(Int, String)] = []
+  for a in signals::untracked(fn() { b.model.attachments_for(thread) }) { left.push((b.model.attachment_order_of(comma_app_state::picked_key(a.id)), a.name)) }
+  for d in signals::untracked(fn() { b.model.pasted_for(thread) }).items {
+    left.push((b.model.attachment_order_of(d.key), d.name + (if d.status is comma_app_state::AttachmentStatus::AttachFailed(_) { "!" } else { "" })))
+  }
+  let out : Array[String] = []
+  while left.length() > 0 {
+    let mut first = 0
+    for i, x in left { if x.0 < left[first].0 { first = i } }
+    out.push(left.remove(first).1)
+  }
+  out
+}
+
+fn cph_drops(b : comma_bridge::Bridge) -> DropHost {
+  DropHost::{ bridge: b, held: signals::signal(false), reading: [], attached: 0, refused: 0 }
+}
+
+fn cph_pasted(files : Array[(String, Bytes)]) -> ClipSaid {
+  ClipSaid::{ text: "", png: Bytes::new(0), files, picture_problem: "" }
+}
+
+test "camera photos: where the app makes JPEGs, one pasted, dropped or picked goes on the message as a .jpg, in its place" {
+  for way in ["paste", "drop", "drop bytes", "pick"] {
+    let b = signed_in()
+    let t = blank()
+    let w = held_worker()
+    let h = install_files(b, w.worker, makes_jpegs=true)
+    let files = [("a.txt", bytes_of(3)), ("IMG_1.HEIC", cph_photo()), ("b.txt", bytes_of(4)), ("two.heif", cph_photo())]
+    let paths = [lph_drop("a.txt", 3.0), lph_drop("IMG_1.HEIC", 5.0), lph_drop("b.txt", 4.0), lph_drop("two.heif", 5.0)]
+    match way {
+      "paste" => {
+        let clip = install_clipboard(b, port=fake_clip_port([cph_pasted(files)], []))
+        debug_assert(clip.paste(), "a read starts")
+        clip.pump()
+      }
+      "drop" => cph_drops(b).take_paths_for("home", paths)
+      "drop bytes" => cph_drops(b).take_for("home", files)
+      _ => {
+        let picked : Array[hostapi::Picked] = []
+        for p in paths { picked.push(hostapi::Picked::{ name: file_basename(p.path), bytes: Bytes::new(0), held: 0, size: p.size, src: p.path }) }
+        take_picked_attachments(b, "home", picked)
+      }
+    }
+    debug_assert(w.held.length() == 1 && w.held[0].0 is FilesCmd::PhotoJpeg(_, "IMG_1.HEIC", _, _, _, _), way + ": made off the render thread, one at a time")
+    debug_assert(!cph_names(b, "home").contains("IMG_1.HEIC") && !cph_names(b, "home").contains("b.txt"), way + ": nothing after it before it")
+    w.run_photos(t)
+    debug_assert(cph_names(b, "home") == ["a.txt", "IMG_1.jpg", "b.txt", "two.jpg"], way + ": " + cph_names(b, "home").join(","))
+    debug_assert(cph_said(b).length() == 0, way + ": nothing to say")
+    h.close()
+    t.dispose()
+  }
+}
+
+test "camera photos: elsewhere what is pasted or dropped leaves them alone out, one toast however many; the rest goes on" {
+  for way in ["paste", "drop", "drop bytes"] {
+    let b = signed_in()
+    let t = blank()
+    let w = held_worker()
+    let h = install_files(b, w.worker)
+    let drops = cph_drops(b)
+    let put = fn(names : Array[String]) {
+      let files : Array[(String, Bytes)] = []
+      let paths : Array[ui::DroppedPath] = []
+      for n in names {
+        files.push((n, cph_photo()))
+        paths.push(lph_drop(n, 5.0))
+      }
+      match way {
+        "paste" => install_clipboard(b).take_for("home", cph_pasted(files))
+        "drop" => drops.take_paths_for("home", paths)
+        _ => drops.take_for("home", files)
+      }
+    }
+    put(["a.txt", "IMG_1.HEIC", "b.txt", "two.heif"])
+    w.run_photos(t)
+    debug_assert(cph_names(b, "home") == ["a.txt", "b.txt"], way + ": " + cph_names(b, "home").join(","))
+    debug_assert(cph_said(b) == [cph_left_out], way + ": said once")
+    put(["three.heic"])
+    w.run_photos(t)
+    debug_assert(cph_names(b, "home") == ["a.txt", "b.txt"] && cph_said(b) == [cph_left_out, cph_left_out], way + ": alone, said and nothing else")
+    let notices = signals::untracked(fn() { b.model.ui.notice_queue.get() })
+    debug_assert(notices[0].key != "" && notices[0].key == notices[1].key && notices[0].tone == comma_app_state::NoticeTone::NoticeFailed, way + ": the same toast again")
+    h.close()
+    t.dispose()
+  }
+}
+
+test "camera photos: a file picked for a conversation where none is made a JPEG goes as any file does, as Electron's picker takes it" {
+  let b = signed_in()
+  let t = blank()
+  let w = held_worker()
+  let h = install_files(b, w.worker)
+  take_picked_attachments(b, "home", [hostapi::Picked::{ name: "IMG_1.HEIC", bytes: Bytes::new(0), held: 0, size: 5.0, src: "/fixture/IMG_1.HEIC" }])
+  frames(t, 3)
+  debug_assert(cph_names(b, "home") == ["IMG_1.HEIC"] && cph_said(b).length() == 0 && w.held.length() == 0, "as it is")
+  h.close()
+  t.dispose()
+}
+
+test "camera photos: New task leaves them out whatever the host, pasted, dropped or picked; the rest goes on" {
+  let task = comma_app_state::new_task_thread
+  for makes in [true, false] {
+    for way in ["paste", "drop", "drop bytes", "pick", "held"] {
+      let at = way + " " + makes.to_string()
+      let b = signed_in()
+      let t = blank()
+      let w = held_worker()
+      let h = install_files(b, w.worker, makes_jpegs=makes)
+      let files = [("IMG_1.HEIC", cph_photo()), ("a.txt", bytes_of(3))]
+      let paths = [lph_drop("IMG_1.HEIC", 5.0), lph_drop("a.txt", 3.0)]
+      match way {
+        "paste" => install_clipboard(b).take_for(task, cph_pasted(files))
+        "drop" => cph_drops(b).take_paths_for(task, paths)
+        "drop bytes" => cph_drops(b).take_for(task, files)
+        "pick" => {
+          let picked : Array[hostapi::Picked] = []
+          for p in paths { picked.push(hostapi::Picked::{ name: file_basename(p.path), bytes: Bytes::new(0), held: 0, size: p.size, src: p.path }) }
+          take_picked_attachments(b, task, picked)
+        }
+        _ => {
+          t.picks_held([("IMG_1.HEIC", cph_photo(), ""), ("a.txt", bytes_of(3), "")])
+          take_picked_attachments(b, task, [
+            hostapi::Picked::{ name: "IMG_1.HEIC", bytes: Bytes::new(0), held: 1, size: 5.0, src: "" },
+            hostapi::Picked::{ name: "a.txt", bytes: Bytes::new(0), held: 2, size: 3.0, src: "" },
+          ])
+          debug_assert(t.picked_release_calls().contains(1), at + ": the photo's handle let go")
+        }
+      }
+      w.run_photos(t)
+      debug_assert(cph_names(b, task) == ["a.txt"], at + ": " + cph_names(b, task).join(","))
+      debug_assert(cph_said(b) == [cph_left_out], at + ": said once")
+      h.close()
+      t.dispose()
+    }
+  }
+}
+
+test "camera photos: one that cannot be made a JPEG, or is gone, is refused and never uploaded as it was; the others go on" {
+  let b = signed_in()
+  let t = blank()
+  let w = held_worker()
+  let h = install_files(b, w.worker, makes_jpegs=true)
+  cph_drops(b).take_paths_for("home", [lph_drop("bad.heic", 5.0), lph_drop("ok.heic", 5.0), lph_drop("a.txt", 3.0)])
+  w.run_photos(t)
+  let names = cph_names(b, "home")
+  debug_assert(names.contains("bad.heic!") && names.contains("ok.jpg") && names.contains("a.txt") && names.length() == 3, names.join(","))
+  let words = comma_app::msg("chat_upload_failed_named", args=[("name", "bad.heic")])
+  debug_assert(cph_said(b) == [("", words)], "said by its name")
+  let mut row = ""
+  for d in signals::untracked(fn() { b.model.pasted_for("home") }).items { if d.status is comma_app_state::AttachmentStatus::AttachFailed(why) { row = why } }
+  debug_assert(row == comma_app::msg("chat_upload_failed"), "its row: " + row)
+  h.close()
+  t.dispose()
+  let b2 = signed_in()
+  let t2 = blank()
+  let w2 = held_worker()
+  let h2 = install_files(b2, w2.worker, makes_jpegs=true)
+  cph_drops(b2).take_paths_for("home", [lph_drop("gone.heic", 5.0)])
+  w2.run_photos(t2)
+  debug_assert(cph_names(b2, "home") == ["gone.heic!"] && cph_said(b2) == [("", refusal_words([Refusal::Incomplete("gone.heic")]))], "it could not be read")
+  h2.close()
+  t2.dispose()
+}
+
+test "camera photos: a worker that takes nothing more sends none as it was" {
+  let b = signed_in()
+  let t = blank()
+  let w = held_worker()
+  let h = install_files(b, w.worker, makes_jpegs=true)
+  w.worker.close()
+  take_files_for(b, "home", [("IMG_1.HEIC", cph_photo()), ("a.txt", bytes_of(3))], fn(_a : Bool, _r : Array[Refusal]) { () })
+  frames(t, 6)
+  let names = cph_names(b, "home")
+  debug_assert(names.length() == 2 && names.contains("a.txt") && names.contains("IMG_1.HEIC!"), "refused, and said on its row: " + names.join(","))
+  h.close()
+  t.dispose()
+}
+
+test "camera photos: over 10 MB one is refused unread where it is made a JPEG; it takes an upload's place" {
+  let b = signed_in()
+  let t = blank()
+  let w = held_worker()
+  let h = install_files(b, w.worker, makes_jpegs=true)
+  cph_drops(b).take_paths_for("home", [lph_drop("big.heic", 10000001.0), lph_drop("edge.heic", 10000000.0), lph_drop("big.pdf", 10000001.0)])
+  w.run_photos(t)
+  let names = cph_names(b, "home")
+  debug_assert(names.length() == 3 && names.contains("big.heic!") && names.contains("edge.jpg") && names.contains("big.pdf"), names.join(","))
+  let said = cph_said(b)
+  debug_assert(said.length() == 1 && said[0].1.contains("10 MB") && !said[0].1.contains("512 MB"), "its own bound said")
+  let raw = Bytes::new(10000001)
+  let n = w.held.length()
+  take_files_for(b, "home", [("pasted.heic", raw)], fn(_a : Bool, r : Array[Refusal]) { debug_assert(r == [Refusal::TooLarge("pasted.heic", 10000001L)], "pasted too") })
+  debug_assert(w.held.length() == n, "never sent to be made")
+  let photo = LocalDroppedFile::{ name: "x.heic", path: "/x.heic", size: 5L, dir: false }
+  debug_assert(admit_local_paths(ATTACH_FILES_MAX, [photo], photos=true).1 == [Refusal::TooMany("x.heic")], "past eight uploads there is no room for it")
+  debug_assert(admit_local_paths(ATTACH_FILES_MAX, [photo]).1.length() == 0, "a file of this computer elsewhere")
+  h.close()
+  t.dispose()
+}
+
+test "camera photos: a Task a station hosts takes them as they are (stations/conversation.ts attach)" {
+  let b = signed_in()
+  let t = blank()
+  let w = held_worker()
+  let h = install_files(b, w.worker, makes_jpegs=true)
+  debug_assert(b.photo_way("station:lab:7") == comma_bridge::PhotoWay::PhotoAsIs && b.photo_way("home") == comma_bridge::PhotoWay::PhotoMadeJpeg, "the station's reads the file itself")
+  take_files_for(b, "station:lab:7", [("IMG_1.HEIC", cph_photo())], fn(_a : Bool, _r : Array[Refusal]) { () })
+  frames(t, 3)
+  debug_assert(w.held.length() == 0 && cph_names(b, "station:lab:7").length() == 1 && cph_said(b).length() == 0, "nothing made, nothing said")
+  h.close()
+  debug_assert(b.photo_way("home") == comma_bridge::PhotoWay::PhotoTurnedAway, "the host closed makes none")
+  t.dispose()
+}
+
+test "camera photos: put on a question's card or a composer by the app itself, they are made JPEGs too" {
+  for way in ["attach", "card", "picked"] {
+    let b = signed_in()
+    let t = blank()
+    let w = held_worker()
+    let h = install_files(b, w.worker, makes_jpegs=true)
+    let card = comma_app_state::card_thread("q-1")
+    let thread = if way == "attach" { "home" } else { card }
+    match way {
+      "picked" => b.picked_for("home", comma_app_state::PickFor::PickCardImages("q-1"), [("IMG_1.HEIC", cph_photo()), ("a.png", png())])
+      _ => b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::Attach(thread, [("p1", "IMG_1.HEIC", cph_photo()), ("p2", "a.png", png())], true))))
+    }
+    w.run_photos(t)
+    let names = cph_names(b, thread)
+    debug_assert(names.length() == 2 && names.contains("IMG_1.jpg") && names.contains("a.png") && cph_said(b).length() == 0, way + ": " + names.join(","))
+    if way != "attach" {
+      let shown = b.model.card_images("q-1").items
+      debug_assert(shown.length() == 2, way + ": the card shows them: " + shown.length().to_string())
+      debug_assert(cph_names(b, "home").length() == 0, way + ": never the composer's")
+    }
+    h.close()
+    t.dispose()
+  }
+}
+
+test "camera photos: a lost attachment replaced by one is made a JPEG first; one too large or unreadable is said, and it stays lost" {
+  for way in ["path", "bytes", "bad", "bad bytes", "large"] {
+    let (app, b, conv, id, att) = r5_image_target()
+    let t = blank()
+    let w = held_worker()
+    let h = install_files(b, w.worker, makes_jpegs=true)
+    let src = if way.contains("bytes") { "" } else { "/fixture/" + way + ".heic" }
+    let bytes = match way { "bytes" => cph_photo(); "bad bytes" => "bad".to_bytes(); _ => Bytes::new(0) }
+    take_rebind_attachment(b, conv, id, att, [hostapi::Picked::{ name: "IMG_1.heic", bytes, held: 0, size: if way == "large" { 10000001.0 } else { 5.0 }, src }])
+    frames(t, 2)
+    debug_assert(w.held.length() == (if way == "large" { 0 } else { 1 }), way + ": asked of the worker")
+    w.run_photos(t)
+    let missing = app.host.core.missing_send_attachments(conv, id).length()
+    let lost = way.contains("bad") || way == "large"
+    debug_assert(missing == (if lost { 1 } else { 0 }), way + ": " + missing.to_string())
+    debug_assert(cph_said(b).length() == (if lost { 1 } else { 0 }), way + ": said")
+    h.close()
+    t.dispose()
+  }
+}
+
+test "camera photos: the worker's own step: the JPEG's name, its bound, one taken away, no maker" {
+  let step = fn(name : String, jpeg : (Bytes) -> Option[Bytes], gone : Int) -> String {
+    let out : Array[String] = []
+    let g = AtomicInt::new(gone)
+    files_step_with(cph_read, FilesCmd::PhotoJpeg(3, name, "", "photo", 5L, g), fn(ev : FilesEv) {
+      match ev {
+        FilesEv::HeldRead(3, n, Ok(b)) => out.push(n + "=" + b.length().to_string())
+        FilesEv::HeldRead(3, n, Err(Some(Refusal::NotConverted(m)))) => out.push(n + " not made " + m)
+        FilesEv::HeldRead(3, _, Err(None)) => out.push("gone")
+        _ => out.push("other")
+      }
+    }, jpeg~)
+    out.join(";")
+  }
+  debug_assert(step("a.b.HEIC", made_here, 0) == "a.b.jpg=4", step("a.b.HEIC", made_here, 0))
+  debug_assert(step(".heic", made_here, 0) == ".heic.jpg=4", "a name that is all extension keeps it")
+  debug_assert(step("x.heic", fn(_b : Bytes) { Some(Bytes::new(ATTACH_FILE_MAX)) }, 0) == "x.jpg=" + ATTACH_FILE_MAX.to_string(), "at the bound")
+  debug_assert(step("x.heic", fn(_b : Bytes) { Some(Bytes::new(ATTACH_FILE_MAX + 1)) }, 0) == "x.heic not made x.heic", "past it")
+  debug_assert(step("x.heic", fn(_b : Bytes) { Some(Bytes::new(0)) }, 0) == "x.heic not made x.heic", "empty")
+  debug_assert(step("x.heic", made_here, 1) == "gone", "taken away while it waited")
+  let said : Array[Bool] = []
+  files_step(FilesCmd::PhotoJpeg(3, "x.heic", "", "photo", 5L, AtomicInt::new(0)), fn(ev : FilesEv) { said.push(ev is FilesEv::HeldRead(3, _, Err(Some(Refusal::NotConverted(_))))) })
+  debug_assert(said == [true], "a loop with no maker refuses it")
+}
+
+// (`n` files on Home's message)
+fn cph_fill(b : comma_bridge::Bridge, n : Int) -> Unit {
+  let files : Array[(String, Bytes)] = []
+  for i in 0..<n { files.push(("f" + i.to_string() + ".txt", bytes_of(2))) }
+  take_files_for(b, "home", files, fn(_a : Bool, _r : Array[Refusal]) { () })
+}
+
+test "camera photos: one left out takes no file's place; one being made a JPEG holds an upload's" {
+  let b = signed_in()
+  let t = blank()
+  let w = held_worker()
+  let h = install_files(b, w.worker)
+  cph_fill(b, ATTACH_FILES_MAX - 1)
+  let refused : Array[Refusal] = []
+  take_files_for(b, "home", [("IMG_1.HEIC", cph_photo()), ("last.txt", bytes_of(3))], fn(_a : Bool, r : Array[Refusal]) { refused.extend(r) })
+  debug_assert(refused.length() == 0 && cph_names(b, "home").contains("last.txt") && cph_said(b) == [cph_left_out], "the file beside it has the last place")
+  h.close()
+  t.dispose()
+  let b2 = signed_in()
+  let t2 = blank()
+  let w2 = held_worker()
+  let h2 = install_files(b2, w2.worker, makes_jpegs=true)
+  cph_fill(b2, ATTACH_FILES_MAX - 1)
+  cph_drops(b2).take_paths_for("home", [lph_drop("IMG_1.HEIC", 5.0)])
+  debug_assert(files_host_pending_count("home") == 1, "on its way as an upload")
+  take_files_for(b2, "home", [("last.txt", bytes_of(3))], fn(_a : Bool, r : Array[Refusal]) { refused.extend(r) })
+  debug_assert(refused == [Refusal::TooMany("last.txt")], "the last place is its")
+  w2.run_photos(t2)
+  debug_assert(cph_names(b2, "home").contains("IMG_1.jpg"), "and it goes there")
+  h2.close()
+  t2.dispose()
+}

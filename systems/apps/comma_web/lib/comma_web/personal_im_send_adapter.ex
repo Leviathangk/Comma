@@ -15,12 +15,15 @@ defmodule CommaWeb.PersonalIMSendAdapter do
   alias Salix.Bindings.IMUserAccounts
   alias Salix.Control.{Groups, OAuthBindings}
   alias SalixIM.Conversations
+  alias SalixIM.Ports.AgentWorkspace
   alias SalixIM.Provider.LarkSuite.{Messages, Region}
   alias SalixIM.Provider.Slack.PersonalMessages, as: SlackPersonalMessages
   alias SalixStore.OAuth.LarkSuite.ScopeCatalog
 
   @providers ~w(feishu lark slack)
   @target_types ~w(chat_id open_id)
+  @lark_suite_providers ~w(feishu lark)
+  @max_image_bytes 10 * 1024 * 1024
 
   @impl true
   def sole_owner_principal(tenant_id, group_id)
@@ -215,7 +218,8 @@ defmodule CommaWeb.PersonalIMSendAdapter do
          {:ok, provider} <- require_provider(params["provider"]),
          {:ok, target_type} <- require_target_type(params["target_type"]),
          {:ok, target_id} <- require_nonblank(params["target_id"], "target_id"),
-         {:ok, text} <- require_nonblank(params["text"], "text"),
+         {:ok, image_path} <- image_path(provider, params["image_path"]),
+         {:ok, text} <- require_text(params["text"], image_path),
          {:ok, org_policy} <- PersonalIM.fetch_org_policy(workspace.kind, workspace.org_id),
          :ok <- require_im_speak_enabled(workspace, org_policy),
          {:ok, connection, binding} <-
@@ -227,7 +231,8 @@ defmodule CommaWeb.PersonalIMSendAdapter do
              provider,
              org_policy
            ),
-         :ok <- require_im_speak_scopes(provider, connection) do
+         :ok <- require_im_speak_scopes(provider, connection),
+         :ok <- require_image_scope(provider, connection, image_path) do
       reply_to = blank_to_nil(params["reply_to_message_id"])
       reply_in_thread? = params["reply_in_thread"] == true
 
@@ -262,6 +267,7 @@ defmodule CommaWeb.PersonalIMSendAdapter do
            "reply_to_message_id" => reply_to,
            "reply_in_thread" => reply_in_thread?,
            "text" => text,
+           "image_path" => image_path,
            "attribution_applied" => attribution_applied?,
            "attribution_text" => attribution_text,
            "workspace_id" => workspace.id,
@@ -285,7 +291,8 @@ defmodule CommaWeb.PersonalIMSendAdapter do
          {:ok, provider} <- require_provider(send_spec["provider"]),
          {:ok, target_type} <- require_target_type(send_spec["target_type"]),
          {:ok, target_id} <- require_nonblank(send_spec["target_id"], "target_id"),
-         {:ok, text} <- require_nonblank(send_spec["text"], "text") do
+         {:ok, image_path} <- image_path(provider, send_spec["image_path"]),
+         {:ok, text} <- require_text(send_spec["text"], image_path) do
       reply_to = blank_to_nil(send_spec["reply_to_message_id"])
 
       with :ok <- require_workspace_active(workspace),
@@ -306,7 +313,9 @@ defmodule CommaWeb.PersonalIMSendAdapter do
                org_policy
              ),
            :ok <- require_im_speak_scopes(provider, connection),
+           :ok <- require_image_scope(provider, connection, image_path),
            :ok <- verify_sender_unchanged(connection, binding, send_spec["sender_open_id"]),
+           {:ok, image} <- open_image(send_spec["agent_id"], image_path),
            {:ok, token} <-
              resolve_user_token(
                provider,
@@ -321,6 +330,7 @@ defmodule CommaWeb.PersonalIMSendAdapter do
           "reply_to_message_id" => reply_to,
           "reply_in_thread" => send_spec["reply_in_thread"] == true,
           "text" => text,
+          "image" => image,
           "attribution_applied" => send_spec["attribution_applied"] == true,
           "attribution_text" => send_spec["attribution_text"],
           "idempotency_key" => send_spec["idempotency_key"]
@@ -331,6 +341,46 @@ defmodule CommaWeb.PersonalIMSendAdapter do
 
   def execute_send(_tenant_id, _group_id, _actor_principal, _send_spec),
     do: {:error, :invalid_send_params}
+
+  @impl true
+  def join_chat(tenant_id, group_id, actor_principal, params)
+      when is_binary(tenant_id) and is_binary(group_id) and is_binary(actor_principal) and
+             is_map(params) do
+    with {:ok, user_id} <- parse_comma_user_principal(actor_principal),
+         :ok <- reject_privacy_group(group_id),
+         {:ok, workspace} <- require_sole_owner_workspace(tenant_id, group_id, user_id),
+         {:ok, provider} <- require_lark_suite(params["provider"]),
+         {:ok, chat_id} <- require_nonblank(params["chat_id"], "chat_id"),
+         {:ok, org_policy} <- PersonalIM.fetch_org_policy(workspace.kind, workspace.org_id),
+         :ok <- require_im_speak_enabled(workspace, org_policy),
+         {:ok, connection, binding} <-
+           require_verified_member_account(
+             group_id,
+             workspace,
+             actor_principal,
+             user_id,
+             provider,
+             org_policy
+           ),
+         :ok <- require_member_scope(provider, connection, "im:chat.members:write_only"),
+         {:ok, token} <-
+           resolve_user_token(
+             provider,
+             group_id,
+             workspace.salix_router_agent_id,
+             user_id,
+             binding["alias"]
+           ) do
+      Messages.join_chat_as_user(
+        %{"user_access_token" => token},
+        String.trim(chat_id),
+        region_for(provider)
+      )
+    end
+  end
+
+  def join_chat(_tenant_id, _group_id, _actor_principal, _params),
+    do: {:error, :invalid_join_params}
 
   defp parse_comma_user_principal("comma_user|" <> user_id) when byte_size(user_id) > 0,
     do: {:ok, user_id}
@@ -492,6 +542,54 @@ defmodule CommaWeb.PersonalIMSendAdapter do
       else: {:error, {:missing_scope, provider, missing}}
   end
 
+  defp require_image_scope(_provider, _connection, nil), do: :ok
+
+  defp require_image_scope(provider, connection, _image_path),
+    do: require_member_scope(provider, connection, "im:resource")
+
+  defp require_member_scope(provider, connection, scope) do
+    if scope in List.wrap(connection["scopes"]),
+      do: :ok,
+      else: {:error, {:missing_member_scope, provider, scope}}
+  end
+
+  defp image_path(provider, path) do
+    case blank_to_nil(path) do
+      nil -> {:ok, nil}
+      path when provider in @lark_suite_providers -> {:ok, path}
+      _path -> {:error, :image_unsupported}
+    end
+  end
+
+  defp require_text(text, nil), do: require_nonblank(text, "text")
+  defp require_text(text, _image_path) when is_binary(text), do: {:ok, text}
+  defp require_text(_text, _image_path), do: {:ok, ""}
+
+  defp open_image(_agent_id, nil), do: {:ok, nil}
+
+  defp open_image(agent_id, path) do
+    case AgentWorkspace.read_stream(agent_id, path) do
+      {:ok, _stream, 0, _filename} ->
+        {:error, {:invalid_image, "the image file is empty"}}
+
+      {:ok, _stream, size, _filename} when size > @max_image_bytes ->
+        {:error, {:invalid_image, "images are limited to 10 MB"}}
+
+      {:ok, stream, size, filename} ->
+        {:ok,
+         %{stream: stream, size: size, filename: blank_to_nil(filename) || Path.basename(path)}}
+
+      {:error, :not_found} ->
+        {:error, {:invalid_image, "file not found: #{path}"}}
+
+      {:error, reason} when is_binary(reason) ->
+        {:error, {:invalid_image, reason}}
+
+      {:error, _reason} ->
+        {:error, {:invalid_image, "the file could not be read"}}
+    end
+  end
+
   defp normalized_scopes(%{"scopes" => scopes}), do: normalized_scopes(scopes)
 
   defp normalized_scopes(list) when is_list(list) do
@@ -548,6 +646,9 @@ defmodule CommaWeb.PersonalIMSendAdapter do
 
   defp require_provider(provider) when provider in @providers, do: {:ok, provider}
   defp require_provider(_), do: {:error, :invalid_provider}
+
+  defp require_lark_suite(provider) when provider in @lark_suite_providers, do: {:ok, provider}
+  defp require_lark_suite(_), do: {:error, :invalid_provider}
 
   defp require_target_type(type) when type in @target_types, do: {:ok, type}
   defp require_target_type(_), do: {:error, :invalid_target_type}

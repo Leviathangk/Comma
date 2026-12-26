@@ -1,0 +1,218 @@
+// The drafted PRD's Markdown in its preview (ProactiveDraftMarkdown.test.tsx and ProactiveDraftPreview.css): each kind of
+// block where Chromium lays it out, what opens and what never does.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_protocol"
+import "comma_tokens"
+import "comma_ui"
+import "markdown"
+import "ui"
+import "view"
+
+fn draft_md_shown(body : String, opened : Array[String], title~ : String = "Nightly run", quiet~ : Bool = false, w~ : Double = 712.0) -> ui::Tester {
+  set_locale(comma_i18n::Locale::En)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let layer = comma_ui::Layer::new()
+    comma_ui::layer_node(root, layer)
+    draft_markdown_node(root, body, title, layer, fn(u : String) { opened.push(u) }, quiet~)
+  }, w~, h=900.0)
+  t.set_a11y(true)
+  t.run_for(64.0)
+  t
+}
+
+// (the words that say `s`: x, y, w, h, size)
+fn draft_md_word(t : ui::Tester, s : String) -> (Double, Double, Double, Double, Double) {
+  let mut size = 0.0
+  for d in t.drawn() { if d.words == s { size = d.words_look.size } }
+  for w in t.words() {
+    if w.0 == s { return (w.1, w.2, w.3, w.4, size) }
+  }
+  debug_assert(false, "no words say: \{s}")
+  (0.0, 0.0, 0.0, 0.0, 0.0)
+}
+
+fn draft_md_ink(t : ui::Tester, s : String) -> Int64 {
+  for d in t.drawn() { if d.words == s { return d.ink } }
+  debug_assert(false, "not drawn: \{s}")
+  0L
+}
+
+let draft_md_whole : String = "# Nightly run\n\n## Agreed scope\n\n1. Move the slow checks\n2. Keep the fast checks\n   - Unit tests\n   - Type checks\n3. Tell the team\n\n### Not decided\n\n> The report goes to the channel.\n>\n> Who reads it is open.\n\n```sh\nmake nightly SUITE=release\nmake report\n```\n\n---\n\n| Check | Minutes | Owner |\n| --- | --: | --- |\n| Browser suite | 42 | Lin |\n| Upgrade drill | 18 | Kai |\n\n![Chart of queue times](https://example.com/chart.png)\n\n- [x] Read the last ten runs\n- Second item\n\n# Later\n\nLast words"
+
+test "draft markdown: every block stands where Electron lays it out" {
+  let t = draft_md_shown(draft_md_whole, [])
+  // (a table's columns are whole points here, so its cells may stand up to one from Chromium's)
+  let near = fn(s : String, x : Double, y : Double, size : Double, off : Double) {
+    let r = draft_md_word(t, s)
+    debug_assert((r.0 - x).abs() <= off && (r.1 - y).abs() <= 0.5 && r.4 == size, "\{s}: \{r.0},\{r.1} \{r.2}x\{r.3} size \{r.4}, wanted \{x},\{y} size \{size}")
+  }
+  let at = fn(s : String, x : Double, y : Double, size : Double) { near(s, x, y, size, 0.5) }
+  at("Agreed scope", 0.0, 0.0, 15.0)
+  at("Move the slow checks", 24.0, 30.0, 15.0)
+  at("Keep the fast checks", 24.0, 58.0, 15.0)
+  at("Unit tests", 48.0, 86.0, 15.0)
+  at("Type checks", 48.0, 114.0, 15.0)
+  at("Tell the team", 24.0, 142.0, 15.0)
+  // (numbered on from the first, each on its item's line)
+  for n in [("1.", 30.0), ("2.", 58.0), ("3.", 142.0)] {
+    let r = draft_md_word(t, n.0)
+    debug_assert((r.1 - n.1).abs() <= 0.5 && r.0 + r.2 <= 24.0, "\{n.0}: \{r.0},\{r.1}")
+  }
+  at("Not decided", 0.0, 190.0, 13.0)
+  at("The report goes to the channel.", 14.0, 216.0, 15.0)
+  at("Who reads it is open.", 14.0, 252.0, 15.0)
+  at("make nightly SUITE=release\nmake report", 0.0, 288.0, 12.0)
+  near("Check", 8.0, 377.5, 13.0, 1.0)
+  near("Minutes", 108.5, 377.5, 13.0, 1.0)
+  let minutes = draft_md_word(t, "Minutes")
+  near("Owner", minutes.0 + minutes.2 + 16.0, 377.5, 13.0, 1.0)
+  near("Browser suite", 8.0, 406.0, 13.0, 1.0)
+  near("42", 108.5, 406.0, 13.0, 1.0)
+  near("Upgrade drill", 8.0, 434.5, 13.0, 1.0)
+  at("Remote image “Chart of queue times” blocked to prevent tracking", 0.0, 471.0, 12.0)
+  at("Read the last ten runs", 24.0, 501.0, 15.0)
+  at("Second item", 24.0, 529.0, 15.0)
+  at("Later", 0.0, 577.0, 18.0)
+  at("Last words", 0.0, 611.0, 15.0)
+  t.dispose()
+}
+
+test "draft markdown: words are said without their marks, in Electron's weights and inks, in both themes" {
+  for dark in [false, true] {
+    comma_ui::set_dark(Some(dark))
+    let t = draft_md_shown("Plain **strong** and *soft* and ~~gone~~\nnext   line with `code`<br>after\n\n### Third\n\n> Said\n\n- Item\n\n## Second **bolder**", [])
+    let c = comma_ui::colors()
+    let said = "Plain strong and soft and gone next line with code\nafter"
+    debug_assert(draft_md_ink(t, said) == c.text_primary, "a paragraph is text-primary")
+    debug_assert(draft_md_ink(t, "Third") == c.text_secondary && draft_md_ink(t, "Second bolder") == c.text_primary, "a third heading is quieter than a second")
+    debug_assert(draft_md_ink(t, "Said") == c.text_secondary && draft_md_ink(t, "Item") == c.text_primary, "a quote's words are text-secondary")
+    let runs = match draft_pieces_of(match comma_ui::parse_chat_markdown("a **b *c*** ~~d~~ `e`")[0] { comma_protocol::ChatBlock::Plain(markdown::Block::Paragraph(x)) => x; _ => [] }, 450)[0] { DraftPiece::Said(r) => r; _ => [] }
+    let set : Array[(String, Int, Bool, Bool, Bool)] = []
+    for r in runs { if r.text != " " { set.push((r.text, r.weight, r.italic, r.strike, r.code)) } }
+    debug_assert(set == [("a ", 450, false, false, false), ("b ", 700, false, false, false), ("c", 700, true, false, false), ("d", 450, false, true, false), ("e", 450, false, false, true)], "how each is set")
+    t.dispose()
+  }
+  comma_ui::set_dark(None)
+}
+
+test "draft markdown: a first heading that repeats the title is left out, any other stays" {
+  for kase in [("# Nightly run\n\nWords", false), ("#   Nightly **run**  \n\nWords", false), ("# Nightly runs\n\nWords", true), ("## Nightly run\n\nWords", true), ("Words\n\n# Nightly run", true)] {
+    let t = draft_md_shown(kase.0, [], title=" Nightly run ")
+    let mut shown = false
+    for w in t.words() { if w.0.starts_with("Nightly run") { shown = true } }
+    debug_assert(shown == kase.1, "\{kase.0}")
+    if !kase.1 { debug_assert(draft_md_word(t, "Words").1 == 0.0, "no room left where it was") }
+    t.dispose()
+  }
+}
+
+test "draft markdown: only an https link opens, once pressed, by the address new URL writes" {
+  let opened : Array[String] = []
+  let t = draft_md_shown("[Thread](HTTPS://Example.com/a b)\n\n[Real](https://Example.com/x) [Plain](http://example.com/y) [Script](javascript:alert) [Mail](mailto:lin@example.com) [Here](docs/a.md)\n\n`https://example.com/code`\n\n**[Bold](https://example.com/bold)**\n\n[![Badge](https://example.com/b.png)](https://example.com/badge)", opened)
+  debug_assert(opened == [], "nothing opens by being shown")
+  t.tap_run("Real")
+  t.run_for(32.0)
+  debug_assert(opened == ["https://example.com/x"], "the address as new URL writes it: \{opened.length()}")
+  for s in ["Plain", "Script", "Mail", "Here"] { debug_assert(draft_openable_url(match s { "Plain" => "http://example.com/y"; "Script" => "javascript:alert"; "Mail" => "mailto:lin@example.com"; _ => "docs/a.md" }) == "", s) }
+  let row = draft_md_word(t, "Real Plain Script Mail Here")
+  // (every word past the first link: plain, a press on it opens nothing)
+  let mut x = row.0 + 40.0
+  while x < row.0 + row.2 {
+    t.tap(x, row.1 + row.3 / 2.0)
+    t.run_for(16.0)
+    x += 12.0
+  }
+  debug_assert(opened.length() == 1, "plain words open nothing")
+  t.tap_run("https://example.com/code")
+  t.run_for(32.0)
+  t.tap_run("Bold")
+  t.run_for(32.0)
+  t.tap_run("Remote image “Badge” blocked to prevent tracking")
+  t.run_for(32.0)
+  debug_assert(opened == ["https://example.com/x", "https://example.com/code", "https://example.com/bold", "https://example.com/badge"], "code that is an address, a bold link, a linked image")
+  t.dispose()
+}
+
+test "draft markdown: an image is a line of words of its own and draws no picture; raw HTML is its text" {
+  let t = draft_md_shown("Before ![Queue](https://tracker.example.com/p.png) after ![](https://tracker.example.com/q.png)\n\n<img src=\"https://tracker.example.com/r.png\">\n\n<b>bold</b> words", [])
+  let a = draft_md_word(t, "Before")
+  let b = draft_md_word(t, "Remote image “Queue” blocked to prevent tracking")
+  let c = draft_md_word(t, "after")
+  debug_assert(b.1 == a.1 + 24.0 && c.1 == b.1 + 18.0 && b.0 == 0.0 && c.0 == 0.0, "each on its own line")
+  let _ = draft_md_word(t, "Remote image blocked to prevent tracking")
+  let _ = draft_md_word(t, "<img src=\"https://tracker.example.com/r.png\">")
+  let _ = draft_md_word(t, "<b>bold</b> words")
+  debug_assert(t.drawn_images().length() == 0, "no picture")
+  t.dispose()
+}
+
+test "draft markdown: under an image or a demo it is text-sm in text-secondary, its headings as they are" {
+  let t = draft_md_shown("## Notes\n\nWords\n\n- One\n- Two", [], quiet=true)
+  let c = comma_ui::colors()
+  let words = draft_md_word(t, "Words")
+  debug_assert(words.4 == 13.0 && words.1 == 30.0 && draft_md_ink(t, "Words") == c.text_secondary, "quiet: \{words.1} \{words.4}")
+  debug_assert(draft_md_word(t, "Notes").4 == 15.0 && draft_md_ink(t, "Notes") == c.text_primary, "a heading keeps its size and ink")
+  debug_assert(draft_md_word(t, "Two").1 - draft_md_word(t, "One").1 == 24.0, "items on text-sm's line")
+  t.dispose()
+}
+
+test "draft markdown: a table shares a narrow room by letters, then scrolls across; code scrolls and never wraps" {
+  let mut head = "|"
+  let mut rule = "|"
+  for i in 0..<20 { head = head + " Column\{i} |"; rule = rule + " --- |" }
+  let t = draft_md_shown("| First column words | Second column words |\n| --- | --- |\n| a long cell of many words that wraps in a narrow room | short |\n\n" + head + "\n" + rule + "\n\n```\n" + "a very long line of code that is wider than the window itself is\n```", [], w=240.0)
+  let first = draft_md_word(t, "First column words")
+  let second = draft_md_word(t, "Second column words")
+  let long = draft_md_word(t, "a long cell of many words that wraps in a narrow room")
+  debug_assert(second.0 + second.2 <= 240.0 && first.0 == 8.0 && long.3 >= 40.0, "two columns share the room: \{second.0}+\{second.2}, \{long.3}")
+  debug_assert(draft_md_word(t, "Column19").0 > 240.0, "twenty are wider than it")
+  let at = draft_md_word(t, "Column19")
+  t.wheel_with(100.0, at.1 + 10.0, 4000.0, 0.0, 0)
+  t.run_for(400.0)
+  let now = draft_md_word(t, "Column19")
+  debug_assert(now.0 >= 0.0 && now.0 + now.2 <= 240.5, "scrolled across to the last: \{now.0}")
+  let code = draft_md_word(t, "a very long line of code that is wider than the window itself is")
+  debug_assert(code.2 > 240.0 && code.3 == 43.0, "one line of code: \{code.2}x\{code.3}")
+  t.dispose()
+}
+
+test "draft markdown: a word longer than a narrow table's room breaks, and the next column stays in sight" {
+  let t = draft_md_shown("| Name | Owner |\n| --- | --- |\n| nightlyreleasechecksofeverysupportedplatform | Lin |", [], w=240.0)
+  let owner = draft_md_word(t, "Lin")
+  debug_assert(owner.0 > 0.0 && owner.0 + owner.2 <= 240.0, "beside it: \{owner.0}+\{owner.2}")
+  t.dispose()
+}
+
+test "draft markdown: a link's address shows as the pointer rests on it" {
+  let t = draft_md_shown("[Thread](https://example.com/thread/42) and words", [])
+  let r = draft_md_word(t, "Thread and words")
+  t.move_to(r.0 + 10.0, r.1 + r.3 / 2.0)
+  t.run_for(900.0)
+  let _ = draft_md_word(t, "https://example.com/thread/42")
+  t.dispose()
+}
+
+// (ProactiveDraftMarkdown.tsx has no case for a container: its children in a bare `<span>`, which is no `__block`)
+test "draft markdown: what a container holds is all there, its title unsaid, with no room over or under it" {
+  let t = draft_md_shown("First\n\n:::warning Mind this\nHeld one\n\nHeld two\n\n## Held heading\n:::\n\nAfter\n\nLast\n\n:::steps\n- Item\n\n> Said\n:::", [])
+  let y = fn(s : String) { draft_md_word(t, s).1 }
+  debug_assert(y("First") == 0.0 && y("Held one") == 24.0, "against what is over it: \{y("Held one")}")
+  debug_assert(y("Held two") == 60.0 && y("Held heading") == 108.0, "apart within as any blocks: \{y("Held two")} \{y("Held heading")}")
+  debug_assert(y("After") == 132.0 && y("Last") == 168.0, "and against what is under it: \{y("After")} \{y("Last")}")
+  debug_assert(y("Item") == 192.0 && y("Said") == 228.0, "another name's too")
+  for d in t.drawn() {
+    let w = ascii_lower(d.words)
+    debug_assert(!w.contains("mind this") && !w.contains("warning") && !w.contains("steps") && !w.contains(":::"), "its title is not said: \{d.words}")
+  }
+  t.dispose()
+}
+
+test "draft markdown: a title repeated within a container stays; a table without its rule row is a table" {
+  let t = draft_md_shown(":::note\n# Nightly run\n:::\n\n| Check | Owner |\n| Browser suite | Lin |", [])
+  debug_assert(draft_md_word(t, "Nightly run").1 == 0.0, "not the draft's own first heading")
+  let (head, cell) = (draft_md_word(t, "Check"), draft_md_word(t, "Browser suite"))
+  debug_assert((head.0 - cell.0).abs() <= 0.5 && head.4 == 13.0 && cell.1 - head.1 > 20.0 && draft_md_word(t, "Lin").0 > cell.0 + cell.2, "its cells in their columns")
+  t.dispose()
+}

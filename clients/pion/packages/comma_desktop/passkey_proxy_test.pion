@@ -477,26 +477,29 @@ fn pk_write_all(w : World, fd : Int, n : Int) -> Bool {
   true
 }
 
-test "passkey tunnels through an HTTPS proxy: both ways at once, a side that writes all before it reads holds nothing up, every byte through" (w : World) {
-  if comma_tls::secure_backend().starts_with("Windows Schannel") {
-    return
-  }
+// (a tunnel through an HTTPS proxy: the client writes `up` bytes before it reads its `down`; the server both at once, or
+// where `first`, all it has before it reads and before the client begins)
+fn pk_both_ways(w : World, up : Int, down : Int, first : Bool) -> Unit {
   let at = PkLoop::new(w)
   let px = at.listen(w)
   let srv = tcp_listen(w, "127.0.0.1", 0)
-  let up = 16 * 1048576
-  let down = 4 * 1048576
   let intr = comma_tls::Interrupt::new()
   let ok = AtomicInt::new(0)
   let timed_out = AtomicInt::new(0)
   let (gate_a, gate_b) = pk_gate(w)
   // (opened once the server has read all it was sent: the client closes only then)
   let (read_a, read_b) = pk_gate(w)
+  // (opened once the server has written all it had)
+  let (wrote_a, wrote_b) = pk_gate(w)
   scope(w, fn(s : Scope) -> Unit {
     spawn(s, fn() -> Unit { px_serve(w, px, "HTTP/1.1 200 OK\r\n\r\n", tcp_local_port(w, srv), Mutex::new([])) })
-    // (the server reads and writes at once, on two threads)
+    // (the server reads and writes at once, on two threads, or writes all it has first)
     spawn(s, fn() -> Unit {
       let fd = tcp_accept(w, srv)
+      if first {
+        let _ = pk_write_all(w, fd, down)
+        let _ = tcp_write(w, wrote_a, "x")
+      }
       scope(w, fn(ss : Scope) -> Unit {
         spawn(ss, fn() -> Unit {
           if pk_read_all(w, fd, up) {
@@ -504,7 +507,9 @@ test "passkey tunnels through an HTTPS proxy: both ways at once, a side that wri
           }
           let _ = tcp_write(w, read_a, "x")
         })
-        let _ = pk_write_all(w, fd, down)
+        if !first {
+          let _ = pk_write_all(w, fd, down)
+        }
       })
       tcp_close(w, fd)
     })
@@ -517,6 +522,9 @@ test "passkey tunnels through an HTTPS proxy: both ways at once, a side that wri
         intr.fire()
       }
     })
+    if first {
+      let _ = comma_tls::plain_readable(wrote_b, 30000)
+    }
     // (the client writes all it has before it reads a byte, as a side busy writing does)
     if pk_write_all(w, near, up) && pk_read_all(w, near, down) {
       let _ = ok.fetch_add(1)
@@ -528,12 +536,76 @@ test "passkey tunnels through an HTTPS proxy: both ways at once, a side that wri
   })
   debug_assert(timed_out.load() == 0, "no deadlock: done before the 30 s watchdog")
   debug_assert(ok.load() == 2, "every byte through both ways, in order")
-  for g in [gate_a, gate_b, read_a, read_b] {
+  for g in [gate_a, gate_b, read_a, read_b, wrote_a, wrote_b] {
     tcp_close(w, g)
   }
   tcp_close(w, srv)
   comma_tls::test_tls_listener_close(w, px)
   at.done(w)
+}
+
+test "passkey tunnels through an HTTPS proxy: both ways at once, a side that writes all before it reads holds nothing up, every byte through" (w : World) {
+  if comma_tls::secure_backend().starts_with("Windows Schannel") {
+    return
+  }
+  pk_both_ways(w, 16 * 1048576, 4 * 1048576, false)
+}
+
+// (what one side sent waits in the pump, all it may hold and more than the kernel does, so the other's bytes go on)
+test "passkey tunnels through an HTTPS proxy: on a Mac, both sides writing all before either reads hold nothing up" (w : World) {
+  if !comma_tls::secure_backend().starts_with("Apple ") {
+    return
+  }
+  pk_both_ways(w, 16 * 1048576, 16 * 1048576, true)
+}
+
+// (the server sends `down` bytes and ends, the proxy too, before the client reads a byte: whether all came, then the end)
+fn pk_read_after_end(w : World, down : Int) -> Bool {
+  let at = PkLoop::new(w)
+  let px = at.listen(w)
+  let srv = tcp_listen(w, "127.0.0.1", 0)
+  let intr = comma_tls::Interrupt::new()
+  let mut all = false
+  let (gate_a, gate_b) = pk_gate(w)
+  // (opened once the proxy has sent it all and closed)
+  let (sent_a, sent_b) = pk_gate(w)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      px_serve(w, px, "HTTP/1.1 200 OK\r\n\r\n", tcp_local_port(w, srv), Mutex::new([]))
+      let _ = tcp_write(w, sent_a, "x")
+    })
+    spawn(s, fn() -> Unit {
+      let fd = tcp_accept(w, srv)
+      let _ = pk_write_all(w, fd, down)
+      tcp_close(w, fd)
+    })
+    let (nest, near) = pk_nest(w, px_elastic(w, s, px.port), intr)
+    spawn(s, fn() -> Unit { nest.pump(w) })
+    // (a stuck tunnel cut after 30 s)
+    spawn(s, fn() -> Unit { if !comma_tls::plain_readable(gate_b, 30000) { intr.fire() } })
+    let _ = comma_tls::plain_readable(sent_b, 30000)
+    all = pk_read_all(w, near, down) && tcp_read(w, near, 1).length() == 0
+    let _ = tcp_write(w, gate_a, "x")
+    intr.detach()
+    tcp_close(w, near)
+  })
+  for g in [gate_a, gate_b, sent_a, sent_b] {
+    tcp_close(w, g)
+  }
+  tcp_close(w, srv)
+  comma_tls::test_tls_listener_close(w, px)
+  at.done(w)
+  all
+}
+
+test "passkey tunnels through an HTTPS proxy: what was sent before the far side ended all comes, however much, then the end" (w : World) {
+  if comma_tls::secure_backend().starts_with("Windows Schannel") {
+    return
+  }
+  // (less than the pump holds on a Mac: the end is there before any of it is read)
+  debug_assert(pk_read_after_end(w, 8 * 1048576), "8 MiB, then the end")
+  // (more: it reads on once there is room again)
+  debug_assert(pk_read_after_end(w, 40 * 1048576), "40 MiB, then the end")
 }
 
 test "passkey tunnels through an HTTPS proxy: a cancel cuts at once a write the proxy reads nothing of, nothing left open" (w : World) {

@@ -15,6 +15,7 @@ export type InputBaseSize = "sm" | "md";
 
 type TextFieldContextValue = {
   size?: InputBaseSize;
+  flat?: boolean;
   wrapperClassName?: string;
   inputClassName?: string;
   iconClassName?: string;
@@ -26,6 +27,8 @@ type InputBaseProps = Omit<AriaInputProps, "size"> &
   Pick<GroupProps, "isInvalid" | "isDisabled"> & {
     ref?: Ref<HTMLInputElement>;
     size?: InputBaseSize;
+    /** Flush borderless row (menu filter fields): keeps 36/40px height, 12/14px inset and 16px icons. */
+    flat?: boolean;
     leadingIcon?: ReactNode;
     /** Fixed text the value continues (`comma.surf/`), in the field before it; a press on it puts the caret in the field. */
     leadingText?: ReactNode;
@@ -38,6 +41,7 @@ type InputBaseProps = Omit<AriaInputProps, "size"> &
 
 export const InputBase = ({
   size = "md",
+  flat = false,
   isInvalid,
   isDisabled,
   leadingIcon,
@@ -56,35 +60,73 @@ export const InputBase = ({
   const inputRef = useRef<HTMLInputElement>(null);
   const mergedRef = useMemo(() => (ref ? mergeRefs(inputRef, ref) : inputRef), [ref]);
   const inputSize = context.size ?? size;
+  const isFlat = context.flat ?? flat;
   const hasLeadingIcon = Boolean(leadingIcon);
   const hasTrailingIcon = Boolean(trailingIcon);
 
-  const sizes = sortCx({
-    sm: {
-      text: "text-sm",
-      root: cx(
-        "px-3 py-2 text-sm",
-        hasLeadingIcon && "pl-9",
-        hasTrailingIcon && "pr-9"
-      ),
-      iconLeading: "left-3",
-      iconTrailing: "right-3",
-      leadingText: "pl-3",
-      height: "min-h-9",
-    },
-    md: {
-      text: "text-sm",
-      root: cx(
-        "px-3.5 py-2 text-sm",
-        hasLeadingIcon && "pl-10",
-        hasTrailingIcon && "pr-10"
-      ),
-      iconLeading: "left-3.5",
-      iconTrailing: "right-3.5",
-      leadingText: "pl-3.5",
-      height: "min-h-10",
-    },
-  });
+  const sizes = sortCx(
+    isFlat
+      ? {
+          sm: {
+            text: "text-sm",
+            root: cx(
+              "px-3 py-2 text-sm",
+              hasLeadingIcon && "pl-9",
+              hasTrailingIcon && "pr-9"
+            ),
+            iconLeading: "left-3",
+            iconTrailing: "right-3",
+            iconSize: "size-4",
+            leadingText: "pl-3",
+            height: "min-h-9",
+            radius: "rounded-none",
+          },
+          md: {
+            text: "text-sm",
+            root: cx(
+              "px-3.5 py-2.5 text-sm",
+              hasLeadingIcon && "pl-10",
+              hasTrailingIcon && "pr-10"
+            ),
+            iconLeading: "left-3.5",
+            iconTrailing: "right-3.5",
+            iconSize: "size-4",
+            leadingText: "pl-3.5",
+            height: "min-h-10",
+            radius: "rounded-none",
+          },
+        }
+      : {
+          sm: {
+            text: "text-sm",
+            root: cx(
+              "px-2.5 py-1 text-sm",
+              hasLeadingIcon && "pl-[30px]",
+              hasTrailingIcon && "pr-[30px]"
+            ),
+            iconLeading: "left-2.5",
+            iconTrailing: "right-2.5",
+            iconSize: "size-3.5",
+            leadingText: "pl-2.5",
+            height: "min-h-7",
+            radius: "rounded-sm",
+          },
+          md: {
+            text: "text-sm",
+            root: cx(
+              "px-3 py-1.5 text-sm",
+              hasLeadingIcon && "pl-9",
+              hasTrailingIcon && "pr-9"
+            ),
+            iconLeading: "left-3",
+            iconTrailing: "right-3",
+            iconSize: "size-4",
+            leadingText: "pl-3",
+            height: "min-h-8",
+            radius: "rounded-md",
+          },
+        }
+  );
 
   return (
     <AriaGroup
@@ -94,8 +136,9 @@ export const InputBase = ({
       })}
       className={({ isFocusWithin, isDisabled: disabled, isInvalid: invalid }) =>
         cx(
-          "group/input relative flex w-full min-w-0 items-center rounded-md bg-primary shadow-xs ring-1 ring-primary ring-inset transition-shadow",
+          "group/input relative flex w-full min-w-0 items-center bg-primary shadow-xs ring-1 ring-primary ring-inset transition-shadow",
           sizes[inputSize].height,
+          sizes[inputSize].radius,
           isFocusWithin &&
             !disabled &&
             !suppressFocusRing &&
@@ -114,7 +157,8 @@ export const InputBase = ({
       {leadingIcon && (
         <span
           className={cx(
-            "comma-icon-slot pointer-events-none absolute inline-flex size-4 items-center justify-center text-quaternary [&>svg]:size-full",
+            "comma-icon-slot pointer-events-none absolute inline-flex items-center justify-center text-quaternary [&>svg]:size-full",
+            sizes[inputSize].iconSize,
             sizes[inputSize].iconLeading,
             context.iconClassName,
             iconClassName

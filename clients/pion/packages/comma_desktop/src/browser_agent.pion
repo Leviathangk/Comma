@@ -294,8 +294,15 @@ pub fn browser_agent_heard(tab : Int, words : String, main_frame : Bool) -> Bool
   true
 }
 
+/// The main window closed, its tabs going with it: what each still had is answered so.
+pub fn browser_agent_window_closed() -> Unit {
+  for v in browser_views {
+    browser_agent_forget(v.tab, window=true)
+  }
+}
+
 /// Tab `tab` closed: what it still had answered (a close-tab done, anything else failed) and let go of.
-pub fn browser_agent_forget(tab : Int) -> Unit {
+pub fn browser_agent_forget(tab : Int, window~ : Bool = false) -> Unit {
   let _ = browser_agent_nonces.remove(tab)
   for h in browser_agent_hosts {
     match h.tabs.get(tab) {
@@ -313,7 +320,11 @@ pub fn browser_agent_forget(tab : Int) -> Unit {
         t.queue.clear()
         if signals::untracked(fn() { h.bridge.model.browser_control(tab) }) is Some(_) { h.bridge.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::PageControl(tab, None))) }
         for op in ops {
-          if op.api == "close-tab" {
+          if window && (op.api == "close-tab" || op.api == "open-tab") {
+            // (browser-sidebar `disposeOwner`)
+            let before = if op.api == "open-tab" { "the tab became ready." } else { "the tab closed." }
+            h.answer(op, 200, ba_fail(tab, "browser_operation_failed", [("message", json::Json::str("The browser tab owner window closed before " + before))]))
+          } else if op.api == "close-tab" {
             h.answer(op, 200, json::Json::obj([("closed", json::Json::obj([("tabId", json::Json::str(tab.to_string()))]))]))
           } else {
             h.answer(op, 200, ba_fail(tab, "browser_operation_failed", [("message", json::Json::str("The tab closed."))]))
@@ -583,6 +594,7 @@ fn BrowserAgentHost::open(self : BrowserAgentHost, op : AgentOp) -> Unit {
   }
   if op.canceled.load() != 0 { return }
   if (self.now_ms)() >= op.expires { return failed(ba_time_up) }
+  if signals::untracked(fn() { ui::window_put_away_of(0) }) { return failed("Comma's main window is unavailable for a browser tab.") }
   let ui_state = self.bridge.model.ui
   let before = signals::untracked(fn() { ui_state.browser_at.get() })
   self.bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenBrowserTab(url)))
@@ -907,7 +919,7 @@ fn BrowserAgentHost::nav_start(self : BrowserAgentHost, t : AgentTab, op : Agent
   op.seen = false
   v.title_before = Some(title)
   v.load_seen = false
-  v.view.load(to)
+  v.sends(to)
   op.from_err = v.view.page_error()
   op.err_cleared = op.from_err == ""
 }

@@ -1,0 +1,136 @@
+// An Inbox request's card waits for the workspace's computers before it settles its place (comma_app `RequestRun::put`):
+// here through the core and the bridge, that they are read for the card alone, the New task window never opened, and
+// that a list refused, or a workspace that offers no computer, settles it too. Made-up data.
+
+import "comma_app_state"
+import "comma_core"
+
+fn rqp_rig(kind : String, sent : Array[comma_core::CoreCmd]) -> (comma_core::FakeHost, comma_core::CoreSignals, Bridge) {
+  let (h, sigs, b) = ntd_rig(sent)
+  h.seed_credential("tok_1", "s_1", "u_1", "lin@example.com")
+  h.core.set_station_mesh(true)
+  h.start()
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_1\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\"}}"), "session")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"id\":\"ws_a\",\"name\":\"Lab\",\"group_id\":\"g_a\",\"kind\":\"" + kind + "\"}]}"), "workspaces")
+  ntd_sync(h, sigs, b)
+  ntd_sync(h, sigs, b)
+  (h, sigs, b)
+}
+
+// (the card opens: its route, and what it asks as it is made)
+fn rqp_card(h : comma_core::FakeHost, sigs : comma_core::CoreSignals, b : Bridge) -> Unit {
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::InboxOpen(comma_app_state::inbox_request_id("rq-1"))))
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::RequestStationRuns(""))))
+  ntd_sync(h, sigs, b)
+}
+
+fn rqp_reads(h : comma_core::FakeHost, sigs : comma_core::CoreSignals, b : Bridge, code : Int, stations : String, devices~ : Int = 200) -> Bool {
+  let _ = h.respond("GET", "/v1/comma/workspaces/ws_a/devices", devices, "{\"devices\":[]}")
+  let asked = h.respond("GET", "/v1/comma/workspaces/ws_a/stations", code, stations)
+  ntd_sync(h, sigs, b)
+  ntd_sync(h, sigs, b)
+  asked
+}
+
+// (whether `ws_a`'s stations are held for the window or the card)
+fn rqp_held(sent : Array[comma_core::CoreCmd]) -> Bool {
+  let mut held = false
+  for c in sent {
+    match c {
+      comma_core::CoreCmd::HoldStations("ws_a", "new_task", on) => held = on
+      _ => ()
+    }
+  }
+  held
+}
+
+test "An Inbox request's card has the stations read, though they were refused as the workspace was entered, and lets them go with the request" {
+  let sent : Array[comma_core::CoreCmd] = []
+  let (h, sigs, b) = rqp_rig("standard", sent)
+  debug_assert(rqp_reads(h, sigs, b, 500, "{}"), "read ahead, and refused")
+  debug_assert(!rqp_held(sent), "held by nothing")
+  rqp_card(h, sigs, b)
+  debug_assert(rqp_held(sent) && rqp_reads(h, sigs, b, 200, "{\"stations\":[]}"), "asked again for the card")
+  debug_assert(b.model.new_task_roster.get() == Some([]), "known: none")
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::InboxOpen("conv_1")))
+  ntd_sync(h, sigs, b)
+  debug_assert(!rqp_held(sent), "let go, another row open")
+}
+
+test "An Inbox request's card settles though the stations and the computers are refused again while it is open" {
+  let sent : Array[comma_core::CoreCmd] = []
+  let (h, sigs, b) = rqp_rig("standard", sent)
+  let _ = rqp_reads(h, sigs, b, 500, "{}")
+  rqp_card(h, sigs, b)
+  debug_assert(rqp_reads(h, sigs, b, 500, "{}", devices=500), "asked again for the card")
+  debug_assert(b.model.new_task_roster.get() == Some([]), "refused: none, and known")
+}
+
+test "An Inbox request's card in a Team Workspace holds no stations: it runs in the cloud" {
+  let sent : Array[comma_core::CoreCmd] = []
+  let (h, sigs, b) = rqp_rig("team", sent)
+  rqp_card(h, sigs, b)
+  debug_assert(b.model.workspace_team.get() && !rqp_held(sent), "none held")
+}
+
+test "A workspace that offers no computer of a person's own has none to wait for" {
+  let sent : Array[comma_core::CoreCmd] = []
+  let (h, sigs, b) = rqp_rig("other-kind", sent)
+  rqp_card(h, sigs, b)
+  debug_assert(b.model.new_task_roster.get() == Some([]), "known at once")
+}
+
+test "an Inbox request's card holds its workspace's models while it is open, a Team's too; left, no longer" {
+  for kind in ["standard", "team"] {
+    let sent : Array[comma_core::CoreCmd] = []
+    let (h, sigs, b) = rqp_rig(kind, sent)
+    let held = fn() -> Array[String] {
+      let out : Array[String] = []
+      for c in sent {
+        match c {
+          comma_core::CoreCmd::HoldTaskModels(ws) => out.push(ws)
+          _ => ()
+        }
+      }
+      out
+    }
+    debug_assert(held() == [], kind + ": no card, nothing held")
+    rqp_card(h, sigs, b)
+    debug_assert(held() == ["ws_a"], kind + ": the card open")
+    b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+    ntd_sync(h, sigs, b)
+    debug_assert(held() == ["ws_a", ""], kind + ": the card left")
+  }
+}
+
+test "Who a request may go to is told as read once their list has come, though nobody is on it, and where it was refused once they are read again" {
+  for refused in [true, false] {
+    let sent : Array[comma_core::CoreCmd] = []
+    let (h, sigs, b) = rqp_rig("standard", sent)
+    let read = fn() { b.model.settings_feed.get().targets_read }
+    debug_assert(!read(), "not asked yet")
+    h.cmd(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::RequestsWatch("")))
+    ntd_sync(h, sigs, b)
+    debug_assert(!read(), "being read")
+    // (every list of the page: its answers are put on it together)
+    let answer = fn(targets : Int) {
+      for _ in 0..<4 {
+        for q in h.waiting() {
+          let code = if q.req.path.contains("task-request-targets") { targets } else { 200 }
+          let _ = h.respond(q.req.method, q.req.path, code, "{\"data\":[],\"next_cursor\":null}")
+        }
+        ntd_sync(h, sigs, b)
+      }
+    }
+    answer(if refused { 500 } else { 200 })
+    debug_assert(read() == !refused && b.model.settings_feed.get().targets.length() == 0, "read, and nobody: \{refused}")
+    // (refused: asked again by itself in a while, and read then)
+    if refused {
+      h.advance(60000L)
+      ntd_sync(h, sigs, b)
+      debug_assert(h.has_request("GET", "/v1/comma/task-request-targets"), "asked again")
+      answer(200)
+      debug_assert(read(), "read at last")
+    }
+  }
+}

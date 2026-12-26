@@ -130,6 +130,69 @@ test "dismissals: Dismiss all on the focus bar and in the expanded attention pop
   t.dispose()
 }
 
+test "dismissals: dismissible question cards expose Dismiss on focus bar, popover rows, and Dismiss all while decide questions stay untouched" {
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  set_locale(comma_i18n::Locale::En)
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, tasks=[])
+  let dismiss_meta = comma_app_state::QuestionMeta::{ multi: false, allow_other: true, dismiss: true }
+  let decide_meta = comma_app_state::QuestionMeta::{ multi: false, allow_other: true, dismiss: false }
+  let q_decide = comma_app_state::Card::Question("q_decide", "Pick region", [comma_app_state::Choice::{ id: "a", label: "US", detail: "", recommended: false }], decide_meta)
+  let q1 = comma_app_state::Card::Question("q_1", "How should I follow up?", [comma_app_state::Choice::{ id: "a", label: "Reply", detail: "", recommended: false }], dismiss_meta)
+  let q2 = comma_app_state::Card::Question("q_2", "Is this yours to handle?", [comma_app_state::Choice::{ id: "a", label: "Mine", detail: "", recommended: false }], dismiss_meta)
+  let q3 = comma_app_state::Card::Question("q_3", "Follow up on PR?", [comma_app_state::Choice::{ id: "a", label: "Yes", detail: "", recommended: false }], dismiss_meta)
+  let q4 = comma_app_state::Card::Question("q_4", "Send the weekly digest?", [comma_app_state::Choice::{ id: "a", label: "Send", detail: "", recommended: false }], dismiss_meta)
+  let now = comma_app_state::fixture_now_ms
+  let msg_with = fn(id : String, offset : Int64, card : comma_app_state::Card) {
+    comma_app_state::Message::{ id, from: "Comma", at_ms: now - offset, parts: [comma_app_state::Part::Card(card)] }
+  }
+  let t = page(m)
+  t.run_for(400.0)
+  m.act(comma_app_state::AppAction::ChatLoaded("home", [
+    msg_with("m0", 50000L, q_decide),
+    msg_with("m1", 40000L, q1),
+    msg_with("m2", 30000L, q2),
+    msg_with("m3", 20000L, q3),
+    msg_with("m4", 10000L, q4),
+  ]))
+  t.run_for(600.0)
+
+  // Newest dismissible question (q4) leads the focus bar with a Dismiss button.
+  let q4_dismiss = msg("chat_question_dismiss_aria", args=[("title", "Send the weekly digest?")])
+  debug_assert(t.query(view::Role::Button, label=q4_dismiss) is Some(_), "focus bar shows Dismiss for dismissible question")
+  t.click(view::Role::Button, label=q4_dismiss)
+  t.run_for(400.0)
+  debug_assert(m.card_state(q4).answer == comma_app_state::CardAnswer::Skipped, "focus bar Dismiss skips q4")
+  debug_assert(m.card_state(q3).answer == comma_app_state::CardAnswer::Open, "q3 remains open")
+  debug_assert(m.card_state(q_decide).answer == comma_app_state::CardAnswer::Open, "decide question remains open")
+
+  // Open the attention popover (4 remaining: q3, q2, q1, q_decide) and hover q2's row to reveal per-row Dismiss.
+  t.click(view::Role::Button, label=msg("chat_dock_attention_more_aria", args=[("formattedCount", "4")]))
+  t.run_for(400.0)
+  let q2_row = t.get(view::Role::Button, label="Is this yours to handle?").rect
+  t.move_to(q2_row.0 + q2_row.2 * 0.5, q2_row.1 + q2_row.3 * 0.5)
+  t.run_for(300.0)
+  let q2_dismiss = msg("chat_question_dismiss_aria", args=[("title", "Is this yours to handle?")])
+  debug_assert(t.query(view::Role::Button, label=q2_dismiss) is Some(_), "hovered popover row exposes per-row Dismiss")
+  t.click(view::Role::Button, label=q2_dismiss)
+  t.run_for(400.0)
+  debug_assert(m.card_state(q2).answer == comma_app_state::CardAnswer::Skipped, "popover row Dismiss skips q2")
+  debug_assert(m.card_state(q1).answer == comma_app_state::CardAnswer::Open, "q1 still open")
+  debug_assert(m.card_state(q3).answer == comma_app_state::CardAnswer::Open, "q3 still open")
+
+  // Popover still open with 3 items (q3, q1 dismissible + q_decide): click Dismiss all -> skips q3 & q1, keeps q_decide.
+  let dismiss_all_q = msg("chat_question_dismiss_all_aria", args=[("formattedCount", "2")])
+  debug_assert(t.query(view::Role::Button, label=dismiss_all_q) is Some(_), "popover header shows Dismiss all for 2 dismissible questions")
+  t.click(view::Role::Button, label=dismiss_all_q)
+  t.run_for(400.0)
+  debug_assert(m.card_state(q1).answer == comma_app_state::CardAnswer::Skipped, "Dismiss all skips q1")
+  debug_assert(m.card_state(q3).answer == comma_app_state::CardAnswer::Skipped, "Dismiss all skips q3")
+  debug_assert(m.card_state(q_decide).answer == comma_app_state::CardAnswer::Open, "Dismiss all keeps decide question open")
+  debug_assert(t.query(view::Role::Button, label=msg("chat_dock_close")) is None, "popover closes when <= 1 item remains")
+  // Only decide question remains: no Dismiss button on focus bar.
+  debug_assert(t.query(view::Role::Button, label=msg("chat_question_dismiss_aria", args=[("title", "Pick region")])) is None, "decide question shows no Dismiss button")
+  t.dispose()
+}
+
 test "home resolution: no workspace and a refused read are said, each in the other's place" {
   set_locale(comma_i18n::Locale::En)
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home)

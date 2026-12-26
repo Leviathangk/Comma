@@ -147,11 +147,51 @@ test "P1-232: Resend asks the server for another code to the same address" {
   ask_code(r, "lin@example.com")
   let _ = r.host.respond("POST", LOGIN_PATH, 200, "{\"challenge_id\":\"ch_1\",\"expires_in\":600}")
   (r.settle)()
+  r.host.advance(60000L)
   r.b.act(comma_app_state::AppAction::ResendCode)
   debug_assert(times_sent(r, "ResendEmailCode") == 1 && times_asked(r, "POST", LOGIN_PATH) == 2, "another code asked")
   let _ = r.host.respond("POST", LOGIN_PATH, 200, "{\"challenge_id\":\"ch_2\",\"expires_in\":600}")
   (r.settle)()
-  debug_assert(r.b.model.code_sent.get() == 2 && !r.b.model.login_busy.get(), "the new code's countdown starts again")
+  debug_assert(r.b.model.resend_wait.get().0 == 60 && !r.b.model.login_busy.get(), "the new code's countdown starts again")
+}
+
+test "sign-in: Resend waits as long as the server says; gone back to, the code's wait goes on, and a refused resend's is the server's" {
+  let r = sign_in_run()
+  ask_code(r, "lin@example.com")
+  let _ = r.host.respond("POST", LOGIN_PATH, 200, "{\"challenge_id\":\"ch_1\",\"expires_in\":600,\"resend_after\":90}")
+  (r.settle)()
+  debug_assert(r.b.model.resend_wait.get().0 == 90, "90 s: \{r.b.model.resend_wait.get().0}")
+  r.host.advance(50000L)
+  r.b.act(comma_app_state::AppAction::UseDifferentEmail)
+  ask_code(r, "lin@example.com")
+  debug_assert(r.b.model.resend_wait.get().0 == 40, "40 s left, not from the start: \{r.b.model.resend_wait.get().0}")
+  r.host.advance(40000L)
+  r.b.act(comma_app_state::AppAction::ResendCode)
+  let _ = r.host.respond_with("POST", LOGIN_PATH, 429, [("retry-after", "45")], "{\"error\":\"rate_limited\"}")
+  (r.settle)()
+  debug_assert(r.b.model.resend_wait.get().0 == 45 && trouble_words(r) == "code:" + comma_app::msg("auth_rate_limited"), "45 s, said on the code: \{r.b.model.resend_wait.get().0} \{trouble_words(r)}")
+  r.b.act(comma_app_state::AppAction::UseDifferentEmail)
+  debug_assert(r.b.model.login_cooldown.get().1 == 0, "the address itself not held: its code still works")
+}
+
+test "sign-in: Try again only for a check that got no answer; a refused code typed again is refused with no request" {
+  let r = sign_in_run()
+  ask_code(r, "lin@example.com")
+  let _ = r.host.respond("POST", LOGIN_PATH, 200, "{\"challenge_id\":\"ch_1\"}")
+  (r.settle)()
+  r.b.act(comma_app_state::AppAction::TypeCode("123456"))
+  let _ = r.host.fail("POST", VERIFY_PATH, "offline")
+  (r.settle)()
+  debug_assert(r.b.model.trouble.get() == comma_app_state::LoginTrouble::CodeUnchecked(comma_app::msg("auth_network_unavailable")), "may be sent again")
+  r.b.act(comma_app_state::AppAction::RetryCode)
+  debug_assert(times_asked(r, "POST", VERIFY_PATH) == 2, "the same code sent")
+  let _ = r.host.respond("POST", VERIFY_PATH, 400, "{\"error\":\"invalid_verification_code\"}")
+  (r.settle)()
+  let wrong = "code:" + comma_app::msg("auth_verification_code_invalid")
+  debug_assert(trouble_words(r) == wrong, "refused: \{trouble_words(r)}")
+  r.b.act(comma_app_state::AppAction::TypeCode("12345"))
+  r.b.act(comma_app_state::AppAction::TypeCode("123456"))
+  debug_assert(times_asked(r, "POST", VERIFY_PATH) == 2 && trouble_words(r) == wrong && !r.b.model.login_busy.get(), "refused again here: \{trouble_words(r)}")
 }
 
 test "P2-120: while the code is checked the model takes no other code; the refusal frees it for a new one" {
@@ -271,4 +311,24 @@ test "P1-053, P2-203, P2-044: a second Google press starts a new sign-in; Google
   debug_assert(r.host.respond("POST", attempt, 503, "{\"error\":\"google_provider_unavailable\"}"), "Google unavailable")
   (r.settle)()
   debug_assert(trouble_words(r) == "google:" + comma_app::msg("auth_temporarily_unavailable") && r.b.model.google_retry.get(), "under Google's button: \{trouble_words(r)}")
+}
+
+test "M-40: Google's browser not back in five minutes: said under its button, which offers it again; an address being typed stays" {
+  let r = sign_in_run()
+  comma_app::set_locale(comma_i18n::Locale::En)
+  let attempt = "/v1/comma/auth/google/attempt"
+  r.b.act(comma_app_state::AppAction::ContinueWithGoogle)
+  let _ = r.host.respond("POST", attempt, 200, "{\"attempt_id\":\"ga_1\",\"client_id\":\"cid\",\"nonce\":\"n1\",\"platform\":\"electron\"}")
+  (r.settle)()
+  r.b.act(comma_app_state::AppAction::GoogleReturned)
+  r.b.act(comma_app_state::AppAction::TypeEmail("lin@exa"))
+  r.host.advance(299999L)
+  (r.settle)()
+  debug_assert(trouble_words(r) == "none" && !r.b.model.google_retry.get(), "still waiting")
+  r.host.advance(1L)
+  (r.settle)()
+  debug_assert(trouble_words(r) == "google:" + comma_app::msg("auth_sign_in_failed"), trouble_words(r))
+  debug_assert(r.b.model.google_retry.get() && r.b.model.login.get() == comma_app_state::LoginStage::Email && r.b.model.email.get() == "lin@exa", "Retry, the address kept")
+  r.b.act(comma_app_state::AppAction::ContinueWithGoogle)
+  debug_assert(times_asked(r, "POST", attempt) == 2 && trouble_words(r) == "none", "again")
 }

@@ -1,0 +1,251 @@
+// A message's math against the Electron client (clients/packages/core/src/markdown/syntax.ts `inlineMath`, `blockMath`):
+// each expectation is what `parseMarkdown` makes of the source, written out by a script over it. M a block of math, m
+// math among words, mm that between `$$`; the others as chat_blocks_test.pion's.
+
+import "comma_protocol"
+import "markdown"
+
+fn cmt_said(xs : Array[markdown::Inline]) -> String {
+  let sb = StringBuilder::new()
+  for x in xs {
+    sb.write_string(match x {
+      markdown::Inline::Text(s) => s
+      markdown::Inline::Code(s) => "`" + s + "`"
+      markdown::Inline::SoftBreak | markdown::Inline::HardBreak => "/"
+      markdown::Inline::Math(display, tex) => (if display { "mm(" } else { "m(" }) + tex.replace("\n", "/") + ")"
+      markdown::Inline::Strong(c) => "*" + cmt_said(c) + "*"
+      markdown::Inline::Link(_, _, c) => "[" + cmt_said(c) + "]"
+      markdown::Inline::Emphasis(c) | markdown::Inline::Strikethrough(c) => cmt_said(c)
+      markdown::Inline::Image(_, _, _) => "!"
+      _ => ""
+    })
+  }
+  sb.to_string()
+}
+
+fn cmt_row(cells : Array[markdown::TableCell]) -> String {
+  let out : Array[String] = []
+  for c in cells { out.push(cmt_said(c.inlines)) }
+  out.join("|")
+}
+
+fn cmt_blocks_said(bs : Array[markdown::Block]) -> String {
+  let out : Array[String] = []
+  for b in bs {
+    out.push(match b {
+      markdown::Block::Paragraph(xs) => match comma_protocol::chat_math_block(b) {
+        Some(tex) => "M(" + tex + ")"
+        None => "P(" + cmt_said(xs) + ")"
+      }
+      markdown::Block::Heading(n, xs) => "H\{n}(" + cmt_said(xs) + ")"
+      markdown::Block::CodeBlock(_, _, code) => "C(" + code.trim("\n").to_string().replace("\n", "/") + ")"
+      markdown::Block::BlockQuote(x) => "Q(" + cmt_blocks_said(x) + ")"
+      markdown::Block::List(_, _, items) => {
+        let its : Array[String] = []
+        for it in items { its.push("i(" + cmt_blocks_said(it.blocks) + ")") }
+        "L(" + its.join(" ") + ")"
+      }
+      markdown::Block::Table(_, top, rows) => {
+        let rs = [cmt_row(top)]
+        for r in rows { rs.push(cmt_row(r)) }
+        "T(" + rs.join("/") + ")"
+      }
+      markdown::Block::ThematicBreak => "HR"
+      _ => "?"
+    })
+  }
+  out.join(" ")
+}
+
+fn cmt_read(src : String) -> String {
+  let out : Array[String] = []
+  for b in parse_chat_markdown(src) {
+    out.push(match b {
+      comma_protocol::ChatBlock::Plain(x) => cmt_blocks_said([x])
+      comma_protocol::ChatBlock::Boxed(c) => {
+        let inner : Array[markdown::Block] = []
+        for x in c.blocks { match x { comma_protocol::ChatBlock::Plain(p) => inner.push(p); _ => () } }
+        "BOX(" + cmt_blocks_said(inner) + ")"
+      }
+    })
+  }
+  out.join(" ")
+}
+
+fn cmt_hold(cases : Array[(String, String)]) -> Unit {
+  let wrong : Array[String] = []
+  for c in cases {
+    let got = cmt_read(c.0)
+    if got != c.1 { wrong.push(c.0 + "\n  Electron: " + c.1 + "\n  Pion:     " + got) }
+  }
+  debug_assert(wrong.length() == 0, wrong.join("\n"))
+}
+
+let cmt_words : Array[(String, String)] = [
+  ("$x$", "P(m(x))"),
+  ("a $x^2$ b", "P(a m(x^2) b)"),
+  ("\\(x\\)", "P(m(x))"),
+  ("a \\( \\frac{a}{b} \\) b", "P(a m(\\frac{a}{b}) b)"),
+  ("$$x$$ then", "P(mm(x) then)"),
+  ("a $$ x $$ b", "P(a mm(x) b)"),
+  ("$\\alpha$ and $\\beta$", "P(m(\\alpha) and m(\\beta))"),
+  ("$5 and $10", "P($5 and $10)"),
+  ("It costs $5 and $10, not $20.", "P(It costs $5 and $10, not $20.)"),
+  ("$5-$10", "P($5-$10)"),
+  ("US$5 or US$10", "P(US$5 or US$10)"),
+  ("$20", "P($20)"),
+  ("$x$5", "P($x$5)"),
+  ("$5$", "P(m(5))"),
+  ("价格 $5，优惠 $3", "P(价格 $5，优惠 $3)"),
+  ("$1,000 and $2,000 total", "P($1,000 and $2,000 total)"),
+  ("$ x$", "P($ x$)"),
+  ("$x $", "P($x $)"),
+  ("$x\ny$", "P($x/y$)"),
+  ("$the cat$", "P($the cat$)"),
+  ("$the cat = dog$", "P(m(the cat = dog))"),
+  ("$a b$", "P(m(a b))"),
+  ("$\\text{the cat}$", "P(m(\\text{the cat}))"),
+  ("\\(the cat\\)", "P((the cat))"),
+  ("$x$ costs $5 and $y$", "P(m(x) costs $5 and m(y))"),
+  ("\\$x\\$", "P($x$)"),
+  ("\\$x$", "P($x$)"),
+  ("$\\$5$", "P(m(\\$5))"),
+  ("$x\\$", "P($x$)"),
+  ("a \\\\(x\\\\)", "P(a \\(x\\))"),
+  ("$$$x$$$", "M($x$)"),
+  ("$$$$", "P($$$$)"),
+  ("$$ $$ a", "P(mm() a)"),
+  ("$a|b$", "P(m(a|b))"),
+  ("`$x$`", "P(`$x$`)"),
+  ("a `$x$` $y$", "P(a `$x$` m(y))"),
+  ("```\n$x$\n$$y$$\n```", "C($x$/$$y$$)"),
+  ("[a](http://b.test/$c$)", "P([a])"),
+  ("[$x$](/u)", "P([m(x)])"),
+  ("[a $b](/u) c$", "P([a $b] c$)"),
+  ("[a](http://b.test)$x$", "P([a]m(x))"),
+  ("https://x.test/?a=$b$c", "P([https://x.test/?a=$b$c])"),
+  ("see https://x.test/$a$ now", "P(see [https://x.test/$a$] now)"),
+  ("![i $x$](/p)", "P(!)"),
+  ("<b>$x$</b>", "P(m(x))"),
+  ("**$x$**", "P(*m(x)*)"),
+  ("**a $x$ b**", "P(*a m(x) b*)"),
+  ("*$x$*", "P(m(x))"),
+  ("# a $x$", "H1(a m(x))"),
+  ("$a*b*c$", "P(m(a*b*c))"),
+  ("$a_b_c$ and $d_e_f$", "P(m(a_b_c) and m(d_e_f))"),
+  ("$x$，中文", "P(m(x)，中文)"),
+  ("中文$x$中文", "P(中文m(x)中文)"),
+  ("| a | $x$ |\n|---|---|\n| $5 | $10 |", "T(a|m(x)/$5|$10)"),
+  ("- $x$\n- b $y$", "L(i(P(m(x))) i(P(b m(y))))"),
+  ("> $x$ y", "Q(P(m(x) y))"),
+  ("\\(a\nb\\)", "P(m(a/b))"),
+  ("é$é$", "P(ém(é))"),
+  ("[\\(a = ](/u) \\(the cat\\)", "P([(a = ] (the cat))"),
+  ("[\\(a = ](/u) \\(b\\)", "P([(a = ] m(b))"),
+]
+
+let cmt_blocks : Array[(String, String)] = [
+  ("$$x$$", "M(x)"),
+  ("$$\nx\n$$", "M(x)"),
+  ("$$\nx\n\ny\n$$", "M(x\n\ny)"),
+  ("$$ x\ny $$", "M(x\ny)"),
+  ("\\[x\\]", "M(x)"),
+  ("\\[\nx\n\\]", "M(x)"),
+  ("a\n$$x$$\nb", "P(a) M(x) P(b)"),
+  ("a\n\n$$x$$\n\nb", "P(a) M(x) P(b)"),
+  ("a\n$$\nx\n$$\nb", "P(a) M(x) P(b)"),
+  ("a\n\\[x\\]\nb", "P(a) M(x) P(b)"),
+  ("[ \\alpha ]", "M(\\alpha)"),
+  ("[\nx^2\n]", "M(x^2)"),
+  ("[\nx\n]", "P([/x/])"),
+  ("[x]", "P([x])"),
+  ("[ \"\\alpha\" ]", "P([ \"\\alpha\" ])"),
+  ("[^\\alpha]", "P([^\\alpha])"),
+  ("[a_b](/u)", "P([a_b])"),
+  ("$$\n- a\n- b\n$$", "M(- a\n- b)"),
+  ("$$\n# a\n$$", "M(# a)"),
+  ("$$\n> a\n$$", "M(> a)"),
+  ("$$\n```\na\n```\n$$", "M(```\na\n```)"),
+  ("$$\na\n---\n$$", "M(a\n---)"),
+  ("$$\n| a | b |\n|---|---|\n$$", "M(| a | b |\n|---|---|)"),
+  ("$$\n<div>\n$$", "M(<div>)"),
+  ("$$x$$ y", "P(mm(x) y)"),
+  ("$$\nx\n$$ y", "P(mm(x) y)"),
+  ("$$\nx", "P($$/x)"),
+  ("$$\nx\n\ny", "P($$/x) P(y)"),
+  ("\\[\nx", "P([/x)"),
+  ("$$", "P($$)"),
+  ("$$$$", "P($$$$)"),
+  ("$$x$$\n$$y$$", "M(x) M(y)"),
+  ("$$x$$\n\n$$\ny\n$$", "M(x) M(y)"),
+  ("$$\nx\n$$\n$$\ny\n---\n\nz\n$$", "M(x) M(y\n---\n\nz)"),
+  ("   $$x$$", "M(x)"),
+  ("    $$x$$", "C($$x$$)"),
+  ("a\n    $$x$$", "P(a/mm(x))"),
+  ("$$x$$\n    y", "M(x) C(y)"),
+  ("令 $$x$$\n则", "P(令) M(x) P(则)"),
+  ("令$$x$$", "P(令) M(x)"),
+  ("-$$x$$", "P(-) M(x)"),
+  ("ab $$x$$", "P(ab mm(x))"),
+  (" 令 $$x$$", "P(令 mm(x))"),
+  ("> $$x$$", "Q(M(x))"),
+  ("> a\n> $$\n> x\n> $$\n> b", "Q(P(a) M(x) P(b))"),
+  ("> $$\n> x", "Q(P($$/x))"),
+  ("> $$\n> x\n\n$$", "Q(P($$/x)) P($$)"),
+  ("> - $$\n>   x\n>   $$", "Q(L(i(M(x))))"),
+  ("> 令 $$x$$", "Q(P(令) M(x))"),
+  ("- $$x$$", "L(i(M(x)))"),
+  ("- a\n  $$\n  x\n  $$\n  b", "L(i(P(a) M(x) P(b)))"),
+  ("1. a\n\n   $$\n   x\n\n   y\n   $$\n\n2. b", "L(i(P(a) M(x\n\ny)) i(P(b)))"),
+  ("- 令 $$x$$", "L(i(P(令 mm(x))))"),
+  ("- a\n- $$x$$\n\nb", "L(i(P(a)) i(M(x))) P(b)"),
+  ("```\n$$\nx\n$$\n```", "C($$/x/$$)"),
+  ("~~~\n$$x$$", "C($$x$$)"),
+  ("# $$x$$", "H1(mm(x))"),
+  ("$$x$$\n===", "M(x) P(===)"),
+  ("a\n\\[x\\]\n---", "H2(a/[x])"),
+  (":::note\n$$x$$\n:::", "BOX(P($$x$$))"),
+  (":::note\n$x$\n:::", "BOX(P($x$))"),
+  (":::note\nx\n:::\n\n$$x$$", "BOX(P(x)) M(x)"),
+  ("$$\nx\n:::\ny\n$$", "M(x\n:::\ny)"),
+  ("$$\n\\begin{pmatrix} a & b \\\\ c & d \\end{pmatrix}\n$$", "M(\\begin{pmatrix} a & b \\\\ c & d \\end{pmatrix})"),
+  ("\\[\n\\int_0^1 x\\,dx\n\\]", "M(\\int_0^1 x\\,dx)"),
+  ("$$\r\nx\r\n$$\r\n", "M(x)"),
+  ("$$x$$\n[r]: /u\n\n[a][r]", "M(x) P([a])"),
+  ("$$\n~~~\n$$", "M(~~~)"),
+  ("$$\u{A0}x$$", "M(\u{A0}x)"),
+  ("$$\n- a\n$$\n\n$$\n- b\n$$\n\n$$\n- c\n$$\n\n$$\n- d\n$$", "M(- a) M(- b) M(- c) M(- d)"),
+  ("> $$\n> - a\n> $$\n>\n> $$\n> - b\n> $$\n>\n> $$\n> - c\n> $$", "Q(M(- a) M(- b) M(- c))"),
+]
+
+test "P-589 math among words: prices, escapes, code, links and addresses are none" {
+  cmt_hold(cmt_words)
+}
+
+test "P-589 math on lines of its own, wherever a block begins" {
+  cmt_hold(cmt_blocks)
+}
+
+test "P-589 a container ends at its `:::` whatever `$$` is open in it" {
+  // (Electron reads the `$$` after it as words: its lexer took that for the end of the first)
+  debug_assert(cmt_read(":::note\n$$\nx\n:::\n\n$$\ny\n$$") == "BOX(P($$/x)) M(y)", cmt_read(":::note\n$$\nx\n:::\n\n$$\ny\n$$"))
+}
+
+test "P-589 how much of a reply an open math block holds back: from where it opens, none once it closes" {
+  for c in [("a\n\n$$\nx", 5), ("a\n\n$$\nx\n\ny", 8), ("a\n\n$$\nx\n$$", 0), ("$$x$$\n\n\\[\ny", 5), ("[\na", 4), ("$5 and $10", 0), ("```\n$$\nx", 0), ("[a](/u)", 0), ("a\n$$ x", 5)] {
+    let got = comma_protocol::chat_math_open(c.0)
+    debug_assert(got == c.1, "\{c.0}: \{got}, not \{c.1}")
+  }
+}
+
+test "P-589 a source full of marks that open and never close is read in one go" {
+  let sources : Array[String] = []
+  for piece in ["$$\n", "$$ a\n\n", "\\[\n", "[\n", "[\na^2\n", "$a ", "$", "\\(a ", "> $$\n", "- $$\n", "$$\nx\n$$\n", "$$ a $$ b\n", "https://x.test/$a", "[a $b](/u) ", ":::note\n$$\n"] {
+    let sb = StringBuilder::new()
+    while sb.length() < 60000 { sb.write_string(piece) }
+    sources.push(sb.to_string())
+  }
+  for s in sources {
+    debug_assert(parse_chat_markdown(s).length() > 0 && comma_protocol::chat_math_open(s) <= s.length() + 1, "read: " + s.slice(0, 12))
+  }
+}

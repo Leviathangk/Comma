@@ -9,7 +9,9 @@
 // - macOS in-process Bonjour advertisement (`NearbyCmd::Advertise` / `StopAdvertise`): registers/unregisters via
 //   `<dns_sd.h>` (`DNSServiceRegister`) on the Advertise lane with no child process.
 // - Comma receivers on the local network browsed (`Browse`: the system's `dns-sd` or `avahi-browse`, helpers_host.pion).
-// - An invite posted to one (`Post`, lan-platform.ts `post`): each of its addresses tried in turn, IPv4 first, until one
+// - Both in this process where the system has no mDNS tool (`AdvertiseLan`, `BrowseLan`: Windows, and Linux without
+//   Avahi; nearby_lan.pion), until their links' stops.
+// - An invite posted to one (`Post`, lan-platform.ts `post`): each of its addresses tried in turn, the nearest first, until one
 //   takes the connection within three seconds; nothing is sent to an address that has not connected, so the invite
 //   never reaches them twice. The answer is the HTTP status; the link is written to `curl`'s standard input, never its
 //   arguments.
@@ -21,6 +23,7 @@
 //   whether a folder holds anything; a preview rendered by Quick Look on a Mac (`Preview`, airdrop-preview.ts).
 
 import "json"
+import "netwatch"
 import "proc"
 
 ///|
@@ -134,6 +137,10 @@ pub enum NearbyCmd {
   Advertise(Int, String, Int, String, String)
   // (stops the in-process macOS Bonjour advertisement)
   StopAdvertise
+  // (service name, port, lan_id, air_drop, its link: advertised by this process until it is ended)
+  AdvertiseLan(String, Int, String, String, ChildLink)
+  // (this computer's receiver id, its link: browsed by this process; ended, no longer)
+  BrowseLan(String, ChildLink)
 }
 
 ///|
@@ -143,6 +150,8 @@ pub enum NearbyEv {
   ChildLine(Int, String)
   // (the tag, its exit code (-1 it could not start, -2 killed by a signal), the end of what it printed to stderr)
   ChildEnded(Int, Int, String)
+  // (the receivers' JSON so far, a browse still listening)
+  Found(String)
   // (whether it could look, the receivers' JSON (helpers_host.pion's) or why not)
   Browsed(Bool, String)
   // (the tag, `accepted`, `declined`, `unreachable`, or `failed`: their computer took it and no answer came back)
@@ -182,7 +191,13 @@ pub fn nearby_step(w : World, cmd : NearbyCmd, emit : (NearbyEv) -> Unit) -> Uni
         Ok(found) => emit(NearbyEv::Browsed(true, nearby_services_json(found)))
         Err(e) => emit(NearbyEv::Browsed(false, e))
       }
-    NearbyCmd::Post(tag, curl, addresses, port, body, link) => emit(NearbyEv::Posted(tag, lan_post(w, curl, addresses.to_array(), port, body, link)))
+    NearbyCmd::AdvertiseLan(name, port, id, air, link) => lan_advertise(lan_ports(w), link.stop, name~, id~, air~, port~)
+    NearbyCmd::BrowseLan(self_id, link) =>
+      match lan_browse(lan_ports(w), link.stop, self_id, fn(found : Array[NearbyService]) { emit(NearbyEv::Found(nearby_services_json(found))) }) {
+        Ok(found) => emit(NearbyEv::Browsed(true, nearby_services_json(found)))
+        Err(e) => emit(NearbyEv::Browsed(false, e))
+      }
+    NearbyCmd::Post(tag, curl, addresses, port, body, link) => emit(NearbyEv::Posted(tag, lan_post(w, curl_program(w, curl), addresses.to_array(), port, body, link)))
     NearbyCmd::Serve(link) => lan_serve(w, link, emit)
     NearbyCmd::Stat(id, dir, paths) => emit(NearbyEv::Stated(id, stat_received(w, dir, paths.to_array())))
     NearbyCmd::Prepare(tag, paths, root) => emit(NearbyEv::Prepared(tag, send_files(w, paths.to_array(), root)))
@@ -286,10 +301,11 @@ fn run_child(w : World, tag : Int, argv : Array[String], link : ChildLink, max_l
 }
 
 ///|
-/// The order to try a receiver's addresses in (lan-platform.ts `lanAddressOrder`): IPv4 first, then IPv6; link-local
-/// IPv6 left out (mDNS gives no zone to reach them by), each once. A host name (`dns-sd -L`'s `lin.local.`) is tried
-/// as it is.
-pub fn lan_address_order(addresses : Array[String]) -> Array[String] {
+/// The order to try a receiver's addresses in (lan-platform.ts `lanAddressOrder`): IPv4 on one of this computer's `own`
+/// networks (address, prefix) first, then other IPv4, then IPv6; link-local IPv6 left out (mDNS gives no zone to reach
+/// them by), each once. A host name (`dns-sd -L`'s `lin.local.`) is tried as it is, among the other IPv4.
+pub fn lan_address_order(addresses : Array[String], own~ : Array[(Int64, Int)] = []) -> Array[String] {
+  let near : Array[String] = []
   let v4 : Array[String] = []
   let rest : Array[String] = []
   for a in addresses {
@@ -298,19 +314,41 @@ pub fn lan_address_order(addresses : Array[String]) -> Array[String] {
       if !(lower.starts_with("fe8") || lower.starts_with("fe9") || lower.starts_with("fea") || lower.starts_with("feb")) && !rest.contains(a) {
         rest.push(a)
       }
-    } else if !v4.contains(a) {
-      v4.push(a)
+    } else if !v4.contains(a) && !near.contains(a) {
+      (if lan_near(a, own) { near } else { v4 }).push(a)
     }
   }
-  v4.extend(rest)
-  v4
+  near.extend(v4)
+  near.extend(rest)
+  near
+}
+
+fn lan_near(address : String, own : Array[(Int64, Int)]) -> Bool {
+  match netwatch::IpAddr::parse(address) {
+    Some(netwatch::IpAddr::V4(a)) => {
+      for n in own {
+        if n.1 >= 0 && n.1 <= 32 && (a >> (32 - n.1)) == (n.0 >> (32 - n.1)) { return true }
+      }
+      false
+    }
+    _ => false
+  }
+}
+
+// (Windows' own curl by its path: a bare name is looked for beside the app and where it was started first)
+fn curl_program(w : World, curl : String) -> String {
+  if desktop_os() != DesktopOs::Windows || curl != "curl" {
+    return curl
+  }
+  let own = env_get(w, "SystemRoot").unwrap_or("C:\\Windows") + "\\System32\\curl.exe"
+  if fs_exists(w, own) { own } else { curl }
 }
 
 // (curl's answer for one address: `-w '%{http_code} %{time_connect}'`, exit 7 couldn't connect, 28 out of time; the
 // whole send within 30 s (lan-nearby.ts: the receiver's 25 s wait and 5 more), each address 3 s to connect; called off
 // (a session change), curl is ended and the send is `failed`)
 fn lan_post(w : World, curl : String, addresses : Array[String], port : Int, body : String, link : ChildLink) -> String {
-  let order = lan_address_order(addresses)
+  let order = lan_address_order(addresses, own=lan_own_nets())
   let until = clock_now_ms(w) + 30000L
   for a in order {
     let left = until - clock_now_ms(w)
@@ -362,8 +400,9 @@ fn lan_post(w : World, curl : String, addresses : Array[String], port : Int, bod
 ///|
 /// curl's arguments for one address (lan-platform.ts `post`: a direct connection to the receiver, never through the
 /// system's proxy (`--noproxy '*'`), the body on standard input, the answer's status and whether it connected).
-pub fn lan_post_argv(curl : String, url : String, secs : Int) -> Array[String] {
-  [curl, "-sS", "--noproxy", "*", "-o", "/dev/null", "-w", "%{http_code} %{time_connect}", "--connect-timeout", "3", "-m", secs.to_string(), "-X", "POST", "-H", "content-type: application/json", "--data-binary", "@-", url]
+pub fn lan_post_argv(curl : String, url : String, secs : Int, os~ : DesktopOs = desktop_os()) -> Array[String] {
+  let nowhere = if os == DesktopOs::Windows { "NUL" } else { "/dev/null" }
+  [curl, "-sS", "--noproxy", "*", "-o", nowhere, "-w", "%{http_code} %{time_connect}", "--connect-timeout", "3", "-m", secs.to_string(), "-X", "POST", "-H", "content-type: application/json", "--data-binary", "@-", url]
 }
 
 ///|

@@ -22,6 +22,8 @@ Salix Admin › Slack commands manages per-App aliases (name, description, usage
 
 Group triage serves Slack, Feishu, Lark, and Telegram through `SalixIM.GroupTriage` (`SalixIM.GroupTriage.Slack` for Slack, `SalixIM.GroupTriage.LarkSuite` for Feishu/Lark, `SalixIM.GroupTriage.Telegram` for Telegram). The older Slack-only triage engine, its Worker selection, and its `triage_follow_up` schedules are retired; see [DOMAIN_CONCEPTS.md](../architecture/DOMAIN_CONCEPTS.md) for the unified group-triage contract.
 
+Owner decision (2026-12-26): ordinary (non-Operator) Swarms have no separate automated-turn outbound IM write gate during group triage, schedules, or Loops. Operator groups keep `SalixIM.OperatorAudience` (allowed to participate in external or shared groups while blocking direct communication with external users).
+
 See [Conversation log consumption](../salix/conversation-owner-actor.md#conversation-log-consumption) for terminal Worker command escalation, retry, and recovery.
 
 ## Slack history and search

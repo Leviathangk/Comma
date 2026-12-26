@@ -262,7 +262,7 @@ fn delete_rows(m : comma_app_state::AppModel, ids : Array[String], revs : Array[
   }
 }
 
-// (a row's Delete notification, last in its menu)
+// (a row's Delete notification)
 fn delete_notification_item(m : comma_app_state::AppModel, ids : Array[String], revs : Array[(String, Int64)]) -> comma_ui::MenuRow {
   comma_ui::menu_item(msg("inbox_delete_notification"), fn() { delete_rows(m, ids, revs) }, icon=ic("InboxDeleteIcon"))
 }
@@ -1523,22 +1523,23 @@ pub fn inbox_rail(
 }
 
 ///|
-/// A notification's menu rows (InboxItemMenuPopover, in order): Mark as read or Mark as unread, Archive task, Delete
-/// notification.
+/// A notification's menu rows (InboxItemMenuPopover, in order): Mark as read or Mark as unread, Delete notification,
+/// and (after a divider, when allowed) Archive task.
 pub fn inbox_item_actions(m : comma_app_state::AppModel, id : String, unread : Bool) -> Array[comma_ui::MenuRow] {
+  let none : Array[(String, Int64)] = []
   let rows : Array[comma_ui::MenuRow] = [
     if unread {
       comma_ui::menu_item(msg("inbox_mark_as_read"), fn() { m.act(comma_app_state::AppAction::MarkRead(id)) }, icon=ic("InboxMarkUnreadIcon"))
     } else {
       comma_ui::menu_item(msg("inbox_mark_as_unread"), fn() { m.act(comma_app_state::AppAction::MarkUnread(id)) }, icon=ic("InboxMarkUnreadIcon"))
     },
+    delete_notification_item(m, [id], none),
   ]
-  // (Archive task only where the task may be archived (InboxList: `archiveAvailability.allowed`))
+  // (Archive task only where the task may be archived (InboxList: `archiveAvailability.allowed`), separated from the
+  // notification-only actions above it)
   if signals::untracked(fn() { m.archive_ban(id) }) is None {
-    rows.push(comma_ui::menu_item(msg("tasks_archive"), fn() { m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::ArchiveTask(id)))) }, icon=ic("ArchiveIcon")))
+    rows.push(comma_ui::menu_item(msg("tasks_archive"), fn() { m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::ArchiveTask(id)))) }, icon=ic("ArchiveIcon"), divided=true))
   }
-  let none : Array[(String, Int64)] = []
-  rows.push(delete_notification_item(m, [id], none))
   rows
 }
 
@@ -1754,7 +1755,7 @@ pub fn conversation_pane(parent : view::View, f : Frame, id : String, stepper~ :
     let box = composer_zone(page, fn(s : String) {
       follow_send(ts)
       m.act(comma_app_state::AppAction::SendTo(id, s))
-    }, model=m, thread=id)
+    }, above=fn(v : view::View) { chat_dock_node(v, m, id, fn() { m.thread_messages(id) }, f.layer) }, model=m, thread=id)
     if arrives {
       request_arrival(box)
     }
@@ -1962,7 +1963,7 @@ fn inbox_request_look(sf : comma_app_state::SettingsFeed, sent : Bool, id : Stri
 
 // A run refusal stays inside the current card so it cannot cover Create task.
 fn inline_run_refusal(code : String) -> Bool {
-  code == "task_run_refused" || code.starts_with("task_run_refused:") || code == "task_request_edit_not_allowed" || code == "task_requests_edit_not_allowed"
+  code == "task_run_refused" || code.starts_with("task_run_refused:") || code == "github_not_connected" || code == "task_request_edit_not_allowed" || code == "task_requests_edit_not_allowed"
 }
 
 fn follow_request_failures(v : view::View, m : comma_app_state::AppModel) -> Unit {
@@ -2353,15 +2354,110 @@ fn request_pane_frame(parent : view::View, title : String, tools : (view::View) 
   })
 }
 
-// (the place, cloud model (`None` = not manually chosen -> workspace default; `Some("")` = explicitly chose
+// (the place (`None` until the computers are known; `auto`: the computer it was put on without the person choosing it,
+// "" none, and `tried` those that had nothing to run), cloud model (`None` = not manually chosen -> workspace default; `Some("")` = explicitly chose
 // Comma built-in; `Some(id)` = explicitly chose catalog model `id`), and reasoning effort an accepted request's
-// Task runs on)
+// Task runs on; in a coding sandbox its repository and base (None: the first listed), run and effort. All of it is the
+// card's own: nothing the New task window remembers is read or kept)
 struct RequestRun {
-  station : signals::Signal[String]
+  chosen : signals::Signal[Option[comma_app_state::NewTaskTarget]]
+  auto : signals::Signal[String]
+  tried : Array[String]
   run_key : signals::Signal[String]
-  cloud : signals::Signal[Bool]
+  run_effort : signals::Signal[String]
   model : signals::Signal[Option[String]]
   effort : signals::Signal[String]
+  repo : signals::Signal[Option[(String, String, String)]]
+  sandbox_run : signals::Signal[(String, String)]
+}
+
+// (the computer chosen, "" another place or none yet)
+fn RequestRun::station(self : RequestRun) -> String {
+  match self.chosen.get() {
+    Some(comma_app_state::NewTaskTarget::TargetComputer(id)) => id
+    _ => ""
+  }
+}
+
+fn RequestRun::cloud(self : RequestRun) -> Bool {
+  self.chosen.get() is Some(comma_app_state::NewTaskTarget::TargetCloud)
+}
+
+fn RequestRun::sandbox(self : RequestRun) -> Bool {
+  self.chosen.get() is Some(comma_app_state::NewTaskTarget::TargetRepo(_, _, _))
+}
+
+// (the place put there without the person choosing it: the first computer reached that was not tried, else Comma's
+// cloud (`firstReached`, `exhaustedAutoStations`); a computer's runs are read before it is chosen, so what another card
+// left of them is never taken for its own)
+fn RequestRun::put(self : RequestRun, m : comma_app_state::AppModel) -> Unit {
+  let mut next = ""
+  for s in signals::untracked(fn() { request_computers(m) }) {
+    if next == "" && !self.tried.contains(s.id) { next = s.id }
+  }
+  if next != "" { feed_act(m, comma_app_state::MoreCmd::RequestStationRuns(next)) }
+  self.auto.set(next)
+  self.chosen.set(Some(if next != "" { comma_app_state::NewTaskTarget::TargetComputer(next) } else { comma_app_state::NewTaskTarget::TargetCloud }))
+}
+
+// (the place the person chose: its run and every effort start over, the model, sandbox run and repository stay)
+fn RequestRun::choose(self : RequestRun, m : comma_app_state::AppModel, to : comma_app_state::NewTaskTarget) -> Unit {
+  match to {
+    comma_app_state::NewTaskTarget::TargetComputer(id) => feed_act(m, comma_app_state::MoreCmd::RequestStationRuns(id))
+    _ => ()
+  }
+  self.auto.set("")
+  self.run_key.set("")
+  self.run_effort.set("")
+  self.effort.set("")
+  self.sandbox_run.set((self.sandbox_run.untracked().0, ""))
+  self.chosen.set(Some(to))
+}
+
+// (the sandbox's repository: the one chosen, else the first listed, the most recently pushed (`repos?.[0]`))
+fn RequestRun::repo_hold(self : RequestRun) -> RepoHold {
+  RepoHold::{
+    named: fn() {
+      match self.repo.get() {
+        Some(r) => Some(r)
+        None =>
+          match nt_repos().list {
+            Some(xs) => if xs.length() > 0 { Some((xs[0].owner, xs[0].name, "")) } else { None }
+            None => None
+          }
+      }
+    },
+    choose: fn(o : String, n : String, b : String) { self.repo.set(Some((o, n, b))) },
+    live: fn() { self.sandbox() },
+  }
+}
+
+fn RequestRun::sandbox_run_now(self : RequestRun) -> Option[NewTaskRun] {
+  run_of(self.sandbox_run.get().0)
+}
+
+fn RequestRun::sandbox_effort(self : RequestRun) -> String {
+  let (key, effort) = self.sandbox_run.get()
+  run_effort_of(key, effort)
+}
+
+fn RequestRun::sandbox_place(self : RequestRun) -> Option[comma_app_state::RequestPlace] {
+  let hold = self.repo_hold()
+  match ((hold.named)(), self.sandbox_run_now()) {
+    (Some((o, n, _)), Some(r)) => Some(comma_app_state::RequestPlace::RequestSandbox(o, n, base_now(hold), r.runtime, r.model, self.sandbox_effort(), r.account))
+    _ => None
+  }
+}
+
+// (what holds the chosen place back, said over the card's foot ("" nothing))
+fn RequestRun::problem(self : RequestRun, m : comma_app_state::AppModel) -> String {
+  if self.sandbox() {
+    sandbox_problem()
+  } else if self.station() != "" {
+    computer_problem(m.more.request_runs.get(), self.station())
+  } else {
+    ""
+  }
 }
 
 fn RequestRun::active_model(self : RequestRun, m : comma_app_state::AppModel) -> Option[comma_app_state::NewTaskModel] {
@@ -2393,19 +2489,20 @@ fn RequestRun::active_effort(self : RequestRun, m : comma_app_state::AppModel) -
   }
 }
 
+// (the computers reached now (`reached`), none in a Team Workspace)
 fn request_computers(m : comma_app_state::AppModel) -> Array[NewTaskMachine] {
   if m.workspace_team.get() { return [] }
   let out : Array[NewTaskMachine] = []
   let (_, stations, _) = nt_machines()
   let online = m.new_task_roster.get().unwrap_or([])
   for s in stations {
-    if s.online && online.contains((s.id, true)) && m.new_task_work_device(s.id) is Some(_) { out.push(s) }
+    if s.online && online.contains((s.id, true)) { out.push(s) }
   }
   out
 }
 
 fn RequestRun::computer(self : RequestRun, m : comma_app_state::AppModel) -> Option[comma_app_state::NewTaskComputerRun] {
-  let station = self.station.get()
+  let station = self.station()
   let runs = m.more.request_runs.get()
   if station == "" || station != runs.station || runs.loading || runs.failed != "" || runs.runs.length() == 0 { return None }
   for s in request_computers(m) {
@@ -2417,85 +2514,158 @@ fn RequestRun::computer(self : RequestRun, m : comma_app_state::AppModel) -> Opt
   None
 }
 
-fn RequestRun::place(self : RequestRun, m : comma_app_state::AppModel) -> Option[comma_app_state::RequestPlace] {
-  if self.station.untracked() != "" {
-    return signals::untracked(fn() {
-      match (self.computer(m), m.new_task_work_device(self.station.get())) {
-        (Some(r), Some(device)) => Some(comma_app_state::RequestPlace::RequestStation(device, r.runtime, r.model, ""))
-        _ => None
-      }
-    })
-  }
-  if !signals::untracked(fn() { self.cloud.get() }) {
-    return Some(comma_app_state::RequestPlace::RequestDefault)
-  }
-  match signals::untracked(fn() { self.active_model(m) }) {
-    Some(x) =>
-      if x.id == "" && !x.explicit {
-        Some(comma_app_state::RequestPlace::RequestCloudImplicit)
-      } else {
-        let eff = signals::untracked(fn() { self.active_effort(m) })
-        Some(comma_app_state::RequestPlace::RequestCloud(x.id, eff))
-      }
-    None => None
+// (the effort of the computer's run chosen, while that run offers it)
+fn RequestRun::computer_effort(self : RequestRun, m : comma_app_state::AppModel) -> String {
+  let effort = self.run_effort.get()
+  match self.computer(m) {
+    Some(r) => if r.efforts.contains(effort) { effort } else { "" }
+    None => ""
   }
 }
 
+fn RequestRun::place(self : RequestRun, m : comma_app_state::AppModel) -> Option[comma_app_state::RequestPlace] {
+  signals::untracked(fn() {
+    match self.chosen.get() {
+      None => None
+      Some(comma_app_state::NewTaskTarget::TargetComputer(station)) =>
+        match self.computer(m) {
+          // (its Connector's device, else the station's own id: `deviceOfStation.get(chosen) ?? chosen`)
+          Some(r) => Some(comma_app_state::RequestPlace::RequestStation(m.new_task_work_device(station).unwrap_or(station), r.runtime, r.model, self.computer_effort(m)))
+          None => None
+        }
+      Some(comma_app_state::NewTaskTarget::TargetRepo(_, _, _)) => self.sandbox_place()
+      Some(_) =>
+        match self.active_model(m) {
+          Some(x) =>
+            if x.id == "" && !x.explicit {
+              Some(comma_app_state::RequestPlace::RequestCloudImplicit)
+            } else {
+              Some(comma_app_state::RequestPlace::RequestCloud(x.id, self.active_effort(m)))
+            }
+          None => None
+        }
+    }
+  })
+}
+
 // (the Machine chip at the card's top (NewStationTaskDialog's `placeChip`): borderless, its place's glyph before the name
-// and the chevron after)
+// and the chevron after; "Machine" and a spinner until a place is chosen, "Machine" alone while the computer chosen is
+// not reached)
 fn request_place_chip(parent : view::View, f : Frame, run : RequestRun, off : () -> Bool) -> Unit {
   let m = f.model
-  let place_open = signals::signal(false)
-  let name = fn() {
-    if run.station.get() != "" {
-      for s in request_computers(m) { if s.id == run.station.get() { return s.name } }
-      return msg("station_task_machine_offline")
+  let open = signals::signal(false)
+  let shown = parent.memo_by(fn() {
+    match run.chosen.get() {
+      None => (msg("station_task_machine"), "LoadingCircleIcon")
+      Some(t) =>
+        match chosen_place(place_rows(m, request=true), t, []) {
+          Some(r) => (r.chip, r.icon)
+          None => (msg("station_task_machine"), "")
+        }
     }
-    msg(if run.cloud.get() { "station_task_cloud" } else { "station_task_workspace_default" })
-  }
-  let place = property_chip(parent, name, msg("station_task_machine"), fn() { comma_ui::cause(fn() { place_open.set(!signals::untracked(fn() { place_open.get() })) }) }, ghost=true, chevron=true, truncate=true, disabled=off, glyph=fn(l : view::View, ink : () -> Int64) {
-    l.switch_by(fn() { run.station.get() != "" }, fn(g : view::View, mine : Bool) -> Unit {
-      place_glyph(g, if mine { "MacbookIcon" } else { "CloudIcon" }, ink)
+  }, fn(a, b) { a == b })
+  let chip = property_chip(parent, fn() { shown().0 }, msg("station_task_machine"), fn() { comma_ui::cause(fn() { open.set(!open.untracked()) }) }, ghost=true, chevron=true, truncate=true, disabled=off, holds=fn() { open.get() }, lead=fn(l : view::View, ink : () -> Int64) {
+    l.switch_by(fn() { shown().1 }, fn(g : view::View, glyph : String) -> Unit {
+      if glyph == "LoadingCircleIcon" {
+        spins(comma_ui::icon_node(g, ic(glyph), comma_ui::tw(3.5), ink))
+      } else if glyph != "" {
+        place_glyph(g, glyph, ink)
+      }
     })
   })
-  chip_menu(f.layer, place, place_open, fn() {
-    let on = run.cloud.get()
-    let choose = fn(cloud : Bool, station : String) {
-      comma_ui::cause(fn() {
-        if place.can_resize_across() { let _ = place.resizes(across=true) }
-        run.station.set(station)
-        run.run_key.set("")
-        run.cloud.set(cloud)
-        if station != "" { feed_act(m, comma_app_state::MoreCmd::RequestStationRuns(station)) }
-      })
+  let made = signals::ref_new(false)
+  let _ = chip.reacts(fn() { open.get() }, fn(on : Bool) {
+    if on && !made.v {
+      made.v = true
+      place_menu(f.layer, chip, open, fn() {
+        let rows = place_rows(m, request=true)
+        let at = match run.chosen.get() { Some(t) => chosen_place(rows, t, []); None => None }
+        let out : Array[PlaceItem] = []
+        for r in rows {
+          let row = r
+          let checked = match at { Some(c) => c.key == row.key; None => false }
+          out.push(PlaceItem::{ ..row, checked: checked })
+        }
+        out
+      }, fn(act : PlaceAct) {
+        match act {
+          PlaceAct::Choose(t) => comma_ui::cause(fn() {
+            if chip.can_resize_across() { let _ = chip.resizes(across=true) }
+            run.choose(m, t)
+          })
+          // (the card closes, as its `onClose` does: back to the Inbox, and Settings › Devices over it)
+          PlaceAct::Install => {
+            m.act(comma_app_state::AppAction::ReplaceRoute(comma_app_state::Route::Place(comma_app_state::Nav::Inbox)))
+            m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Devices))
+          }
+          PlaceAct::AddDevice => open_add_device(m)
+        }
+      }, label=msg("station_task_machine"))
     }
-    let rows = [
-      comma_ui::menu_item(msg("station_task_workspace_default"), fn() { choose(false, "") }, mark=comma_ui::MenuMark::MarkCheck, checked=!on && run.station.get() == ""),
-      comma_ui::menu_item(msg("station_task_cloud"), fn() { choose(true, "") }, mark=comma_ui::MenuMark::MarkCheck, checked=on),
-    ]
-    for s in request_computers(m) {
-      rows.push(comma_ui::menu_item(s.name, fn() { choose(false, s.id) }, mark=comma_ui::MenuMark::MarkCheck, checked=run.station.get() == s.id))
-    }
-    rows
-  }, label=msg("station_task_machine"), width=comma_ui::tw(56.0), ground_first=true)
+  })
 }
 
 // (what it runs on, in the card's foot (`runChip`, raised): a computer's runs, or the cloud's models)
 fn request_model_chips(parent : view::View, f : Frame, run : RequestRun, off : () -> Bool) -> Unit {
   let m = f.model
-  parent.show(fn() { run.station.get() != "" }, fn(slot : view::View) {
+  parent.show(fn() { run.station() != "" }, fn(slot : view::View) {
     let open = signals::signal(false)
-    let chip = property_chip(slot, fn() { match run.computer(m) { Some(r) => computer_run_words(r); None => msg("station_task_model") } }, msg("station_task_model"), fn() { comma_ui::cause(fn() { open.set(!open.untracked()) }) }, raised=true, disabled=fn() { off() || run.computer(m) is None })
-    chip_menu(f.layer, chip, open, fn() {
-      let rows : Array[comma_ui::MenuRow] = []
-      let choice = run.computer(m)
-      for r in m.more.request_runs.get().runs {
-        rows.push(comma_ui::menu_item(computer_run_words(r), fn() { comma_ui::cause(fn() { if chip.can_resize_across() { let _ = chip.resizes(across=true) }; run.run_key.set(r.key) }) }, mark=comma_ui::MenuMark::MarkCheck, checked=choice == Some(r), note=r.profile_name))
+    slot.switch_by(fn() { run.computer(m) is Some(_) }, fn(v : view::View, has_runs : Bool) -> Unit {
+      if !has_runs {
+        disabled_model_chip(v, loading=fn() { let r = m.more.request_runs.get(); r.station == run.station() && r.loading })
+        return
       }
-      rows
-    }, label=msg("station_task_model"), width=comma_ui::tw(80.0), ground_first=true)
+      let vendor = fn() {
+        let rv = match run.computer(m) { Some(r) => comma_icons::runtime_vendor(r.runtime); None => "" }
+        if rv != "" { rv } else { "openai" }
+      }
+      let chip = property_chip(v, fn() { match run.computer(m) { Some(r) => computer_run_words(r); None => msg("station_task_model") } }, msg("station_task_model"), fn() { comma_ui::cause(fn() { open.set(!open.untracked()) }) }, note=fn() { run.computer_effort(m) }, holds=fn() { open.get() }, disabled=off, lead=fn(l : view::View, ink : () -> Int64) {
+        l.switch_by(vendor, fn(g : view::View, vend : String) -> Unit { model_chip_glyph(g, vend, ink) })
+      })
+      chip_menu(f.layer, chip, open, fn() {
+        let rows : Array[comma_ui::MenuRow] = []
+        let now = match run.computer(m) { Some(r) => r.key; None => "" }
+        let now_effort = run.computer_effort(m)
+        let runs = m.more.request_runs.get().runs
+        let named = computer_profiles(runs) > 1
+        for r in runs {
+          let key = r.key
+          rows.push(computer_run_row(r, if key == now { Some(now_effort) } else { None }, named, fn(effort : String) {
+            comma_ui::cause(fn() {
+              if chip.can_resize_across() { let _ = chip.resizes(across=true) }
+              run.run_key.set(key)
+              run.run_effort.set(effort)
+            })
+          }))
+        }
+        rows
+      }, label=msg("station_task_model"), ground_first=true)
+    })
   })
-  parent.show(fn() { run.cloud.get() }, fn(v : view::View) -> Unit {
+  parent.show(fn() { run.sandbox() }, fn(v : view::View) -> Unit {
+    let _ = v.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md))
+    let hold = run.repo_hold()
+    repo_chip(v, f, hold, off)
+    branch_chip(v, f, hold, off)
+    let open = signals::signal(false)
+    v.switch_by(fn() { run.sandbox_run_now() is Some(_) }, fn(slot : view::View, has_runs : Bool) -> Unit {
+      if !has_runs {
+        disabled_model_chip(slot)
+        return
+      }
+      let vendor = fn() { match run.sandbox_run_now() { Some(r) => comma_icons::runtime_vendor(r.runtime); None => "comma" } }
+      let chip = property_chip(slot, fn() { match run.sandbox_run_now() { Some(r) => run_words(r); None => msg("station_task_model") } }, msg("station_task_model"), fn() { comma_ui::cause(fn() { open.set(!open.untracked()) }) }, note=fn() { run.sandbox_effort() }, holds=fn() { open.get() }, disabled=off, lead=fn(l : view::View, ink : () -> Int64) {
+        l.switch_by(vendor, fn(g : view::View, vend : String) -> Unit { model_chip_glyph(g, vend, ink) })
+      })
+      chip_menu(f.layer, chip, open, fn() {
+        let now = match run.sandbox_run_now() { Some(r) => r.key; None => "" }
+        sandbox_run_rows(nt_runs().0, now, run.sandbox_effort(), fn(key : String, effort : String) { comma_ui::cause(fn() { run.sandbox_run.set((key, effort)) }) })
+      }, label=msg("station_task_model"), ground_first=true)
+    })
+  })
+  // (no place yet: nothing to choose from)
+  parent.show(fn() { run.chosen.get() is None }, fn(slot : view::View) { disabled_model_chip(slot) })
+  parent.show(fn() { run.cloud() }, fn(v : view::View) -> Unit {
     let model_open = signals::signal(false)
     v.switch_by(fn() { run.active_model(m) is Some(_) }, fn(slot : view::View, has_models : Bool) -> Unit {
       if !has_models {
@@ -2514,11 +2684,11 @@ fn request_model_chips(parent : view::View, f : Frame, run : RequestRun, off : (
           None => "comma"
         }
       }
-      let chip = property_chip(slot, name, msg("station_task_model"), fn() { comma_ui::cause(fn() { model_open.set(!signals::untracked(fn() { model_open.get() })) }) }, note=fn() { run.active_effort(m) }, raised=true, disabled=off, lead=fn(l : view::View) {
+      let chip = property_chip(slot, name, msg("station_task_model"), fn() { comma_ui::cause(fn() { model_open.set(!signals::untracked(fn() { model_open.get() })) }) }, note=fn() { run.active_effort(m) }, holds=fn() { model_open.get() }, disabled=off, lead=fn(l : view::View, ink : () -> Int64) {
         let _ = l.box(fn(icon_slot : view::View) -> Unit {
           let _ = icon_slot.shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
           icon_slot.switch_by(vendor_now, fn(g : view::View, vend : String) -> Unit {
-            let _ = comma_ui::model_vendor_icon_node(g, if vend == "" { "comma" } else { vend }, side=comma_tokens::space_xl, ink=fn() { comma_ui::colors().button_secondary_fg })
+            model_chip_glyph(g, vend, ink)
           })
         })
       })
@@ -2531,7 +2701,7 @@ fn request_model_chips(parent : view::View, f : Frame, run : RequestRun, off : (
             run.effort.set(if id == "" { "" } else { effort })
           })
         })
-      }, label=msg("station_task_model"), width=comma_ui::tw(80.0), ground_first=true)
+      }, label=msg("station_task_model"), ground_first=true)
     })
   })
 }
@@ -2652,16 +2822,33 @@ fn waiting_request_card(parent : view::View, f : Frame, r : comma_app_state::Inc
   let waits = signals::signal(signals::untracked(asked))
   parent.reacts(asked, fn(on : Bool) { waits.set(on) })
   let busy = fn() { waits.get() }
-  let run = RequestRun::{ station: signals::signal(""), run_key: signals::signal(""), cloud: signals::signal(false), model: signals::signal(None), effort: signals::signal("") }
+  let run = RequestRun::{ chosen: signals::signal(None), auto: signals::signal(""), tried: [], run_key: signals::signal(""), run_effort: signals::signal(""), model: signals::signal(None), effort: signals::signal(""), repo: signals::signal(None), sandbox_run: signals::signal(("", "")) }
   parent.reacts(fn() { m.workspace_team.get() }, fn(team : Bool) {
-    if team {
-      run.station.set("")
-      run.run_key.set("")
-    } else {
-      feed_act(m, comma_app_state::MoreCmd::RequestStationRuns(""))
+    feed_act(m, comma_app_state::MoreCmd::RequestStationRuns(""))
+    if team && run.station() != "" { run.choose(m, comma_app_state::NewTaskTarget::TargetCloud) }
+  })
+  // (once the computers are known, a place is chosen and stays until the person chooses another: the first computer
+  // reached, else the cloud. What the New task window remembers is not read. A Team Workspace's is the cloud: it waits
+  // for no computer)
+  parent.reacts(fn() { run.chosen.get() is None && (m.workspace_team.get() || m.new_task_roster.get() is Some(_)) }, fn(settles : Bool) { if settles { run.put(m) } })
+  // (a computer nobody chose, read and with nothing to run: the next one)
+  parent.reacts(fn() {
+    let r = m.more.request_runs.get()
+    if run.auto.get() != "" && r.station == run.auto.get() && !r.loading && r.failed == "" && r.runs.length() == 0 { r.station } else { "" }
+  }, fn(spent : String) {
+    if spent != "" {
+      run.tried.push(spent)
+      run.put(m)
     }
   })
-  let create_disabled = fn() { busy() || (run.station.get() != "" && run.computer(m) is None) || (run.cloud.get() && run.active_model(m) is None) }
+  // (the sandbox chosen: its repositories read, and the branches of the one it names (coding.repos, coding.branches),
+  // each once per choice; the New task window reads them too, so what it left is read again once it closes)
+  let window_shut = fn() { m.new_task.get() is None }
+  parent.reacts(fn() { run.sandbox() && window_shut() }, fn(on : Bool) { if on { m.ask_work(comma_app_state::WorkCmd::ReadRepos) } })
+  parent.reacts(fn() {
+    if run.sandbox() && window_shut() { match (run.repo_hold().named)() { Some((o, n, _)) => (o, n); None => ("", "") } } else { ("", "") }
+  }, fn(r : (String, String)) { if r.0 != "" { m.ask_work(comma_app_state::WorkCmd::ReadBranches(r.0, r.1)) } })
+  let create_disabled = fn() { busy() || run.chosen.get() is None || (run.sandbox() && run.sandbox_place() is None) || (run.station() != "" && run.computer(m) is None) || (run.cloud() && run.active_model(m) is None) }
   let create = fn() {
     if signals::untracked(fn() { asked() || create_disabled() }) {
       return
@@ -2720,6 +2907,12 @@ fn waiting_request_card(parent : view::View, f : Frame, r : comma_app_state::Inc
       card.show(fn() { !closed.get() && inline_run_refusal(m.request_failed(key)) }, fn(slot : view::View) {
         slot.switch_by(fn() { task_request_refusal_words(m.request_failed(key)) }, fn(line : view::View, why : String) -> Unit {
           refusal_banner(line, why, fn() { comma_ui::cause(fn() { closed.set(true) }) })
+        })
+      })
+      card.show(fn() { (closed.get() || !inline_run_refusal(m.request_failed(key))) && run.problem(m) != "" }, fn(slot : view::View) {
+        slot.switch_by(fn() { run.problem(m) }, fn(line : view::View, why : String) -> Unit {
+          let _ = line.says(view::Live::Is(Some(view::said(view::Role::Alert, label=why))))
+          let _ = words_node(line, fn() { why }, comma_tokens::type_small, fn() { comma_ui::colors().text_error_primary }, wrap=true)
         })
       })
       let _ = card.box(fn(foot : view::View) -> Unit {

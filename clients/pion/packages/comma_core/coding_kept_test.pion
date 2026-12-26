@@ -1,0 +1,229 @@
+// The first page of a workspace's repositories and of each repository's branches, kept on the device per account and
+// read ahead of the New task window (coding.ts `remember`, `coding.cachedRepos`, `coding.prefetchRepos`,
+// coding.test.ts:72-121). Made-up data.
+
+import "comma_protocol"
+
+let CK_REPOS : String = "/v1/comma/workspaces/ws_1/coding/repos?page=1"
+
+fn ck_branches(name : String) -> String {
+  "/v1/comma/workspaces/ws_1/coding/repos/example/" + name + "/branches?page=1"
+}
+
+fn ck_repos(h : FakeHost) -> String {
+  let v = h.core.coding_repos()
+  let list = match v.repos {
+    Some(rs) => {
+      let out : Array[String] = []
+      for r in rs {
+        out.push(r.owner + "/" + r.name + "@" + r.default_branch + (if r.private { "!" } else { "" }))
+      }
+      out.join(",")
+    }
+    None => "none"
+  }
+  list + "|" + (match v.error { Some((c, _)) => c; None => "" })
+}
+
+fn ck_asked(h : FakeHost, path : String) -> Int {
+  let mut n = 0
+  for r in h.sent {
+    if r.req.method == "GET" && r.req.path == path {
+      n = n + 1
+    }
+  }
+  n
+}
+
+let CK_ONE : String = "{\"repos\":[{\"owner\":\"example\",\"name\":\"repo\",\"default_branch\":\"main\",\"private\":true},{\"owner\":\"example\",\"name\":\"site\"}]}"
+
+test "coding kept: the repositories last read are shown at once after a restart and read again; a failed read leaves them and says why" {
+  let h = nw_host()
+  h.cmd(CoreCmd::ReadCodingRepos)
+  debug_assert(ck_repos(h) == "none|", "nothing kept yet")
+  debug_assert(h.respond("GET", CK_REPOS, 200, CK_ONE), "read")
+  let n = lc_again(h, true)
+  debug_assert(ck_repos(n) == "none|", "not before the window asks")
+  n.cmd(CoreCmd::ReadCodingRepos)
+  debug_assert(ck_repos(n) == "example/repo@main!,example/site@|", "at once: " + ck_repos(n))
+  debug_assert(!n.core.coding_repos().more, "no next page before the first is read")
+  debug_assert(n.respond("GET", CK_REPOS, 409, "{\"error\":\"github_not_connected\"}"), "read again behind")
+  debug_assert(ck_repos(n) == "example/repo@main!,example/site@|github_not_connected", "left, and said: " + ck_repos(n))
+  n.cmd(CoreCmd::ReadCodingRepos)
+  debug_assert(ck_repos(n) == "example/repo@main!,example/site@|", "asked again: the old refusal no longer said: " + ck_repos(n))
+  debug_assert(n.respond("GET", CK_REPOS, 200, "{\"repos\":[" + np_repo("example", "newer") + "]}"), "answered")
+  debug_assert(ck_repos(n) == "example/newer@main|", "the answer in its place: " + ck_repos(n))
+  let last = lc_again(n, true)
+  last.cmd(CoreCmd::ReadCodingRepos)
+  debug_assert(ck_repos(last) == "example/newer@main|", "the last read is what is kept: " + ck_repos(last))
+}
+
+test "coding kept: a next page is shown, never kept" {
+  let h = nw_host()
+  let rows : Array[String] = []
+  for i in 0..<100 {
+    rows.push(np_repo("example", "r" + i.to_string()))
+  }
+  h.cmd(CoreCmd::ReadCodingRepos)
+  debug_assert(h.respond("GET", CK_REPOS, 200, np_page(rows)), "page 1")
+  h.cmd(CoreCmd::MoreCodingRepos)
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/coding/repos?page=2", 200, np_page([np_repo("example", "far")])), "page 2")
+  debug_assert(h.core.coding_repos().repos.unwrap_or([]).length() == 101, "both shown")
+  let n = lc_again(h, true)
+  n.cmd(CoreCmd::ReadCodingRepos)
+  debug_assert(n.core.coding_repos().repos.unwrap_or([]).length() == 100, "the first alone kept")
+}
+
+test "coding kept: a repository's branches are shown at once and read each time it is chosen; a refused read leaves them" {
+  let h = nw_host()
+  h.cmd(CoreCmd::ReadCodingBranches("example", "repo"))
+  debug_assert(h.respond("GET", ck_branches("repo"), 200, "{\"branches\":[\"main\",\"dev\"]}"), "read")
+  // (chosen again in the same run: read again, the ones shown stay meanwhile)
+  h.cmd(CoreCmd::ReadCodingBranches("example", "repo"))
+  debug_assert(ck_asked(h, ck_branches("repo")) == 2 && h.core.coding_branches("example", "repo") == Some(["main", "dev"]), "read again behind")
+  let n = lc_again(h, true)
+  n.cmd(CoreCmd::ReadCodingBranches("example", "repo"))
+  debug_assert(n.core.coding_branches("example", "repo") == Some(["main", "dev"]), "at once after a restart")
+  debug_assert(n.respond("GET", ck_branches("repo"), 502, "{\"error\":\"github\"}"), "refused")
+  debug_assert(n.core.coding_branches("example", "repo") == Some(["main", "dev"]), "left")
+  // (another chosen while this one is out: its answer is kept for it, not shown on the other)
+  n.cmd(CoreCmd::ReadCodingBranches("example", "repo"))
+  n.cmd(CoreCmd::ReadCodingBranches("example", "site"))
+  debug_assert(n.core.coding_branches("example", "site") is None, "nothing kept of the other")
+  debug_assert(n.respond("GET", ck_branches("repo"), 200, "{\"branches\":[\"trunk\"]}"), "late")
+  debug_assert(n.core.coding_branches("example", "site") is None, "not the other's")
+  n.cmd(CoreCmd::ReadCodingBranches("example", "repo"))
+  debug_assert(n.core.coding_branches("example", "repo") == Some(["trunk"]), "kept for its own")
+}
+
+test "coding kept: another workspace and another account never see them; signing out deletes them" {
+  let h = nw_host()
+  h.cmd(CoreCmd::ReadCodingRepos)
+  debug_assert(h.respond("GET", CK_REPOS, 200, CK_ONE), "read")
+  h.cmd(CoreCmd::ReadCodingBranches("example", "repo"))
+  debug_assert(h.respond("GET", ck_branches("repo"), 200, "{\"branches\":[\"main\"]}"), "read")
+  // (one still out as the workspace is left: kept for the workspace it was read for)
+  h.cmd(CoreCmd::ReadCodingRepos)
+  h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  h.cmd(CoreCmd::ReadCodingRepos)
+  h.cmd(CoreCmd::ReadCodingBranches("example", "repo"))
+  debug_assert(ck_repos(h) == "none|" && h.core.coding_branches("example", "repo") is None, "another workspace's: " + ck_repos(h))
+  debug_assert(h.respond("GET", CK_REPOS, 200, "{\"repos\":[" + np_repo("example", "late") + "]}"), "late")
+  debug_assert(ck_repos(h) == "none|", "not shown here: " + ck_repos(h))
+  h.cmd(CoreCmd::SelectWorkspace("ws_1"))
+  h.cmd(CoreCmd::ReadCodingRepos)
+  debug_assert(ck_repos(h) == "example/late@main|", "back in its own: " + ck_repos(h))
+  let keys = ["acct:u_1:codingRepos:ws_1", "acct:u_1:codingBranches:ws_1/example/repo", "acct:u_1:codingKept"]
+  h.cmd(CoreCmd::Extra(ExtraCmd::AddAccount))
+  pb_signed_in(h, "u_2", "kai@example.com", "bearer-2")
+  h.cmd(CoreCmd::SelectWorkspace("ws_1"))
+  h.cmd(CoreCmd::ReadCodingRepos)
+  h.cmd(CoreCmd::ReadCodingBranches("example", "repo"))
+  debug_assert(ck_repos(h) == "none|" && h.core.coding_branches("example", "repo") is None, "another account's: " + ck_repos(h))
+  for k in keys {
+    debug_assert(h.store.contains(k), "the first is still signed in here: " + k)
+  }
+  h.cmd(CoreCmd::Extra(ExtraCmd::SwitchAccount("u_1")))
+  h.cmd(CoreCmd::SignOut)
+  for k in keys {
+    debug_assert(!h.store.contains(k), "gone with its sign-out: " + k)
+  }
+}
+
+test "coding kept: 40 pages at most, the least recently read let go" {
+  let h = nw_host()
+  let read = fn(name : String) {
+    h.cmd(CoreCmd::ReadCodingBranches("example", name))
+    debug_assert(h.respond("GET", ck_branches(name), 200, "{\"branches\":[\"main\"]}"), name)
+  }
+  let kept = fn(name : String) { h.store.contains("acct:u_1:codingBranches:ws_1/example/" + name) }
+  for i in 0..<40 {
+    read("r" + i.to_string())
+  }
+  debug_assert(kept("r0"), "40 kept")
+  read("r0")
+  read("r40")
+  debug_assert(kept("r0") && !kept("r1") && kept("r2") && kept("r40"), "the one read again stays, the next oldest goes")
+  let mut n = 0
+  for k in h.store.keys() {
+    if k.starts_with("acct:u_1:codingBranches:") { n = n + 1 }
+  }
+  debug_assert(n == 40, "40: " + n.to_string())
+  // (in memory too: chosen again, nothing is shown at once)
+  h.cmd(CoreCmd::ReadCodingBranches("example", "r1"))
+  debug_assert(h.core.coding_branches("example", "r1") is None, "let go")
+}
+
+test "coding ahead: the repositories are read ahead where the last Task was a coding session's, not within a minute of the last read" {
+  let h = nw_host()
+  h.cmd(CoreCmd::PrefetchCodingRepos)
+  h.cmd(CoreCmd::KeepNewTaskChoice("", "salix", ""))
+  h.cmd(CoreCmd::PrefetchCodingRepos)
+  h.cmd(CoreCmd::KeepNewTaskChoice("ws_2", "sandbox:example/repo", ""))
+  h.cmd(CoreCmd::PrefetchCodingRepos)
+  debug_assert(ck_asked(h, CK_REPOS) == 0, "anyone else costs GitHub no request")
+  h.cmd(CoreCmd::KeepNewTaskChoice("", "sandbox:example/repo@dev", ""))
+  h.cmd(CoreCmd::PrefetchCodingRepos)
+  debug_assert(ck_asked(h, CK_REPOS) == 1, "read ahead")
+  // (the window opened meanwhile shares the read)
+  h.cmd(CoreCmd::ReadCodingRepos)
+  h.cmd(CoreCmd::PrefetchCodingRepos)
+  debug_assert(ck_asked(h, CK_REPOS) == 1, "shared")
+  debug_assert(h.respond("GET", CK_REPOS, 200, CK_ONE) && ck_repos(h) == "example/repo@main!,example/site@|", "shown")
+  h.advance(59999L)
+  h.cmd(CoreCmd::PrefetchCodingRepos)
+  debug_assert(ck_asked(h, CK_REPOS) == 1, "read under a minute ago")
+  // (the minute counts across a restart)
+  let n = lc_again(h, true)
+  n.now = h.now
+  n.cmd(CoreCmd::PrefetchCodingRepos)
+  debug_assert(ck_asked(n, CK_REPOS) == 0, "still under a minute")
+  n.advance(1L)
+  n.cmd(CoreCmd::PrefetchCodingRepos)
+  debug_assert(ck_asked(n, CK_REPOS) == 1, "a minute on, read")
+  // (the window's own read is never held back)
+  h.cmd(CoreCmd::ReadCodingRepos)
+  debug_assert(ck_asked(h, CK_REPOS) == 2, "the window reads again")
+}
+
+test "coding ahead: one that failed is no empty list, and waits 30 seconds before it asks again" {
+  let h = nw_host()
+  h.cmd(CoreCmd::KeepNewTaskChoice("", "sandbox:", ""))
+  for body in [(502, "{\"error\":\"github\"}"), (200, "{\"repos\":1}")] {
+    let before = ck_asked(h, CK_REPOS)
+    h.cmd(CoreCmd::PrefetchCodingRepos)
+    debug_assert(h.respond("GET", CK_REPOS, body.0, body.1), "failed")
+    debug_assert(h.core.coding_repos().repos is None, "no list")
+    h.advance(29999L)
+    h.cmd(CoreCmd::PrefetchCodingRepos)
+    debug_assert(ck_asked(h, CK_REPOS) == before + 1, "not yet")
+    h.advance(1L)
+  }
+  h.cmd(CoreCmd::PrefetchCodingRepos)
+  debug_assert(ck_asked(h, CK_REPOS) == 3, "30 seconds on, asked")
+  // (the window opened over it says nothing of the read ahead's failure until its own is refused)
+  debug_assert(h.respond("GET", CK_REPOS, 502, "{\"error\":\"github\"}"), "failed")
+  h.advance(31000L)
+  h.cmd(CoreCmd::ReadCodingRepos)
+  debug_assert(ck_repos(h) == "none|", "being read: " + ck_repos(h))
+  // (the window's own read, shared, says why it was refused, and holds the next one ahead back as well)
+  h.cmd(CoreCmd::PrefetchCodingRepos)
+  debug_assert(h.respond("GET", CK_REPOS, 502, "{\"error\":\"github\"}"), "refused")
+  debug_assert(ck_repos(h) == "none|github", "said: " + ck_repos(h))
+  let asked = ck_asked(h, CK_REPOS)
+  h.advance(29000L)
+  h.cmd(CoreCmd::PrefetchCodingRepos)
+  debug_assert(ck_asked(h, CK_REPOS) == asked, "not yet")
+}
+
+test "coding ahead: a guest reads nothing" {
+  let h = FakeHost::new(web_cookie_host_info())
+  h.now = 1700000000000L
+  h.start()
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, "{\"expires_at\":2000000000,\"session_id\":\"44444444-4444-4444-8444-444444444444\",\"user\":{\"id\":\"g_h\",\"email\":\"guest@example.com\",\"kind\":\"guest\"}}"), "guest")
+  debug_assert(h.respond("GET", comma_protocol::WORKSPACES_PATH, 200, "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Guest\",\"status\":\"ready\"}]}"), "workspace")
+  h.cmd(CoreCmd::KeepNewTaskChoice("", "sandbox:example/repo", ""))
+  debug_assert(h.core.is_guest() && h.core.new_task_choice("") is Some(_), "a guest with a choice kept")
+  h.cmd(CoreCmd::PrefetchCodingRepos)
+  debug_assert(ck_asked(h, CK_REPOS) == 0, "nothing asked")
+}

@@ -8,6 +8,26 @@ import "signals"
 pub let QUICK_CHAT_TEXT_MAX_BYTES : Int = 16000
 
 ///|
+/// What a send that failed with `code` says (quick-chat.ts `SendFailure`'s words).
+pub fn quick_chat_failure_key(code : String) -> String {
+  if code == "too_long" {
+    "quick_chat_task_too_long"
+  } else if code == "workspace_lost" {
+    "quick_chat_task_workspace_lost"
+  } else if code == "budget_exhausted" {
+    "quick_chat_task_budget"
+  } else if code == "budget_member_cap" {
+    "billing_team_member_cap_title"
+  } else if code == "budget_team_pool" {
+    "billing_team_pool_exhausted_title"
+  } else if code == "refused" {
+    "quick_chat_task_refused"
+  } else {
+    "quick_chat_send_failed"
+  }
+}
+
+///|
 /// Prefix for Quick Chat's workspace-scoped attachment thread keys (`"__quick_chat__:<workspace_id>"`),
 /// isolating Quick Chat staged attachments from the main window's `"home"` composer and across workspaces.
 pub let quick_chat_thread_prefix : String = "__quick_chat__:"
@@ -242,9 +262,56 @@ pub fn quick_chat_replace_prefix(current : String, from : String, to : String) -
 }
 
 ///|
+/// Where a Quick Chat send stands, as its row in the Notch says (quick-chat.ts `MainTask`).
+#derive(Eq)
+pub enum QuickChatSendStage {
+  // Return pressed: its last words still coming, or on its way to the server.
+  QcUnderWay
+  QcSent
+  // Why it failed (`quick_chat_failure_key`).
+  QcFailed(String)
+}
+
+///|
+/// One send, from Return till its row leaves the Notch. `shown` rises with each Return, failure and retry (the row's
+/// `updatedAt`). `in_notch`: failed while the Notch shows its row, which alone has its words now (a click sends them
+/// again); otherwise they went back to Quick Chat. `title`: its words, or its files' names where it has none.
+#derive(Eq)
+pub struct QuickChatSend {
+  pub request_id : String
+  pub workspace_id : String
+  pub text : String
+  pub title : String
+  pub files : Array[(String, String)]
+  pub stage : QuickChatSendStage
+  pub shown : Int
+  pub in_notch : Bool
+  // (what it had failed for before it was prepared again from Quick Chat: that stands if the preparation is called off)
+  pub before : String
+}
+
+///|
+/// The sends kept: of those sent the newest `NOTCH_TASK_LIST_LENGTH`, of those failed the newest `MAX_FAILED_SENDS`
+/// (quick-chat.ts `#bound`). Every send under way stays.
+let QUICK_CHAT_SENT_KEPT : Int = 20
+
+let QUICK_CHAT_FAILED_KEPT : Int = 5
+
+///|
+/// Whether a send that failed with `code` can go again as it is (quick-chat.ts `retryable`).
+pub fn quick_chat_retryable(code : String) -> Bool {
+  quick_chat_failure_key(code) == "quick_chat_send_failed"
+}
+
+///|
 /// Reactive container for Quick Chat state on `AppModel`.
 pub struct QuickChatModel {
   pub state : signals::Signal[QuickChatState]
+  // Every send since sign-in, as the Notch lists them (`QuickChatSend`).
+  pub sends : signals::Signal[Array[QuickChatSend]]
+  mut shown_seq : Int
+  // Whether a Notch shows a send's row now, by its request: the desktop host's to say.
+  mut notch_shows : Option[(String) -> Bool]
   mut send_seq : Int
   mut draft_epoch : Int
   // Non-zero monotonic epoch of the current unsent draft (text or staged attachments, open or blurred);
@@ -257,6 +324,9 @@ pub struct QuickChatModel {
 pub fn QuickChatModel::new() -> QuickChatModel {
   QuickChatModel::{
     state: signals::signal(quick_chat_closed_state),
+    sends: signals::signal([]),
+    shown_seq: 0,
+    notch_shows: None,
     send_seq: 0,
     draft_epoch: 0,
     unsent_draft_epoch: 0,
@@ -269,9 +339,160 @@ pub fn QuickChatModel::new() -> QuickChatModel {
 pub fn QuickChatModel::forget(self : QuickChatModel) -> Unit {
   let cur = signals::untracked(fn() { self.state.get() })
   self.sent_records.clear()
+  self.sends.set([])
   self.draft_epoch = self.draft_epoch + 1
   self.unsent_draft_epoch = 0
   self.state.set(QuickChatState::{ ..quick_chat_closed_state, session_id: cur.session_id + 1 })
+}
+
+///|
+/// Told by the desktop host: whether the Notch shows the row of a send at this moment, the Notch on and the row not
+/// dismissed.
+pub fn QuickChatModel::set_notch(self : QuickChatModel, shows : (String) -> Bool) -> Unit {
+  self.notch_shows = Some(shows)
+}
+
+fn QuickChatModel::sends_now(self : QuickChatModel) -> Array[QuickChatSend] {
+  signals::untracked(fn() { self.sends.get() })
+}
+
+fn QuickChatModel::send_of(self : QuickChatModel, crid : String) -> Option[QuickChatSend] {
+  for s in self.sends_now() {
+    if s.request_id == crid { return Some(s) }
+  }
+  None
+}
+
+///|
+/// Whether the failed send `crid` waits in the Notch, its words there alone.
+pub fn QuickChatModel::waits_in_notch(self : QuickChatModel, crid : String) -> Bool {
+  for s in self.sends.get() {
+    if s.request_id == crid { return s.in_notch && s.stage is QuickChatSendStage::QcFailed(_) }
+  }
+  false
+}
+
+///|
+/// The message for the send `crid` that failed with `code`: to try again from the Notch only while it waits there.
+pub fn QuickChatModel::failure_says(self : QuickChatModel, crid : String, code : String) -> String {
+  let key = quick_chat_failure_key(code)
+  if key == "quick_chat_send_failed" && !signals::untracked(fn() { self.waits_in_notch(crid) }) {
+    "quick_chat_send_failed_windows"
+  } else {
+    key
+  }
+}
+
+// (a failed send as it was sent: what a new try of it, or its way back to Quick Chat, starts from)
+fn QuickChatModel::record_of(self : QuickChatModel, s : QuickChatSend) -> QuickChatSentRecord {
+  QuickChatSentRecord::{ workspace_id: s.workspace_id, workspace_explicit: true, text: s.text, ready_files: s.files, had_uploads: false, send_epoch: self.draft_epoch }
+}
+
+fn QuickChatModel::next_shown(self : QuickChatModel) -> Int {
+  self.shown_seq = self.shown_seq + 1
+  self.shown_seq
+}
+
+fn QuickChatModel::drop_send(self : QuickChatModel, crid : String) -> Unit {
+  let kept : Array[QuickChatSend] = []
+  for s in self.sends_now() {
+    if s.request_id != crid { kept.push(s) }
+  }
+  if kept.length() != self.sends_now().length() { self.sends.set(kept) }
+}
+
+// (`s` in its place, or last where there was none; then the oldest past the bounds go)
+fn QuickChatModel::put_send(self : QuickChatModel, s : QuickChatSend, last~ : Bool = false) -> Unit {
+  let next : Array[QuickChatSend] = []
+  let mut put = false
+  for x in self.sends_now() {
+    if x.request_id != s.request_id {
+      next.push(x)
+    } else if !last {
+      next.push(s)
+      put = true
+    }
+  }
+  if !put { next.push(s) }
+  qc_keep_newest(next, QUICK_CHAT_SENT_KEPT, fn(x : QuickChatSend) { x.stage is QuickChatSendStage::QcSent })
+  qc_keep_newest(next, QUICK_CHAT_FAILED_KEPT, fn(x : QuickChatSend) { x.stage is QuickChatSendStage::QcFailed(_) })
+  self.sends.set(next)
+}
+
+fn qc_keep_newest(sends : Array[QuickChatSend], count : Int, of : (QuickChatSend) -> Bool) -> Unit {
+  while true {
+    let mut n = 0
+    let mut oldest = -1
+    for i, s in sends {
+      if of(s) {
+        n = n + 1
+        if oldest < 0 || s.shown < sends[oldest].shown { oldest = i }
+      }
+    }
+    if n <= count { return }
+    let _ = sends.remove(oldest)
+  }
+}
+
+// `crid` goes out, or is prepared to: a new row, or the failed one again, after those already waiting. One being
+// prepared keeps its row as it is sent, its last words in it.
+fn QuickChatModel::send_under_way(self : QuickChatModel, crid : String, ws : String, text : String, title : String, files : Array[(String, String)], preparing : Bool) -> Unit {
+  let was = self.send_of(crid)
+  let (shown, before, last) = match was {
+    Some(s) =>
+      match s.stage {
+        QuickChatSendStage::QcFailed(code) => (self.next_shown(), code, true)
+        _ => (s.shown, s.before, false)
+      }
+    None => (self.next_shown(), "", true)
+  }
+  self.put_send(QuickChatSend::{ request_id: crid, workspace_id: ws, text, title, files, stage: QuickChatSendStage::QcUnderWay, shown, in_notch: false, before: if preparing { before } else { "" } }, last~)
+}
+
+fn qc_send_title(words : String, names : Array[String]) -> String {
+  if words != "" { words } else { names.join(", ") }
+}
+
+// The sends as `fx`, what an act asks for, leaves them; `was`: the send being prepared before it. A preparation called
+// off (closed, clicked away, failed: its words are back in Quick Chat) takes its row with it, or leaves the failed
+// send it would have sent again as it was.
+fn AppModel::note_quick_chat_sends(self : AppModel, was : Option[QuickChatPendingPrep], fx : Array[Effect]) -> Unit {
+  let q = self.quick_chat
+  let now = signals::untracked(fn() { q.state.get() })
+  let mut went = ""
+  for e in fx {
+    match e {
+      Effect::QuickChat(QuickChatFx::SendMessage(ws, crid, text)) => {
+        // (its words as typed, none where it is its files alone: `text` has the files' list in it already)
+        let (words, files) = match q.sent_records.get(crid) {
+          Some(r) => (r.text, r.ready_files)
+          None => (text, [])
+        }
+        let names : Array[String] = []
+        for f in files { names.push(f.0) }
+        q.send_under_way(crid, ws, words, qc_send_title(words, names), files, false)
+        went = crid
+      }
+      Effect::QuickChat(QuickChatFx::SendMessageAfterUploads(ws, crid, words, uploads)) => {
+        let names : Array[String] = []
+        for f in uploads { names.push(f.name) }
+        q.send_under_way(crid, ws, words, qc_send_title(words, names), [], false)
+        went = crid
+      }
+      Effect::QuickChat(QuickChatFx::DismissFailedInHome(_, crid)) => q.drop_send(crid)
+      _ => ()
+    }
+  }
+  match (was, now.pending_prep) {
+    (Some(p), None) if p.request_id != went =>
+      match q.send_of(p.request_id) {
+        Some(s) if s.before != "" => q.put_send(QuickChatSend::{ ..s, stage: QuickChatSendStage::QcFailed(s.before), before: "" })
+        Some(_) => q.drop_send(p.request_id)
+        None => ()
+      }
+    (None, Some(p)) if now.text.trim().to_string() != "" => q.send_under_way(p.request_id, p.workspace_id, now.text.trim().to_string(), now.text.trim().to_string(), [], true)
+    _ => ()
+  }
 }
 
 ///|
@@ -346,6 +567,12 @@ pub enum QuickChatAct {
   // Failed send carrying the ordered per-file attachment outcomes frozen in Core (ready paths and failed/in-flight uploads).
   SendFailedWithFiles(String, String, Array[QuickChatRestoredFile])
   FailPrepare(String)
+  // A failed send's row in the Notch clicked: sent again as it was, or, one that cannot be, let go.
+  FailedClicked(String)
+  // Quick Chat turned off: the Notch lists none of its sends any more.
+  ForgetSends
+  // The Notch was turned off: the failed send last waiting there goes back to Quick Chat, as one that fails with no Notch.
+  NotchOff
   Reset
 }
 
@@ -538,6 +765,13 @@ fn push_fail_prep(fx : Array[Effect], prep : Option[QuickChatPendingPrep]) -> Un
 }
 
 fn AppModel::apply_quick_chat(self : AppModel, a : QuickChatAct) -> Array[Effect] {
+  let was = signals::untracked(fn() { self.quick_chat.state.get().pending_prep })
+  let fx = self.apply_quick_chat_act(a)
+  self.note_quick_chat_sends(was, fx)
+  fx
+}
+
+fn AppModel::apply_quick_chat_act(self : AppModel, a : QuickChatAct) -> Array[Effect] {
   let none : Array[Effect] = []
   let cur = signals::untracked(fn() { self.quick_chat.state.get() })
   match a {
@@ -985,7 +1219,7 @@ fn AppModel::apply_quick_chat(self : AppModel, a : QuickChatAct) -> Array[Effect
         // Microphone denied/unavailable while finalizing a prepared send: record status and immediately settle
         // the pending preparation (sending existing draft if non-empty, or failing preparation if empty).
         self.quick_chat.state.set(QuickChatState::{ ..cur, mic_status: status, voice_level: 0.0 })
-        return self.apply_quick_chat(QuickChatAct::SubmitClip(sid, cur.text))
+        return self.apply_quick_chat_act(QuickChatAct::SubmitClip(sid, cur.text))
       }
       let phase = match status {
         QuickChatMicStatus::QcMicDenied | QuickChatMicStatus::QcMicUnavailable | QuickChatMicStatus::QcMicMuted =>
@@ -1213,6 +1447,44 @@ fn AppModel::apply_quick_chat(self : AppModel, a : QuickChatAct) -> Array[Effect
       }
       fx
     }
+    QuickChatAct::FailedClicked(crid) =>
+      match self.quick_chat.send_of(crid) {
+        Some(s) =>
+          match s.stage {
+            QuickChatSendStage::QcFailed(code) if quick_chat_retryable(code) => {
+              self.quick_chat.sent_records.set(crid, self.quick_chat.record_of(s))
+              [Effect::QuickChat(QuickChatFx::SendMessage(s.workspace_id, crid, compose_with_attachments(s.text, s.files)))]
+            }
+            QuickChatSendStage::QcFailed(_) => {
+              self.quick_chat.drop_send(crid)
+              none
+            }
+            // (under way again already, or sent: a second click sends nothing)
+            _ => none
+          }
+        None => none
+      }
+    QuickChatAct::NotchOff => {
+      let mut last : Option[QuickChatSend] = None
+      for s in self.quick_chat.sends_now() {
+        if s.in_notch && s.stage is QuickChatSendStage::QcFailed(_) {
+          self.quick_chat.put_send(QuickChatSend::{ ..s, in_notch: false })
+          match last { Some(l) if l.shown > s.shown => (); _ => last = Some(s) }
+        }
+      }
+      match last {
+        Some(s) => {
+          let code = match s.stage { QuickChatSendStage::QcFailed(c) => c; _ => "" }
+          self.quick_chat.sent_records.set(s.request_id, self.quick_chat.record_of(s))
+          self.handle_quick_chat_send_result(cur, s.request_id, false, code, [])
+        }
+        None => none
+      }
+    }
+    QuickChatAct::ForgetSends => {
+      self.quick_chat.sends.set([])
+      none
+    }
     QuickChatAct::Reset => {
       let fx : Array[Effect] = [Effect::QuickChat(QuickChatFx::StopMic)]
       push_fail_prep(fx, cur.pending_prep)
@@ -1239,6 +1511,10 @@ fn AppModel::handle_quick_chat_send_result(
   let rec_opt = self.quick_chat.sent_records.get(crid)
   self.quick_chat.sent_records.remove(crid)
   if ok {
+    match self.quick_chat.send_of(crid) {
+      Some(s) => self.quick_chat.put_send(QuickChatSend::{ ..s, stage: QuickChatSendStage::QcSent, in_notch: false, before: "" })
+      None => ()
+    }
     let clear_active = cur.active_request_id == crid
     let clear_failed = cur.failed_request_id == crid
     let clear_retry = cur.kept_draft_retry_request_id == crid
@@ -1288,17 +1564,7 @@ fn AppModel::handle_quick_chat_send_result(
     // ONLY when restoring it; an older failure MUST NEVER overwrite a newer draft (whether open or closed/blurred).
     match rec_opt {
       Some(rec) => {
-        let banner = if err == "too_long" {
-          "quick_chat_task_too_long"
-        } else if err == "workspace_lost" {
-          "quick_chat_task_workspace_lost"
-        } else if err == "budget_exhausted" {
-          "quick_chat_task_budget"
-        } else if err == "refused" {
-          "quick_chat_task_refused"
-        } else {
-          "quick_chat_send_failed"
-        }
+        let banner = quick_chat_failure_key(err)
         let final_restored = if resolved_files.length() > 0 {
           resolved_files
         } else {
@@ -1308,6 +1574,16 @@ fn AppModel::handle_quick_chat_send_result(
         let final_files = if all_restored_ready { qc_restored_ready_pairs(final_restored) } else { [] }
         // Only allow reusing `crid` when we hold the complete all-uploaded attachment list actually posted with `crid`.
         let can_reuse_id = (!rec.had_uploads || resolved_files.length() > 0) && all_restored_ready
+        // (the Notch shows it: its words wait in its row, tried again from there, and Quick Chat opens empty next, as
+        // the Mac's native host's did. Else, or where the server refuses them as they are, they go back to Quick Chat)
+        let in_notch = can_reuse_id && quick_chat_retryable(err) && self.quick_chat.send_of(crid) is Some(_) &&
+          (match self.quick_chat.notch_shows { Some(f) => f(crid); None => false })
+        match self.quick_chat.send_of(crid) {
+          // (attachments that did not all upload: only Quick Chat, where they are back, can send it)
+          Some(_) if !can_reuse_id && quick_chat_retryable(err) => self.quick_chat.drop_send(crid)
+          Some(s) => self.quick_chat.put_send(QuickChatSend::{ ..s, stage: QuickChatSendStage::QcFailed(err), files: final_files, shown: if s.stage is QuickChatSendStage::QcFailed(_) { s.shown } else { self.quick_chat.next_shown() }, in_notch, before: "" })
+          None => ()
+        }
         let has_staged_draft =
           self.quick_chat_has_staged(rec.workspace_id) ||
           (cur.kept_draft_workspace_id != "" && self.quick_chat_has_staged(cur.kept_draft_workspace_id)) ||
@@ -1319,13 +1595,13 @@ fn AppModel::handle_quick_chat_send_result(
           has_staged_draft ||
           (cur.is_open() && !(cur.phase is QuickChatOverlayPhase::QcLeaving(_)) &&
             cur.text.trim().to_string() != "")
-        let restore_draft = !has_newer_draft
+        let restore_draft = !has_newer_draft && !in_notch
         if restore_draft {
           self.quick_chat.draft_epoch = self.quick_chat.draft_epoch + 1
           self.quick_chat.unsent_draft_epoch = self.quick_chat.draft_epoch
         }
         let next_restored_epoch = if restore_draft { self.quick_chat.draft_epoch } else { cur.restored_epoch }
-        let keep_existing_retry = !restore_draft && cur.kept_draft_retry_request_id != ""
+        let keep_existing_retry = in_notch || (!restore_draft && cur.kept_draft_retry_request_id != "")
         self.quick_chat.state.set(QuickChatState::{
           ..cur,
           active_request_id: if cur.active_request_id == crid { "" } else { cur.active_request_id },

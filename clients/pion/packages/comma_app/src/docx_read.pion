@@ -1,0 +1,2552 @@
+// A Word document read for its preview (DocxFilePreview.tsx, whose renderer is docx-preview 0.4.1): the package's
+// `word/document.xml` with its styles, numbering, theme, headers, footers and notes, as pages of blocks whose looks are
+// all worked out (docx_set.pion places them, docx_view.pion draws them). Read as that renderer does: a page ends where
+// Word last broke it (`lastRenderedPageBreak`) or at a break of its own; a document saved by a tool that lays nothing out
+// is one long page. The looks come by the order the renderer's style sheet gives them (`WordRule`), not by Word's.
+//
+// Nothing here is the render thread's: what is read crosses threads as it is.
+//
+// Bounds: the package as the renderer's reader has it (`docx_entries_max`, `docx_unpacked_max`), each part at most
+// `part_max` and all of them `docx_parts_max`; the blocks, pieces and words of the whole document, and what is walked to
+// read them (`WordRoom`), past which it is cut and says so; its styles, lists and lengths by Word's own limits; its
+// pictures by how many there are, their bytes and their pixels, one past them an empty box of its size. Whether it is
+// still wanted is asked at every part, block and run.
+
+import "comma_ui"
+import "pixels"
+import "xml"
+import "zip"
+
+///|
+/// A package's entries at most, and what they all unpack to (wholeFile.ts `zipWithinLimits`).
+pub let docx_entries_max : Int = 10000
+
+let docx_unpacked_max : Int64 = 536870912L
+
+///|
+/// A document's paragraphs, tables and cells at most; its pieces (runs of words, pictures); its words' bytes.
+pub let docx_blocks_max : Int = 20000
+
+///|
+pub let docx_pieces_max : Int = 100000
+
+///|
+pub let docx_words_max : Int = 4000000
+
+///|
+/// Its pictures at most, their bytes all together, and each one's pixels.
+pub let docx_pictures_max : Int = 200
+
+///|
+pub let docx_picture_bytes_max : Int = 33554432
+
+///|
+pub let docx_picture_pixels_max : Int64 = 50000000L
+
+// (what its parts of XML unpack to all together)
+let docx_parts_max : Int64 = 67108864L
+
+// (how many rules of the style sheet and other nodes are walked for all of it)
+let docx_work_max : Int = 60000000
+
+// (its styles, what each says of, and its lists' levels; Word has 4,079 styles and 2,047 lists of nine levels at most)
+let docx_styles_max : Int = 5000
+
+let docx_style_parts_max : Int = 64
+
+let docx_levels_max : Int = 20000
+
+// (a style's, a list's or a font's name, a list's marker, and an address, in bytes: a longer one is none)
+let docx_name_max : Int = 255
+
+let docx_marker_max : Int = 4096
+
+let docx_target_max : Int = 8192
+
+// (a length in pixels: Word's own are 22 inches at most)
+let docx_length_max : Double = 4096.0
+
+// (how deep a table stands in others at most, and a table's columns)
+let docx_depth_max : Int = 8
+
+let docx_columns_max : Int = 200
+
+///|
+/// How words are set: their size in pixels, weight, slant, ink and ground (0: none), the line under or through them
+/// and its ink, their font's families, and whether they stand raised or lowered.
+#derive(Eq)
+pub struct WordLook {
+  size : Double
+  weight : Int
+  italic : Bool
+  ink : Int64
+  ground : Int64
+  line : WordLine
+  line_ink : Int64
+  // Into `WordFile::fonts`, -1 the app's own.
+  font : Int
+  lift : WordLift
+}
+
+///|
+#derive(Eq)
+pub enum WordLine {
+  LineNone
+  LineUnder
+  LineDashed
+  LineDotted
+  LineDouble
+  LineWavy
+  LineThrough
+}
+
+///|
+#derive(Eq)
+pub enum WordLift {
+  LiftNone
+  LiftUp
+  LiftDown
+}
+
+///|
+/// A picture where it stands: which (`WordFile::pictures`, -1 one that cannot be shown), the room it takes in its line,
+/// where it is drawn from that room's corner, its size, its turn in degrees, what is cut of it (left, top, right, bottom,
+/// as shares), and the side it stands at with the words round it (-1 left, 1 right, 0 in its line).
+#derive(Eq)
+pub struct WordShot {
+  picture : Int
+  room_w : Double
+  room_h : Double
+  x : Double
+  y : Double
+  w : Double
+  h : Double
+  turn : Double
+  crop : (Double, Double, Double, Double)
+  side : Int
+  // Set across the whole line, along it as said (0 left, 1 middle, 2 right); -1 as its room is.
+  along : Int
+}
+
+///|
+/// A piece of a paragraph. A look and a link are indexes into the file's.
+#derive(Eq)
+pub enum WordPiece {
+  PieceWords(String, Int, Int)
+  PieceBreak(Int)
+  PiecePicture(WordShot, Int, Int)
+  // A place a link goes to.
+  PiecePlace(String)
+}
+
+///|
+/// A line of a border: how thick in pixels (0 none), how it is drawn, its ink.
+#derive(Eq)
+pub struct WordEdge {
+  w : Double
+  line : WordLine
+  ink : Int64
+}
+
+///|
+/// How tall a line is: as its font says, a share of each piece's size, exactly so many pixels.
+#derive(Eq)
+pub enum WordTall {
+  TallShare(Double)
+  TallExact(Double)
+}
+
+///|
+/// A paragraph: its pieces, its marker in front (a list's number), and its box.
+#derive(Eq)
+pub struct WordPara {
+  pieces : ImmArray[WordPiece]
+  // Its own look: what a line is at least as tall as.
+  look : Int
+  tall : WordTall
+  align : WordAlign
+  first : Double
+  left : Double
+  right : Double
+  top : Double
+  bottom : Double
+  least : Double
+  ground : Int64
+  // Its top, right, bottom and left lines.
+  edges : ImmArray[WordEdge]
+  // A dropped capital, the words after it round it.
+  floats : Bool
+}
+
+///|
+#derive(Eq)
+pub enum WordAlign {
+  AlignLeft
+  AlignMiddle
+  AlignRight
+  AlignBoth
+}
+
+///|
+#derive(Eq)
+pub enum WordBlock {
+  BlockPara(WordPara)
+  BlockTable(WordTable)
+}
+
+///|
+/// How wide a table or a cell is said to be: in pixels, a share of what holds it, or as what is in it.
+#derive(Eq)
+pub enum WordWide {
+  WideAuto
+  WidePx(Double)
+  WideShare(Double)
+}
+
+///|
+#derive(Eq)
+pub struct WordTable {
+  columns : ImmArray[Double]
+  wide : WordWide
+  fixed : Bool
+  align : WordAlign
+  left : Double
+  ground : Int64
+  // The room between its cells, 0 where they share their lines.
+  gap : Double
+  floats : Bool
+  // Its margins where it floats: left, top, right, bottom.
+  margins : (Double, Double, Double, Double)
+  rows : ImmArray[WordRow]
+}
+
+///|
+#derive(Eq)
+pub struct WordRow {
+  tall : Double
+  ground : Int64
+  cells : ImmArray[WordCell]
+}
+
+///|
+/// A cell: its first column, how many columns and rows it takes, its padding (left, top, right, bottom), its lines (top,
+/// right, bottom, left), and how its blocks stand in it (0 top, 1 middle, 2 bottom).
+#derive(Eq)
+pub struct WordCell {
+  at : Int
+  across : Int
+  down : Int
+  wide : WordWide
+  pads : (Double, Double, Double, Double)
+  edges : ImmArray[WordEdge]
+  ground : Int64
+  stands : Int
+  blocks : ImmArray[WordBlock]
+}
+
+///|
+/// A part of a page in one flow (a section's): its columns, the room and whether a line is between them.
+#derive(Eq)
+pub struct WordFlow {
+  columns : Int
+  gap : Double
+  ruled : Bool
+  blocks : ImmArray[WordBlock]
+}
+
+///|
+/// A page: its size (0 where the file says none: as wide as what is on it), its margins, how far its header and footer
+/// are from its edges, and what is on it.
+#derive(Eq)
+pub struct WordPage {
+  w : Double
+  h : Double
+  left : Double
+  top : Double
+  right : Double
+  bottom : Double
+  ground : Int64
+  head_from : Double
+  foot_from : Double
+  head : ImmArray[WordBlock]
+  flows : ImmArray[WordFlow]
+  notes : ImmArray[WordBlock]
+  foot : ImmArray[WordBlock]
+}
+
+///|
+/// A Word document as read.
+#derive(Eq)
+pub struct WordFile {
+  pages : ImmArray[WordPage]
+  looks : ImmArray[WordLook]
+  // Each font as the families to try, in turn.
+  fonts : ImmArray[ImmArray[String]]
+  links : ImmArray[String]
+  // The pictures' bytes.
+  pictures : ImmArray[String]
+  // Whether there is more of it than is shown.
+  cut : Bool
+}
+
+// ---- Lengths and looks, as the renderer's style sheet has them
+
+// (a length in points as pixels)
+fn px_of(pt : Double) -> Double {
+  pt * 4.0 / 3.0
+}
+
+// (a number at the start of `s`, as `parseInt`: None where there is none)
+fn lead_int(s : String) -> Option[Double] {
+  let n = s.length()
+  let mut i = 0
+  while i < n && s.code_unit_at(i) <= 0x20 {
+    i = i + 1
+  }
+  let less = i < n && s.code_unit_at(i) == 0x2D
+  if less || (i < n && s.code_unit_at(i) == 0x2B) {
+    i = i + 1
+  }
+  let from = i
+  let mut v = 0.0
+  while i < n && s.code_unit_at(i) >= 0x30 && s.code_unit_at(i) <= 0x39 && i - from < 12 {
+    v = v * 10.0 + (s.code_unit_at(i) - 0x30).to_double()
+    i = i + 1
+  }
+  if i == from { None } else { Some(if less { 0.0 - v } else { v }) }
+}
+
+// (a decimal at the start of `s`)
+fn lead_number(s : String) -> Option[Double] {
+  let whole = lead_int(s)
+  let dot = s.index_of(".")
+  if dot < 0 {
+    return whole
+  }
+  let mut v = 0.0
+  let mut unit = 0.1
+  let mut i = dot + 1
+  while i < s.length() && s.code_unit_at(i) >= 0x30 && s.code_unit_at(i) <= 0x39 {
+    v = v + (s.code_unit_at(i) - 0x30).to_double() * unit
+    unit = unit / 10.0
+    i = i + 1
+  }
+  let w = whole.unwrap_or(0.0)
+  Some(if s.starts_with("-") { w - v } else { w + v })
+}
+
+fn docx_held(v : Double) -> Double {
+  if v > docx_length_max { docx_length_max } else if v < -docx_length_max { -docx_length_max } else { v }
+}
+
+fn docx_name(s : String) -> String {
+  if s.length() > docx_name_max { "" } else { s }
+}
+
+// (a length: a number of units each `unit` points, or one that says its own: `12pt`, `16px`)
+fn docx_length(s : String, unit : Double) -> Option[Double] {
+  match docx_length_said(s, unit) { Some(v) => Some(docx_held(v)); None => None }
+}
+
+fn docx_length_said(s : String, unit : Double) -> Option[Double] {
+  if s.ends_with("pt") {
+    return match lead_number(s) { Some(v) => Some(px_of(v)); None => None }
+  }
+  if s.ends_with("px") {
+    return lead_number(s)
+  }
+  match lead_int(s) {
+    Some(v) => {
+      // (as it writes them: hundredths of a point)
+      let pt = (v * unit * 100.0).round() / 100.0
+      Some(px_of(pt))
+    }
+    None => None
+  }
+}
+
+let unit_dxa : Double = 0.05
+
+let unit_half : Double = 0.5
+
+fn unit_emu() -> Double {
+  1.0 / 12700.0
+}
+
+fn attr_of(n : xml::Node, name : String) -> Option[String] {
+  for a in n.attributes() {
+    if a.local == name {
+      return Some(a.value)
+    }
+  }
+  None
+}
+
+fn attr_length(n : xml::Node, name : String, unit~ : Double = unit_dxa) -> Option[Double] {
+  match attr_of(n, name) { Some(s) => docx_length(s, unit); None => None }
+}
+
+fn attr_int(n : xml::Node, name : String) -> Option[Int] {
+  match attr_of(n, name) {
+    Some(s) => match lead_int(s) { Some(v) => if v.abs() < 2000000000.0 { Some(v.to_int()) } else { None }; None => None }
+    None => None
+  }
+}
+
+fn attr_on(n : xml::Node, name : String, other : Bool) -> Bool {
+  match attr_of(n, name) {
+    Some("1") | Some("on") | Some("true") => true
+    Some("0") | Some("off") | Some("false") => false
+    _ => other
+  }
+}
+
+fn docx_hex(c : Int) -> Int {
+  if c >= 0x30 && c <= 0x39 { c - 0x30 } else if c >= 0x41 && c <= 0x46 { c - 0x37 } else if c >= 0x61 && c <= 0x66 { c - 0x57 } else { -1 }
+}
+
+fn hex_int(s : String) -> Option[Int64] {
+  if s.length() == 0 || s.length() > 8 {
+    return None
+  }
+  let mut v = 0L
+  for i in 0..<s.length() {
+    let d = docx_hex(s.code_unit_at(i))
+    if d < 0 {
+      return None
+    }
+    v = v * 16L + d.to_int64()
+  }
+  Some(v)
+}
+
+let docx_black : Int64 = 0x000000FFL
+
+// (a colour by the names the format has; None one a browser does not know either)
+fn named_ink(s : String) -> Option[Int64] {
+  match s {
+    "black" => Some(0x000000FFL)
+    "blue" => Some(0x0000FFFFL)
+    "cyan" => Some(0x00FFFFFFL)
+    "darkBlue" => Some(0x00008BFFL)
+    "darkCyan" => Some(0x008B8BFFL)
+    "darkGray" => Some(0xA9A9A9FFL)
+    "darkGreen" => Some(0x006400FFL)
+    "darkMagenta" => Some(0x8B008BFFL)
+    "darkRed" => Some(0x8B0000FFL)
+    "green" => Some(0x008000FFL)
+    "lightGray" => Some(0xD3D3D3FFL)
+    "magenta" => Some(0xFF00FFFFL)
+    "red" => Some(0xFF0000FFL)
+    "white" => Some(0xFFFFFFFFL)
+    "yellow" => Some(0xFFFF00FFL)
+    _ => None
+  }
+}
+
+// What an element's properties say of its look, by the style sheet's names: lengths in pixels, inks, and words.
+struct WordCss {
+  n : Map[String, Double]
+  ink : Map[String, Int64]
+  s : Map[String, String]
+  edge : Map[String, WordEdge]
+}
+
+fn css_new() -> WordCss {
+  WordCss::{ n: Map::new(), ink: Map::new(), s: Map::new(), edge: Map::new() }
+}
+
+// (`over` said on top of what is)
+fn WordCss::laid(self : WordCss, over : WordCss) -> Unit {
+  for k in over.n.keys() {
+    match over.n.get(k) { Some(v) => self.n.set(k, v); None => () }
+  }
+  for k in over.ink.keys() {
+    match over.ink.get(k) { Some(v) => self.ink.set(k, v); None => () }
+  }
+  for k in over.s.keys() {
+    match over.s.get(k) { Some(v) => self.s.set(k, v); None => () }
+  }
+  for k in over.edge.keys() {
+    match over.edge.get(k) { Some(v) => self.edge.set(k, v); None => () }
+  }
+}
+
+// (what `under` says and this does not)
+fn WordCss::filled(self : WordCss, under : WordCss) -> Unit {
+  for k in under.n.keys() {
+    if !self.n.contains(k) {
+      match under.n.get(k) { Some(v) => self.n.set(k, v); None => () }
+    }
+  }
+  for k in under.ink.keys() {
+    if !self.ink.contains(k) {
+      match under.ink.get(k) { Some(v) => self.ink.set(k, v); None => () }
+    }
+  }
+  for k in under.s.keys() {
+    if !self.s.contains(k) {
+      match under.s.get(k) { Some(v) => self.s.set(k, v); None => () }
+    }
+  }
+  for k in under.edge.keys() {
+    if !self.edge.contains(k) {
+      match under.edge.get(k) { Some(v) => self.edge.set(k, v); None => () }
+    }
+  }
+}
+
+fn WordCss::px(self : WordCss, k : String) -> Double {
+  self.n.get(k).unwrap_or(0.0)
+}
+
+let no_edge : WordEdge = WordEdge::{ w: 0.0, line: WordLine::LineNone, ink: 0L }
+
+// (a colour an element says by `name`: `auto` as `auto_ink`; one of the theme's by its name)
+fn DocxRead::ink_of(self : DocxRead, n : xml::Node, name : String, auto_ink : Int64) -> Option[Int64] {
+  match attr_of(n, name) {
+    Some(v) if v != "" =>
+      if v == "auto" {
+        Some(auto_ink)
+      } else {
+        match named_ink(v) {
+          Some(c) => Some(c)
+          None => if v.length() == 6 {
+            match hex_int(v) { Some(c) => Some(c * 256L + 255L); None => None }
+          } else {
+            None
+          }
+        }
+      }
+    _ => match attr_of(n, "themeColor") { Some(t) => self.theme.get(t); None => None }
+  }
+}
+
+fn DocxRead::edge_of(self : DocxRead, n : xml::Node) -> WordEdge {
+  let line = match attr(n, "val") {
+    "nil" | "none" => return no_edge
+    "dashed" | "dashSmallGap" => WordLine::LineDashed
+    "dotDash" | "dotDotDash" | "dotted" => WordLine::LineDotted
+    "double" | "doubleWave" | "triple" => WordLine::LineDouble
+    _ => WordLine::LineUnder
+  }
+  let pt = match attr_of(n, "sz") { Some(s) => match lead_int(s) { Some(v) => v * 0.125; None => return no_edge }; None => return no_edge }
+  let held = if pt < 0.25 { 0.25 } else if pt > 12.0 { 12.0 } else { pt }
+  WordEdge::{ w: px_of(held), line, ink: self.ink_of(n, "color", docx_black).unwrap_or(docx_black) }
+}
+
+fn DocxRead::edges_said(self : DocxRead, n : xml::Node, out : WordCss) -> Unit {
+  for c in n.children() {
+    if !c.is_element() {
+      continue
+    }
+    match local(c) {
+      "start" | "left" => out.edge.set("left", self.edge_of(c))
+      "end" | "right" => out.edge.set("right", self.edge_of(c))
+      "top" => out.edge.set("top", self.edge_of(c))
+      "bottom" => out.edge.set("bottom", self.edge_of(c))
+      _ => ()
+    }
+  }
+}
+
+// (`k` the length `n` says by `name`, where it says one)
+fn length_said(out : WordCss, k : String, n : xml::Node, name : String) -> Unit {
+  match attr_length(n, name) { Some(v) => out.n.set(k, v); None => () }
+}
+
+// (how wide: `auto`, a share, or a length)
+fn wide_said(out : WordCss, n : xml::Node) -> Unit {
+  let wide = fn(kind : String, v : Double) -> Unit { out.s.set("wide", kind); out.n.set("wide", v) }
+  let kind = attr(n, "type")
+  if kind == "auto" {
+    wide("auto", 0.0)
+    return
+  }
+  let said = attr(n, "w")
+  if said.ends_with("%") {
+    match lead_number(said) { Some(v) => wide("share", v / 100.0); None => () }
+  } else if kind == "pct" {
+    match lead_int(said) { Some(v) => wide("share", v * 0.02 / 100.0); None => () }
+  } else {
+    match docx_length(said, unit_dxa) { Some(v) => wide("px", v); None => () }
+  }
+}
+
+// What the properties `elem` (`pPr`, `rPr`, `tblPr`, `tcPr`, `trPr`) say. `cells`: where a table's own say what is its
+// cells' (their lines and padding).
+fn DocxRead::css_of(self : DocxRead, elem : xml::Node, out : WordCss, cells~ : Option[WordCss] = None) -> Unit {
+  let para = local(elem) == "pPr"
+  for c in elem.children() {
+    if !c.is_element() {
+      continue
+    }
+    match local(c) {
+      "jc" => out.s.set("align", attr(c, "val"))
+      "textAlignment" | "vAlign" => out.s.set("stands", attr(c, "val"))
+      "color" => match self.ink_of(c, "val", docx_black) { Some(v) => out.ink.set("ink", v); None => () }
+      "sz" => match attr_length(c, "val", unit=unit_half) {
+        Some(v) => { out.n.set("size", v); out.n.set("least", v) }
+        None => ()
+      }
+      // (`auto` as what is under it)
+      "shd" => match self.ink_of(c, "fill", 0L) { Some(v) => out.ink.set("ground", v); None => () }
+      "highlight" => if attr(c, "val") != "none" { match self.ink_of(c, "val", 0L) { Some(v) => out.ink.set("ground", v); None => () } }
+      "tcW" | "tblW" => wide_said(out, c)
+      "trHeight" => length_said(out, "height", c, "val")
+      "strike" => out.s.set("line", if attr_on(c, "val", true) { "through" } else { "none" })
+      "b" => out.s.set("bold", if attr_on(c, "val", true) { "1" } else { "0" })
+      "i" => out.s.set("italic", if attr_on(c, "val", true) { "1" } else { "0" })
+      "caps" => out.s.set("caps", if attr_on(c, "val", true) { "1" } else { "0" })
+      "smallCaps" => out.s.set("small", if attr_on(c, "val", true) { "1" } else { "0" })
+      "u" => {
+        match attr(c, "val") {
+          "dash" | "dashDotDotHeavy" | "dashDotHeavy" | "dashedHeavy" | "dashLong" | "dashLongHeavy" | "dotDash" | "dotDotDash" => out.s.set("line", "dashed")
+          "dotted" | "dottedHeavy" => out.s.set("line", "dotted")
+          "double" => out.s.set("line", "double")
+          "single" | "thick" | "words" => out.s.set("line", "under")
+          "wave" | "wavyDouble" | "wavyHeavy" => out.s.set("line", "wavy")
+          "none" => out.s.set("line", "none")
+          _ => ()
+        }
+        match self.ink_of(c, "color", docx_black) { Some(v) => out.ink.set("line", v); None => () }
+      }
+      "ind" | "tblInd" => {
+        match attr_length(c, "firstLine") { Some(v) => out.n.set("first", v); None => () }
+        match attr_length(c, "hanging") { Some(v) => out.n.set("first", 0.0 - v); None => () }
+        match (attr_length(c, "left"), attr_length(c, "start")) { (Some(v), _) => out.n.set("left", v); (None, Some(v)) => out.n.set("left", v); _ => () }
+        match (attr_length(c, "right"), attr_length(c, "end")) { (Some(v), _) => out.n.set("right", v); (None, Some(v)) => out.n.set("right", v); _ => () }
+      }
+      "rFonts" => {
+        let names : Array[String] = []
+        let theme = attr_of(c, "asciiTheme")
+        for v in [attr_of(c, "ascii"), match theme { Some(t) => self.theme_fonts.get(t); None => None }, attr_of(c, "eastAsia")] {
+          match v { Some(name) => if docx_name(name) != "" && !names.contains(name) { names.push(name) }; None => () }
+        }
+        if names.length() > 0 || theme is Some(_) {
+          // (one of the theme's it does not know: no font said at all, as what is round it)
+          let lost = match theme { Some(t) => self.theme_fonts.get(t) is None; None => false }
+          out.s.set("font", if lost { "" } else { names.join("\n") })
+        }
+      }
+      "tblBorders" => self.edges_said(c, cells.unwrap_or(out))
+      "pBdr" | "tcBorders" => self.edges_said(c, out)
+      "tblCellSpacing" => match attr_length(c, "w") { Some(v) => out.n.set("gap", v); None => () }
+      "vanish" => if attr_on(c, "val", true) { out.s.set("gone", "1") }
+      "tblCellMar" | "tcMar" => {
+        let into = cells.unwrap_or(out)
+        for side in c.children() {
+          if side.is_element() {
+            match local(side) {
+              "left" => length_said(into, "pad_left", side, "w")
+              "right" => length_said(into, "pad_right", side, "w")
+              "top" => length_said(into, "pad_top", side, "w")
+              "bottom" => length_said(into, "pad_bottom", side, "w")
+              _ => ()
+            }
+          }
+        }
+      }
+      "tblLayout" => out.s.set("layout", attr(c, "val"))
+      "spacing" => if para {
+        match attr_length(c, "before") { Some(v) => out.n.set("top", v); None => () }
+        match attr_length(c, "after") { Some(v) => out.n.set("bottom", v); None => () }
+        match attr_of(c, "line") {
+          Some(l) => match lead_int(l) {
+            Some(v) => {
+              // (`atLeast` is so much more than the paragraph's own size: `calc(100% + …)`)
+              let (kind, tall) = match attr(c, "lineRule") {
+                "auto" => ("share", docx_held((v / 240.0 * 100.0).round() / 100.0))
+                "atLeast" => ("more", docx_held(px_of(v / 20.0)))
+                _ => ("exact", docx_held(px_of(v / 20.0)))
+              }
+              out.s.set("tall", kind)
+              out.n.set("tall", tall)
+              if kind == "exact" {
+                out.n.set("least", tall)
+              }
+            }
+            None => ()
+          }
+          None => ()
+        }
+      }
+      "rtl" | "bidi" => if attr_on(c, "val", true) { out.s.set("dir", "rtl") }
+      _ => ()
+    }
+  }
+}
+
+// ---- Styles
+
+// A style: what it is of (`p`, `span`, `table`), and what it says of each target in it.
+struct DocxStyle {
+  id : String
+  of : String
+  base : String
+  linked : String
+  first : Bool
+  parts : Array[(String, WordCss)]
+  // Its list and whether a page starts at it, where it says a paragraph's properties at all.
+  said_para : Bool
+  mut list : Option[(String, Option[Int])]
+  mut breaks : Bool
+}
+
+// A rule of the renderer's style sheet, over the elements `on`: those of a style (`id`, "" any) or those in one of it
+// (`within`), in a row or a cell of a kind (`kind`). `weight`: its selector's, a heavier one over a lighter whatever their
+// order.
+struct WordRule {
+  on : String
+  of : String
+  id : String
+  within : Bool
+  kind : Int
+  weight : Int
+  css : WordCss
+}
+
+// (what the elements are in: the paragraph's style, and each table round them, outermost first: its style, its row's kinds
+// and its cell's)
+struct DocxAt {
+  para : String
+  tables : Array[(String, Int, Int)]
+}
+
+// (the kinds of a row and a cell, a bit each)
+let docx_kinds : Array[String] = ["first-row", "last-row", "first-col", "last-col", "odd-col", "even-col", "odd-row", "even-row"]
+
+fn kind_bit(kind : String) -> Int {
+  for i, k in docx_kinds {
+    if k == kind {
+      return 1 << i
+    }
+  }
+  0
+}
+
+fn DocxAt::meets(self : DocxAt, r : WordRule, id : String) -> Bool {
+  if !r.within {
+    return r.id == "" || r.id == id
+  }
+  if r.of == "p" {
+    return r.id == self.para
+  }
+  for i, t in self.tables {
+    if t.0 != r.id {
+      continue
+    }
+    if r.kind == 0 {
+      return true
+    }
+    for j in i..<self.tables.length() {
+      let own = j == self.tables.length() - 1
+      // (a row's own look is that row's alone; what is in it takes it from any row round it)
+      if r.on == "tr" && !own {
+        continue
+      }
+      if r.on == "td" && !own && r.kind > 2 {
+        continue
+      }
+      if ((self.tables[j].1 | self.tables[j].2) & r.kind) != 0 {
+        return true
+      }
+    }
+  }
+  false
+}
+
+fn DocxAt::key(self : DocxAt) -> String {
+  let sb = StringBuilder()
+  sb.write_string(self.para)
+  for t in self.tables {
+    sb.write_string("\u{1}" + t.0 + "\u{2}\{t.1}/\{t.2}")
+  }
+  sb.to_string()
+}
+
+// A level of a list: its marker's words (`%1.`), its counter's start and format, what follows it, and what it says of its
+// marker and its paragraph.
+struct DocxLevel {
+  list : String
+  level : Int
+  start : Int
+  words : Option[String]
+  format : String
+  after : String
+  style : String
+  bullet : Int
+  marker : WordCss
+  para : WordCss
+}
+
+// (what is left of the document's bounds)
+struct WordRoom {
+  mut blocks : Int
+  mut pieces : Int
+  mut words : Int
+  mut work : Int
+  mut cut : Bool
+}
+
+// (`n` more of them walked: false where that is past the bound)
+fn WordRoom::works(self : WordRoom, n : Int) -> Bool {
+  if self.work < n {
+    self.work = 0
+    self.cut = true
+    return false
+  }
+  self.work = self.work - n
+  true
+}
+
+fn WordRoom::block(self : WordRoom) -> Bool {
+  if self.blocks <= 0 || self.pieces <= 0 || self.words <= 0 {
+    self.cut = true
+    return false
+  }
+  self.blocks = self.blocks - 1
+  true
+}
+
+fn WordRoom::piece(self : WordRoom, words : Int) -> Bool {
+  if self.pieces <= 0 || self.words < words {
+    self.words = 0
+    self.cut = true
+    return false
+  }
+  self.pieces = self.pieces - 1
+  self.words = self.words - words
+  true
+}
+
+struct DocxRead {
+  z : zip::ZipReader
+  gone : () -> Bool
+  theme : Map[String, Int64]
+  theme_fonts : Map[String, String]
+  styles : Array[DocxStyle]
+  by_id : Map[String, Int]
+  // By the elements they are over, the lighter first.
+  rules : Map[String, Array[WordRule]]
+  levels : Map[String, DocxLevel]
+  counts : Map[String, Int]
+  kept : Map[String, WordCss]
+  room : WordRoom
+  looks : Array[WordLook]
+  look_at : Map[String, Int]
+  fonts : Array[ImmArray[String]]
+  font_at : Map[String, Int]
+  links : Array[String]
+  link_at : Map[String, Int]
+  pictures : Array[String]
+  picture_at : Map[String, Int]
+  mut picture_bytes : Int
+  // Whether one is not shown for the bounds.
+  mut pictures_cut : Bool
+  // The part being read: its folder and its relationships (id: where to, and whether that is outside the package).
+  mut folder : String
+  mut rels : Map[String, (String, Bool)]
+  notes : Map[String, xml::Node]
+  end_notes : Map[String, xml::Node]
+  // The notes met on this page, and in the whole document.
+  mut met : Array[String]
+  mut met_end : Array[String]
+  // The headers and footers read, by their parts, and the blocks, pieces and words of each.
+  edges : Map[String, (ImmArray[WordBlock], Int, Int, Int)]
+  mut parts : Int64
+}
+
+// (a part of XML read; None where it is not there, or past the bounds)
+fn DocxRead::part_of(self : DocxRead, path : String) -> Option[xml::Document] {
+  let i = self.z.find_index(path)?
+  let e = self.z.entry_at(i)?
+  if self.gone() {
+    return None
+  }
+  if e.uncompressed_size > self.parts {
+    self.room.cut = true
+    return None
+  }
+  self.parts = self.parts - e.uncompressed_size
+  parse(part(self.z, path)?)
+}
+
+// (a part's path from another's folder: `../media/image1.png`)
+fn docx_path(folder : String, target : String) -> String {
+  if target.starts_with("/") {
+    return target.slice(1, target.length())
+  }
+  let out : Array[String] = []
+  for s in (folder + target).split("/") {
+    let s = s.to_string()
+    if s == ".." {
+      let _ = out.pop()
+    } else if s != "." && s != "" {
+      out.push(s)
+    }
+  }
+  out.join("/")
+}
+
+// (the relationships of the part `folder` + `name`)
+fn docx_rels(d : Option[xml::Document], folder : String) -> Map[String, (String, Bool)] {
+  let out : Map[String, (String, Bool)] = Map::new()
+  match d {
+    Some(d) => {
+      for r in children_named(d.root_element(), "Relationship") {
+        let outside = attr(r, "TargetMode") == "External"
+        let target = attr(r, "Target")
+        if target.length() <= docx_target_max {
+          out.set(attr(r, "Id"), (if outside { target } else { docx_path(folder, target) }, outside))
+        }
+      }
+    }
+    None => ()
+  }
+  out
+}
+
+fn folder_of(path : String) -> (String, String) {
+  let bits = path.split("/")
+  let name = bits[bits.length() - 1].to_string()
+  (path.slice(0, path.length() - name.length()), name)
+}
+
+fn DocxRead::theme_read(self : DocxRead, path : String) -> Unit {
+  let d = match self.part_of(path) { Some(d) => d; None => return }
+  let parts = match child(d.root_element(), "themeElements") { Some(p) => p; None => return }
+  match child(parts, "clrScheme") {
+    Some(c) => {
+      for n in c.children() {
+        if !n.is_element() {
+          continue
+        }
+        let hex = match child(n, "srgbClr") {
+          Some(v) => attr(v, "val")
+          None => match child(n, "sysClr") { Some(v) => attr(v, "lastClr"); None => "" }
+        }
+        if hex.length() == 6 {
+          match hex_int(hex) { Some(v) => self.theme.set(local(n), v * 256L + 255L); None => () }
+        }
+      }
+    }
+    None => ()
+  }
+  match child(parts, "fontScheme") {
+    Some(f) => {
+      for x in [("majorFont", "majorHAnsi"), ("minorFont", "minorHAnsi")] {
+        match child(f, x.0) {
+          Some(m) => match child(m, "latin") { Some(l) => if attr(l, "typeface") != "" { self.theme_fonts.set(x.1, attr(l, "typeface")) }; None => () }
+          None => ()
+        }
+      }
+    }
+    None => ()
+  }
+}
+
+// (a paragraph's list as its properties say it: which, and its level)
+fn list_said(pr : xml::Node) -> Option[(String, Option[Int])] {
+  match child(pr, "numPr") {
+    Some(n) => {
+      let id = match child(n, "numId") { Some(v) => attr(v, "val"); None => "" }
+      let level = match child(n, "ilvl") { Some(v) => attr_int(v, "val"); None => None }
+      Some((docx_name(id), level))
+    }
+    None => None
+  }
+}
+
+fn row_kind(of : String) -> (String, String) {
+  match of {
+    "firstRow" => ("first-row", "tr td")
+    "lastRow" => ("last-row", "tr td")
+    "firstCol" => ("first-col", "td")
+    "lastCol" => ("last-col", "td")
+    "band1Vert" => ("odd-col", "td")
+    "band2Vert" => ("even-col", "td")
+    "band1Horz" => ("odd-row", "tr")
+    "band2Horz" => ("even-row", "tr")
+    _ => ("", "")
+  }
+}
+
+fn DocxRead::css_new_of(self : DocxRead, n : xml::Node) -> WordCss {
+  let css = css_new()
+  self.css_of(n, css)
+  css
+}
+
+fn DocxRead::styles_read(self : DocxRead, path : String) -> Unit {
+  let d = match self.part_of(path) { Some(d) => d; None => return }
+  let all : Array[DocxStyle] = []
+  for n in d.root_element().children() {
+    if !n.is_element() {
+      continue
+    }
+    if local(n) == "docDefaults" {
+      let parts : Array[(String, WordCss)] = []
+      match child(n, "rPrDefault") { Some(r) => match child(r, "rPr") { Some(p) => parts.push(("span", self.css_new_of(p))); None => () }; None => () }
+      match child(n, "pPrDefault") { Some(r) => match child(r, "pPr") { Some(p) => parts.push(("p", self.css_new_of(p))); None => () }; None => () }
+      all.push(DocxStyle::{ id: "", of: "", base: "", linked: "", first: false, parts, said_para: false, list: None, breaks: false })
+      continue
+    }
+    if local(n) != "style" {
+      continue
+    }
+    if self.gone() || all.length() >= docx_styles_max {
+      break
+    }
+    let parts : Array[(String, WordCss)] = []
+    let mut said_para = false
+    let mut list : Option[(String, Option[Int])] = None
+    let mut breaks = false
+    for c in n.children() {
+      if !c.is_element() || parts.length() >= docx_style_parts_max {
+        continue
+      }
+      match local(c) {
+        "pPr" => {
+          parts.push(("p", self.css_new_of(c)))
+          said_para = true
+          list = list_said(c)
+          breaks = match child(c, "pageBreakBefore") { Some(b) => attr_on(b, "val", true); None => false }
+        }
+        "rPr" => parts.push(("span", self.css_new_of(c)))
+        "tblPr" | "tcPr" => parts.push(("td", self.css_new_of(c)))
+        "tblStylePr" => {
+          let (kind, of) = row_kind(attr(c, "type"))
+          if kind != "" {
+            for x in c.children() {
+              if x.is_element() {
+                match local(x) {
+                  "pPr" => parts.push((kind + "|" + of + "|p", self.css_new_of(x)))
+                  "rPr" => parts.push((kind + "|" + of + "|span", self.css_new_of(x)))
+                  "tblPr" | "tcPr" => parts.push((kind + "|" + of + "|", self.css_new_of(x)))
+                  _ => ()
+                }
+              }
+            }
+          }
+        }
+        _ => ()
+      }
+    }
+    let of = match attr(n, "type") { "paragraph" => "p"; "table" => "table"; "character" => "span"; _ => "" }
+    let id = docx_name(attr(n, "styleId"))
+    let first = attr_on(n, "default", false)
+    if self.by_id.contains(id) || (id == "" && (of == "" || !first)) {
+      // (said twice: the first; one of no name is no element's, but where it is every one's)
+      continue
+    }
+    if id != "" {
+      self.by_id.set(id, all.length())
+    }
+    all.push(DocxStyle::{
+      id,
+      of,
+      base: match child(n, "basedOn") { Some(b) => docx_name(attr(b, "val")); None => "" },
+      linked: match child(n, "link") { Some(b) => docx_name(attr(b, "val")); None => "" },
+      first,
+      parts,
+      said_para,
+      list,
+      breaks,
+    })
+  }
+  // (what a style is based on, as that is by then: in the file's order)
+  for s in all {
+    if s.base == "" {
+      continue
+    }
+    let base = match self.by_id.get(s.base) { Some(i) => all[i]; None => continue }
+    if s.said_para && base.said_para {
+      match base.list {
+        Some((id, level)) => {
+          let (id0, level0) = s.list.unwrap_or(("", None))
+          s.list = Some((if id != "" { id } else { id0 }, if level is Some(_) { level } else { level0 }))
+        }
+        None => ()
+      }
+      s.breaks = s.breaks || base.breaks
+    }
+    if physical_equal(s, base) {
+      continue
+    }
+    for b in base.parts {
+      let mut own : Option[WordCss] = None
+      for x in s.parts {
+        if x.0 == b.0 {
+          own = Some(x.1)
+          break
+        }
+      }
+      match own {
+        Some(css) => css.filled(b.1)
+        None => {
+          let css = css_new()
+          css.laid(b.1)
+          s.parts.push((b.0, css))
+        }
+      }
+    }
+  }
+  let rules : Array[WordRule] = []
+  let firsts : Map[String, Int] = Map::new()
+  for i, s in all {
+    self.styles.push(s)
+    if s.first && s.of != "" {
+      firsts.set(s.of, i)
+    }
+  }
+  for i, s in all {
+    let parts : Array[(String, WordCss)] = []
+    for x in s.parts {
+      parts.push(x)
+    }
+    if s.linked != "" {
+      match self.by_id.get(s.linked) { Some(k) => { for x in all[k].parts { parts.push(x) } }; None => () }
+    }
+    for x in parts {
+      if s.of == "" {
+        // (the document's own; another kind of style is no element's)
+        if s.id == "" {
+          rules.push(WordRule::{ on: x.0, of: "", id: "", within: false, kind: 0, weight: 11, css: x.1 })
+        }
+        continue
+      }
+      let bits = x.0.split("|")
+      let deep = bits.length() == 3
+      let (kind, of, to) = if deep { (bits[0].to_string(), bits[1].to_string(), bits[2].to_string()) } else { ("", "", x.0) }
+      let on = if to != "" { to } else if of == "tr" { "tr" } else { "td" }
+      let own = !deep && on == s.of
+      let weight = if own { 11 } else if !deep { 12 } else { 22 + (if of == "tr td" { 1 } else { 0 }) + (if to != "" { 1 } else { 0 }) }
+      if firsts.get(s.of) == Some(i) {
+        rules.push(WordRule::{ on: s.of, of: "", id: "", within: false, kind: 0, weight: 11, css: x.1 })
+      }
+      if s.id != "" {
+        rules.push(WordRule::{ on, of: s.of, id: s.id, within: !own, kind: kind_bit(kind), weight, css: x.1 })
+      }
+    }
+  }
+  for weight in [11, 12, 22, 23, 24] {
+    for r in rules {
+      if r.weight == weight {
+        match self.rules.get(r.on) { Some(all) => all.push(r); None => self.rules.set(r.on, [r]) }
+      }
+    }
+  }
+}
+
+// (what the rules over `on`, `from` heavy at least, say of an element of the style `id` standing in `at`)
+fn DocxRead::ruled(self : DocxRead, on : String, id : String, at : DocxAt, from : Int, css : WordCss) -> Unit {
+  let rules = match self.rules.get(on) { Some(r) => r; None => return }
+  if !self.room.works(rules.length() * (1 + at.tables.length())) {
+    return
+  }
+  for r in rules {
+    if r.weight >= from && at.meets(r, id) {
+      css.laid(r.css)
+    }
+  }
+}
+
+// What the style sheet says of an element `on` of the style `id` standing in `at`.
+fn DocxRead::sheet(self : DocxRead, on : String, id : String, at : DocxAt) -> WordCss {
+  let key = on + "\u{1}" + id + "\u{1}" + at.key()
+  match self.kept.get(key) { Some(css) => return css; None => () }
+  let css = css_new()
+  self.ruled(on, id, at, 11, css)
+  self.kept.set(key, css)
+  css
+}
+
+fn DocxRead::numbering_read(self : DocxRead, path : String) -> Unit {
+  let d = match self.part_of(path) { Some(d) => d; None => return }
+  let kinds : Map[String, Array[xml::Node]] = Map::new()
+  let (folder, name) = folder_of(path)
+  let rels = docx_rels(self.part_of(folder + "_rels/" + name + ".rels"), folder)
+  let bullets : Map[Int, Int] = Map::new()
+  for n in d.root_element().children() {
+    if !n.is_element() {
+      continue
+    }
+    match local(n) {
+      "abstractNum" => kinds.set(attr(n, "abstractNumId"), children_named(n, "lvl"))
+      "numPicBullet" => {
+        for x in n.descendants() {
+          if x.is_element() && local(x) == "imagedata" {
+            match (attr_int(n, "numPicBulletId"), rels.get(attr(x, "id"))) {
+              (Some(id), Some((to, false))) => bullets.set(id, self.picture_of(to))
+              _ => ()
+            }
+          }
+        }
+      }
+      _ => ()
+    }
+  }
+  let mut read = 0
+  for n in children_named(d.root_element(), "num") {
+    let id = docx_name(attr(n, "numId"))
+    let levels = match child(n, "abstractNumId") { Some(a) => kinds.get(attr(a, "val")).unwrap_or([]); None => continue }
+    for l in levels {
+      read = read + 1
+      if self.gone() || read > docx_levels_max {
+        return
+      }
+      let level = attr_int(l, "ilvl").unwrap_or(0)
+      let mut start = 1
+      let mut words : Option[String] = None
+      let mut format = ""
+      let mut after = "tab"
+      let mut style = ""
+      let mut bullet = -1
+      let marker = css_new()
+      let para = css_new()
+      for c in l.children() {
+        if !c.is_element() {
+          continue
+        }
+        match local(c) {
+          "start" => start = attr_int(c, "val").unwrap_or(1)
+          "pPr" => self.css_of(c, para)
+          "rPr" => self.css_of(c, marker)
+          "lvlPicBulletId" => bullet = match attr_int(c, "val") { Some(b) => bullets.get(b).unwrap_or(-1); None => -1 }
+          "lvlText" => words = attr_of(c, "val")
+          "pStyle" => style = docx_name(attr(c, "val"))
+          "numFmt" => format = attr(c, "val")
+          "suff" => after = attr(c, "val")
+          _ => ()
+        }
+      }
+      let key = id + "/\{level}"
+      self.levels.set(key, DocxLevel::{ list: id, level, start, words, format, after, style, bullet, marker, para })
+      self.counts.set(key, start - 1)
+      if style != "" {
+        match self.by_id.get(style) {
+          Some(i) => {
+            let s = self.styles[i]
+            match s.list { Some((sid, _)) => s.list = Some((sid, Some(level))); None => () }
+          }
+          None => ()
+        }
+      }
+    }
+  }
+}
+
+// (a counter's value as its format writes it)
+fn count_said(v : Int, format : String) -> String {
+  let letters = fn(set : String) -> String {
+    if v <= 0 {
+      return "\{v}"
+    }
+    let mut n = v
+    let mut s = ""
+    while n > 0 {
+      let d = (n - 1) % 26
+      s = set.slice(d, d + 1) + s
+      n = (n - 1) / 26
+    }
+    s
+  }
+  let roman = fn(upper : Bool) -> String {
+    if v <= 0 || v >= 4000 {
+      return "\{v}"
+    }
+    let sb = StringBuilder()
+    let mut n = v
+    for x in [(1000, "m"), (900, "cm"), (500, "d"), (400, "cd"), (100, "c"), (90, "xc"), (50, "l"), (40, "xl"), (10, "x"), (9, "ix"), (5, "v"), (4, "iv"), (1, "i")] {
+      while n >= x.0 {
+        sb.write_string(x.1)
+        n = n - x.0
+      }
+    }
+    if upper { upper_words(sb.to_string()) } else { sb.to_string() }
+  }
+  match format {
+    "none" => ""
+    "bullet" => "•"
+    "lowerLetter" => letters(lower_letters)
+    "upperLetter" => letters(upper_letters)
+    "lowerRoman" => roman(false)
+    "upperRoman" => roman(true)
+    "decimalZero" => if v >= 0 && v < 10 { "0\{v}" } else { "\{v}" }
+    "chineseCounting" | "chineseCountingThousand" | "ideographDigital" | "taiwaneseCounting" | "taiwaneseCountingThousand" | "japaneseCounting" => han_count(v)
+    "taiwaneseDigital" | "japaneseDigitalTenThousand" => {
+      let digits = ["〇", "一", "二", "三", "四", "五", "六", "七", "八", "九"]
+      let sb = StringBuilder()
+      for c in docx_chars("\{v}") {
+        let d = c.to_int() - 0x30
+        sb.write_string(if d >= 0 && d < 10 { digits[d] } else { c.to_string() })
+      }
+      sb.to_string()
+    }
+    _ => "\{v}"
+  }
+}
+
+// (a number counted in Chinese: 十二, 一百零五; past 9999 in figures)
+fn han_count(v : Int) -> String {
+  if v <= 0 || v > 9999 {
+    return if v == 0 { "零" } else { "\{v}" }
+  }
+  let digits = ["零", "一", "二", "三", "四", "五", "六", "七", "八", "九"]
+  let sb = StringBuilder()
+  let mut rest = v
+  let mut any = false
+  let mut gap = false
+  for u in [(1000, "千"), (100, "百"), (10, "十"), (1, "")] {
+    let d = rest / u.0
+    rest = rest % u.0
+    if d == 0 {
+      gap = any
+      continue
+    }
+    if gap {
+      sb.write_string("零")
+      gap = false
+    }
+    if !(d == 1 && u.0 == 10 && !any) {
+      sb.write_string(digits[d])
+    }
+    sb.write_string(u.1)
+    any = true
+  }
+  sb.to_string()
+}
+
+// (the characters of `s`)
+fn docx_chars(s : String) -> Array[Char] {
+  let out : Array[Char] = []
+  let at = fn(i : Int) -> Int { if i < s.length() { s.code_unit_at(i) & 0x3F } else { 0 } }
+  let mut i = 0
+  while i < s.length() {
+    let c = s.code_unit_at(i)
+    let (v, n) = if c < 0x80 {
+      (c, 1)
+    } else if c < 0xE0 {
+      ((c & 0x1F) * 64 + at(i + 1), 2)
+    } else if c < 0xF0 {
+      (((c & 0xF) * 64 + at(i + 1)) * 64 + at(i + 2), 3)
+    } else {
+      ((((c & 0x7) * 64 + at(i + 1)) * 64 + at(i + 2)) * 64 + at(i + 3), 4)
+    }
+    out.push(v.unsafe_to_char())
+    i = i + n
+  }
+  out
+}
+
+// (words in capitals: Latin, Greek and Cyrillic letters)
+fn upper_words(s : String) -> String {
+  let sb = StringBuilder()
+  for c in docx_chars(s) {
+    let v = c.to_int()
+    if v == 0xDF {
+      sb.write_string("SS")
+      continue
+    }
+    let up = if v >= 0x61 && v <= 0x7A {
+      v - 32
+    } else if (v >= 0xE0 && v <= 0xFE && v != 0xF7) || (v >= 0x3B1 && v <= 0x3C9 && v != 0x3C2) || (v >= 0x430 && v <= 0x44F) {
+      v - 32
+    } else if v == 0xFF {
+      0x178
+    } else if v >= 0x450 && v <= 0x45F {
+      v - 80
+    } else if (v >= 0x100 && v <= 0x137) || (v >= 0x14A && v <= 0x177) || (v >= 0x460 && v <= 0x481) || (v >= 0x48A && v <= 0x4BF) {
+      v / 2 * 2
+    } else {
+      v
+    }
+    sb.write_char(up.unsafe_to_char())
+  }
+  sb.to_string()
+}
+
+// ---- Words, pictures, paragraphs
+
+// (the app's own words round a document's: `body`'s 16 px, its line half as tall again)
+fn docx_root() -> WordLook {
+  // (the app's page says no size of its own: a browser's, 16px)
+  WordLook::{ size: comma_ui::tw(4.0), weight: 400, italic: false, ink: docx_black, ground: 0L, line: WordLine::LineNone, line_ink: 0L, font: -1, lift: WordLift::LiftNone }
+}
+
+fn DocxRead::font_of(self : DocxRead, said : String) -> Int {
+  match self.font_at.get(said) {
+    Some(i) => i
+    None => {
+      let i = self.fonts.length()
+      let names : Array[String] = []
+      for x in said.split("\n") {
+        names.push(x.to_string())
+      }
+      self.fonts.push(names.to_imm())
+      self.font_at.set(said, i)
+      i
+    }
+  }
+}
+
+// (the look `css` gives what stands in words looking as `under`)
+fn DocxRead::look_on(self : DocxRead, under : WordLook, css : WordCss) -> WordLook {
+  WordLook::{
+    size: css.n.get("size").unwrap_or(under.size),
+    weight: match css.s.get("bold") { Some("1") => 700; Some(_) => 400; None => under.weight },
+    italic: match css.s.get("italic") { Some(v) => v == "1"; None => under.italic },
+    ink: css.ink.get("ink").unwrap_or(under.ink),
+    ground: css.ink.get("ground").unwrap_or(under.ground),
+    line: match css.s.get("line") {
+      Some("under") => WordLine::LineUnder
+      Some("dashed") => WordLine::LineDashed
+      Some("dotted") => WordLine::LineDotted
+      Some("double") => WordLine::LineDouble
+      Some("wavy") => WordLine::LineWavy
+      Some("through") => WordLine::LineThrough
+      Some(_) => WordLine::LineNone
+      None => under.line
+    },
+    line_ink: css.ink.get("line").unwrap_or(under.line_ink),
+    font: match css.s.get("font") { Some("") => under.font; Some(f) => self.font_of(f); None => under.font },
+    lift: under.lift,
+  }
+}
+
+fn line_code(l : WordLine) -> Int {
+  match l {
+    WordLine::LineNone => 0
+    WordLine::LineUnder => 1
+    WordLine::LineDashed => 2
+    WordLine::LineDotted => 3
+    WordLine::LineDouble => 4
+    WordLine::LineWavy => 5
+    WordLine::LineThrough => 6
+  }
+}
+
+fn DocxRead::look_kept(self : DocxRead, l : WordLook) -> Int {
+  let lift = match l.lift { WordLift::LiftNone => 0; WordLift::LiftUp => 1; WordLift::LiftDown => 2 }
+  let key = "\{l.size}/\{l.weight}/\{l.italic}/\{l.ink}/\{l.ground}/\{line_code(l.line)}/\{l.line_ink}/\{l.font}/\{lift}"
+  match self.look_at.get(key) {
+    Some(i) => i
+    None => {
+      let i = self.looks.length()
+      self.looks.push(l)
+      self.look_at.set(key, i)
+      i
+    }
+  }
+}
+
+fn DocxRead::link_kept(self : DocxRead, url : String) -> Int {
+  match self.link_at.get(url) {
+    Some(i) => i
+    None => {
+      let i = self.links.length()
+      self.links.push(url)
+      self.link_at.set(url, i)
+      i
+    }
+  }
+}
+
+// (the picture at `path` of the package: which of the file's it is, -1 where there is none or it is past the bounds)
+fn DocxRead::picture_of(self : DocxRead, path : String) -> Int {
+  match self.picture_at.get(path) { Some(i) => return i; None => () }
+  let read = fn() -> Option[String] {
+    if self.pictures.length() >= docx_pictures_max {
+      self.pictures_cut = true
+      return None
+    }
+    let i = self.z.find_index(path)?
+    let e = self.z.entry_at(i)?
+    if e.uncompressed_size > (docx_picture_bytes_max - self.picture_bytes).to_int64() {
+      self.pictures_cut = true
+      return None
+    }
+    let data = match self.z.read_entry(i) { Ok(b) => b; Err(_) => return None }
+    match pixels::image_size(data) {
+      Some((w, h)) => if w <= 0 || h <= 0 { return None } else if w.to_int64() * h.to_int64() > docx_picture_pixels_max { self.pictures_cut = true; return None }
+      // (a drawing in SVG is as big as it is drawn; anything else no screen shows)
+      None => if !path.ends_with(".svg") { return None }
+    }
+    self.picture_bytes = self.picture_bytes + data.length()
+    Some(data.to_string())
+  }
+  let at = match read() {
+    Some(data) => { self.pictures.push(data); self.pictures.length() - 1 }
+    None => -1
+  }
+  self.picture_at.set(path, at)
+  at
+}
+
+// What a paragraph's pieces are gathered in: the paragraph's own look, where it stands, and the link they are in.
+struct WordGather {
+  out : Array[WordPiece]
+  own : WordLook
+  at : DocxAt
+  mut link : Int
+}
+
+fn DocxRead::words_put(self : DocxRead, g : WordGather, words : String, look : WordLook, caps~ : Bool = false, small~ : Bool = false) -> Unit {
+  if words == "" || !self.room.piece(words.length()) {
+    return
+  }
+  // (cut in more than one, each counts)
+  let mut made = 0
+  let counts = fn() -> Bool {
+    made = made + 1
+    made == 1 || self.room.piece(0)
+  }
+  let put = fn(s : String, l : WordLook) -> Unit {
+    if s != "" && counts() {
+      g.out.push(WordPiece::PieceWords(s, self.look_kept(l), g.link))
+    }
+  }
+  let mut first = true
+  for line in words.split("\n") {
+    if !first && counts() {
+      g.out.push(WordPiece::PieceBreak(self.look_kept(look)))
+    }
+    first = false
+    let line = line.to_string()
+    if caps {
+      put(upper_words(line), look)
+    } else if small {
+      // (small letters as capitals 0.7 as big)
+      let less = WordLook::{ ..look, size: look.size * 0.7 }
+      let mut sb = StringBuilder()
+      let mut low = false
+      for c in docx_chars(line) {
+        let s = c.to_string()
+        let up = upper_words(s)
+        let is_low = up != s
+        if is_low != low {
+          put(sb.to_string(), if low { less } else { look })
+          sb = StringBuilder()
+          low = is_low
+        }
+        sb.write_string(up)
+      }
+      put(sb.to_string(), if low { less } else { look })
+    } else {
+      put(line, look)
+    }
+  }
+}
+
+fn raised(look : WordLook, lift : WordLift) -> WordLook {
+  // (`sub`, `sup`: 75% as big)
+  WordLook::{ ..look, size: look.size * 0.75, lift }
+}
+
+// (a run's children from `from` until `to`)
+fn DocxRead::run_put(self : DocxRead, g : WordGather, run : xml::Node, from : Int, to : Int) -> Unit {
+  if self.gone() || self.room.cut {
+    return
+  }
+  let kids = run.children()
+  for c in kids {
+    if c.is_element() && (local(c) == "fldChar" || local(c) == "instrText") {
+      return
+    }
+  }
+  let own = css_new()
+  let mut style = ""
+  let mut lift = WordLift::LiftNone
+  match child(run, "rPr") {
+    Some(pr) => {
+      self.css_of(pr, own)
+      style = match child(pr, "rStyle") { Some(s) => docx_name(attr(s, "val")); None => "" }
+      lift = match child(pr, "vertAlign") {
+        Some(v) => match attr(v, "val") { "superscript" => WordLift::LiftUp; "subscript" => WordLift::LiftDown; _ => WordLift::LiftNone }
+        None => WordLift::LiftNone
+      }
+    }
+    None => ()
+  }
+  let css = css_new()
+  css.laid(self.sheet("span", style, g.at))
+  css.laid(own)
+  if css.s.get("gone") == Some("1") {
+    return
+  }
+  let caps = css.s.get("caps") == Some("1")
+  let small = css.s.get("small") == Some("1")
+  let run_look = self.look_on(g.own, css)
+  let look = if lift == WordLift::LiftNone { run_look } else { raised(run_look, lift) }
+  for i, k in kids {
+    if i < from || i >= to || !k.is_element() {
+      continue
+    }
+    let mut c = k
+    if local(k) == "AlternateContent" {
+      match child(k, "Fallback") {
+        Some(f) => match first_element(f) { Some(e) => c = e; None => continue }
+        None => continue
+      }
+    }
+    match local(c) {
+      "t" => self.words_put(g, c.text().unwrap_or("").replace("\t", "\u{2003}"), look, caps~, small~)
+      "br" | "cr" => if local(c) == "br" && (attr(c, "type") == "" || attr(c, "type") == "textWrapping") && self.room.piece(1) { g.out.push(WordPiece::PieceBreak(self.look_kept(look))) }
+      // (a tab is an em space, in a span of its own: as big as the style sheet has a span)
+      "tab" => self.words_put(g, "\u{2003}", self.look_on(look, self.sheet("span", "", g.at)))
+      "sym" => {
+        let l = self.look_on(look, self.sheet("span", "", g.at))
+        let l = if docx_name(attr(c, "font")) != "" { WordLook::{ ..l, font: self.font_of(attr(c, "font")) } } else { l }
+        match hex_int(attr(c, "char")) {
+          Some(v) => if v > 0L && v < 0x110000L && !(v >= 0xD800L && v < 0xE000L) { self.words_put(g, "\{v.to_int().unsafe_to_char()}", l) }
+          None => ()
+        }
+      }
+      "footnoteReference" => { self.met.push(attr(c, "id")); self.words_put(g, "\{self.met.length()}", raised(look, WordLift::LiftUp)) }
+      "endnoteReference" => { self.met_end.push(attr(c, "id")); self.words_put(g, "\{self.met_end.length()}", raised(look, WordLift::LiftUp)) }
+      "drawing" => self.drawing_put(g, c, look)
+      "pict" => self.vml_put(g, c, look)
+      _ => ()
+    }
+  }
+}
+
+fn first_element(n : xml::Node) -> Option[xml::Node] {
+  for c in n.children() {
+    if c.is_element() {
+      return Some(c)
+    }
+  }
+  None
+}
+
+fn DocxRead::shot_put(self : DocxRead, g : WordGather, s : WordShot, look : WordLook) -> Unit {
+  if self.room.piece(1) {
+    g.out.push(WordPiece::PiecePicture(s, self.look_kept(look), g.link))
+  }
+}
+
+// (a picture drawn as DrawingML: in its line, or held to a side of the words, over them or on lines of its own)
+fn DocxRead::drawing_put(self : DocxRead, g : WordGather, drawing : xml::Node, look : WordLook) -> Unit {
+  let emu = unit_emu()
+  let hold = match child(drawing, "inline") { Some(n) => n; None => match child(drawing, "anchor") { Some(n) => n; None => return } }
+  let anchored = local(hold) == "anchor"
+  let simple = attr_on(hold, "simplePos", false)
+  let mut w = 0.0
+  let mut h = 0.0
+  let mut x = 0.0
+  let mut y = 0.0
+  let mut align = "left"
+  let mut wrap = ""
+  let mut pic : Option[xml::Node] = None
+  for n in hold.children() {
+    if !n.is_element() {
+      continue
+    }
+    match local(n) {
+      "simplePos" => if simple {
+        x = attr_length(n, "x", unit=emu).unwrap_or(0.0)
+        y = attr_length(n, "y", unit=emu).unwrap_or(0.0)
+      }
+      "extent" => {
+        w = attr_length(n, "cx", unit=emu).unwrap_or(0.0)
+        h = attr_length(n, "cy", unit=emu).unwrap_or(0.0)
+      }
+      "positionH" | "positionV" => if !simple {
+        let across = local(n) == "positionH"
+        match child(n, "align") { Some(a) => if across { align = a.text().unwrap_or("") }; None => () }
+        match child(n, "posOffset") {
+          Some(o) => {
+            let v = docx_length(o.text().unwrap_or(""), emu).unwrap_or(0.0)
+            if across { x = v } else { y = v }
+          }
+          None => ()
+        }
+      }
+      "wrapTopAndBottom" | "wrapNone" => wrap = local(n)
+      "graphic" => match child(n, "graphicData") { Some(d) => pic = child(d, "pic"); None => () }
+      _ => ()
+    }
+  }
+  let held = fn(v : Double) -> Double { if v > 0.0 { v } else { 0.0 } }
+  let mut shot = WordShot::{ picture: -1, room_w: held(w), room_h: held(h), x: 0.0, y: 0.0, w: 0.0, h: 0.0, turn: 0.0, crop: (0.0, 0.0, 0.0, 0.0), side: 0, along: -1 }
+  if wrap == "wrapTopAndBottom" {
+    shot = WordShot::{ ..shot, along: if align == "center" { 1 } else if align == "right" { 2 } else { 0 } }
+  } else if wrap == "wrapNone" {
+    shot = WordShot::{ ..shot, room_w: 0.0, room_h: 0.0, x, y }
+  } else if anchored && (align == "left" || align == "right") {
+    shot = WordShot::{ ..shot, side: if align == "left" { -1 } else { 1 } }
+  }
+  match pic {
+    Some(p) => {
+      let fill = child(p, "blipFill")
+      let embed = match fill { Some(f) => match child(f, "blip") { Some(b) => attr(b, "embed"); None => "" }; None => "" }
+      let crop = match fill {
+        Some(f) => match child(f, "srcRect") {
+          Some(r) => {
+            let share = fn(k : String) -> Double { attr_int(r, k).unwrap_or(0).to_double() / 100000.0 }
+            (share("l"), share("t"), share("r"), share("b"))
+          }
+          None => (0.0, 0.0, 0.0, 0.0)
+        }
+        None => (0.0, 0.0, 0.0, 0.0)
+      }
+      let sound = 1.0 - crop.0 - crop.2 > 0.001 && 1.0 - crop.1 - crop.3 > 0.001
+      let mut turn = 0.0
+      let mut pw = w
+      let mut ph = h
+      let mut dx = 0.0
+      let mut dy = 0.0
+      match child(p, "spPr") {
+        Some(sp) => match child(sp, "xfrm") {
+          Some(f) => {
+            turn = attr_int(f, "rot").unwrap_or(0).to_double() / 60000.0
+            match child(f, "ext") {
+              Some(e) => {
+                pw = attr_length(e, "cx", unit=emu).unwrap_or(pw)
+                ph = attr_length(e, "cy", unit=emu).unwrap_or(ph)
+              }
+              None => ()
+            }
+            match child(f, "off") {
+              Some(o) => {
+                dx = attr_length(o, "x", unit=emu).unwrap_or(0.0)
+                dy = attr_length(o, "y", unit=emu).unwrap_or(0.0)
+              }
+              None => ()
+            }
+          }
+          None => ()
+        }
+        None => ()
+      }
+      let picture = match self.rels.get(embed) { Some((to, false)) => self.picture_of(to); _ => -1 }
+      shot = WordShot::{ ..shot, picture, x: shot.x + dx, y: shot.y + dy, w: held(pw), h: held(ph), turn, crop: if sound { crop } else { (0.0, 0.0, 0.0, 0.0) } }
+    }
+    None => ()
+  }
+  self.shot_put(g, shot, look)
+}
+
+// (a length of an old drawing's `style`: `width:120pt`)
+fn vml_length(style : String, name : String) -> Option[Double] {
+  for p in style.split(";") {
+    let p = p.to_string()
+    let i = p.index_of(":")
+    if i > 0 && p.slice(0, i).trim(" \t\r\n").to_string() == name {
+      let v = p.slice(i + 1, p.length()).trim(" \t\r\n").to_string()
+      let n = lead_number(v)?
+      return Some(if v.ends_with("pt") { px_of(n) } else if v.ends_with("in") { n * 96.0 } else if v.ends_with("cm") { n * 96.0 / 2.54 } else if v.ends_with("mm") { n * 96.0 / 25.4 } else { n })
+    }
+  }
+  None
+}
+
+// (an old drawing's pictures, each on a line of its own)
+fn DocxRead::vml_put(self : DocxRead, g : WordGather, pict : xml::Node, look : WordLook) -> Unit {
+  for s in pict.descendants() {
+    if !s.is_element() {
+      continue
+    }
+    let image = match child(s, "imagedata") { Some(i) => i; None => continue }
+    let style = attr(s, "style")
+    let w = vml_length(style, "width").unwrap_or(0.0)
+    let h = vml_length(style, "height").unwrap_or(0.0)
+    let picture = match self.rels.get(attr(image, "id")) { Some((to, false)) => self.picture_of(to); _ => -1 }
+    if w > 0.0 && h > 0.0 {
+      self.shot_put(g, WordShot::{ picture, room_w: w, room_h: h, x: 0.0, y: 0.0, w, h, turn: 0.0, crop: (0.0, 0.0, 0.0, 0.0), side: 0, along: 0 }, look)
+    }
+  }
+}
+
+// (whether a link opens in the browser: wholeFile.ts `opensInBrowser`)
+fn opens_outside(url : String) -> Bool {
+  let l = lower_ascii(url)
+  l.starts_with("http://") || l.starts_with("https://") || l.starts_with("mailto:")
+}
+
+// (a paragraph's own children: a content control's as its own)
+fn para_kids(p : xml::Node, out : Array[xml::Node], deep : Int) -> Unit {
+  for c in p.children() {
+    if !c.is_element() {
+      continue
+    }
+    if local(c) == "sdt" && deep < docx_depth_max {
+      match child(c, "sdtContent") { Some(s) => para_kids(s, out, deep + 1); None => () }
+    } else if local(c) != "pPr" {
+      out.push(c)
+    }
+  }
+}
+
+fn DocxRead::kid_put(self : DocxRead, g : WordGather, c : xml::Node, from : Int, to : Int) -> Unit {
+  match local(c) {
+    "r" => self.run_put(g, c, from, to)
+    "hyperlink" => {
+      let mut url = match attr(c, "id") {
+        "" => ""
+        id => match self.rels.get(id) { Some((to, true)) => to; _ => "" }
+      }
+      match attr_of(c, "anchor") { Some(a) => if a != "" && a.length() <= docx_target_max { url = url + "#" + a }; None => () }
+      let had = g.link
+      if url.starts_with("#") || opens_outside(url) {
+        g.link = self.link_kept(url)
+      }
+      for r in children_named(c, "r") {
+        self.run_put(g, r, 0, 1000000)
+      }
+      g.link = had
+    }
+    "smartTag" => {
+      for r in c.children() {
+        if r.is_element() && (local(r) == "r" || local(r) == "smartTag") {
+          self.kid_put(g, r, 0, 1000000)
+        }
+      }
+    }
+    "ins" => {
+      let kids : Array[xml::Node] = []
+      para_kids(c, kids, 0)
+      for k in kids {
+        self.kid_put(g, k, 0, 1000000)
+      }
+    }
+    "bookmarkStart" => if attr(c, "name") != "" && self.room.piece(attr(c, "name").length()) { g.out.push(WordPiece::PiecePlace(attr(c, "name"))) }
+    // (an equation by its letters in a line, not set as one)
+    "oMath" | "oMathPara" => {
+      let sb = StringBuilder()
+      for t in c.descendants() {
+        if t.is_element() && local(t) == "t" {
+          sb.write_string(t.text().unwrap_or(""))
+        }
+      }
+      self.words_put(g, sb.to_string(), g.own)
+    }
+    _ => ()
+  }
+}
+
+fn kinds_said(pr : xml::Node) -> Int {
+  let c = match child(pr, "cnfStyle") { Some(c) => c; None => return 0 }
+  let attrs = ["firstRow", "lastRow", "firstColumn", "lastColumn", "oddVBand", "evenVBand", "oddHBand", "evenHBand"]
+  let bits = attr(c, "val")
+  let mut out = 0
+  for i in 0..<attrs.length() {
+    if (if bits != "" { i < bits.length() && bits.code_unit_at(i) == 0x31 } else { attr_on(c, attrs[i], false) }) {
+      out = out | (1 << i)
+    }
+  }
+  out
+}
+
+fn align_of(css : WordCss) -> WordAlign {
+  let rtl = css.s.get("dir") == Some("rtl")
+  match css.s.get("align").unwrap_or("") {
+    "center" => WordAlign::AlignMiddle
+    "end" | "right" => WordAlign::AlignRight
+    "left" => WordAlign::AlignLeft
+    "both" => WordAlign::AlignBoth
+    _ => if rtl { WordAlign::AlignRight } else { WordAlign::AlignLeft }
+  }
+}
+
+fn edges_in(css : WordCss) -> ImmArray[WordEdge] {
+  let side = fn(k : String) -> WordEdge { css.edge.get(k).unwrap_or(no_edge) }
+  let all = [side("top"), side("right"), side("bottom"), side("left")]
+  all.to_imm()
+}
+
+// (the paragraph `p` from its child `from` (and that run's child) until `to`)
+fn DocxRead::para(self : DocxRead, p : xml::Node, at0 : DocxAt, kids : Array[xml::Node], from : (Int, Int), to : (Int, Int)) -> WordPara {
+  let own = css_new()
+  let mut style = ""
+  let mut list : Option[(String, Option[Int])] = None
+  let mut floats = false
+  match child(p, "pPr") {
+    Some(pr) => {
+      self.css_of(pr, own)
+      style = match child(pr, "pStyle") { Some(s) => docx_name(attr(s, "val")); None => "" }
+      list = list_said(pr)
+      floats = match child(pr, "framePr") { Some(f) => attr(f, "dropCap") == "drop"; None => false }
+    }
+    None => ()
+  }
+  if list is None {
+    list = match self.by_id.get(style) { Some(i) => self.styles[i].list; None => None }
+  }
+  let at = DocxAt::{ para: style, tables: at0.tables }
+  let css = css_new()
+  css.laid(self.sheet("p", style, at))
+  let level = match list { Some((id, Some(l))) => self.levels.get(id + "/\{l}"); _ => None }
+  match level {
+    Some(l) => {
+      // (a list's is as heavy as a style's, and after it; a table's style is heavier)
+      let heavy = css_new()
+      self.ruled("p", style, at, 12, heavy)
+      css.laid(l.para)
+      css.laid(heavy)
+    }
+    None => ()
+  }
+  css.laid(own)
+  let root = docx_root()
+  let look = WordLook::{ ..self.look_on(root, css), ground: 0L, line: WordLine::LineNone, line_ink: 0L }
+  let g = WordGather::{ out: [], own: look, at, link: -1 }
+  match level { Some(l) => self.marker_put(g, l); None => () }
+  for i, c in kids {
+    if i < from.0 || i > to.0 {
+      continue
+    }
+    let a = if i == from.0 { from.1 } else { 0 }
+    let b = if i == to.0 { to.1 } else { 1000000 }
+    if a < b {
+      self.kid_put(g, c, a, b)
+    }
+  }
+  let tall = match css.s.get("tall") {
+    Some("share") => WordTall::TallShare(css.px("tall"))
+    Some("exact") => WordTall::TallExact(css.px("tall"))
+    Some("more") => WordTall::TallExact(look.size + css.px("tall"))
+    _ => WordTall::TallShare(1.5)
+  }
+  WordPara::{
+    pieces: g.out.to_imm(),
+    look: self.look_kept(look),
+    tall,
+    align: align_of(css),
+    first: css.px("first"),
+    left: css.px("left"),
+    right: css.px("right"),
+    top: css.px("top"),
+    bottom: css.px("bottom"),
+    // (`min-height: 1em`)
+    least: css.n.get("least").unwrap_or(look.size),
+    ground: css.ink.get("ground").unwrap_or(0L),
+    edges: edges_in(css),
+    floats,
+  }
+}
+
+// (a list's marker in front of its paragraph, its counter one on; what follows it is a space)
+fn DocxRead::marker_put(self : DocxRead, g : WordGather, l : DocxLevel) -> Unit {
+  let count_of = fn(level : Int) -> Int { self.counts.get(l.list + "/\{level}").unwrap_or(0) }
+  // (the level under this one starts again)
+  match self.levels.get(l.list + "/\{l.level + 1}") {
+    Some(under) => self.counts.set(l.list + "/\{l.level + 1}", under.start - 1)
+    None => ()
+  }
+  let look = self.look_on(g.own, l.marker)
+  if l.bullet >= 0 {
+    self.shot_put(g, WordShot::{ picture: l.bullet, room_w: look.size, room_h: look.size, x: 0.0, y: 0.0, w: look.size, h: look.size, turn: 0.0, crop: (0.0, 0.0, 0.0, 0.0), side: 0, along: -1 }, look)
+    return
+  }
+  let after = if l.after == "tab" || l.after == "space" { " " } else { "" }
+  match l.words {
+    Some(words) if words != "" => {
+      self.counts.set(l.list + "/\{l.level}", count_of(l.level) + 1)
+      let sb = StringBuilder()
+      let n = words.length()
+      let mut i = 0
+      while i < n && i < docx_marker_max {
+        if words.code_unit_at(i) == 0x25 {
+          let mut k = i + 1
+          let mut v = 0
+          while k < n && k < i + 4 && words.code_unit_at(k) >= 0x30 && words.code_unit_at(k) <= 0x39 {
+            v = v * 10 + words.code_unit_at(k) - 0x30
+            k = k + 1
+          }
+          sb.write_string(count_said(count_of(v - 1), l.format))
+          i = k
+        } else {
+          let mut k = i + 1
+          while k < n && words.code_unit_at(k) != 0x25 {
+            k = k + 1
+          }
+          sb.write_string(words.slice(i, k))
+          i = k
+        }
+      }
+      let said = sb.to_string()
+      self.words_put(g, said + after, look, caps=l.marker.s.get("caps") == Some("1"))
+    }
+    _ => if l.format == "bullet" { self.words_put(g, "• ", look) }
+  }
+}
+
+fn DocxRead::para_whole(self : DocxRead, p : xml::Node, at : DocxAt) -> WordPara {
+  let kids : Array[xml::Node] = []
+  para_kids(p, kids, 0)
+  self.para(p, at, kids, (0, 0), (kids.length(), 0))
+}
+
+// (the paragraphs and tables of `n`, as far as the document's bounds go)
+fn DocxRead::blocks_in(self : DocxRead, n : xml::Node, at : DocxAt, deep : Int, out : Array[WordBlock]) -> Unit {
+  let kids = n.children()
+  if !self.room.works(kids.length()) {
+    return
+  }
+  for c in kids {
+    if !c.is_element() {
+      continue
+    }
+    match local(c) {
+      "p" => {
+        if self.gone() || !self.room.block() {
+          return
+        }
+        out.push(WordBlock::BlockPara(self.para_whole(c, at)))
+      }
+      "tbl" => match self.table(c, at, deep) { Some(t) => out.push(WordBlock::BlockTable(t)); None => () }
+      "sdt" => if deep < docx_depth_max { match child(c, "sdtContent") { Some(s) => self.blocks_in(s, at, deep + 1, out); None => () } }
+      _ => ()
+    }
+  }
+}
+
+fn wide_of(css : WordCss) -> WordWide {
+  match css.s.get("wide") {
+    Some("px") => WordWide::WidePx(css.px("wide"))
+    Some("share") => WordWide::WideShare(css.px("wide"))
+    _ => WordWide::WideAuto
+  }
+}
+
+struct CellMade {
+  cell : WordCell
+  mut down : Int
+}
+
+fn DocxRead::table(self : DocxRead, t : xml::Node, at : DocxAt, deep : Int) -> Option[WordTable] {
+  if deep >= docx_depth_max {
+    self.room.cut = true
+    return None
+  }
+  if self.gone() || !self.room.block() {
+    return None
+  }
+  let own = css_new()
+  let cells = css_new()
+  let mut style = ""
+  let mut floats = false
+  let mut margins = (0.0, 0.0, 0.0, 0.0)
+  match child(t, "tblPr") {
+    Some(pr) => {
+      self.css_of(pr, own, cells=Some(cells))
+      style = match child(pr, "tblStyle") { Some(s) => docx_name(attr(s, "val")); None => "" }
+      match child(pr, "tblpPr") {
+        Some(f) => {
+          floats = true
+          let far = fn(k : String) -> Double { attr_length(f, k).unwrap_or(0.0) }
+          margins = (far("leftFromText"), far("topFromText"), far("rightFromText"), far("bottomFromText"))
+        }
+        None => ()
+      }
+    }
+    None => ()
+  }
+  let css = css_new()
+  css.laid(self.sheet("table", style, at))
+  let _ = css.s.remove("align")
+  css.laid(own)
+  let columns : Array[Double] = []
+  match child(t, "tblGrid") {
+    Some(g) => {
+      for c in children_named(g, "gridCol") {
+        if columns.length() < docx_columns_max {
+          columns.push(attr_length(c, "w").unwrap_or(0.0))
+        }
+      }
+    }
+    None => ()
+  }
+  let rows : Array[(Double, Int64, Array[CellMade])] = []
+  let merging : Map[Int, CellMade] = Map::new()
+  for tr in children_named(t, "tr") {
+    if self.gone() || !self.room.block() {
+      break
+    }
+    let row_own = css_new()
+    let mut row_kinds = 0
+    let mut before = 0
+    match child(tr, "trPr") {
+      Some(pr) => {
+        self.css_of(pr, row_own)
+        row_kinds = kinds_said(pr)
+        before = match child(pr, "gridBefore") { Some(b) => attr_int(b, "val").unwrap_or(0); None => 0 }
+      }
+      None => ()
+    }
+    let level = fn(cell_kinds : Int) -> DocxAt {
+      let tables : Array[(String, Int, Int)] = []
+      for x in at.tables {
+        tables.push(x)
+      }
+      tables.push((style, row_kinds, cell_kinds))
+      DocxAt::{ para: at.para, tables }
+    }
+    let row_css = css_new()
+    row_css.laid(self.sheet("tr", "", level(0)))
+    row_css.laid(row_own)
+    let made : Array[CellMade] = []
+    let mut col = if before > 0 { before } else { 0 }
+    for tc in children_named(tr, "tc") {
+      if col >= docx_columns_max || !self.room.block() {
+        self.room.cut = true
+        break
+      }
+      let cell_own = css_new()
+      cell_own.laid(cells)
+      let mut across = 1
+      let mut merge = ""
+      let mut kinds = 0
+      match child(tc, "tcPr") {
+        Some(pr) => {
+          self.css_of(pr, cell_own)
+          across = match child(pr, "gridSpan") { Some(g) => attr_int(g, "val").unwrap_or(1); None => 1 }
+          merge = match child(pr, "vMerge") { Some(v) => attr_of(v, "val").unwrap_or("continue"); None => "" }
+          kinds = kinds_said(pr)
+        }
+        None => ()
+      }
+      across = if across < 1 { 1 } else if across > docx_columns_max - col { docx_columns_max - col } else { across }
+      let here = level(kinds)
+      if merge != "" && merge != "restart" {
+        match merging.get(col) {
+          Some(over) => {
+            over.down = over.down + 1
+            col = col + across
+            continue
+          }
+          None => ()
+        }
+      }
+      let cell_css = css_new()
+      cell_css.laid(self.sheet("td", "", here))
+      cell_css.laid(cell_own)
+      let blocks : Array[WordBlock] = []
+      for c in tc.children() {
+        if !c.is_element() {
+          continue
+        }
+        if local(c) == "p" {
+          if !self.room.block() {
+            break
+          }
+          blocks.push(WordBlock::BlockPara(self.para_whole(c, here)))
+        } else if local(c) == "tbl" {
+          match self.table(c, here, deep + 1) { Some(inner) => blocks.push(WordBlock::BlockTable(inner)); None => () }
+        }
+      }
+      let cell = CellMade::{
+        cell: WordCell::{
+          at: col,
+          across,
+          down: 1,
+          wide: wide_of(cell_css),
+          pads: (cell_css.px("pad_left"), cell_css.px("pad_top"), cell_css.px("pad_right"), cell_css.px("pad_bottom")),
+          edges: edges_in(cell_css),
+          ground: cell_css.ink.get("ground").unwrap_or(0L),
+          stands: match cell_css.s.get("stands") { Some("center") => 1; Some("bottom") => 2; _ => 0 },
+          blocks: blocks.to_imm(),
+        },
+        down: 1,
+      }
+      if merge == "restart" { merging.set(col, cell) } else if merge == "" { let _ = merging.remove(col) }
+      made.push(cell)
+      col = col + across
+    }
+    rows.push((row_css.px("height"), row_css.ink.get("ground").unwrap_or(0L), made))
+  }
+  let said : Array[WordRow] = []
+  for r in rows {
+    let made : Array[WordCell] = []
+    for c in r.2 {
+      made.push(WordCell::{ ..c.cell, down: c.down })
+    }
+    said.push(WordRow::{ tall: r.0, ground: r.1, cells: made.to_imm() })
+  }
+  Some(WordTable::{
+    columns: columns.to_imm(),
+    wide: wide_of(css),
+    fixed: css.s.get("layout") == Some("fixed"),
+    align: match css.s.get("align") { Some("center") => WordAlign::AlignMiddle; Some("right") => WordAlign::AlignRight; _ => WordAlign::AlignLeft },
+    left: css.px("left"),
+    ground: css.ink.get("ground").unwrap_or(0L),
+    gap: css.px("gap"),
+    floats,
+    margins,
+    rows: said.to_imm(),
+  })
+}
+
+// ---- Pages
+
+// A section's properties, walked once however many pages it has: the first of each by name, and what its headers and
+// footers are by which pages they are for.
+struct DocxSection {
+  node : Option[xml::Node]
+  says : Map[String, xml::Node]
+  refs : Map[String, String]
+}
+
+fn section_of(n : Option[xml::Node]) -> DocxSection {
+  let says : Map[String, xml::Node] = Map::new()
+  let refs : Map[String, String] = Map::new()
+  match n {
+    Some(s) => {
+      for c in s.children() {
+        if c.is_element() {
+          let name = local(c)
+          match name {
+            "headerReference" | "footerReference" => {
+              let key = name + "/" + attr(c, "type")
+              if !refs.contains(key) { refs.set(key, attr(c, "id")) }
+            }
+            "pgSz" | "pgMar" | "cols" | "titlePg" => if !says.contains(name) { says.set(name, c) }
+            _ => ()
+          }
+        }
+      }
+    }
+    None => ()
+  }
+  DocxSection::{ node: n, says, refs }
+}
+
+fn DocxSection::same_page(self : DocxSection, b : DocxSection) -> Bool {
+  let size = fn(s : DocxSection) -> Option[(String, String, String)] {
+    match s.says.get("pgSz") { Some(z) => Some((attr(z, "w"), attr(z, "h"), attr(z, "orient"))); None => None }
+  }
+  size(self) == size(b)
+}
+
+// What the body holds, in its order: a paragraph, or a part of one a page break cut in two; a table.
+enum DocxItem {
+  ItemPara(xml::Node, Array[xml::Node], (Int, Int), (Int, Int))
+  ItemTable(xml::Node)
+}
+
+struct DocxStretch {
+  mut section : Option[DocxSection]
+  items : Array[DocxItem]
+  mut breaks : Bool
+}
+
+fn is_page_break(n : xml::Node) -> Bool {
+  n.is_element() && (local(n) == "lastRenderedPageBreak" || (local(n) == "br" && attr(n, "type") == "page"))
+}
+
+// (a paragraph's first page break: which of its runs, and which child of that)
+fn page_break_in(kids : Array[xml::Node]) -> Option[(Int, Int)] {
+  for i, k in kids {
+    if local(k) == "r" {
+      for j, c in k.children() {
+        if is_page_break(c) {
+          return Some((i, j))
+        }
+      }
+    }
+  }
+  None
+}
+
+fn body_items(n : xml::Node, out : Array[xml::Node], deep : Int, most : Int) -> Unit {
+  for c in n.children() {
+    if out.length() >= most {
+      return
+    }
+    if c.is_element() {
+      match local(c) {
+        "p" | "tbl" => out.push(c)
+        "sdt" => if deep < docx_depth_max { match child(c, "sdtContent") { Some(s) => body_items(s, out, deep + 1, most); None => () } }
+        _ => ()
+      }
+    }
+  }
+}
+
+// (the body in stretches: a section's, or up to a page break)
+fn DocxRead::stretches(self : DocxRead, body : xml::Node) -> Array[DocxStretch] {
+  let fresh = fn() -> DocxStretch { DocxStretch::{ section: None, items: [], breaks: false } }
+  let mut now = fresh()
+  let out = [now]
+  let nodes : Array[xml::Node] = []
+  body_items(body, nodes, 0, docx_blocks_max + 1)
+  for n in nodes {
+    if local(n) == "tbl" {
+      now.items.push(DocxItem::ItemTable(n))
+      continue
+    }
+    let pr = child(n, "pPr")
+    let said = match pr { Some(p) => match child(p, "pageBreakBefore") { Some(b) => attr_on(b, "val", true); None => false }; None => false }
+    let style = match pr { Some(p) => match child(p, "pStyle") { Some(s) => docx_name(attr(s, "val")); None => "" }; None => "" }
+    if said || (match self.by_id.get(style) { Some(i) => self.styles[i].breaks; None => false }) {
+      now.breaks = true
+      now = fresh()
+      out.push(now)
+    }
+    let kids : Array[xml::Node] = []
+    para_kids(n, kids, 0)
+    let end = (kids.length(), 0)
+    let section = match pr { Some(p) => child(p, "sectPr"); None => None }
+    let cut = page_break_in(kids)
+    now.items.push(DocxItem::ItemPara(n, kids, (0, 0), match cut { Some(c) => c; None => end }))
+    if section is Some(_) || cut is Some(_) {
+      if section is Some(_) {
+        now.section = Some(section_of(section))
+      }
+      now.breaks = cut is Some(_)
+      now = fresh()
+      out.push(now)
+    }
+    match cut {
+      Some((i, j)) => {
+        let run = kids[i].children()
+        let mut more = i < kids.length() - 1
+        for k in (j + 1)..<run.length() {
+          more = more || (run[k].is_element() && local(run[k]) != "rPr")
+        }
+        if more {
+          now.items.push(DocxItem::ItemPara(n, kids, (i, j), end))
+        }
+      }
+      None => ()
+    }
+  }
+  let mut section = section_of(child(body, "sectPr"))
+  let mut i = out.length() - 1
+  while i >= 0 {
+    match out[i].section { Some(s) => section = s; None => out[i].section = Some(section) }
+    i = i - 1
+  }
+  out
+}
+
+// (the header or the footer of the page `page` of a section: its first page's own, an even one's, or every page's)
+fn DocxRead::edge_blocks(self : DocxRead, s : DocxSection, name : String, page : Int, first : Bool, both : Bool) -> ImmArray[WordBlock] {
+  let out : Array[WordBlock] = []
+  let of = fn(kind : String) -> Option[String] { s.refs.get(name + "/" + kind) }
+  let titled = match s.says.get("titlePg") { Some(t) => attr_on(t, "val", true); None => false }
+  let id = match (if titled && first { of("first") } else { None }) {
+    Some(i) => Some(i)
+    None => match (if page % 2 == 1 && both { of("even") } else { None }) { Some(i) => Some(i); None => of("default") }
+  }
+  let path = match id { Some(i) => match self.rels.get(i) { Some((to, false)) => to; _ => return out.to_imm() }; None => return out.to_imm() }
+  match self.edges.get(path) {
+    Some((blocks, b, p, w)) => {
+      // (read once, and as much again of the document's bounds each page)
+      if self.room.blocks < b || self.room.pieces < p || self.room.words < w {
+        self.room.cut = true
+        return out.to_imm()
+      }
+      self.room.blocks = self.room.blocks - b
+      self.room.pieces = self.room.pieces - p
+      self.room.words = self.room.words - w
+      return blocks
+    }
+    None => ()
+  }
+  let (b0, p0, w0) = (self.room.blocks, self.room.pieces, self.room.words)
+  let d = match self.part_of(path) { Some(d) => d; None => return out.to_imm() }
+  let (folder0, rels0) = (self.folder, self.rels)
+  let (folder, file) = folder_of(path)
+  self.folder = folder
+  self.rels = docx_rels(self.part_of(folder + "_rels/" + file + ".rels"), folder)
+  self.blocks_in(d.root_element(), DocxAt::{ para: "", tables: [] }, 0, out)
+  self.folder = folder0
+  self.rels = rels0
+  let blocks = out.to_imm()
+  self.edges.set(path, (blocks, b0 - self.room.blocks, p0 - self.room.pieces, w0 - self.room.words))
+  blocks
+}
+
+fn DocxRead::notes_put(self : DocxRead, ids : Array[String], notes : Map[String, xml::Node], out : Array[WordBlock]) -> Unit {
+  for id in ids {
+    match notes.get(id) { Some(n) => self.blocks_in(n, DocxAt::{ para: "", tables: [] }, 0, out); None => () }
+  }
+}
+
+fn DocxRead::notes_read(self : DocxRead, path : String, name : String, out : Map[String, xml::Node]) -> Unit {
+  match self.part_of(path) {
+    Some(d) => {
+      for n in children_named(d.root_element(), name) {
+        out.set(attr(n, "id"), n)
+      }
+    }
+    None => ()
+  }
+}
+
+// (a package a renderer opens: wholeFile.ts `zipWithinLimits`)
+fn docx_sound(z : zip::ZipReader) -> Bool {
+  if z.is_zip64() || z.len() > docx_entries_max {
+    return false
+  }
+  let mut whole = 0L
+  for e in z.entries() {
+    if e.uncompressed_size < 0L || e.uncompressed_size > docx_unpacked_max - whole {
+      return false
+    }
+    whole = whole + e.uncompressed_size
+  }
+  true
+}
+
+///|
+/// The Word document in `z`; None where it is none, or past what is opened. `first`: its first page alone.
+fn read_docx(z : zip::ZipReader, gone : () -> Bool, first : Bool) -> Option[WordFile] {
+  if !docx_sound(z) {
+    return None
+  }
+  let d = parse(part(z, "word/document.xml")?)?
+  let body = child(d.root_element(), "body")?
+  let rels = docx_rels(match part(z, "word/_rels/document.xml.rels") { Some(s) => parse(s); None => None }, "word/")
+  let to_part = fn(name : String) -> String {
+    // (a part by its usual name, or the one the document's relationships give its kind)
+    let mut path = "word/" + name + ".xml"
+    if z.find_index(path) is None {
+      for k in rels.keys() {
+        let v = rels.get(k).unwrap_or(("", true))
+        if !v.1 && v.0.contains("/" + name) && v.0.ends_with(".xml") {
+          path = v.0
+        }
+      }
+    }
+    path
+  }
+  // (these two are of the parts read too)
+  let size = fn(path : String) -> Int64 { match z.find_index(path) { Some(i) => match z.entry_at(i) { Some(e) => e.uncompressed_size; None => 0L }; None => 0L } }
+  let r = DocxRead::{
+    z,
+    gone,
+    theme: Map::new(),
+    theme_fonts: Map::new(),
+    styles: [],
+    by_id: Map::new(),
+    rules: Map::new(),
+    levels: Map::new(),
+    counts: Map::new(),
+    kept: Map::new(),
+    room: WordRoom::{ blocks: docx_blocks_max, pieces: docx_pieces_max, words: docx_words_max, work: docx_work_max, cut: false },
+    looks: [],
+    look_at: Map::new(),
+    fonts: [],
+    font_at: Map::new(),
+    links: [],
+    link_at: Map::new(),
+    pictures: [],
+    picture_at: Map::new(),
+    picture_bytes: 0,
+    pictures_cut: false,
+    folder: "word/",
+    rels,
+    notes: Map::new(),
+    end_notes: Map::new(),
+    met: [],
+    met_end: [],
+    edges: Map::new(),
+    parts: docx_parts_max - size("word/document.xml") - size("word/_rels/document.xml.rels"),
+  }
+  r.notes_read(to_part("footnotes"), "footnote", r.notes)
+  r.notes_read(to_part("endnotes"), "endnote", r.end_notes)
+  let mut theme = "word/theme/theme1.xml"
+  for k in rels.keys() {
+    let v = rels.get(k).unwrap_or(("", true))
+    if !v.1 && v.0.contains("/theme/") {
+      theme = v.0
+    }
+  }
+  r.theme_read(theme)
+  r.styles_read(to_part("styles"))
+  r.numbering_read(to_part("numbering"))
+  let both = match r.part_of(to_part("settings")) {
+    Some(d) => match child(d.root_element(), "evenAndOddHeaders") { Some(e) => attr_on(e, "val", true); None => false }
+    None => false
+  }
+  let ground = match child(d.root_element(), "background") { Some(b) => r.ink_of(b, "color", docx_black).unwrap_or(0L); None => 0L }
+  // (stretches on one page: up to a break, or to where the page's size is another)
+  let pages : Array[Array[DocxStretch]] = [[]]
+  let mut before : Option[DocxSection] = None
+  for s in r.stretches(body) {
+    pages[pages.length() - 1].push(s)
+    let own = s.section.unwrap_or(section_of(None))
+    let other = match before { Some(b) => !b.same_page(own); None => false }
+    if s.breaks || other {
+      let next : Array[DocxStretch] = []
+      pages.push(next)
+    }
+    before = Some(own)
+  }
+  if pages[pages.length() - 1].length() == 0 {
+    let _ = pages.pop()
+  }
+  let out : Array[WordPage] = []
+  let at = DocxAt::{ para: "", tables: [] }
+  let mut last : Option[xml::Node] = None
+  let mut any = false
+  for i, stretches in pages {
+    if gone() || r.room.cut || (first && i > 0) {
+      break
+    }
+    r.met = []
+    let own = stretches[0].section.unwrap_or(section_of(None))
+    let is_first = !any || !(match (last, own.node) { (Some(a), Some(b)) => a.id() == b.id(); (None, None) => true; _ => false })
+    any = true
+    let head = r.edge_blocks(own, "headerReference", i, is_first, both)
+    let flows : Array[WordFlow] = []
+    let mut end = own
+    for s in stretches {
+      let blocks : Array[WordBlock] = []
+      for item in s.items {
+        if gone() {
+          break
+        }
+        match item {
+          DocxItem::ItemPara(p, kids, from, to) => if r.room.block() { blocks.push(WordBlock::BlockPara(r.para(p, at, kids, from, to))) } else { break }
+          DocxItem::ItemTable(t) => match r.table(t, at, 0) { Some(t) => blocks.push(WordBlock::BlockTable(t)); None => () }
+        }
+      }
+      end = s.section.unwrap_or(own)
+      let cols = end.says.get("cols")
+      let columns = match cols { Some(c) => attr_int(c, "num").unwrap_or(1); None => 1 }
+      flows.push(WordFlow::{
+        columns: if columns < 1 { 1 } else if columns > 12 { 12 } else { columns },
+        gap: match cols { Some(c) => attr_length(c, "space").unwrap_or(0.0); None => 0.0 },
+        ruled: match cols { Some(c) => attr_on(c, "sep", false); None => false },
+        blocks: blocks.to_imm(),
+      })
+    }
+    let notes : Array[WordBlock] = []
+    r.notes_put(r.met, r.notes, notes)
+    if i == pages.length() - 1 {
+      r.notes_put(r.met_end, r.end_notes, notes)
+    }
+    let foot = r.edge_blocks(end, "footerReference", i, is_first, both)
+    last = end.node
+    let size = own.says.get("pgSz")
+    let mar = own.says.get("pgMar")
+    let far = fn(k : String) -> Double { match mar { Some(m) => attr_length(m, k).unwrap_or(0.0); None => 0.0 } }
+    let side = fn(k : String) -> Double { match size { Some(s) => attr_length(s, k).unwrap_or(0.0); None => 0.0 } }
+    let held = fn(v : Double) -> Double { if v > 0.0 { v } else { 0.0 } }
+    out.push(WordPage::{
+      w: held(side("w")),
+      h: held(side("h")),
+      left: held(far("left")),
+      top: held(far("top")),
+      right: held(far("right")),
+      bottom: held(far("bottom")),
+      head_from: far("header"),
+      foot_from: far("footer"),
+      ground,
+      head,
+      flows: flows.to_imm(),
+      notes: notes.to_imm(),
+      foot,
+    })
+  }
+  if gone() || out.length() == 0 {
+    return None
+  }
+  Some(WordFile::{ pages: out.to_imm(), looks: r.looks.to_imm(), fonts: r.fonts.to_imm(), links: r.links.to_imm(), pictures: r.pictures.to_imm(), cut: r.room.cut || r.pictures_cut })
+}

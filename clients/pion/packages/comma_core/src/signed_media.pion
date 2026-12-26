@@ -267,6 +267,33 @@ fn Core::finish_file(self : Core, q : FileRead, result : Result[comma_protocol::
   }
 }
 
+// The part of file `key` at `offset` is no longer wanted: its request is stopped, or it no longer waits for its link.
+fn Core::cancel_span(self : Core, key : String, offset : Int64) -> Unit {
+  let kept = fn(q : FileRead) -> Bool { q.whole || q.key != key || q.offset != offset }
+  drop_from(self.chatx.spans_loading, key + "@" + offset.to_string())
+  let s = self.chatx.signed
+  for path in s.waiting.keys() {
+    // (the link is kept for the file's next read, whoever still waits)
+    let left : Array[FileRead] = []
+    for q in s.waiting.get(path).unwrap_or([]) {
+      if kept(q) {
+        left.push(q)
+      }
+    }
+    s.waiting.set(path, left)
+  }
+  let ids : Array[Int] = []
+  for id in self.pending.keys() {
+    if self.pending.get(id) is Some(Pending::ChatX(_, _, ChatXReq::Read(q, _))) && !kept(q) {
+      ids.push(id)
+    }
+  }
+  for id in ids {
+    self.cancel_request(id)
+  }
+  self.bump_chatx()
+}
+
 // A lease can rotate without replacing the account. Drop its URLs and wake any outstanding readers.
 fn Core::reset_media_lease(self : Core) -> Unit {
   let s = self.chatx.signed

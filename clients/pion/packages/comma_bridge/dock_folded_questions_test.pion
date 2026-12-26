@@ -1,0 +1,144 @@
+// Home's dock beside folded Router threads: a question a folded reply asks waits in its thread alone
+// (useChatAttentionCards.ts reads questions from the chat's own `messages`, which never hold a folded reply), so the
+// dock neither lists nor counts it, and neither Dismiss nor Dismiss all answers it; a folded thread's request is listed
+// and never dismissed. End to end over the demo core: what is pressed on the page, and what reaches the server.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_i18n"
+import "comma_ui"
+import "ui"
+import "view"
+
+fn dfq_question(prompt : String, dismiss : Bool) -> String {
+  ",{\"type\":\"question\",\"prompt\":\"" + prompt + "\",\"choices\":[{\"id\":\"c1\",\"label\":\"One\"},{\"id\":\"c2\",\"label\":\"Two\"}]" + (if dismiss { ",\"skip_behavior\":\"dismiss\"" } else { "" }) + ",\"independent\":true}"
+}
+
+// (two of the chat's questions that can be dismissed, one that cannot; behind u-1 a reply asking one that can and a
+// request; the thread read, as the core reads ahead one with a card waiting)
+let DFQ_FOLDED : String = "Which week suits the offsite?"
+
+fn dfq_sum() -> String { rtb_sum("u-1", 1, "a-2", 2, unread=true, pending=true) }
+fn dfq_root() -> String { rtb_msg("u-1", 1, "user", "Plan the offsite", summary=dfq_sum()) }
+fn dfq_reply() -> String { rtb_msg("a-2", 2, "agent", "Pick a week.", root="u-1", more=dfq_question(DFQ_FOLDED, true)) }
+
+fn dfq_home() -> Run {
+  let r = rtb_home([
+    dfq_root(),
+    rtb_msg("m-region", 3, "agent", "One to decide.", more=dfq_question("Which region hosts it?", false)),
+    rtb_msg("m-digest", 4, "agent", "A thought.", more=dfq_question("Send the weekly digest?", true)),
+    rtb_msg("m-notes", 5, "agent", "Another.", more=dfq_question("Keep the meeting notes?", true)),
+  ])
+  debug_assert(r.app.host.respond("GET", RTB_THREADS + "/u-1/messages", 200, "{\"root\":" + dfq_root() + ",\"thread_summary\":" + dfq_sum() + ",\"data\":[" + dfq_reply() + "],\"has_older\":false,\"has_newer\":false}"), "the thread read")
+  r.app.settle()
+  let ask = "{\"id\":\"rq-gh\",\"type\":\"oauth_authorization\",\"status\":\"pending\",\"created_at\":10,\"source_message_id\":\"a-2\",\"oauth\":{\"provider\":\"cli\",\"alias\":\"gh\",\"reason\":\"PR\",\"authorization_url\":\"https://github.com/login/device\",\"input\":{\"kind\":\"device\",\"code\":\"ABCD-1234\"}}}"
+  debug_assert(r.app.host.stream_push(RP_HOME_REQUESTS, "event: snapshot\ndata: {\"data\":[" + ask + "]}\n\n"), "the request streamed")
+  r.app.settle()
+  // (the demo's own settled Task cleared out: the dock holds this chat's cards alone)
+  for x in r.b.model.home_dock(r.b.model.chat.get()) {
+    r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::DismissPanelTask(x.item.id, x.run_ms))))
+  }
+  r.app.settle()
+  r
+}
+
+fn dfq_page(r : Run) -> ui::Tester {
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  comma_app::set_locale(comma_i18n::Locale::En)
+  let t = ui::Tester::tree(fn(root : view::View) { render_app(root, r.b) }, w=1440.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  t.run_shown(600.0)
+  t
+}
+
+fn dfq_has(t : ui::Tester, key : String, arg : String, value : String) -> Bool {
+  t.query(view::Role::Button, label=comma_app::msg(key, args=[(arg, value)])) is Some(_)
+}
+
+// (the questions whose skip reached the server, sorted)
+fn dfq_skipped(r : Run) -> Array[String] {
+  let out : Array[String] = []
+  for b in rtb_bodies(r, "POST", "/v1/comma/groups/g_demo/conversations/r-demo/messages") {
+    for id in ["a-2", "m-digest", "m-notes", "m-region"] {
+      if b.contains("\"skipped\":true") && b.contains("\"question_message_id\":\"" + id + "\"") {
+        out.push(id)
+      }
+    }
+  }
+  out.sort()
+  out
+}
+
+fn dfq_open(r : Run, id : String) -> Bool {
+  let card = comma_app_state::Card::Question(id, "", [], comma_app_state::question_plain)
+  r.b.model.card_state(card).answer == comma_app_state::CardAnswer::Open
+}
+
+test "dock beside folded threads: Dismiss all skips the chat's two dismissible questions alone; the folded one, the one to decide and the folded request wait on" {
+  let r = dfq_home()
+  let t = dfq_page(r)
+  debug_assert(dfq_has(t, "chat_dock_attention_more_aria", "formattedCount", "4"), "the chat's three questions and the thread's request, the folded question not counted")
+  t.click(view::Role::Button, label=comma_app::msg("chat_dock_attention_more_aria", args=[("formattedCount", "4")]))
+  t.run_shown(400.0)
+  debug_assert(t.query(view::Role::Button, label="Send the weekly digest?") is Some(_), "the chat's question listed")
+  debug_assert(t.query(view::Role::Button, label=DFQ_FOLDED) is None, "the folded one not listed")
+  debug_assert(!dfq_has(t, "chat_question_dismiss_all_aria", "formattedCount", "3"), "Dismiss all never counts it")
+  t.click(view::Role::Button, label=comma_app::msg("chat_question_dismiss_all_aria", args=[("formattedCount", "2")]))
+  r.app.settle()
+  t.run_shown(600.0)
+  debug_assert(dfq_skipped(r) == ["m-digest", "m-notes"], "skipped: " + dfq_skipped(r).join(","))
+  debug_assert(!dfq_open(r, "m-digest") && !dfq_open(r, "m-notes") && dfq_open(r, "m-region"), "the one to decide open")
+  debug_assert(dfq_has(t, "chat_dock_attention_more_aria", "formattedCount", "2"), "the one to decide and the thread's request left")
+  debug_assert(rp_ask(r.b.model.rt.folded_cards.get(), "rq:rq-gh") is Some(_), "the thread's request still the dock's")
+  debug_assert(r.b.model.rt_bar("u-1") is Some(b) && b.pending_card, "the thread's root still says a card waits")
+  // (opened: its question still asks)
+  rtb_open(r, "u-1", dfq_root(), [dfq_reply()], dfq_sum())
+  debug_assert(dfq_open(r, "a-2") && must_card(rtb_pane(r).replies, "a-2") is comma_app_state::Card::Question(_, _, _, _), "asked in its thread, unanswered")
+  t.dispose()
+  r.b.assert_current()
+}
+
+test "dock beside folded threads: a row's Dismiss skips its question alone; the folded one is dismissed from its open thread, never the dock" {
+  let r = dfq_home()
+  // (its thread open beside the chat: the core holds its question, the dock still does not)
+  rtb_open(r, "u-1", dfq_root(), [dfq_reply()], dfq_sum())
+  let t = dfq_page(r)
+  debug_assert(dfq_has(t, "chat_dock_attention_more_aria", "formattedCount", "4"), "not counted with its thread open")
+  debug_assert(!dfq_has(t, "chat_question_dismiss_aria", "title", DFQ_FOLDED), "the dock offers no Dismiss for it")
+  // (the newest leads the bar)
+  t.click(view::Role::Button, label=comma_app::msg("chat_dock_attention_more_aria", args=[("formattedCount", "4")]))
+  t.run_shown(400.0)
+  let row = t.get(view::Role::Button, label="Keep the meeting notes?").rect
+  t.move_to(row.0 + row.2 * 0.5, row.1 + row.3 * 0.5)
+  t.run_shown(300.0)
+  t.click(view::Role::Button, label=comma_app::msg("chat_question_dismiss_aria", args=[("title", "Keep the meeting notes?")]))
+  r.app.settle()
+  t.run_shown(400.0)
+  debug_assert(dfq_skipped(r) == ["m-notes"], "skipped: " + dfq_skipped(r).join(","))
+  debug_assert(dfq_open(r, "a-2") && dfq_open(r, "m-digest"), "the others open")
+  // (its card in the thread)
+  r.b.act(comma_app_state::AppAction::CardSkip("a-2"))
+  r.app.settle()
+  debug_assert(dfq_skipped(r) == ["a-2", "m-notes"], "dismissed in its thread: " + dfq_skipped(r).join(","))
+  debug_assert(!dfq_open(r, "a-2"), "its card closed")
+  t.dispose()
+  r.b.assert_current()
+}
+
+test "dock beside threads: with replies shown in the chat, a reply's question is the chat's: listed, and Dismiss all skips it" {
+  let r = dfq_home()
+  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::thread_replies_in_main_pref, "true"))))
+  r.app.settle()
+  let _ = r.app.host.stream_accept(HOME_EVENTS, 200, "")
+  let _ = r.app.host.stream_push(HOME_EVENTS, "data: {\"type\":\"snapshot\",\"messages\":[" + dfq_root() + "," + dfq_reply() + "," + rtb_msg("m-digest", 4, "agent", "A thought.", more=dfq_question("Send the weekly digest?", true)) + "],\"applied_scope\":\"all\"}\n\n")
+  r.app.settle()
+  let t = dfq_page(r)
+  t.click(view::Role::Button, label=comma_app::msg("chat_dock_attention_more_aria", args=[("formattedCount", "3")]))
+  t.run_shown(400.0)
+  t.click(view::Role::Button, label=comma_app::msg("chat_question_dismiss_all_aria", args=[("formattedCount", "2")]))
+  r.app.settle()
+  t.run_shown(400.0)
+  debug_assert(dfq_skipped(r) == ["a-2", "m-digest"], "skipped: " + dfq_skipped(r).join(","))
+  debug_assert(t.query(view::Role::Button, label="Send the weekly digest?") is None && t.query(view::Role::Button, label=DFQ_FOLDED) is None, "only the request left")
+  t.dispose()
+  r.b.assert_current()
+}

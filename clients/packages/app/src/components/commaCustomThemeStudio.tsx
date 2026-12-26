@@ -691,7 +691,7 @@ export function CustomThemeStudio() {
           ref={schemeTrackRef}
         >
           <SegmentedIndicator
-            className="rounded-md border-[length:var(--border-width-0-5)] border-primary bg-primary shadow-xs"
+            className="rounded-sm border-[length:var(--border-width-0-5)] border-primary bg-primary shadow-xs"
             indicatorRef={schemeIndicatorRef}
           />
           {schemes.map((scheme) => {

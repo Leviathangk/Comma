@@ -1,0 +1,3557 @@
+/**
+ * Comma Right-Sidebar 240Hz Figma-grade Whiteboard Panel.
+ *
+ * Wires together:
+ * - Pure TS WhiteboardEngine + Canvas2D WhiteboardRenderer (0 React re-renders during interaction)
+ * - Strict ETag CAS persistence (If-Match: "none" on 404 create, single-flight save queue, 412 live merge)
+ * - One board per Task (`whiteboard-contract.md` v4): full-bleed canvas, a breadcrumb pill
+ *   (top center) that fits the view, and the canvas dock (bottom center)
+ * - Per-board canvas settings (background color, dot grid) saved in `.cboard.json`
+ * - ResizeObserver with lockCenterOnResize & cached toolbar width (zero per-frame layout reflow)
+ * - FloatingToolbar (Quick edit, Upscale, Remove BG, Split layers, Crop, Download, Send to Chat)
+ * - Every edit belongs to the board's Task: Remove BG and Upscale call `image-ops` directly and
+ *   concurrently; Quick edit and Split layers are sent into the Task and filled from its replies
+ * - Drag-and-drop image upload + incoming "Open in Whiteboard" queue
+ */
+
+import { useCall } from "@comma/core-client";
+import { useCommaMessages } from "@comma/i18n/react";
+import { uiClock, type CancelUiTimer } from "@comma/ui/clock";
+import { Button } from "@comma/ui/components/Button";
+import {
+  ArrowRedoIcon,
+  ArrowsRepeatIcon,
+  ArrowUndoIcon,
+  DotGridIcon,
+  FullScreenIcon,
+  TrashCanIcon,
+} from "@comma/ui/components/icons";
+import { detectAppKeybindingPlatform } from "@comma/ui/components/settings-shortcut";
+import { toast } from "@comma/ui/components/toast";
+import { isReducedMotionEnabled } from "@comma/ui/tokens";
+import { Tooltip } from "@comma/ui/components/tooltip";
+import { cx } from "@comma/ui/components/utils";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type DragEvent,
+} from "react";
+import { useStageDraftSelection } from "../chat/composer/draftSelections";
+import { useCommaUiThemeName } from "../commaUiTheme";
+import {
+  canSplitVideoAt,
+  clampZoom,
+  cloneBoard,
+  computeFitCamera,
+  computeVideoEditorFocusCamera,
+  createEmptyBoard,
+  createWhiteboardId,
+  effectiveVideoRange,
+  FULL_CROP,
+  isDarkCanvasBackground,
+  isFullCrop,
+  isVideoEdited,
+  isVideoTrimmed,
+  LodImageCache,
+  mergeBoards,
+  nextZIndex,
+  placeDerivedNode,
+  placeHorizontalFollowing,
+  placeStandaloneNode,
+  resolveCanvasBackground,
+  screenToWorld,
+  WhiteboardEngine,
+  WhiteboardRenderer,
+  VIDEO_EDITOR_BAR_DEFAULT_H,
+  VIDEO_EDITOR_BAR_GAP_PX,
+  type WhiteboardCamera,
+  type WhiteboardDocument,
+  type WhiteboardEditAction,
+  type WhiteboardNode,
+  type WhiteboardTheme,
+  type WhiteboardVideoPlaybackRate,
+} from "./engine";
+import {
+  classifyWhiteboardFile,
+  decodeVideoMetadataAndPoster,
+  extractVideoFramePng,
+  hasWhiteboardDropPayload,
+  inferVideoMimeType,
+  parseDraggedChatMedia,
+  placeDroppedBatch,
+  sampleVideoFilmstrip,
+  seekVideoCoalesced,
+  settleVideoFrameAt,
+} from "./mediaDrop";
+import {
+  VIDEO_EDITOR_FILMSTRIP_FRAMES,
+  VIDEO_FRAME_STEP_MS,
+  VideoEditorBar,
+  videoEditorBarWidth,
+  type VideoEditorBarHandle,
+} from "./VideoEditorBar";
+import {
+  VIDEO_CARD_PLAYER_MIN_H,
+  VIDEO_CARD_PLAYER_MIN_W,
+  VideoCardPlayer,
+  type VideoCardPlayerHandle,
+} from "./VideoCardPlayer";
+import { VideoToolbar } from "./VideoToolbar";
+import { buildWhiteboardEditMessage } from "./taskEdits";
+import {
+  createThumbnailDataUrl,
+  decodeBlobToImage,
+  measureImageBlobDimensions,
+  rasterizeCropToPng,
+} from "./cropExport";
+import {
+  computeFloatingToolbarPosition,
+  quickEditPlacement,
+  FloatingToolbar,
+  type FloatingToolbarAnchor,
+} from "./FloatingToolbar";
+import {
+  useWhiteboardTaskWatcher,
+  type WorkerImageOutput,
+} from "./useWhiteboardTaskWatcher";
+import {
+  BoardBreadcrumb,
+  CanvasBackgroundPicker,
+  CanvasDock,
+  CanvasDockNavigator,
+  HudDivider,
+  HudIconButton,
+  ZoomMenuButton,
+  type ScrubberItem,
+  whiteboardFloatingSurfaceClasses,
+  whiteboardHudShadowClasses,
+  whiteboardRaisedShadowClasses,
+} from "./WhiteboardChrome";
+import {
+  createCoreWhiteboardClient,
+  type WhiteboardClient,
+  type WhiteboardImageOpAction,
+} from "./whiteboardApi";
+import {
+  subscribeIncomingWhiteboardImages,
+  type IncomingWhiteboardImage,
+} from "./whiteboardStore";
+
+export interface WhiteboardPanelProps {
+  workspaceId: string;
+  groupId: string;
+  /** The Task the board belongs to: every edit runs in it. */
+  conversationId: string;
+  boardId: string;
+  initialTitle?: string | undefined;
+  isActive?: boolean | undefined;
+  theme?: WhiteboardTheme | undefined;
+  whiteboardClient?: WhiteboardClient | undefined;
+  /** Optional override for host HEIC/HEIF/TIFF image transcoding (tests). */
+  transcodeImageOverride?:
+    | ((input: {
+        bytes: Uint8Array;
+        name: string;
+        mediaType: string;
+      }) => Promise<{ bytes: Uint8Array; name: string; mediaType: string }>)
+    | null
+    | undefined;
+  onTitleChange?: ((title: string) => void) | undefined;
+}
+
+/** Edits that run on `image-ops`, apart from the Task's conversation. */
+function isImageOpAction(
+  action: WhiteboardEditAction
+): action is WhiteboardImageOpAction {
+  return action === "remove_bg" || action === "upscale";
+}
+
+/** Image-op placeholders a reload left running with no request behind them. */
+export function orphanedImageOpNodeIds(
+  nodes: readonly WhiteboardNode[],
+  inFlight: ReadonlySet<string>
+): string[] {
+  return nodes
+    .filter(
+      (n) =>
+        n.pending_task?.status === "running" &&
+        isImageOpAction(n.pending_task.action) &&
+        !inFlight.has(n.id)
+    )
+    .map((n) => n.id);
+}
+
+/** Zoom stops the HUD's − / + buttons step through. */
+const ZOOM_STOPS = [
+  0.02, 0.05, 0.1, 0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64,
+] as const;
+
+export function nextZoomStop(zoom: number, direction: 1 | -1): number {
+  if (direction > 0) {
+    return (
+      ZOOM_STOPS.find((z) => z > zoom * 1.001) ?? ZOOM_STOPS[ZOOM_STOPS.length - 1]!
+    );
+  }
+  for (let i = ZOOM_STOPS.length - 1; i >= 0; i -= 1) {
+    if (ZOOM_STOPS[i]! < zoom * 0.999) return ZOOM_STOPS[i]!;
+  }
+  return ZOOM_STOPS[0];
+}
+
+/**
+ * The order the dock walks the board's items in: reading order, rows by
+ * vertical overlap (top to bottom), left to right inside a row.
+ */
+export function orderNodesForNavigation(
+  nodes: readonly WhiteboardNode[]
+): WhiteboardNode[] {
+  const sorted = nodes.toSorted(
+    (a, b) => a.y - b.y || a.x - b.x || a.z_index - b.z_index
+  );
+  const rows: { top: number; bottom: number; items: WhiteboardNode[] }[] = [];
+  for (const n of sorted) {
+    const cy = n.y + n.h * 0.5;
+    const row = rows.find((r) => cy >= r.top && cy <= r.bottom);
+    if (row) row.items.push(n);
+    else rows.push({ top: n.y, bottom: n.y + n.h, items: [n] });
+  }
+  return rows.flatMap((r) => r.items.toSorted((a, b) => a.x - b.x));
+}
+
+/** A failed card's Retry / Delete chip sits inside its bottom-right corner. */
+const TASK_BADGE_INSET = 8;
+const TASK_BADGE_HEIGHT = 24;
+
+function taskBadgeOrigin(
+  node: WhiteboardNode,
+  c: WhiteboardCamera,
+  vp: { w: number; h: number }
+): { left: number; top: number } {
+  const right = (node.x + node.w) * c.zoom + c.x;
+  const bottom = (node.y + node.h) * c.zoom + c.y;
+  return {
+    left: Math.max(96, Math.min(vp.w - TASK_BADGE_INSET, right - TASK_BADGE_INSET)),
+    top: Math.max(
+      TASK_BADGE_INSET,
+      Math.min(
+        vp.h - TASK_BADGE_HEIGHT - TASK_BADGE_INSET,
+        bottom - TASK_BADGE_HEIGHT - TASK_BADGE_INSET
+      )
+    ),
+  };
+}
+
+function Keycap({ children }: { children: string }) {
+  return (
+    <kbd className="inline-flex h-5 min-w-5 items-center justify-center rounded-sm border-[length:var(--border-width-0-5)] border-primary bg-popup-primary px-xs font-sans text-xs leading-none font-medium text-secondary shadow-xs">
+      {children}
+    </kbd>
+  );
+}
+
+function triggerBrowserDownload(blob: Blob, fileName: string): void {
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = fileName;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(url);
+}
+
+/** Stops an offscreen player and frees its decoder and object URL. */
+function disposeVideoEntry(entry: { video: HTMLVideoElement; url: string }): void {
+  entry.video.pause();
+  entry.video.removeAttribute("src");
+  entry.video.load();
+  URL.revokeObjectURL(entry.url);
+}
+
+export function WhiteboardPanel({
+  workspaceId,
+  groupId,
+  conversationId,
+  boardId,
+  initialTitle,
+  isActive = true,
+  theme: themeProp,
+  whiteboardClient,
+  transcodeImageOverride,
+  onTitleChange,
+}: WhiteboardPanelProps) {
+  const messages = useCommaMessages();
+  const callCore = useCall();
+  const stageSelection = useStageDraftSelection();
+  const appThemeName = useCommaUiThemeName();
+  const theme: WhiteboardTheme =
+    themeProp ?? (appThemeName === "Dark mode" ? "dark" : "light");
+  const themeRef = useRef(theme);
+  themeRef.current = theme;
+
+  const boardClient = useMemo(
+    () => whiteboardClient ?? createCoreWhiteboardClient(callCore),
+    [callCore, whiteboardClient]
+  );
+
+  const panelRef = useRef<HTMLDivElement | null>(null);
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const toolbarOuterRef = useRef<HTMLDivElement | null>(null);
+  const toolbarWidthRef = useRef<number>(560);
+
+  // Persistence & single-flight queue refs
+  const revisionRef = useRef<string>("");
+  const baseBoardRef = useRef<WhiteboardDocument | null>(null);
+  const boardReadyRef = useRef(false);
+  const seqRef = useRef(1);
+  const cancelSaveTimerRef = useRef<CancelUiTimer | null>(null);
+  const inFlightSaveRef = useRef(false);
+  const pendingSaveRef = useRef(false);
+  const inFlightDocRef = useRef<WhiteboardDocument | null>(null);
+
+  const [boardTitle, setBoardTitle] = useState(
+    initialTitle || messages.whiteboard_default_title()
+  );
+  const [boardReady, setBoardReady] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [loadAttempt, setLoadAttempt] = useState(0);
+  /** In-flight `image-ops` requests by placeholder: deleting the card aborts its request. */
+  const imageOpsRef = useRef(
+    new Map<string, { taskId: string; controller: AbortController }>()
+  );
+  /** In-Task edits whose message is being prepared or sent, by placeholder. */
+  const dispatchingRef = useRef(new Set<string>());
+  /** Active offscreen `<video>` elements by nodeId (for inline playback & frame extraction). */
+  const videoElsRef = useRef(
+    new Map<string, { video: HTMLVideoElement; url: string }>()
+  );
+  const playingVideoIdRef = useRef<string | null>(null);
+  const [playingVideoId, setPlayingVideoId] = useState<string | null>(null);
+  const [videoTimeMs, setVideoTimeMs] = useState(0);
+  /** The video whose bottom Video Editor Bar is open (it replaces the Canvas Dock). */
+  const [videoEditorId, setVideoEditorId] = useState<string | null>(null);
+  const videoEditorIdRef = useRef(videoEditorId);
+  videoEditorIdRef.current = videoEditorId;
+  const videoEditorBarRef = useRef<VideoEditorBarHandle | null>(null);
+  /**
+   * The hover player of a video card: the card it shows on (`null` when
+   * hidden), the card being scrubbed (it stays up while the pointer drifts),
+   * the box placed on the card's screen rect, and its imperative handle.
+   */
+  const [cardPlayerId, setCardPlayerId] = useState<string | null>(null);
+  const cardPlayerIdRef = useRef<string | null>(null);
+  const cardScrubIdRef = useRef<string | null>(null);
+  const cardPlayerOuterRef = useRef<HTMLDivElement | null>(null);
+  const cardPlayerRef = useRef<VideoCardPlayerHandle | null>(null);
+  const editorBarHeightPx = useCallback(
+    () => videoEditorBarRef.current?.heightPx() || VIDEO_EDITOR_BAR_DEFAULT_H,
+    []
+  );
+  /**
+   * Camera of one editing session: the view before it opened, the focus the
+   * editor last set, and whether a split reframed the board. Transient only.
+   */
+  const editorCameraRef = useRef<{
+    shownId: string | null;
+    before: WhiteboardCamera | null;
+    focus: WhiteboardCamera | null;
+    reframed: boolean;
+    skipFocusId: string | null;
+  }>({ shownId: null, before: null, focus: null, reframed: false, skipFocusId: null });
+  const [filmstripFrames, setFilmstripFrames] = useState<string[]>([]);
+  const [isExportingVideo, setIsExportingVideo] = useState(false);
+  const videoTimeMsRef = useRef(videoTimeMs);
+  videoTimeMsRef.current = videoTimeMs;
+  const dragDepthRef = useRef(0);
+  const [isDragOver, setIsDragOver] = useState(false);
+  const [uiVersion, setUiVersion] = useState(0);
+  const [busyAction, setBusyAction] = useState(false);
+  const [viewportSize, setViewportSize] = useState({ w: 800, h: 600 });
+
+  const lodCache = useMemo(() => new LodImageCache(), []);
+  useEffect(() => () => lodCache.dispose(), [lodCache]);
+
+  const rendererRef = useRef<WhiteboardRenderer | null>(null);
+  const engineRef = useRef<WhiteboardEngine | null>(null);
+  const zoomLabelRef = useRef<HTMLSpanElement | null>(null);
+  const taskBadgeElsRef = useRef<Map<string, HTMLDivElement>>(new Map());
+  const viewportSizeRef = useRef(viewportSize);
+  viewportSizeRef.current = viewportSize;
+  const messagesRef = useRef(messages);
+  messagesRef.current = messages;
+
+  // Single-flight ETag CAS save queue with live 412 reconciliation
+  const flushSave = useCallback(async () => {
+    const inst = engineRef.current;
+    if (!inst || !boardReadyRef.current) return;
+    const rev = revisionRef.current;
+    if (!rev) return;
+
+    if (inFlightSaveRef.current) {
+      pendingSaveRef.current = true;
+      return;
+    }
+
+    const docToSave = cloneBoard(inst.getDocument());
+    const baseToUse = baseBoardRef.current;
+    inFlightSaveRef.current = true;
+    inFlightDocRef.current = docToSave;
+    pendingSaveRef.current = false;
+
+    try {
+      const res = await boardClient.putWhiteboard(groupId, docToSave, rev, baseToUse);
+      if (res.kind === "ok") {
+        revisionRef.current = res.revision;
+        baseBoardRef.current = cloneBoard(res.board);
+        if (res.merged) {
+          // Reconcile remote merged document with any local edits made while PUT was in flight
+          const reconciled = pendingSaveRef.current
+            ? mergeBoards(docToSave, inst.getDocument(), res.board)
+            : res.board;
+          inst.syncRemoteDocument(reconciled);
+        }
+      } else {
+        toast.error(messagesRef.current.whiteboard_error_save());
+      }
+    } finally {
+      inFlightSaveRef.current = false;
+      inFlightDocRef.current = null;
+      if (pendingSaveRef.current) {
+        pendingSaveRef.current = false;
+        void flushSave();
+      }
+    }
+  }, [boardClient, groupId]);
+
+  const schedulePersist = useCallback(
+    (_doc: WhiteboardDocument) => {
+      if (!boardReadyRef.current || !revisionRef.current) return;
+      if (inFlightSaveRef.current) {
+        pendingSaveRef.current = true;
+        return;
+      }
+      if (cancelSaveTimerRef.current) {
+        cancelSaveTimerRef.current();
+        cancelSaveTimerRef.current = null;
+      }
+      cancelSaveTimerRef.current = uiClock.after(280, () => {
+        cancelSaveTimerRef.current = null;
+        void flushSave();
+      });
+    },
+    [flushSave]
+  );
+
+  // Flush any debounced save on unmount rather than dropping it
+  useEffect(
+    () => () => {
+      if (cancelSaveTimerRef.current) {
+        cancelSaveTimerRef.current();
+        cancelSaveTimerRef.current = null;
+        void flushSave();
+      }
+    },
+    [flushSave]
+  );
+
+  // 240Hz imperative DOM overlay sync — ZERO React re-renders & ZERO getBoundingClientRect calls!
+  const syncOverlaysToEngine = useCallback((inst: WhiteboardEngine) => {
+    const c = inst.getCamera();
+    // Playing video in the open editor: move its playhead with the frame (no React render)
+    const editorId = videoEditorIdRef.current;
+    if (editorId && playingVideoIdRef.current === editorId) {
+      const el = videoElsRef.current.get(editorId)?.video;
+      if (el) videoEditorBarRef.current?.setPlayhead(Math.round(el.currentTime * 1000));
+    }
+    if (zoomLabelRef.current) {
+      zoomLabelRef.current.textContent = `${Math.round(c.zoom * 100)}%`;
+    }
+    const vp = viewportSizeRef.current;
+    // Hover player: on the hovered (or scrubbed) video card, never on the one
+    // the Video Editor Bar edits, never on a card too small to hold it
+    const cardOuter = cardPlayerOuterRef.current;
+    if (cardOuter) {
+      const scrubId = cardScrubIdRef.current;
+      const hoverId = scrubId ?? inst.getHoveredId();
+      const card = hoverId
+        ? inst.getDocument().nodes.find((n) => n.id === hoverId)
+        : undefined;
+      const sw = card ? card.w * c.zoom : 0;
+      const sh = card ? card.h * c.zoom : 0;
+      const shown =
+        card?.kind === "video" &&
+        !card.pending_task &&
+        effectiveVideoRange(card.video).durationMs > 0 &&
+        card.id !== videoEditorIdRef.current &&
+        (scrubId === card.id || inst.getMode() === "idle") &&
+        sw >= VIDEO_CARD_PLAYER_MIN_W &&
+        sh >= VIDEO_CARD_PLAYER_MIN_H;
+      const shownId = shown && card ? card.id : null;
+      if (shown && card) {
+        cardOuter.style.left = `${card.x * c.zoom + c.x}px`;
+        cardOuter.style.top = `${card.y * c.zoom + c.y}px`;
+        cardOuter.style.width = `${sw}px`;
+        cardOuter.style.height = `${sh}px`;
+        cardOuter.style.visibility = "visible";
+      } else {
+        cardOuter.style.visibility = "hidden";
+      }
+      if (shownId !== cardPlayerIdRef.current) {
+        cardPlayerIdRef.current = shownId;
+        setCardPlayerId(shownId);
+        // The duration pill gives way to the player's time, and comes back
+        rendererRef.current?.requestDraw();
+      }
+      if (shownId && playingVideoIdRef.current === shownId) {
+        const el = videoElsRef.current.get(shownId)?.video;
+        if (el) cardPlayerRef.current?.setTime(Math.round(el.currentTime * 1000));
+      }
+    }
+    if (taskBadgeElsRef.current.size > 0) {
+      for (const node of inst.getDocument().nodes) {
+        const el = taskBadgeElsRef.current.get(node.id);
+        if (!el) continue;
+        const origin = taskBadgeOrigin(node, c, vp);
+        el.style.left = `${origin.left}px`;
+        el.style.top = `${origin.top}px`;
+      }
+    }
+    const tb = toolbarOuterRef.current;
+    if (tb) {
+      const selBoundsNow = inst.getSelectionBounds();
+      const shouldShow =
+        inst.getMode() === "idle" &&
+        inst.getSelectedIds().length > 0 &&
+        selBoundsNow !== null;
+      if (!shouldShow || !selBoundsNow) {
+        tb.style.visibility = "hidden";
+        tb.style.pointerEvents = "none";
+      } else {
+        const pos = computeFloatingToolbarPosition(
+          {
+            x: selBoundsNow.x * c.zoom + c.x,
+            y: selBoundsNow.y * c.zoom + c.y,
+            w: selBoundsNow.w * c.zoom,
+            h: selBoundsNow.h * c.zoom,
+            viewportW: vp.w,
+            viewportH: vp.h,
+          },
+          toolbarWidthRef.current
+        );
+        tb.style.left = `${pos.left}px`;
+        tb.style.top = `${pos.top}px`;
+        tb.dataset.quickEdit = quickEditPlacement(pos.top);
+        tb.style.visibility = "visible";
+        tb.style.pointerEvents = "auto";
+      }
+    }
+  }, []);
+
+  const engine = useMemo(() => {
+    const empty = createEmptyBoard({
+      id: boardId,
+      title: initialTitle || "Whiteboard",
+      conversationId,
+      nowMs: uiClock.now(),
+    });
+    const inst = new WhiteboardEngine(empty, {
+      onRenderNeeded: () => {
+        rendererRef.current?.requestDraw();
+        syncOverlaysToEngine(inst);
+      },
+      onDocumentCommitted: (doc) => schedulePersist(doc),
+      onUiStateChanged: () => setUiVersion((v) => v + 1),
+    });
+    engineRef.current = inst;
+    return inst;
+    // Re-create engine when switching boards.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [boardId, groupId]);
+
+  const renderer = useMemo(() => {
+    const r = new WhiteboardRenderer({
+      engine,
+      lodCache,
+      theme: themeRef.current,
+      loadAssetBlob: (node) =>
+        boardClient.fetchGroupFileBlob(
+          groupId,
+          node.kind === "video" ? (node.video?.poster_path ?? "") : node.asset.file_path
+        ),
+      getVideoElement: (nodeId) => videoElsRef.current.get(nodeId)?.video ?? null,
+      isVideoPlaying: () => playingVideoIdRef.current !== null,
+      hidesDurationPill: (nodeId) => cardPlayerIdRef.current === nodeId,
+      onFrameDrawn: () => syncOverlaysToEngine(engine),
+    });
+    rendererRef.current = r;
+    return r;
+  }, [boardClient, engine, groupId, lodCache, syncOverlaysToEngine]);
+
+  useEffect(() => {
+    renderer.setTheme(theme);
+  }, [renderer, theme]);
+
+  useEffect(() => {
+    renderer.setLabels({
+      removingBg: messages.whiteboard_status_removing_bg(),
+      upscaling: messages.whiteboard_status_upscaling(),
+      splittingLayers: messages.whiteboard_status_splitting_layers(),
+      generating: messages.whiteboard_status_generating(),
+      failed: messages.whiteboard_status_failed(),
+    });
+  }, [messages, renderer]);
+
+  // Attach canvas & ResizeObserver (locks viewport center on sidebar drag-resize)
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    const container = containerRef.current;
+    if (!canvas || !container) return undefined;
+
+    renderer.attach(canvas);
+    const updateSize = () => {
+      const rect = container.getBoundingClientRect();
+      const w = Math.max(100, Math.round(rect.width));
+      const h = Math.max(100, Math.round(rect.height));
+      setViewportSize((prev) => (prev.w === w && prev.h === h ? prev : { w, h }));
+      renderer.resize(w, h, window.devicePixelRatio || 1);
+    };
+    updateSize();
+
+    const ro =
+      typeof ResizeObserver !== "undefined"
+        ? new ResizeObserver(() => updateSize())
+        : null;
+    ro?.observe(container);
+    return () => {
+      ro?.disconnect();
+      renderer.dispose();
+    };
+  }, [renderer]);
+
+  // Load the Task's board.
+  // Strictly differentiates 404 (create-only with If-Match: "none") from 5xx/network error (read-only error banner, NEVER overwrite!).
+  useEffect(() => {
+    let cancelled = false;
+    boardReadyRef.current = false;
+    revisionRef.current = "";
+    baseBoardRef.current = null;
+    setBoardReady(false);
+    setLoadError(null);
+
+    void (async () => {
+      const fetched = await boardClient.getWhiteboard(groupId, boardId);
+      if (cancelled) return;
+
+      if (fetched.kind === "ok") {
+        revisionRef.current = fetched.revision;
+        baseBoardRef.current = cloneBoard(fetched.board);
+        boardReadyRef.current = true;
+        setBoardTitle(fetched.board.title);
+        engine.replaceDocument(fetched.board, false);
+        onTitleChange?.(fetched.board.title);
+        // A Remove BG, Upscale, or drop/paste upload cut off by a reload will never answer.
+        const nowMs = uiClock.now();
+        const orphanedIds = new Set<string>(
+          orphanedImageOpNodeIds(
+            fetched.board.nodes,
+            new Set(imageOpsRef.current.keys())
+          )
+        );
+        for (const n of fetched.board.nodes) {
+          if (
+            n.pending_task?.status === "running" &&
+            n.pending_task.task_id.startsWith("wb-drop-")
+          ) {
+            orphanedIds.add(n.id);
+          }
+        }
+        for (const id of orphanedIds) {
+          engine.updateNode(
+            id,
+            (n) => ({
+              ...n,
+              pending_task: n.pending_task
+                ? {
+                    ...n.pending_task,
+                    status: "failed",
+                    error: messagesRef.current.whiteboard_status_failed(),
+                  }
+                : null,
+            }),
+            nowMs,
+            false
+          );
+        }
+        setBoardReady(true);
+      } else if (fetched.kind === "not_found") {
+        const created = createEmptyBoard({
+          id: boardId,
+          title: initialTitle || messagesRef.current.whiteboard_default_title(),
+          conversationId,
+          nowMs: uiClock.now(),
+        });
+        setBoardTitle(created.title);
+        engine.replaceDocument(created, false);
+        const saved = await boardClient.putWhiteboard(groupId, created, "none", null);
+        if (cancelled) return;
+        if (saved.kind === "ok") {
+          revisionRef.current = saved.revision;
+          baseBoardRef.current = cloneBoard(saved.board);
+          boardReadyRef.current = true;
+          if (saved.merged) {
+            engine.syncRemoteDocument(saved.board);
+          }
+          setBoardReady(true);
+        } else {
+          setLoadError(saved.message || messagesRef.current.whiteboard_error_load());
+        }
+      } else {
+        // 5xx / timeout / invalid payload -> enter read-only error state, NEVER PUT!
+        setLoadError(fetched.message || messagesRef.current.whiteboard_error_load());
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [boardClient, boardId, conversationId, engine, groupId, loadAttempt]);
+
+  // Subscribe to incoming "Add to Whiteboard" images from ConversationView
+  const addIncomingImage = useCallback(
+    (incoming: IncomingWhiteboardImage) => {
+      const nowMs = uiClock.now();
+      const maxDim = 420;
+      const scale = Math.min(
+        1,
+        maxDim / Math.max(1, incoming.naturalWidth, incoming.naturalHeight)
+      );
+      const w = Math.max(80, Math.round(incoming.naturalWidth * scale));
+      const h = Math.max(80, Math.round(incoming.naturalHeight * scale));
+      const pos = placeStandaloneNode(w, h, engine.getDocument().nodes);
+
+      if (incoming.blob && incoming.asset.file_path) {
+        lodCache.registerBlob(incoming.asset.file_path, incoming.blob);
+      }
+
+      seqRef.current += 1;
+      const node: WhiteboardNode = {
+        id: createWhiteboardId("n", nowMs, seqRef.current),
+        kind: "image",
+        title: incoming.title,
+        x: pos.x,
+        y: pos.y,
+        w,
+        h,
+        natural_w: incoming.naturalWidth,
+        natural_h: incoming.naturalHeight,
+        z_index: nextZIndex(engine.getDocument().nodes),
+        locked: false,
+        asset: incoming.asset,
+        crop: { ...FULL_CROP },
+        lineage: {
+          parent_node_id: null,
+          source_task_id: null,
+          action: null,
+          prompt: null,
+        },
+        pending_task: null,
+        updated_at_ms: nowMs,
+      };
+      engine.addNode(node, nowMs, true);
+      const targetCam = computeFitCamera(
+        { x: node.x, y: node.y, w: node.w, h: node.h },
+        viewportSize.w,
+        viewportSize.h,
+        72,
+        1.0
+      );
+      engine.startCameraSpringTo(targetCam, nowMs);
+    },
+    [engine, lodCache, viewportSize.h, viewportSize.w]
+  );
+
+  useEffect(() => {
+    if (!boardReady) return undefined;
+    return subscribeIncomingWhiteboardImages(groupId, boardId, addIncomingImage);
+  }, [addIncomingImage, boardId, boardReady, groupId]);
+
+  // Placeholders of the board's Task edits: filled or failed in place, only while still theirs.
+  const docSnapshot = engine.getDocument();
+  const isStillPending = useCallback(
+    (nodeId: string, taskId: string) =>
+      engine.getDocument().nodes.find((n) => n.id === nodeId)?.pending_task?.task_id ===
+      taskId,
+    [engine]
+  );
+
+  const completePlaceholder = useCallback(
+    (update: { nodeId: string; taskId: string; outputs: WorkerImageOutput[] }) => {
+      const first = update.outputs[0];
+      if (!first || !isStillPending(update.nodeId, update.taskId)) return;
+      for (const out of update.outputs) {
+        if (out.blob) lodCache.registerBlob(out.filePath, out.blob);
+      }
+      const nowMs = uiClock.now();
+      const existing = engine.getDocument().nodes.find((n) => n.id === update.nodeId);
+      if (!existing) return;
+      const asset = (out: WorkerImageOutput) => ({
+        file_path: out.filePath,
+        mime_type: out.mimeType,
+        source_conversation_id: conversationId,
+        source_message_id: out.sourceMessageId || null,
+        source_attachment_index: out.sourceMessageId ? out.sourceAttachmentIndex : null,
+      });
+
+      const firstAspect = first.naturalHeight / Math.max(1, first.naturalWidth);
+      const firstH = Math.max(80, Math.round(existing.w * firstAspect));
+      const siblingSizes = update.outputs.slice(1).map((out) => ({
+        w: existing.w,
+        h: Math.max(
+          80,
+          Math.round(existing.w * (out.naturalHeight / Math.max(1, out.naturalWidth)))
+        ),
+      }));
+      const siblingPositions = placeHorizontalFollowing(
+        { x: existing.x, y: existing.y, w: existing.w, h: firstH },
+        siblingSizes,
+        engine.getDocument().nodes.filter((n) => n.id !== existing.id)
+      );
+
+      const siblings: WhiteboardNode[] = update.outputs.slice(1).map((out, idx) => {
+        seqRef.current += 1;
+        const pos = siblingPositions[idx]!;
+        const size = siblingSizes[idx]!;
+        return {
+          id: createWhiteboardId("n", nowMs, seqRef.current),
+          kind: "image",
+          title: `${existing.title} (${idx + 2})`,
+          x: pos.x,
+          y: pos.y,
+          w: size.w,
+          h: size.h,
+          natural_w: out.naturalWidth,
+          natural_h: out.naturalHeight,
+          z_index: nextZIndex(engine.getDocument().nodes) + idx,
+          locked: false,
+          asset: asset(out),
+          crop: { ...FULL_CROP },
+          lineage: { ...existing.lineage, source_task_id: conversationId },
+          pending_task: null,
+          updated_at_ms: nowMs,
+        };
+      });
+
+      engine.completePlaceholderNode(
+        update.nodeId,
+        (node) => ({
+          ...node,
+          h: firstH,
+          natural_w: first.naturalWidth,
+          natural_h: first.naturalHeight,
+          asset: asset(first),
+          lineage: { ...node.lineage, source_task_id: conversationId },
+          pending_task: null,
+        }),
+        siblings,
+        nowMs
+      );
+      const reducedMotion = isReducedMotionEnabled();
+      engine.startNodeRevealAnimation(update.nodeId, nowMs, reducedMotion);
+      for (const sib of siblings) {
+        engine.startNodeRevealAnimation(sib.id, nowMs, reducedMotion);
+      }
+    },
+    [conversationId, engine, isStillPending, lodCache]
+  );
+
+  const failPlaceholder = useCallback(
+    (update: { nodeId: string; taskId: string; error: string }) => {
+      if (!isStillPending(update.nodeId, update.taskId)) return;
+      engine.updateNode(
+        update.nodeId,
+        (node) => ({
+          ...node,
+          pending_task: node.pending_task
+            ? { ...node.pending_task, status: "failed", error: update.error }
+            : null,
+        }),
+        uiClock.now(),
+        false
+      );
+    },
+    [engine, isStillPending]
+  );
+
+  // In-Task edits (Quick edit, Split layers) waiting on the Task's replies (survive reload)
+  const conversationalPending = useMemo(
+    () =>
+      docSnapshot.nodes.filter(
+        (n) =>
+          n.pending_task?.status === "running" &&
+          !isImageOpAction(n.pending_task.action) &&
+          !n.pending_task.task_id.startsWith("wb-drop-")
+      ),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [docSnapshot, uiVersion]
+  );
+  const usedMessageIds = useMemo(
+    () =>
+      new Set(
+        docSnapshot.nodes.flatMap((n) =>
+          n.asset.source_conversation_id === conversationId && n.asset.source_message_id
+            ? [n.asset.source_message_id]
+            : []
+        )
+      ),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [conversationId, docSnapshot, uiVersion]
+  );
+
+  const taskWatcher = useWhiteboardTaskWatcher({
+    workspaceId,
+    groupId,
+    taskConversationId: conversationId,
+    pendingNodes: conversationalPending,
+    usedMessageIds,
+    isDispatching: (nodeId) => dispatchingRef.current.has(nodeId),
+    onDispatchSeen: (nodeId) => {
+      dispatchingRef.current.delete(nodeId);
+    },
+    boardClient,
+    noImageErrorMessage: messages.whiteboard_error_no_image(),
+    taskFailedErrorMessage: messages.whiteboard_status_failed(),
+    loadErrorMessage: messages.whiteboard_error_pin(),
+    onTaskCompleted: completePlaceholder,
+    onTaskFailed: failPlaceholder,
+  });
+
+  // A deleted (or retried) image-op card drops its request: a late answer lands nowhere.
+  useEffect(() => {
+    for (const [nodeId, op] of imageOpsRef.current) {
+      if (!isStillPending(nodeId, op.taskId)) {
+        op.controller.abort();
+        imageOpsRef.current.delete(nodeId);
+      }
+    }
+  }, [docSnapshot, isStillPending, uiVersion]);
+  useEffect(() => {
+    const ops = imageOpsRef.current;
+    return () => {
+      for (const op of ops.values()) op.controller.abort();
+      ops.clear();
+    };
+  }, [engine]);
+
+  // Sample the 12-frame filmstrip lazily when the editor opens, from its own decoder so
+  // playback never seeks (cached per asset: 0 re-decode on handle drag or reopen)
+  const editorAssetPath =
+    (videoEditorId &&
+      docSnapshot.nodes.find((n) => n.id === videoEditorId)?.asset.file_path) ||
+    null;
+  useEffect(() => {
+    setFilmstripFrames([]);
+    if (!editorAssetPath) return undefined;
+    let cancelled = false;
+    void (async () => {
+      const source =
+        lodCache.getBlob(editorAssetPath) ??
+        (await boardClient.fetchGroupFileBlob(groupId, editorAssetPath));
+      if (cancelled || !source) return;
+      lodCache.registerBlob(editorAssetPath, source);
+      const frames = await sampleVideoFilmstrip(
+        source,
+        VIDEO_EDITOR_FILMSTRIP_FRAMES,
+        `${editorAssetPath}#${VIDEO_EDITOR_FILMSTRIP_FRAMES}`
+      ).catch(() => []);
+      if (!cancelled) setFilmstripFrames(frames);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [editorAssetPath, boardClient, groupId, lodCache]);
+
+  // Cleanup offscreen `<video>` elements on unmount / board switch
+  useEffect(() => {
+    const videos = videoElsRef.current;
+    return () => {
+      playingVideoIdRef.current = null;
+      for (const entry of videos.values()) disposeVideoEntry(entry);
+      videos.clear();
+    };
+  }, [engine]);
+
+  const stopVideoPlayback = useCallback(
+    (nodeId?: string) => {
+      const targetId = nodeId ?? playingVideoIdRef.current;
+      if (!targetId) return;
+      const entry = videoElsRef.current.get(targetId);
+      if (entry) {
+        entry.video.pause();
+      }
+      if (playingVideoIdRef.current === targetId) {
+        playingVideoIdRef.current = null;
+        setPlayingVideoId(null);
+      }
+      renderer.requestDraw();
+    },
+    [renderer]
+  );
+
+  // A video gone from the board (deleted, undone, replaced) stops at once and
+  // gives back its decoder and object URL; Undo makes a new one when needed
+  useEffect(() => {
+    const videos = videoElsRef.current;
+    if (videos.size === 0) return;
+    const live = new Set(docSnapshot.nodes.map((n) => n.id));
+    for (const [id, entry] of videos) {
+      if (live.has(id)) continue;
+      if (playingVideoIdRef.current === id) stopVideoPlayback(id);
+      disposeVideoEntry(entry);
+      videos.delete(id);
+    }
+  }, [docSnapshot.nodes, stopVideoPlayback]);
+
+  const ensureVideoElement = useCallback(
+    async (node: WhiteboardNode): Promise<HTMLVideoElement | null> => {
+      const existing = videoElsRef.current.get(node.id);
+      if (existing) return existing.video;
+      const blob =
+        lodCache.getBlob(node.asset.file_path) ??
+        (await boardClient.fetchGroupFileBlob(groupId, node.asset.file_path));
+      if (!blob) return null;
+      lodCache.registerBlob(node.asset.file_path, blob);
+      // Deleted (or raced by another call) while the blob loaded
+      if (!engine.getDocument().nodes.some((n) => n.id === node.id)) return null;
+      const raced = videoElsRef.current.get(node.id);
+      if (raced) return raced.video;
+      const url = URL.createObjectURL(blob);
+      const video = document.createElement("video");
+      video.playsInline = true;
+      video.preload = "auto";
+      video.muted = Boolean(node.video?.muted);
+      video.playbackRate = node.video?.playback_rate ?? 1;
+      video.src = url;
+
+      video.addEventListener("timeupdate", () => {
+        const liveNode = engine.getDocument().nodes.find((n) => n.id === node.id);
+        const range = effectiveVideoRange(liveNode?.video);
+        const shouldLoop = liveNode?.video?.loop !== false;
+        const curMs = Math.round(video.currentTime * 1000);
+        if (range.endMs > range.startMs && curMs >= range.endMs) {
+          if (shouldLoop) {
+            video.currentTime = range.startMs / 1000;
+            setVideoTimeMs(range.startMs);
+          } else {
+            video.currentTime = range.endMs / 1000;
+            setVideoTimeMs(range.endMs);
+            stopVideoPlayback(node.id);
+          }
+        } else {
+          setVideoTimeMs(curMs);
+        }
+        rendererRef.current?.requestDraw();
+      });
+
+      // A finished seek has a new frame for the canvas
+      video.addEventListener("seeked", () => rendererRef.current?.requestDraw());
+
+      video.addEventListener("ended", () => {
+        const liveNode = engine.getDocument().nodes.find((n) => n.id === node.id);
+        const range = effectiveVideoRange(liveNode?.video);
+        const shouldLoop = liveNode?.video?.loop !== false;
+        if (shouldLoop && playingVideoIdRef.current === node.id) {
+          video.currentTime = range.startMs / 1000;
+          setVideoTimeMs(range.startMs);
+          void video.play().catch(() => stopVideoPlayback(node.id));
+        } else {
+          stopVideoPlayback(node.id);
+        }
+      });
+
+      videoElsRef.current.set(node.id, { video, url });
+      return video;
+    },
+    [boardClient, engine, groupId, lodCache, stopVideoPlayback]
+  );
+
+  const handleToggleVideoPlay = useCallback(
+    async (node: WhiteboardNode) => {
+      if (playingVideoIdRef.current === node.id) {
+        stopVideoPlayback(node.id);
+        return;
+      }
+      stopVideoPlayback();
+      const video = await ensureVideoElement(node);
+      if (!video) {
+        toast.error(messages.whiteboard_video_error_decode());
+        return;
+      }
+      const range = effectiveVideoRange(node.video);
+      video.muted = Boolean(node.video?.muted);
+      video.playbackRate = node.video?.playback_rate ?? 1;
+      const curMs = Math.round(video.currentTime * 1000);
+      if (curMs < range.startMs || (range.endMs > 0 && curMs >= range.endMs)) {
+        video.currentTime = range.startMs / 1000;
+        setVideoTimeMs(range.startMs);
+      }
+      playingVideoIdRef.current = node.id;
+      setPlayingVideoId(node.id);
+      try {
+        await video.play();
+      } catch {
+        // Synthetic jsdom or autoplay-blocked environment: keep paused cleanly.
+        playingVideoIdRef.current = null;
+        setPlayingVideoId(null);
+      }
+      renderer.requestDraw();
+    },
+    [ensureVideoElement, messages, renderer, stopVideoPlayback]
+  );
+
+  const handleScrubVideo = useCallback(
+    async (node: WhiteboardNode, timeMs: number) => {
+      setVideoTimeMs(timeMs);
+      const video = await ensureVideoElement(node);
+      if (!video) return;
+      seekVideoCoalesced(video, timeMs);
+      renderer.requestDraw();
+    },
+    [ensureVideoElement, renderer]
+  );
+
+  const handleToggleVideoMute = useCallback(
+    (node: WhiteboardNode) => {
+      const nextMuted = !node.video?.muted;
+      engine.updateNode(
+        node.id,
+        (n) => ({
+          ...n,
+          video: {
+            duration_ms: n.video?.duration_ms ?? 0,
+            ...n.video,
+            muted: nextMuted,
+          },
+        }),
+        uiClock.now(),
+        false
+      );
+    },
+    [engine]
+  );
+
+  const handleToggleVideoLoop = useCallback(
+    (node: WhiteboardNode) => {
+      const nextLoop = node.video?.loop === false;
+      engine.updateNode(
+        node.id,
+        (n) => ({
+          ...n,
+          video: {
+            duration_ms: n.video?.duration_ms ?? 0,
+            ...n.video,
+            loop: nextLoop,
+          },
+        }),
+        uiClock.now(),
+        false
+      );
+    },
+    [engine]
+  );
+
+  const handleStepVideoFrame = useCallback(
+    (node: WhiteboardNode, deltaMs: number) => {
+      const range = effectiveVideoRange(node.video);
+      const nextMs = Math.max(
+        range.startMs,
+        Math.min(range.endMs, videoTimeMsRef.current + deltaMs)
+      );
+      void handleScrubVideo(node, nextMs);
+    },
+    [handleScrubVideo]
+  );
+
+  const handleSplitVideo = useCallback(
+    async (node: WhiteboardNode) => {
+      if (!boardReadyRef.current || node.kind !== "video" || !node.video) return;
+      const splitMs = Math.round(videoTimeMsRef.current);
+      if (!canSplitVideoAt(node.video, splitMs)) return;
+
+      stopVideoPlayback(node.id);
+      setBusyAction(true);
+      try {
+        let rightPosterPath = node.video.poster_path;
+        const existingEl = videoElsRef.current.get(node.id)?.video;
+        if (existingEl && existingEl.readyState >= 2) {
+          try {
+            const frame = await extractVideoFramePng(existingEl);
+            const up = await boardClient.uploadGroupFile(
+              groupId,
+              frame.blob,
+              `${node.title || "clip"}-split-poster.png`
+            );
+            rightPosterPath = up.path;
+            lodCache.registerBlob(up.path, frame.blob);
+          } catch {
+            /* Keep source poster on extraction error. */
+          }
+        }
+
+        const nowMs = uiClock.now();
+        const oldRange = effectiveVideoRange(node.video);
+        const pos = placeDerivedNode(node, node.w, node.h, engine.getDocument().nodes);
+        seqRef.current += 1;
+        const rightId = createWhiteboardId("n", nowMs, seqRef.current);
+        const rightClip: WhiteboardNode = {
+          id: rightId,
+          kind: "video",
+          title: `${node.title || "Video"} (2)`,
+          x: pos.x,
+          y: pos.y,
+          w: node.w,
+          h: node.h,
+          natural_w: node.natural_w,
+          natural_h: node.natural_h,
+          z_index: nextZIndex(engine.getDocument().nodes),
+          locked: false,
+          asset: { ...node.asset },
+          crop: { ...FULL_CROP },
+          video: {
+            ...node.video,
+            trim_start_ms: splitMs,
+            trim_end_ms: oldRange.endMs,
+            ...(rightPosterPath ? { poster_path: rightPosterPath } : {}),
+          },
+          lineage: {
+            parent_node_id: node.id,
+            source_task_id: conversationId,
+            action: null,
+            prompt: null,
+          },
+          pending_task: null,
+          updated_at_ms: nowMs,
+        };
+
+        if (engine.splitVideoNode(node.id, splitMs, rightClip, nowMs)) {
+          // The pair stays framed: no focus on the right clip, no restore on close
+          editorCameraRef.current.reframed = true;
+          editorCameraRef.current.skipFocusId = rightId;
+          const reducedMotion = isReducedMotionEnabled();
+          engine.startNodeBirthAnimation(rightId, node, nowMs, reducedMotion);
+          engine.ensurePairInView(
+            node,
+            rightClip,
+            nowMs,
+            reducedMotion,
+            editorBarHeightPx() + VIDEO_EDITOR_BAR_GAP_PX
+          );
+          setVideoTimeMs(splitMs);
+        }
+      } finally {
+        setBusyAction(false);
+      }
+    },
+    [
+      boardClient,
+      conversationId,
+      editorBarHeightPx,
+      engine,
+      groupId,
+      lodCache,
+      stopVideoPlayback,
+    ]
+  );
+
+  const handleSetVideoSpeed = useCallback(
+    (node: WhiteboardNode, rate: WhiteboardVideoPlaybackRate) => {
+      engine.updateNode(
+        node.id,
+        (n) => ({
+          ...n,
+          video: {
+            duration_ms: n.video?.duration_ms ?? 0,
+            ...n.video,
+            playback_rate: rate,
+          },
+        }),
+        uiClock.now(),
+        false
+      );
+    },
+    [engine]
+  );
+
+  /** Live seek while scrubbing or trimming: no React state, the canvas shows the frame. */
+  const handleSeekVideoLive = useCallback(
+    (node: WhiteboardNode, timeMs: number) => {
+      videoTimeMsRef.current = timeMs;
+      const el = videoElsRef.current.get(node.id)?.video;
+      if (el) {
+        seekVideoCoalesced(el, timeMs);
+        renderer.requestDraw();
+      } else {
+        void ensureVideoElement(node).then((video) => {
+          if (!video) return;
+          seekVideoCoalesced(video, videoTimeMsRef.current);
+          renderer.requestDraw();
+        });
+      }
+    },
+    [ensureVideoElement, renderer]
+  );
+
+  /** One trim drag, committed on pointer-up as a single undoable step. */
+  const handleCommitVideoTrim = useCallback(
+    (node: WhiteboardNode, startMs: number, endMs: number) => {
+      const total = node.video?.duration_ms ?? 0;
+      const full = startMs <= 0 && endMs >= total;
+      engine.updateNode(
+        node.id,
+        (n) => {
+          const nextVideo = {
+            duration_ms: n.video?.duration_ms ?? total,
+            ...n.video,
+          };
+          if (full) {
+            delete nextVideo.trim_start_ms;
+            delete nextVideo.trim_end_ms;
+          } else {
+            nextVideo.trim_start_ms = startMs;
+            nextVideo.trim_end_ms = endMs;
+          }
+          return { ...n, video: nextVideo };
+        },
+        uiClock.now(),
+        true
+      );
+    },
+    [engine]
+  );
+
+  const handleResetVideoTrim = useCallback(
+    (node: WhiteboardNode) => {
+      engine.updateNode(
+        node.id,
+        (n) => {
+          const nextVideo = {
+            duration_ms: n.video?.duration_ms ?? 0,
+            ...n.video,
+          };
+          delete nextVideo.trim_start_ms;
+          delete nextVideo.trim_end_ms;
+          return { ...n, video: nextVideo };
+        },
+        uiClock.now(),
+        true
+      );
+    },
+    [engine]
+  );
+
+  const handleExtractVideoFrame = useCallback(
+    async (node: WhiteboardNode) => {
+      if (!boardReadyRef.current) return;
+      setBusyAction(true);
+      try {
+        let frameBlob: Blob | null = null;
+        let naturalW = node.natural_w;
+        let naturalH = node.natural_h;
+
+        // The frame under the playhead (the selected video's time, kept in its range)
+        const range = effectiveVideoRange(node.video);
+        const video = await ensureVideoElement(node);
+        const atMs =
+          video && playingVideoIdRef.current === node.id
+            ? video.currentTime * 1000
+            : Math.max(range.startMs, Math.min(range.endMs, videoTimeMsRef.current));
+        if (video && (await settleVideoFrameAt(video, atMs))) {
+          try {
+            const extracted = await extractVideoFramePng(video);
+            frameBlob = extracted.blob;
+            naturalW = extracted.width;
+            naturalH = extracted.height;
+          } catch {
+            frameBlob = null;
+          }
+        }
+        if (!frameBlob && node.video?.poster_path) {
+          frameBlob =
+            lodCache.getBlob(node.video.poster_path) ??
+            (await boardClient.fetchGroupFileBlob(groupId, node.video.poster_path));
+        }
+
+        if (!frameBlob) {
+          toast.error(messages.whiteboard_video_error_extract());
+          return;
+        }
+
+        const uploaded = await boardClient.uploadGroupFile(
+          groupId,
+          frameBlob,
+          `${node.title || "frame"}-frame.png`
+        );
+        lodCache.registerBlob(uploaded.path, frameBlob);
+
+        const nowMs = uiClock.now();
+        const aspect = naturalH / Math.max(1, naturalW);
+        const w = node.w;
+        const h = Math.max(80, Math.round(w * aspect));
+        const pos = placeDerivedNode(node, w, h, engine.getDocument().nodes);
+
+        seqRef.current += 1;
+        const frameNode: WhiteboardNode = {
+          id: createWhiteboardId("n", nowMs, seqRef.current),
+          kind: "image",
+          title: `${node.title || "Video"} · ${messages.whiteboard_video_extract_frame()}`,
+          x: pos.x,
+          y: pos.y,
+          w,
+          h,
+          natural_w: naturalW,
+          natural_h: naturalH,
+          z_index: nextZIndex(engine.getDocument().nodes),
+          locked: false,
+          asset: {
+            file_path: uploaded.path,
+            mime_type: "image/png",
+            source_conversation_id: conversationId,
+            source_message_id: null,
+            source_attachment_index: null,
+          },
+          crop: { ...FULL_CROP },
+          lineage: {
+            parent_node_id: node.id,
+            source_task_id: conversationId,
+            action: null,
+            prompt: null,
+          },
+          pending_task: null,
+          updated_at_ms: nowMs,
+        };
+
+        engine.addNode(frameNode, nowMs, true);
+        const reducedMotion = isReducedMotionEnabled();
+        engine.startNodeBirthAnimation(frameNode.id, node, nowMs, reducedMotion);
+        engine.startNodeRevealAnimation(frameNode.id, nowMs, reducedMotion);
+        engine.ensurePairInView(
+          node,
+          frameNode,
+          nowMs,
+          reducedMotion,
+          editorBarHeightPx() + VIDEO_EDITOR_BAR_GAP_PX
+        );
+      } catch {
+        toast.error(messages.whiteboard_video_error_extract());
+      } finally {
+        setBusyAction(false);
+      }
+    },
+    [
+      boardClient,
+      conversationId,
+      editorBarHeightPx,
+      engine,
+      ensureVideoElement,
+      groupId,
+      lodCache,
+      messages,
+    ]
+  );
+
+  // Keyboard & window blur bindings (scoped to active tab only)
+  useEffect(() => {
+    if (!isActive || !boardReady) {
+      engine.handleWindowBlur();
+      return undefined;
+    }
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+
+      const activeEl = document.activeElement;
+      if (
+        activeEl &&
+        activeEl !== document.body &&
+        activeEl !== document.documentElement &&
+        !panelRef.current?.contains(activeEl)
+      ) {
+        return;
+      }
+
+      const mod = e.metaKey || e.ctrlKey;
+      const nowMs = uiClock.now();
+
+      if (e.key === "Alt") {
+        engine.setModifiers({ altKey: true }, nowMs);
+      } else if (e.key === "Shift") {
+        engine.setModifiers({ shiftKey: true }, nowMs);
+      } else if (e.key === "Meta" || e.key === "Control") {
+        engine.setModifiers({ metaOrCtrlKey: true }, nowMs);
+      } else if (e.code === "Space") {
+        const sel = engine.getSelectedNodes();
+        if (sel.length === 1 && sel[0]?.kind === "video" && !sel[0].pending_task) {
+          // Space is play/pause here, even over a focused button of the toolbar or editor
+          // (it would press that button too): this listener captures, so it stops the key
+          e.preventDefault();
+          e.stopPropagation();
+          if (!e.repeat) void handleToggleVideoPlay(sel[0]);
+        } else {
+          engine.setModifiers({ spaceKey: true }, nowMs);
+        }
+      } else if (e.key === "Escape" && videoEditorIdRef.current) {
+        e.preventDefault();
+        setVideoEditorId(null);
+      } else if (engine.getMode() === "crop") {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          engine.commitCrop(nowMs);
+        } else if (e.key === "Escape") {
+          e.preventDefault();
+          engine.cancelCrop();
+        }
+      } else if (!mod && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "m") {
+        const sel = engine.getSelectedNodes();
+        if (sel.length === 1 && sel[0]?.kind === "video" && !sel[0].pending_task) {
+          e.preventDefault();
+          if (!e.repeat) handleToggleVideoMute(sel[0]);
+        }
+      } else if (!mod && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "s") {
+        const sel = engine.getSelectedNodes();
+        if (sel.length === 1 && sel[0]?.kind === "video" && !sel[0].pending_task) {
+          e.preventDefault();
+          if (!e.repeat) void handleSplitVideo(sel[0]);
+        }
+      } else if (!mod && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "l") {
+        const sel = engine.getSelectedNodes();
+        if (sel.length === 1 && sel[0]?.kind === "video" && !sel[0].pending_task) {
+          e.preventDefault();
+          if (!e.repeat) handleToggleVideoLoop(sel[0]);
+        }
+      } else if (!mod && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "g") {
+        e.preventDefault();
+        if (!e.repeat) engine.setShowGrid(!engine.getCanvasSettings().show_grid, nowMs);
+      } else if (mod && e.key.toLowerCase() === "z") {
+        e.preventDefault();
+        if (e.shiftKey) engine.redo(nowMs);
+        else engine.undo(nowMs);
+      } else if (mod && e.key.toLowerCase() === "d") {
+        e.preventDefault();
+        engine.duplicateSelected(nowMs);
+      } else if (mod && e.key.toLowerCase() === "a") {
+        e.preventDefault();
+        engine.selectAll();
+      } else if (e.key === "Backspace" || e.key === "Delete") {
+        if (engine.getSelectedIds().length > 0) {
+          e.preventDefault();
+          engine.deleteSelected(nowMs);
+        }
+      } else if (
+        e.key === "ArrowUp" ||
+        e.key === "ArrowDown" ||
+        e.key === "ArrowLeft" ||
+        e.key === "ArrowRight"
+      ) {
+        const sel = engine.getSelectedNodes();
+        if (
+          sel.length === 1 &&
+          sel[0]?.kind === "video" &&
+          !sel[0].pending_task &&
+          (e.key === "ArrowLeft" || e.key === "ArrowRight")
+        ) {
+          e.preventDefault();
+          const delta =
+            (e.shiftKey ? 1000 : VIDEO_FRAME_STEP_MS) *
+            (e.key === "ArrowLeft" ? -1 : 1);
+          handleStepVideoFrame(sel[0], delta);
+        } else if (engine.getSelectedIds().length > 0) {
+          e.preventDefault();
+          const step = e.shiftKey ? 10 : 1;
+          const dx = e.key === "ArrowLeft" ? -step : e.key === "ArrowRight" ? step : 0;
+          const dy = e.key === "ArrowUp" ? -step : e.key === "ArrowDown" ? step : 0;
+          engine.nudgeSelected(dx, dy, nowMs);
+        }
+      } else if (e.key === "Escape") {
+        engine.clearSelection();
+      }
+    };
+
+    const onKeyUp = (e: KeyboardEvent) => {
+      const nowMs = uiClock.now();
+      if (e.key === "Alt") engine.setModifiers({ altKey: false }, nowMs);
+      else if (e.key === "Shift") engine.setModifiers({ shiftKey: false }, nowMs);
+      else if (e.key === "Meta" || e.key === "Control") {
+        engine.setModifiers({ metaOrCtrlKey: false }, nowMs);
+      } else if (e.code === "Space") {
+        engine.setModifiers({ spaceKey: false }, nowMs);
+      }
+    };
+
+    const onBlur = () => engine.handleWindowBlur();
+
+    window.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("keyup", onKeyUp);
+    window.addEventListener("blur", onBlur);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("keyup", onKeyUp);
+      window.removeEventListener("blur", onBlur);
+    };
+  }, [
+    boardReady,
+    engine,
+    handleSplitVideo,
+    handleStepVideoFrame,
+    handleToggleVideoLoop,
+    handleToggleVideoMute,
+    handleToggleVideoPlay,
+    isActive,
+  ]);
+
+  // Non-passive wheel listener for smooth logarithmic zoom & 1:1 trackpad pan
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return undefined;
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      const rect = canvas.getBoundingClientRect();
+      const sx = e.clientX - rect.left;
+      const sy = e.clientY - rect.top;
+      const isZoom = e.ctrlKey || e.metaKey;
+      engine.handleWheel(sx, sy, e.deltaX, e.deltaY, isZoom);
+    };
+    canvas.addEventListener("wheel", onWheel, { passive: false });
+    return () => canvas.removeEventListener("wheel", onWheel);
+  }, [engine]);
+
+  // ---------------------------------------------------------------------------
+  // Toolbar Actions (AI Edit, Crop, Download, Send to Chat)
+  // ---------------------------------------------------------------------------
+
+  const resolveNodeImageSource = useCallback(
+    async (node: WhiteboardNode) => {
+      const key = node.asset.file_path || node.id;
+      const cached = lodCache.getBest(key, 0);
+      if (cached) return cached.image;
+      const blob =
+        lodCache.getBlob(key) ??
+        (await boardClient.fetchGroupFileBlob(groupId, node.asset.file_path));
+      if (!blob) return null;
+      lodCache.registerBlob(key, blob);
+      return decodeBlobToImage(blob);
+    },
+    [boardClient, groupId, lodCache]
+  );
+
+  /** Remove BG / Upscale: straight to `image-ops`, concurrently, the card's own request. */
+  const runImageOp = useCallback(
+    async (
+      nodeId: string,
+      taskId: string,
+      action: WhiteboardImageOpAction,
+      source: WhiteboardNode,
+      sourceFilePath: string
+    ) => {
+      imageOpsRef.current.get(nodeId)?.controller.abort();
+      const controller = new AbortController();
+      imageOpsRef.current.set(nodeId, { taskId, controller });
+      try {
+        const res = await boardClient.runImageOp(
+          workspaceId,
+          boardId,
+          {
+            client_request_id: taskId,
+            task_conversation_id: conversationId,
+            action,
+            source_node_id: source.id,
+            source_file_path: sourceFilePath,
+            source_title: source.title || "Image",
+          },
+          controller.signal
+        );
+        if (controller.signal.aborted) return;
+        const blob = await boardClient.fetchGroupFileBlob(groupId, res.file_path);
+        const dims = blob
+          ? await measureImageBlobDimensions(blob)
+          : { width: source.natural_w, height: source.natural_h };
+        if (controller.signal.aborted) return;
+        completePlaceholder({
+          nodeId,
+          taskId,
+          outputs: [
+            {
+              filePath: res.file_path,
+              mimeType: res.mime_type,
+              sourceMessageId: "",
+              sourceAttachmentIndex: 0,
+              naturalWidth: dims.width,
+              naturalHeight: dims.height,
+              blob: blob ?? undefined,
+            },
+          ],
+        });
+      } catch {
+        if (controller.signal.aborted) return;
+        // The card shows words a person reads, never the server's reply.
+        failPlaceholder({
+          nodeId,
+          taskId,
+          error: messagesRef.current.whiteboard_status_failed(),
+        });
+      } finally {
+        if (imageOpsRef.current.get(nodeId)?.controller === controller) {
+          imageOpsRef.current.delete(nodeId);
+        }
+      }
+    },
+    [
+      boardClient,
+      boardId,
+      completePlaceholder,
+      conversationId,
+      failPlaceholder,
+      groupId,
+      workspaceId,
+    ]
+  );
+
+  // One ffmpeg export per distinct edit at a time: a second request for the same
+  // clip (double click, Download then Send) shares the export in flight
+  const videoExportsRef = useRef(
+    new Map<
+      string,
+      Promise<{ filePath: string; mimeType: string; durationMs: number } | null>
+    >()
+  );
+  /** The file that shows a video as edited: the source when unedited, else one export. */
+  const resolveVideoOutputFile = useCallback(
+    async (
+      node: WhiteboardNode
+    ): Promise<{ filePath: string; mimeType: string; durationMs: number } | null> => {
+      if (node.kind !== "video") return null;
+      if (!isVideoEdited(node.video)) {
+        return {
+          filePath: node.asset.file_path,
+          mimeType: node.asset.mime_type,
+          durationMs: node.video?.duration_ms ?? 0,
+        };
+      }
+      const exportVideo = boardClient.exportVideo;
+      if (!exportVideo) {
+        toast.error(messages.whiteboard_video_error_export());
+        return null;
+      }
+      const range = effectiveVideoRange(node.video);
+      const muted = Boolean(node.video?.muted);
+      const playbackRate = node.video?.playback_rate ?? 1;
+      const key = [
+        node.asset.file_path,
+        range.startMs,
+        range.endMs,
+        muted,
+        playbackRate,
+      ].join("|");
+      const exports = videoExportsRef.current;
+      const inFlight = exports.get(key);
+      if (inFlight) return inFlight;
+      const run = (async () => {
+        setIsExportingVideo(true);
+        try {
+          const exported = await exportVideo(workspaceId, boardId, {
+            task_conversation_id: conversationId,
+            source_file_path: node.asset.file_path,
+            source_title: node.title || "Video",
+            trim_start_ms: range.startMs,
+            trim_end_ms: range.endMs,
+            muted,
+            playback_rate: playbackRate,
+            format: "mp4",
+          });
+          return {
+            filePath: exported.file_path,
+            mimeType: exported.mime_type || "video/mp4",
+            durationMs: exported.duration_ms,
+          };
+        } catch {
+          toast.error(messages.whiteboard_video_error_export());
+          return null;
+        } finally {
+          exports.delete(key);
+          if (exports.size === 0) setIsExportingVideo(false);
+        }
+      })();
+      exports.set(key, run);
+      return run;
+    },
+    [boardClient, boardId, conversationId, messages, workspaceId]
+  );
+
+  const handleEditAction = useCallback(
+    async (
+      action: WhiteboardEditAction,
+      prompt?: string,
+      retryNode?: WhiteboardNode
+    ) => {
+      if (!boardReadyRef.current) return;
+      const sourceNode = retryNode
+        ? engine
+            .getDocument()
+            .nodes.find((n) => n.id === retryNode.lineage.parent_node_id)
+        : engine.getSelectedNodes()[0];
+      if (!sourceNode?.asset.file_path) {
+        if (retryNode) toast.error(messages.whiteboard_status_failed());
+        return;
+      }
+
+      setBusyAction(true);
+      let placeholderId: string | undefined = retryNode?.id;
+      const nowMs = uiClock.now();
+      seqRef.current += 1;
+      const clientReqId = `${isImageOpAction(action) ? "wb-op" : "wb-edit"}-${nowMs.toString(36)}-${String(seqRef.current).padStart(4, "0")}`;
+      const pendingTask = {
+        task_id: clientReqId,
+        action,
+        status: "running" as const,
+        prompt: prompt ?? null,
+        error: null,
+      };
+      const actionLabel =
+        action === "remove_bg"
+          ? messages.whiteboard_remove_bg()
+          : action === "upscale"
+            ? messages.whiteboard_upscale()
+            : action === "split_layers"
+              ? messages.whiteboard_split_layers()
+              : messages.whiteboard_quick_edit();
+
+      try {
+        let sourceFilePath = sourceNode.asset.file_path;
+        let sourceBlob: Blob | null = null;
+        let sourceMimeType = sourceNode.asset.mime_type;
+
+        // An edited video goes as the clip it shows (trim, mute, speed), never the raw source
+        if (sourceNode.kind === "video") {
+          const out = await resolveVideoOutputFile(sourceNode);
+          if (!out) return;
+          sourceFilePath = out.filePath;
+          sourceMimeType = out.mimeType;
+        }
+
+        // If node has a non-full crop, rasterize cropped PNG & upload first.
+        // NEVER silently fall back to the uncropped original on export/upload failure!
+        if (!isFullCrop(sourceNode.crop)) {
+          const decoded = await resolveNodeImageSource(sourceNode);
+          if (!decoded) {
+            toast.error(messages.whiteboard_error_crop());
+            return;
+          }
+          try {
+            const exported = await rasterizeCropToPng(decoded, sourceNode.crop);
+            const uploaded = await boardClient.uploadGroupFile(
+              groupId,
+              exported.blob,
+              `${sourceNode.title || "crop"}-cropped.png`
+            );
+            sourceFilePath = uploaded.path;
+            sourceBlob = exported.blob;
+          } catch {
+            toast.error(messages.whiteboard_error_crop());
+            return;
+          }
+        }
+
+        // The skeleton card beside the source, owned by this Task
+        if (!placeholderId) {
+          const pos = placeDerivedNode(
+            sourceNode,
+            sourceNode.w,
+            sourceNode.h,
+            engine.getDocument().nodes
+          );
+          seqRef.current += 1;
+          placeholderId = createWhiteboardId("n", nowMs, seqRef.current);
+          const placeholder: WhiteboardNode = {
+            id: placeholderId,
+            kind: "image",
+            title: `${sourceNode.title || messages.whiteboard_default_title()} · ${actionLabel}`,
+            x: pos.x,
+            y: pos.y,
+            w: sourceNode.w,
+            h: sourceNode.h,
+            natural_w: sourceNode.natural_w,
+            natural_h: sourceNode.natural_h,
+            z_index: nextZIndex(engine.getDocument().nodes),
+            locked: false,
+            asset: { file_path: "", mime_type: "image/png" },
+            crop: { ...FULL_CROP },
+            lineage: {
+              parent_node_id: sourceNode.id,
+              source_task_id: conversationId,
+              action,
+              prompt: prompt ?? null,
+            },
+            pending_task: pendingTask,
+            updated_at_ms: nowMs,
+          };
+          engine.addNode(placeholder, nowMs, true);
+          const reducedMotion = isReducedMotionEnabled();
+          engine.startNodeBirthAnimation(
+            placeholderId,
+            sourceNode,
+            nowMs,
+            reducedMotion
+          );
+          engine.ensurePairInView(sourceNode, placeholder, nowMs, reducedMotion);
+        } else {
+          engine.updateNode(
+            placeholderId,
+            (n) => ({
+              ...n,
+              lineage: { ...n.lineage, source_task_id: conversationId },
+              pending_task: pendingTask,
+            }),
+            nowMs,
+            false
+          );
+        }
+
+        if (isImageOpAction(action)) {
+          void runImageOp(
+            placeholderId,
+            clientReqId,
+            action,
+            sourceNode,
+            sourceFilePath
+          );
+          return;
+        }
+
+        // Quick edit / Split layers: a message into this Task, answered in its stream
+        dispatchingRef.current.add(placeholderId);
+        const blob =
+          sourceBlob ??
+          lodCache.getBlob(sourceFilePath) ??
+          (await boardClient.fetchGroupFileBlob(groupId, sourceFilePath));
+        const channel = taskWatcher.getChannel();
+        if (!blob || !channel) throw new Error(messages.whiteboard_status_failed());
+        const bytes = new Uint8Array(await blob.arrayBuffer());
+        const isVideoSource = sourceNode.kind === "video";
+        const ext = isVideoSource
+          ? sourceMimeType === "video/quicktime"
+            ? "mov"
+            : sourceMimeType === "video/x-m4v"
+              ? "m4v"
+              : sourceMimeType === "video/webm"
+                ? "webm"
+                : "mp4"
+          : blob.type === "image/jpeg"
+            ? "jpg"
+            : blob.type === "image/webp"
+              ? "webp"
+              : "png";
+        const title = sourceNode.title || (isVideoSource ? "Video" : "Image");
+        await channel.send(
+          buildWhiteboardEditMessage({
+            action: action === "split_layers" ? "split_layers" : "quick_edit",
+            prompt,
+            boardId,
+            placeholderNodeId: placeholderId,
+            sourceNodeId: sourceNode.id,
+            sourceFilePath,
+            sourceTitle: title,
+            kind: sourceNode.kind,
+          }),
+          {
+            consumeDraft: false,
+            files: [
+              {
+                bytes,
+                name: `${title.replace(/[\\/:*?"<>|]+/g, "_")}.${ext}`,
+                size: bytes.byteLength,
+              },
+            ],
+          }
+        );
+        taskWatcher.recheck();
+      } catch {
+        const msg = messages.whiteboard_status_failed();
+        if (placeholderId) {
+          dispatchingRef.current.delete(placeholderId);
+          failPlaceholder({ nodeId: placeholderId, taskId: clientReqId, error: msg });
+        }
+        toast.error(msg);
+      } finally {
+        setBusyAction(false);
+      }
+    },
+    [
+      boardClient,
+      boardId,
+      conversationId,
+      engine,
+      failPlaceholder,
+      groupId,
+      lodCache,
+      messages,
+      resolveNodeImageSource,
+      resolveVideoOutputFile,
+      runImageOp,
+      taskWatcher,
+    ]
+  );
+
+  // Download and Send run one at a time: a double click is one action
+  const outputBusyRef = useRef(false);
+  const handleDownload = useCallback(async () => {
+    const selected = engine.getSelectedNodes();
+    if (selected.length === 0 || outputBusyRef.current) return;
+    outputBusyRef.current = true;
+    setBusyAction(true);
+    try {
+      for (const node of selected) {
+        if (node.kind === "video") {
+          const out = await resolveVideoOutputFile(node);
+          if (!out) continue;
+          const blob =
+            lodCache.getBlob(out.filePath) ??
+            (await boardClient.fetchGroupFileBlob(groupId, out.filePath));
+          if (blob) {
+            const ext =
+              out.mimeType === "video/quicktime"
+                ? "mov"
+                : out.mimeType === "video/x-m4v"
+                  ? "m4v"
+                  : out.mimeType === "video/webm"
+                    ? "webm"
+                    : "mp4";
+            triggerBrowserDownload(blob, `${node.title || "whiteboard-video"}.${ext}`);
+          }
+          continue;
+        }
+        if (node.kind === "image" && !isFullCrop(node.crop)) {
+          try {
+            const decoded = await resolveNodeImageSource(node);
+            if (!decoded) {
+              toast.error(messages.whiteboard_error_crop());
+              continue;
+            }
+            const exported = await rasterizeCropToPng(decoded, node.crop);
+            triggerBrowserDownload(
+              exported.blob,
+              `${node.title || "whiteboard-crop"}.png`
+            );
+          } catch {
+            toast.error(messages.whiteboard_error_crop());
+          }
+          continue;
+        }
+        const key = node.asset.file_path || node.id;
+        const blob =
+          lodCache.getBlob(key) ??
+          (await boardClient.fetchGroupFileBlob(groupId, node.asset.file_path));
+        if (blob) {
+          const ext = node.asset.mime_type === "image/jpeg" ? "jpg" : "png";
+          triggerBrowserDownload(blob, `${node.title || "whiteboard-image"}.${ext}`);
+        }
+      }
+    } finally {
+      outputBusyRef.current = false;
+      setBusyAction(false);
+    }
+  }, [
+    boardClient,
+    engine,
+    groupId,
+    lodCache,
+    messages,
+    resolveNodeImageSource,
+    resolveVideoOutputFile,
+  ]);
+
+  const handleSendToChat = useCallback(async () => {
+    const selected = engine.getSelectedNodes();
+    if (selected.length === 0 || !stageSelection || outputBusyRef.current) return;
+    outputBusyRef.current = true;
+    setBusyAction(true);
+    try {
+      let stagedCount = 0;
+      for (const node of selected) {
+        let picture:
+          | { bytes: Uint8Array; type: "image/png" | "image/jpeg" | "image/webp" }
+          | undefined;
+        let thumbnail: string | undefined;
+
+        let resolvedFilePath = node.asset.file_path;
+        let resolvedDurationMs = node.video?.duration_ms;
+
+        if (node.kind === "video") {
+          const out = await resolveVideoOutputFile(node);
+          if (!out) continue;
+          resolvedFilePath = out.filePath;
+          resolvedDurationMs = out.durationMs;
+          const posterPath = node.video?.poster_path;
+          if (posterPath) {
+            const posterBlob =
+              lodCache.getBlob(posterPath) ??
+              (await boardClient.fetchGroupFileBlob(groupId, posterPath));
+            if (posterBlob) {
+              const decodedPoster = await decodeBlobToImage(posterBlob);
+              thumbnail = createThumbnailDataUrl(decodedPoster, FULL_CROP, 48);
+              const bytes = new Uint8Array(await posterBlob.arrayBuffer());
+              picture = { bytes, type: "image/png" };
+            }
+          }
+        } else {
+          const decoded = await resolveNodeImageSource(node);
+          if (!isFullCrop(node.crop) && decoded) {
+            const exported = await rasterizeCropToPng(decoded, node.crop);
+            picture = { bytes: exported.bytes, type: "image/png" };
+            thumbnail = createThumbnailDataUrl(decoded, node.crop, 48);
+          } else {
+            const key = node.asset.file_path || node.id;
+            const blob =
+              lodCache.getBlob(key) ??
+              (await boardClient.fetchGroupFileBlob(groupId, node.asset.file_path));
+            if (blob) {
+              const bytes = new Uint8Array(await blob.arrayBuffer());
+              const mime =
+                node.asset.mime_type === "image/jpeg" ||
+                node.asset.mime_type === "image/webp"
+                  ? node.asset.mime_type
+                  : "image/png";
+              picture = { bytes, type: mime };
+            }
+            thumbnail = createThumbnailDataUrl(decoded, node.crop, 48);
+          }
+        }
+
+        const ok = stageSelection(conversationId, {
+          note: node.title || (node.kind === "video" ? "Video" : "Image"),
+          picture,
+          thumbnail,
+          about: {
+            kind: "whiteboard",
+            boardId,
+            boardTitle,
+            nodeId: node.id,
+            nodeKind: node.kind,
+            title: node.title || (node.kind === "video" ? "Video" : "Image"),
+            filePath: resolvedFilePath,
+            naturalWidth: node.natural_w,
+            naturalHeight: node.natural_h,
+            crop: { ...node.crop },
+            ...(node.kind === "video" && resolvedDurationMs !== undefined
+              ? { durationMs: resolvedDurationMs }
+              : {}),
+          },
+        });
+        if (ok) stagedCount += 1;
+      }
+
+      if (stagedCount === 0) {
+        toast.warning(messages.chat_attachments_over());
+      }
+    } finally {
+      outputBusyRef.current = false;
+      setBusyAction(false);
+    }
+  }, [
+    boardClient,
+    boardId,
+    boardTitle,
+    conversationId,
+    engine,
+    groupId,
+    lodCache,
+    messages,
+    resolveNodeImageSource,
+    resolveVideoOutputFile,
+    stageSelection,
+  ]);
+
+  const transcodeAppleImage = useCallback(
+    async (
+      file: File
+    ): Promise<{
+      filePath: string;
+      mimeType: string;
+      naturalW: number;
+      naturalH: number;
+      blob: Blob | null;
+    } | null> => {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const input = {
+        bytes,
+        name: file.name,
+        mediaType: file.type || "image/heic",
+      };
+      try {
+        const localOut =
+          transcodeImageOverride !== undefined
+            ? transcodeImageOverride
+              ? await transcodeImageOverride(input)
+              : null
+            : boardClient.transcodeImage
+              ? await boardClient.transcodeImage(input)
+              : null;
+        if (localOut) {
+          const blob = new Blob([localOut.bytes as Uint8Array<ArrayBuffer>], {
+            type: localOut.mediaType || "image/jpeg",
+          });
+          const name = localOut.name || file.name.replace(/\.[^.]+$/, ".jpg");
+          const uploaded = await boardClient.uploadGroupFile(groupId, blob, name);
+          const dims = await measureImageBlobDimensions(blob);
+          return {
+            filePath: uploaded.path,
+            mimeType: localOut.mediaType || "image/jpeg",
+            naturalW: dims.width,
+            naturalH: dims.height,
+            blob,
+          };
+        }
+      } catch {
+        // Fall through to backend normalizeMedia if available.
+      }
+
+      if (boardClient.normalizeMedia) {
+        try {
+          const normalized = await boardClient.normalizeMedia(
+            workspaceId,
+            boardId,
+            conversationId,
+            file,
+            file.name
+          );
+          const blob = await boardClient
+            .fetchGroupFileBlob(groupId, normalized.file_path)
+            .catch(() => null);
+          return {
+            filePath: normalized.file_path,
+            mimeType: normalized.mime_type || "image/jpeg",
+            naturalW: normalized.natural_w,
+            naturalH: normalized.natural_h,
+            blob,
+          };
+        } catch {
+          // Surface unsupported/normalize error below.
+        }
+      }
+
+      toast.error(messages.chat_heic_unsupported_browser());
+      return null;
+    },
+    [
+      boardClient,
+      boardId,
+      conversationId,
+      groupId,
+      messages,
+      transcodeImageOverride,
+      workspaceId,
+    ]
+  );
+
+  // Shared drop & clipboard paste ingestion: instant pure Skeleton -> 180ms reveal
+  const ingestFilesAtWorld = useCallback(
+    async (files: File[], cursorWorld: { x: number; y: number }) => {
+      if (!boardReadyRef.current || files.length === 0) return;
+
+      const validEntries: Array<{
+        file: File;
+        classification: "image" | "transcode-image" | "video";
+      }> = [];
+      let unsupportedSeen = false;
+
+      for (const file of files) {
+        const classification = classifyWhiteboardFile(file);
+        if (classification === "unsupported") {
+          unsupportedSeen = true;
+          continue;
+        }
+        validEntries.push({ file, classification });
+      }
+
+      if (unsupportedSeen) {
+        toast.error(messages.whiteboard_error_unsupported_format());
+      }
+      if (validEntries.length === 0) return;
+
+      const placeholderSizes = validEntries.map((entry) =>
+        entry.classification === "video" ? { w: 320, h: 180 } : { w: 280, h: 210 }
+      );
+      const positions = placeDroppedBatch(
+        cursorWorld,
+        placeholderSizes,
+        engine.getDocument().nodes
+      );
+      const nowMs = uiClock.now();
+      const jobs: Array<{
+        file: File;
+        classification: "image" | "transcode-image" | "video";
+        nodeId: string;
+        taskId: string;
+      }> = [];
+
+      for (let i = 0; i < validEntries.length; i += 1) {
+        const entry = validEntries[i]!;
+        const pos = positions[i]!;
+        const size = placeholderSizes[i]!;
+        seqRef.current += 1;
+        const nodeId = createWhiteboardId("n", nowMs, seqRef.current);
+        const taskId = `wb-drop-${nowMs.toString(36)}-${String(seqRef.current).padStart(4, "0")}`;
+        jobs.push({
+          file: entry.file,
+          classification: entry.classification,
+          nodeId,
+          taskId,
+        });
+        engine.addNode(
+          {
+            id: nodeId,
+            kind: entry.classification === "video" ? "video" : "image",
+            title:
+              entry.file.name.replace(/\.[^.]+$/, "") ||
+              (entry.classification === "video" ? "Video" : "Image"),
+            x: pos.x,
+            y: pos.y,
+            w: size.w,
+            h: size.h,
+            natural_w: size.w,
+            natural_h: size.h,
+            z_index: nextZIndex(engine.getDocument().nodes),
+            locked: false,
+            asset: { file_path: "", mime_type: entry.file.type || "image/png" },
+            crop: { ...FULL_CROP },
+            lineage: {
+              parent_node_id: null,
+              source_task_id: conversationId,
+              action: null,
+              prompt: null,
+            },
+            pending_task: {
+              task_id: taskId,
+              action: "quick_edit",
+              status: "running",
+              prompt: null,
+              error: null,
+            },
+            updated_at_ms: nowMs,
+          },
+          nowMs,
+          i === validEntries.length - 1
+        );
+      }
+
+      if (jobs.length > 1) {
+        engine.selectNodes(jobs.map((j) => j.nodeId));
+      }
+
+      await Promise.all(
+        jobs.map(async (job) => {
+          const { file, classification, nodeId, taskId } = job;
+          if (classification === "transcode-image") {
+            const transcoded = await transcodeAppleImage(file);
+            if (!transcoded) {
+              failPlaceholder({
+                nodeId,
+                taskId,
+                error: messages.chat_heic_unsupported_browser(),
+              });
+              return;
+            }
+            if (!isStillPending(nodeId, taskId)) return;
+            if (transcoded.blob) {
+              lodCache.registerBlob(transcoded.filePath, transcoded.blob);
+            }
+            const scale = Math.min(
+              1,
+              420 / Math.max(1, transcoded.naturalW, transcoded.naturalH)
+            );
+            const w = Math.max(80, Math.round(transcoded.naturalW * scale));
+            const h = Math.max(80, Math.round(transcoded.naturalH * scale));
+            const doneMs = uiClock.now();
+            engine.completePlaceholderNode(
+              nodeId,
+              (n) => ({
+                ...n,
+                kind: "image",
+                w,
+                h,
+                natural_w: transcoded.naturalW,
+                natural_h: transcoded.naturalH,
+                asset: {
+                  file_path: transcoded.filePath,
+                  mime_type: transcoded.mimeType,
+                  source_conversation_id: conversationId,
+                  source_message_id: null,
+                  source_attachment_index: null,
+                },
+                pending_task: null,
+              }),
+              [],
+              doneMs
+            );
+            engine.startNodeRevealAnimation(nodeId, doneMs, isReducedMotionEnabled());
+            return;
+          }
+
+          if (classification === "video") {
+            try {
+              const uploadFn =
+                boardClient.uploadGroupFileStream ?? boardClient.uploadGroupFile;
+              const uploaded = await uploadFn(groupId, file, file.name);
+              const info = await decodeVideoMetadataAndPoster(file).catch(() => ({
+                width: 1280,
+                height: 720,
+                durationMs: 0,
+                posterBlob: null,
+              }));
+              let posterPath: string | undefined;
+              if (info.posterBlob) {
+                const posterUp = await boardClient.uploadGroupFile(
+                  groupId,
+                  info.posterBlob,
+                  `${file.name.replace(/\.[^.]+$/, "")}-poster.png`
+                );
+                posterPath = posterUp.path;
+                lodCache.registerBlob(posterPath, info.posterBlob);
+              }
+              if (!isStillPending(nodeId, taskId)) return;
+              lodCache.registerBlob(uploaded.path, file);
+              const scale = Math.min(1, 480 / Math.max(1, info.width, info.height));
+              const w = Math.max(160, Math.round(info.width * scale));
+              const h = Math.max(90, Math.round(info.height * scale));
+              const doneMs = uiClock.now();
+              engine.completePlaceholderNode(
+                nodeId,
+                (n) => ({
+                  ...n,
+                  kind: "video",
+                  w,
+                  h,
+                  natural_w: info.width,
+                  natural_h: info.height,
+                  asset: {
+                    file_path: uploaded.path,
+                    mime_type: inferVideoMimeType(file.name, file.type),
+                    source_conversation_id: conversationId,
+                    source_message_id: null,
+                    source_attachment_index: null,
+                  },
+                  video: {
+                    duration_ms: info.durationMs,
+                    ...(posterPath ? { poster_path: posterPath } : {}),
+                    muted: false,
+                    playback_rate: 1,
+                    loop: true,
+                  },
+                  pending_task: null,
+                }),
+                [],
+                doneMs
+              );
+              engine.startNodeRevealAnimation(nodeId, doneMs, isReducedMotionEnabled());
+            } catch {
+              toast.error(messages.whiteboard_video_error_decode());
+              failPlaceholder({
+                nodeId,
+                taskId,
+                error: messages.whiteboard_video_error_decode(),
+              });
+            }
+            return;
+          }
+
+          // Standard image
+          try {
+            const uploaded = await boardClient.uploadGroupFile(
+              groupId,
+              file,
+              file.name
+            );
+            const dims = await measureImageBlobDimensions(file);
+            if (!isStillPending(nodeId, taskId)) return;
+            lodCache.registerBlob(uploaded.path, file);
+            const scale = Math.min(1, 420 / Math.max(1, dims.width, dims.height));
+            const w = Math.max(80, Math.round(dims.width * scale));
+            const h = Math.max(80, Math.round(dims.height * scale));
+            const doneMs = uiClock.now();
+            engine.completePlaceholderNode(
+              nodeId,
+              (n) => ({
+                ...n,
+                kind: "image",
+                w,
+                h,
+                natural_w: dims.width,
+                natural_h: dims.height,
+                asset: {
+                  file_path: uploaded.path,
+                  mime_type: file.type || "image/png",
+                  source_conversation_id: conversationId,
+                  source_message_id: null,
+                  source_attachment_index: null,
+                },
+                pending_task: null,
+              }),
+              [],
+              doneMs
+            );
+            engine.startNodeRevealAnimation(nodeId, doneMs, isReducedMotionEnabled());
+          } catch {
+            toast.error(messages.whiteboard_error_pin());
+            failPlaceholder({
+              nodeId,
+              taskId,
+              error: messages.whiteboard_error_pin(),
+            });
+          }
+        })
+      );
+    },
+    [
+      boardClient,
+      conversationId,
+      engine,
+      failPlaceholder,
+      groupId,
+      isStillPending,
+      lodCache,
+      messages,
+      transcodeAppleImage,
+    ]
+  );
+
+  // Clipboard paste (⌘V / Ctrl+V) drops pasted image/video files at viewport center
+  useEffect(() => {
+    if (!isActive || !boardReady) return undefined;
+    const onPaste = (e: ClipboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      const activeEl = document.activeElement;
+      if (
+        activeEl &&
+        activeEl !== document.body &&
+        activeEl !== document.documentElement &&
+        !panelRef.current?.contains(activeEl)
+      ) {
+        return;
+      }
+      const files: File[] = [...(e.clipboardData?.files ?? [])];
+      if (files.length === 0 && e.clipboardData?.items) {
+        for (const item of e.clipboardData.items) {
+          if (item.kind === "file") {
+            const f = item.getAsFile();
+            if (f) files.push(f);
+          }
+        }
+      }
+      if (files.length === 0) return;
+      e.preventDefault();
+      const centerWorld = screenToWorld(
+        engine.getCamera(),
+        viewportSizeRef.current.w * 0.5,
+        viewportSizeRef.current.h * 0.5
+      );
+      void ingestFilesAtWorld(files, centerWorld);
+    };
+    window.addEventListener("paste", onPaste);
+    return () => window.removeEventListener("paste", onPaste);
+  }, [boardReady, engine, ingestFilesAtWorld, isActive]);
+
+  // Drag-and-drop OS images/videos (incl. Apple HEIC/HEIF/TIFF & MOV/M4V) + in-app chat media
+  const handleDragEnter = useCallback((e: DragEvent<HTMLDivElement>) => {
+    if (!hasWhiteboardDropPayload(e.dataTransfer)) return;
+    e.preventDefault();
+    dragDepthRef.current += 1;
+    setIsDragOver(true);
+  }, []);
+
+  const handleDragOver = useCallback((e: DragEvent<HTMLDivElement>) => {
+    if (!hasWhiteboardDropPayload(e.dataTransfer)) return;
+    e.preventDefault();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+  }, []);
+
+  const handleDragLeave = useCallback((e: DragEvent<HTMLDivElement>) => {
+    if (!hasWhiteboardDropPayload(e.dataTransfer)) return;
+    e.preventDefault();
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) {
+      setIsDragOver(false);
+    }
+  }, []);
+
+  const handleDrop = useCallback(
+    async (e: DragEvent<HTMLDivElement>) => {
+      e.preventDefault();
+      dragDepthRef.current = 0;
+      setIsDragOver(false);
+      if (!boardReadyRef.current) return;
+
+      const rect = containerRef.current?.getBoundingClientRect();
+      const screenX = rect ? e.clientX - rect.left : viewportSizeRef.current.w * 0.5;
+      const screenY = rect ? e.clientY - rect.top : viewportSizeRef.current.h * 0.5;
+      const cursorWorld = screenToWorld(engine.getCamera(), screenX, screenY);
+
+      // 1. In-app chat media drag (`application/x-comma-whiteboard-media`): instant Skeleton -> pin -> 180ms reveal
+      const chatMedia = parseDraggedChatMedia(e.dataTransfer);
+      if (chatMedia) {
+        const initSize =
+          chatMedia.kind === "video" ? { w: 320, h: 180 } : { w: 280, h: 210 };
+        const [initPos] = placeDroppedBatch(
+          cursorWorld,
+          [initSize],
+          engine.getDocument().nodes
+        );
+        const startMs = uiClock.now();
+        seqRef.current += 1;
+        const placeholderId = createWhiteboardId("n", startMs, seqRef.current);
+        const taskId = `wb-drop-${startMs.toString(36)}-${String(seqRef.current).padStart(4, "0")}`;
+        engine.addNode(
+          {
+            id: placeholderId,
+            kind: chatMedia.kind === "video" ? "video" : "image",
+            title:
+              chatMedia.fileName.replace(/\.[^.]+$/, "") ||
+              (chatMedia.kind === "video" ? "Video" : "Image"),
+            x: initPos!.x,
+            y: initPos!.y,
+            w: initSize.w,
+            h: initSize.h,
+            natural_w: initSize.w,
+            natural_h: initSize.h,
+            z_index: nextZIndex(engine.getDocument().nodes),
+            locked: false,
+            asset: { file_path: "", mime_type: chatMedia.mimeType || "image/png" },
+            crop: { ...FULL_CROP },
+            lineage: {
+              parent_node_id: null,
+              source_task_id: conversationId,
+              action: null,
+              prompt: null,
+            },
+            pending_task: {
+              task_id: taskId,
+              action: "quick_edit",
+              status: "running",
+              prompt: null,
+              error: null,
+            },
+            updated_at_ms: startMs,
+          },
+          startMs,
+          true
+        );
+
+        try {
+          const pinned = await boardClient.pinMessageAttachment(
+            groupId,
+            chatMedia.conversationId,
+            chatMedia.messageId,
+            chatMedia.attachmentIndex
+          );
+          const blob = await boardClient.fetchGroupFileBlob(groupId, pinned.path);
+          if (!isStillPending(placeholderId, taskId)) return;
+          const nowMs = uiClock.now();
+          if (chatMedia.kind === "video") {
+            const info = blob
+              ? await decodeVideoMetadataAndPoster(blob).catch(() => ({
+                  width: 1280,
+                  height: 720,
+                  durationMs: 0,
+                  posterBlob: null,
+                }))
+              : { width: 1280, height: 720, durationMs: 0, posterBlob: null };
+            let posterPath: string | undefined;
+            if (info.posterBlob) {
+              const posterUp = await boardClient.uploadGroupFile(
+                groupId,
+                info.posterBlob,
+                `${chatMedia.fileName.replace(/\.[^.]+$/, "")}-poster.png`
+              );
+              posterPath = posterUp.path;
+              lodCache.registerBlob(posterPath, info.posterBlob);
+            }
+            if (!isStillPending(placeholderId, taskId)) return;
+            if (blob) lodCache.registerBlob(pinned.path, blob);
+            const scale = Math.min(1, 480 / Math.max(1, info.width, info.height));
+            const w = Math.max(160, Math.round(info.width * scale));
+            const h = Math.max(90, Math.round(info.height * scale));
+            engine.completePlaceholderNode(
+              placeholderId,
+              (n) => ({
+                ...n,
+                kind: "video",
+                w,
+                h,
+                natural_w: info.width,
+                natural_h: info.height,
+                asset: {
+                  file_path: pinned.path,
+                  mime_type: inferVideoMimeType(chatMedia.fileName, chatMedia.mimeType),
+                  source_conversation_id: chatMedia.conversationId,
+                  source_message_id: chatMedia.messageId,
+                  source_attachment_index: chatMedia.attachmentIndex,
+                },
+                video: {
+                  duration_ms: info.durationMs,
+                  ...(posterPath ? { poster_path: posterPath } : {}),
+                  muted: false,
+                  playback_rate: 1,
+                  loop: true,
+                },
+                pending_task: null,
+              }),
+              [],
+              nowMs
+            );
+            engine.startNodeRevealAnimation(
+              placeholderId,
+              nowMs,
+              isReducedMotionEnabled()
+            );
+          } else {
+            const dims = blob
+              ? await measureImageBlobDimensions(blob)
+              : { width: 1024, height: 1024 };
+            if (!isStillPending(placeholderId, taskId)) return;
+            if (blob) lodCache.registerBlob(pinned.path, blob);
+            const scale = Math.min(1, 420 / Math.max(1, dims.width, dims.height));
+            const w = Math.max(80, Math.round(dims.width * scale));
+            const h = Math.max(80, Math.round(dims.height * scale));
+            engine.completePlaceholderNode(
+              placeholderId,
+              (n) => ({
+                ...n,
+                kind: "image",
+                w,
+                h,
+                natural_w: dims.width,
+                natural_h: dims.height,
+                asset: {
+                  file_path: pinned.path,
+                  mime_type: chatMedia.mimeType || blob?.type || "image/png",
+                  source_conversation_id: chatMedia.conversationId,
+                  source_message_id: chatMedia.messageId,
+                  source_attachment_index: chatMedia.attachmentIndex,
+                },
+                pending_task: null,
+              }),
+              [],
+              nowMs
+            );
+            engine.startNodeRevealAnimation(
+              placeholderId,
+              nowMs,
+              isReducedMotionEnabled()
+            );
+          }
+        } catch {
+          toast.error(messages.whiteboard_error_pin());
+          failPlaceholder({
+            nodeId: placeholderId,
+            taskId,
+            error: messages.whiteboard_error_pin(),
+          });
+        }
+        return;
+      }
+
+      // 2. OS file drop (images, Apple HEIC/HEIF/TIFF, MP4/WebM/MOV/M4V)
+      const files = [...(e.dataTransfer?.files ?? [])];
+      await ingestFilesAtWorld(files, cursorWorld);
+    },
+    [
+      boardClient,
+      conversationId,
+      engine,
+      failPlaceholder,
+      groupId,
+      ingestFilesAtWorld,
+      isStillPending,
+      lodCache,
+      messages,
+    ]
+  );
+
+  // Camera controls of the zoom HUD (all go through the analytical spring)
+  const handleZoomTo = useCallback(
+    (zoom: number) => {
+      const c = engine.getCamera();
+      const vp = viewportSizeRef.current;
+      const z = clampZoom(zoom);
+      const centerX = vp.w * 0.5;
+      const centerY = vp.h * 0.5;
+      const wx = (centerX - c.x) / c.zoom;
+      const wy = (centerY - c.y) / c.zoom;
+      engine.startCameraSpringTo(
+        { x: centerX - wx * z, y: centerY - wy * z, zoom: z },
+        uiClock.now()
+      );
+    },
+    [engine]
+  );
+
+  const handleFitView = useCallback(() => {
+    const nodes = engine.getDocument().nodes;
+    if (nodes.length === 0) {
+      engine.startCameraSpringTo({ x: 0, y: 0, zoom: 1 }, uiClock.now());
+      return;
+    }
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (const n of nodes) {
+      minX = Math.min(minX, n.x);
+      minY = Math.min(minY, n.y);
+      maxX = Math.max(maxX, n.x + n.w);
+      maxY = Math.max(maxY, n.y + n.h);
+    }
+    const vp = viewportSizeRef.current;
+    const fit = computeFitCamera(
+      { x: minX, y: minY, w: maxX - minX, h: maxY - minY },
+      vp.w,
+      vp.h
+    );
+    engine.startCameraSpringTo(fit, uiClock.now());
+  }, [engine]);
+
+  // Item navigation of the dock: reading order, thumbnails from the LOD cache
+  const thumbUrlsRef = useRef<Map<string, { blob: Blob; url: string }>>(new Map());
+  useEffect(
+    () => () => {
+      for (const entry of thumbUrlsRef.current.values()) URL.revokeObjectURL(entry.url);
+      thumbUrlsRef.current.clear();
+    },
+    []
+  );
+  const thumbFor = useCallback(
+    (node: WhiteboardNode): string | null => {
+      const key =
+        (node.kind === "video" && node.video?.poster_path) ||
+        node.asset.file_path ||
+        node.id;
+      const blob = lodCache.getBlob(key);
+      if (!blob) return null;
+      const cached = thumbUrlsRef.current.get(key);
+      if (cached && cached.blob === blob) return cached.url;
+      if (cached) URL.revokeObjectURL(cached.url);
+      const url = URL.createObjectURL(blob);
+      thumbUrlsRef.current.set(key, { blob, url });
+      return url;
+    },
+    [lodCache]
+  );
+  const navNodesRef = useRef<WhiteboardNode[]>([]);
+  const focusNodeAt = useCallback(
+    (index: number) => {
+      const node = navNodesRef.current[index];
+      if (!node) return;
+      engine.selectNodes([node.id]);
+      const vp = viewportSizeRef.current;
+      engine.startCameraSpringTo(
+        computeFitCamera(
+          { x: node.x, y: node.y, w: node.w, h: node.h },
+          vp.w,
+          vp.h,
+          120,
+          1.25
+        ),
+        uiClock.now()
+      );
+    },
+    [engine]
+  );
+
+  const modKey = useMemo(
+    () => (detectAppKeybindingPlatform() === "macos" ? "⌘" : "Ctrl"),
+    []
+  );
+
+  // Derived UI state (only recalculated on discrete committed state changes)
+  void uiVersion;
+  const selectedNodes = engine.getSelectedNodes();
+  const selBounds = engine.getSelectionBounds();
+  const cam = engine.getCamera();
+  const mode = engine.getMode();
+  const cropSession = engine.getCropSession();
+  const zoomPercent = Math.round(cam.zoom * 100);
+  const canvasSettings = engine.getCanvasSettings();
+  const canvasBg = resolveCanvasBackground(canvasSettings.background, theme);
+  const canvasIsDark = isDarkCanvasBackground(canvasBg);
+  const singleSelected = selectedNodes.length === 1 ? selectedNodes[0] : undefined;
+  const singleSelectedVideo =
+    singleSelected?.kind === "video" && singleSelected.pending_task === null
+      ? singleSelected
+      : undefined;
+  const singleSelectedVideoId = singleSelectedVideo?.id ?? null;
+  const selVideoMeta = singleSelectedVideo?.video;
+  const selRange = effectiveVideoRange(selVideoMeta);
+  const selMuted = Boolean(selVideoMeta?.muted);
+  const selRate = selVideoMeta?.playback_rate ?? 1;
+  // The selected video's node is the only source of its mute, speed and range:
+  // after any change (a click, Undo/Redo, a split, a reset) the player follows it
+  // and the playhead is kept inside the range
+  const syncedVideoIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    const sameVideo = syncedVideoIdRef.current === singleSelectedVideoId;
+    syncedVideoIdRef.current = singleSelectedVideoId;
+    if (!singleSelectedVideoId) return;
+    const el = videoElsRef.current.get(singleSelectedVideoId)?.video;
+    if (el) {
+      el.muted = selMuted;
+      el.playbackRate = selRate;
+    }
+    const curMs = el
+      ? Math.round(el.currentTime * 1000)
+      : sameVideo
+        ? videoTimeMsRef.current
+        : selRange.startMs;
+    const clamped = Math.max(selRange.startMs, Math.min(selRange.endMs, curMs));
+    if (el && clamped !== curMs) seekVideoCoalesced(el, clamped);
+    setVideoTimeMs(clamped);
+    renderer.requestDraw();
+  }, [
+    renderer,
+    selMuted,
+    selRange.endMs,
+    selRange.startMs,
+    selRate,
+    singleSelectedVideoId,
+  ]);
+  // Only the selected video plays: selecting anything else pauses it
+  useEffect(() => {
+    const playing = playingVideoIdRef.current;
+    if (playing && playing !== singleSelectedVideoId) stopVideoPlayback(playing);
+  }, [singleSelectedVideoId, stopVideoPlayback]);
+  // An open editor shows the selected video in the same render the selection
+  // changes, so switching videos never reads as a close and a reopen
+  const cardPlayerNode = cardPlayerId
+    ? docSnapshot.nodes.find((n) => n.id === cardPlayerId && n.kind === "video")
+    : undefined;
+  const editorNode =
+    videoEditorId && singleSelectedVideo ? singleSelectedVideo : undefined;
+  // Entering the editor frames its video above the bar; leaving restores the
+  // view unless the user moved the camera, or a split or delete reframed it
+  const editorNodeId = editorNode?.id ?? null;
+  useEffect(() => {
+    const session = editorCameraRef.current;
+    const prevId = session.shownId;
+    if (prevId === editorNodeId) return;
+    session.shownId = editorNodeId;
+    const reducedMotion = isReducedMotionEnabled();
+    const nowMs = uiClock.now();
+    if (!editorNodeId) {
+      const { before, focus, reframed } = session;
+      const stillThere = engine.getDocument().nodes.some((n) => n.id === prevId);
+      if (
+        before &&
+        focus &&
+        !reframed &&
+        stillThere &&
+        engine.isCameraHeadingTo(focus)
+      ) {
+        engine.glideCameraTo(before, nowMs, reducedMotion);
+      }
+      editorCameraRef.current = {
+        shownId: null,
+        before: null,
+        focus: null,
+        reframed: false,
+        skipFocusId: null,
+      };
+      return;
+    }
+    if (!prevId) {
+      session.before = engine.getCamera();
+      session.reframed = false;
+    } else if (session.focus && !engine.isCameraHeadingTo(session.focus)) {
+      // The user moved the camera while editing the previous video
+      session.reframed = true;
+    }
+    if (session.skipFocusId === editorNodeId) {
+      session.skipFocusId = null;
+      session.focus = null;
+      return;
+    }
+    const node = engine.getDocument().nodes.find((n) => n.id === editorNodeId);
+    const vp = viewportSizeRef.current;
+    const target = node
+      ? computeVideoEditorFocusCamera(node, vp.w, vp.h, editorBarHeightPx())
+      : null;
+    session.focus = target;
+    if (target) engine.glideCameraTo(target, nowMs, reducedMotion);
+  }, [editorBarHeightPx, editorNodeId, engine]);
+  // The editor follows the selected video; any other selection closes it
+  useEffect(() => {
+    if (videoEditorId && singleSelectedVideoId !== videoEditorId) {
+      setVideoEditorId(singleSelectedVideoId);
+    }
+  }, [singleSelectedVideoId, videoEditorId]);
+  const navNodes = orderNodesForNavigation(docSnapshot.nodes);
+  navNodesRef.current = navNodes;
+  const navItems: ScrubberItem[] = navNodes.map((node) => ({
+    id: node.id,
+    title: node.title || boardTitle,
+    thumb: () => thumbFor(node),
+  }));
+  const focusedNavIndex = singleSelected
+    ? navNodes.findIndex((n) => n.id === singleSelected.id)
+    : -1;
+  const showHistoryInDock = viewportSize.w >= 560;
+  const gridLabel = canvasSettings.show_grid
+    ? messages.whiteboard_grid_hide()
+    : messages.whiteboard_grid_show();
+
+  const hasReadySelection = selectedNodes.some((n) => n.pending_task === null);
+  const toolbarAnchor: FloatingToolbarAnchor | null =
+    boardReady && mode === "idle" && hasReadySelection && selBounds
+      ? {
+          x: selBounds.x * cam.zoom + cam.x,
+          y: selBounds.y * cam.zoom + cam.y,
+          w: selBounds.w * cam.zoom,
+          h: selBounds.h * cam.zoom,
+          viewportW: viewportSize.w,
+          viewportH: viewportSize.h,
+        }
+      : null;
+
+  const runningNodes = docSnapshot.nodes.filter(
+    (n) => n.pending_task?.status === "running"
+  );
+  const failedNodes = docSnapshot.nodes.filter(
+    (n) => n.pending_task?.status === "failed"
+  );
+  const runningStatusLabel = (action: WhiteboardEditAction) => {
+    switch (action) {
+      case "remove_bg":
+        return messages.whiteboard_status_removing_bg();
+      case "upscale":
+        return messages.whiteboard_status_upscaling();
+      case "split_layers":
+        return messages.whiteboard_status_splitting_layers();
+      default:
+        return messages.whiteboard_status_generating();
+    }
+  };
+
+  return (
+    <div
+      ref={panelRef}
+      className="relative size-full min-h-0 min-w-0 overflow-hidden text-primary select-none"
+      style={{ backgroundColor: canvasBg }}
+      data-testid="whiteboard-panel"
+      data-canvas-background={canvasBg}
+      onDragEnter={handleDragEnter}
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={(e) => void handleDrop(e)}
+    >
+      {/* Full-bleed canvas viewport */}
+      <div
+        ref={containerRef}
+        className="absolute inset-0 overflow-hidden"
+        style={{
+          cursor:
+            mode === "pan"
+              ? "grabbing"
+              : engine.isCloningDrag()
+                ? "copy"
+                : engine.getModifiers().spaceKey
+                  ? "grab"
+                  : "default",
+        }}
+      >
+        <canvas
+          ref={canvasRef}
+          className="block size-full touch-none"
+          data-testid="whiteboard-canvas"
+          onPointerDown={(e) => {
+            if (!boardReadyRef.current) return;
+            try {
+              e.currentTarget.setPointerCapture(e.pointerId);
+            } catch {
+              // Synthetic or detached pointer events may not support capture
+            }
+            const rect = e.currentTarget.getBoundingClientRect();
+            engine.handlePointerDown(e.clientX - rect.left, e.clientY - rect.top, {
+              button: e.button,
+              shiftKey: e.shiftKey,
+              altKey: e.altKey,
+              metaOrCtrlKey: e.metaKey || e.ctrlKey,
+              nowMs: uiClock.now(),
+            });
+          }}
+          onPointerMove={(e) => {
+            if (!boardReadyRef.current) return;
+            const rect = e.currentTarget.getBoundingClientRect();
+            engine.handlePointerMove(e.clientX - rect.left, e.clientY - rect.top, {
+              shiftKey: e.shiftKey,
+              altKey: e.altKey,
+              metaOrCtrlKey: e.metaKey || e.ctrlKey,
+              nowMs: uiClock.now(),
+            });
+          }}
+          onPointerUp={(e) => {
+            try {
+              if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                e.currentTarget.releasePointerCapture(e.pointerId);
+              }
+            } catch {
+              // Ignore release errors on synthetic pointers
+            }
+            engine.handlePointerUp(uiClock.now());
+          }}
+          onDoubleClick={() => {
+            // Double-click a video opens its editor (like double-clicking an image to crop)
+            const sel = engine.getSelectedNodes();
+            const node = sel.length === 1 ? sel[0] : undefined;
+            if (node?.kind === "video" && node.pending_task === null) {
+              setVideoEditorId(node.id);
+            }
+          }}
+          onPointerCancel={(e) => {
+            try {
+              if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                e.currentTarget.releasePointerCapture(e.pointerId);
+              }
+            } catch {
+              // Ignore release errors on synthetic pointers
+            }
+            engine.handlePointerCancel();
+          }}
+          onPointerLeave={(e) => {
+            // Onto the card's player still hovers the card
+            const to = e.relatedTarget;
+            if (to instanceof Node && cardPlayerOuterRef.current?.contains(to)) return;
+            engine.clearHover();
+          }}
+        />
+      </div>
+
+      {/* Hover player of a video card, placed on the card by the overlay sync */}
+      <div
+        ref={cardPlayerOuterRef}
+        className="pointer-events-none absolute overflow-hidden"
+        style={{ left: 0, top: 0, visibility: "hidden" }}
+        onPointerLeave={(e) => {
+          const to = e.relatedTarget;
+          if (cardScrubIdRef.current) return;
+          if (to instanceof Node && canvasRef.current?.contains(to)) return;
+          engine.clearHover();
+        }}
+      >
+        {cardPlayerNode ? (
+          <VideoCardPlayer
+            key={cardPlayerNode.id}
+            handleRef={cardPlayerRef}
+            startMs={effectiveVideoRange(cardPlayerNode.video).startMs}
+            endMs={effectiveVideoRange(cardPlayerNode.video).endMs}
+            currentTimeMs={
+              cardPlayerNode.id === singleSelectedVideoId
+                ? videoTimeMs
+                : Math.round(
+                    (videoElsRef.current.get(cardPlayerNode.id)?.video.currentTime ??
+                      0) * 1000
+                  )
+            }
+            isPlaying={playingVideoId === cardPlayerNode.id}
+            muted={Boolean(cardPlayerNode.video?.muted)}
+            onActivate={() => {
+              if (singleSelectedVideoId !== cardPlayerNode.id) {
+                engine.selectNodes([cardPlayerNode.id]);
+              }
+            }}
+            onTogglePlay={() => void handleToggleVideoPlay(cardPlayerNode)}
+            onToggleMute={() => handleToggleVideoMute(cardPlayerNode)}
+            onSeek={(ms) => handleSeekVideoLive(cardPlayerNode, ms)}
+            onSeekEnd={(ms) => void handleScrubVideo(cardPlayerNode, ms)}
+            onScrubbingChange={(scrubbing) => {
+              cardScrubIdRef.current = scrubbing ? cardPlayerNode.id : null;
+              syncOverlaysToEngine(engine);
+            }}
+          />
+        ) : null}
+      </div>
+
+      {/* Empty state: quiet type plus the canvas shortcuts, inked for the canvas tone */}
+      {!loadError && boardReady && docSnapshot.nodes.length === 0 ? (
+        <div
+          className="pointer-events-none absolute inset-0 flex items-center justify-center"
+          data-theme={canvasIsDark ? "Dark mode" : "Light mode"}
+          data-testid="whiteboard-empty-state"
+        >
+          <div className="flex max-w-80 flex-col items-center gap-xl px-xl text-center">
+            <div className="flex flex-col items-center gap-xs">
+              <p className="text-sm font-medium text-primary">
+                {messages.whiteboard_empty_title()}
+              </p>
+              <p className="text-xs text-tertiary">
+                {messages.whiteboard_empty_hint()}
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center justify-center gap-x-lg gap-y-sm text-xs text-secondary">
+              <span className="inline-flex items-center gap-sm">
+                <Keycap>G</Keycap>
+                {gridLabel}
+              </span>
+              <span className="inline-flex items-center gap-sm">
+                <span className="inline-flex gap-xxs">
+                  <Keycap>{modKey}</Keycap>
+                  <Keycap>Z</Keycap>
+                </span>
+                {messages.whiteboard_undo()}
+              </span>
+              <span className="inline-flex items-center gap-sm">
+                <span className="inline-flex gap-xxs">
+                  <Keycap>{modKey}</Keycap>
+                  <Keycap>D</Keycap>
+                </span>
+                {messages.whiteboard_duplicate_node()}
+              </span>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {/* Visually hidden status announcements for pure skeleton cards (no visible pill/text) */}
+      {runningNodes.map((node) => (
+        <output
+          key={`status-${node.id}`}
+          aria-label={runningStatusLabel(node.pending_task!.action)}
+          data-testid={`whiteboard-skeleton-status-${node.id}`}
+          className="sr-only"
+        />
+      ))}
+
+      {/* Failed cards: Retry / Delete in place; nothing else ever sits on a card */}
+      {failedNodes.map((node) => {
+        const origin = taskBadgeOrigin(node, cam, viewportSize);
+        return (
+          <div
+            key={node.id}
+            ref={(el) => {
+              if (el) taskBadgeElsRef.current.set(node.id, el);
+              else taskBadgeElsRef.current.delete(node.id);
+            }}
+            className={cx(
+              "absolute z-10 flex h-7 items-center gap-xxs rounded-lg p-xxs whitespace-nowrap",
+              whiteboardFloatingSurfaceClasses,
+              whiteboardHudShadowClasses
+            )}
+            style={{
+              left: `${origin.left}px`,
+              top: `${origin.top}px`,
+              transform: "translateX(-100%)",
+            }}
+            data-testid={`whiteboard-task-failed-${node.id}`}
+            onPointerDown={(e) => e.stopPropagation()}
+          >
+            {!node.pending_task!.task_id.startsWith("wb-drop-") ? (
+              <Button
+                hierarchy="tertiary-gray"
+                size="small"
+                className="rounded-md text-error-primary"
+                iconLeading={<ArrowsRepeatIcon />}
+                data-testid={`whiteboard-task-retry-${node.id}`}
+                onPress={() =>
+                  void handleEditAction(
+                    node.pending_task!.action,
+                    node.pending_task!.prompt ?? undefined,
+                    node
+                  )
+                }
+              >
+                {messages.whiteboard_retry()}
+              </Button>
+            ) : null}
+            <Tooltip content={messages.whiteboard_delete_node()} placement="top">
+              <Button
+                hierarchy="tertiary-gray"
+                size="small"
+                iconOnly
+                className="rounded-md"
+                iconLeading={<TrashCanIcon />}
+                aria-label={messages.whiteboard_delete_node()}
+                data-testid={`whiteboard-task-delete-${node.id}`}
+                onPress={() => {
+                  engine.selectNodes([node.id]);
+                  engine.deleteSelected(uiClock.now());
+                }}
+              />
+            </Tooltip>
+          </div>
+        );
+      })}
+
+      {/* Breadcrumb (top center): the Task's board, and the selected item; click fits the view */}
+      <BoardBreadcrumb
+        title={boardTitle}
+        nodeTitle={singleSelected ? singleSelected.title || null : null}
+        onFit={handleFitView}
+      />
+
+      {/* Read-only load error (never overwrites remote board on 5xx/timeout) */}
+      {loadError ? (
+        <div
+          className={cx(
+            "pointer-events-auto absolute top-[52px] left-1/2 z-30 flex h-9 max-w-[calc(100%-24px)] -translate-x-1/2 items-center gap-md rounded-xl ps-md pe-xxs",
+            whiteboardFloatingSurfaceClasses,
+            whiteboardRaisedShadowClasses
+          )}
+          role="alert"
+          data-testid="whiteboard-load-error"
+        >
+          <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-error-solid" />
+          <span className="truncate text-sm text-primary">
+            {messages.whiteboard_error_load()}
+          </span>
+          <Button
+            hierarchy="secondary-gray"
+            size="medium"
+            className="rounded-lg"
+            iconLeading={<ArrowsRepeatIcon />}
+            data-testid="whiteboard-load-retry"
+            onPress={() => setLoadAttempt((n) => n + 1)}
+          >
+            {messages.whiteboard_retry()}
+          </Button>
+        </div>
+      ) : null}
+
+      {/* Drop-zone overlay while dragging files or chat media over the canvas */}
+      {isDragOver ? (
+        <div
+          className="pointer-events-none absolute inset-3 z-40 flex items-center justify-center rounded-2xl border-[1.5px] border-dashed border-[#0D99FF] bg-[#0D99FF]/[0.06]"
+          data-testid="whiteboard-drop-overlay"
+        >
+          <div
+            className={cx(
+              "rounded-full px-lg py-sm text-sm font-medium text-primary",
+              whiteboardFloatingSurfaceClasses,
+              whiteboardRaisedShadowClasses
+            )}
+          >
+            {messages.whiteboard_drop_hint()}
+          </div>
+        </div>
+      ) : null}
+
+      {/* Floating selection toolbar (dedicated video toolbar for single video node) */}
+      {toolbarAnchor && singleSelectedVideo ? (
+        <VideoToolbar
+          outerRef={toolbarOuterRef}
+          anchor={toolbarAnchor}
+          isPlaying={playingVideoId === singleSelectedVideo.id}
+          isEditorOpen={editorNode !== undefined}
+          isTrimmed={isVideoTrimmed(singleSelectedVideo.video)}
+          isBusy={busyAction}
+          isExporting={isExportingVideo}
+          onBarWidthChange={(w) => {
+            toolbarWidthRef.current = w;
+          }}
+          onTogglePlay={() => void handleToggleVideoPlay(singleSelectedVideo)}
+          onToggleEditor={() =>
+            setVideoEditorId((cur) => (cur ? null : singleSelectedVideo.id))
+          }
+          onExtractFrame={() => void handleExtractVideoFrame(singleSelectedVideo)}
+          onQuickEdit={(prompt) => void handleEditAction("quick_edit", prompt)}
+          onDownload={() => void handleDownload()}
+          onSendToChat={() => void handleSendToChat()}
+          onDuplicate={() => engine.duplicateSelected(uiClock.now())}
+          onResetTrim={() => handleResetVideoTrim(singleSelectedVideo)}
+          onDelete={() => {
+            stopVideoPlayback(singleSelectedVideo.id);
+            setVideoEditorId(null);
+            engine.deleteSelected(uiClock.now());
+          }}
+        />
+      ) : toolbarAnchor ? (
+        <FloatingToolbar
+          outerRef={toolbarOuterRef}
+          anchor={toolbarAnchor}
+          selectedCount={selectedNodes.length}
+          canCrop={singleSelected !== undefined && singleSelected.pending_task === null}
+          canResetCrop={
+            singleSelected !== undefined &&
+            singleSelected.pending_task === null &&
+            !isFullCrop(singleSelected.crop)
+          }
+          isBusy={busyAction}
+          onBarWidthChange={(w) => {
+            toolbarWidthRef.current = w;
+          }}
+          onEditAction={(action, prompt) => void handleEditAction(action, prompt)}
+          onStartCrop={() => engine.enterCropMode()}
+          onResetCrop={() => {
+            if (!singleSelected) return;
+            engine.updateNode(
+              singleSelected.id,
+              (n) => ({ ...n, crop: { ...FULL_CROP } }),
+              uiClock.now(),
+              true
+            );
+          }}
+          onDuplicate={() => engine.duplicateSelected(uiClock.now())}
+          onDelete={() => engine.deleteSelected(uiClock.now())}
+          onDownload={() => void handleDownload()}
+          onSendToChat={() => void handleSendToChat()}
+        />
+      ) : null}
+
+      {/* Bottom Video Editor Bar: takes the Canvas Dock's place while open */}
+      {editorNode ? (
+        <VideoEditorBar
+          handleRef={videoEditorBarRef}
+          title={editorNode.title || "Video"}
+          barWidth={videoEditorBarWidth(viewportSize.w)}
+          durationMs={editorNode.video?.duration_ms ?? 0}
+          startMs={effectiveVideoRange(editorNode.video).startMs}
+          endMs={effectiveVideoRange(editorNode.video).endMs}
+          currentTimeMs={videoTimeMs}
+          isPlaying={playingVideoId === editorNode.id}
+          muted={Boolean(editorNode.video?.muted)}
+          loop={editorNode.video?.loop !== false}
+          playbackRate={editorNode.video?.playback_rate ?? 1}
+          canUndo={engine.canUndo()}
+          canRedo={engine.canRedo()}
+          canSplit={canSplitVideoAt(editorNode.video, videoTimeMs)}
+          isTrimmed={isVideoTrimmed(editorNode.video)}
+          isBusy={busyAction}
+          filmstripFrames={filmstripFrames}
+          posterUrl={thumbFor(editorNode)}
+          onTogglePlay={() => void handleToggleVideoPlay(editorNode)}
+          onSeek={(ms) => handleSeekVideoLive(editorNode, ms)}
+          onSeekEnd={(ms) => setVideoTimeMs(ms)}
+          onTrimDragStart={() => stopVideoPlayback(editorNode.id)}
+          onCommitTrim={(s, e) => handleCommitVideoTrim(editorNode, s, e)}
+          onSplit={() => void handleSplitVideo(editorNode)}
+          onResetTrim={() => handleResetVideoTrim(editorNode)}
+          onUndo={() => engine.undo(uiClock.now())}
+          onRedo={() => engine.redo(uiClock.now())}
+          onSetSpeed={(rate) => handleSetVideoSpeed(editorNode, rate)}
+          onToggleLoop={() => handleToggleVideoLoop(editorNode)}
+          onToggleMute={() => handleToggleVideoMute(editorNode)}
+          onClose={() => setVideoEditorId(null)}
+        />
+      ) : null}
+
+      {/* Crop mode confirm / cancel */}
+      {cropSession ? (
+        <div
+          className={cx(
+            "pointer-events-auto absolute bottom-[66px] left-1/2 z-30 flex h-9 -translate-x-1/2 items-center gap-xxs rounded-xl p-xxs",
+            whiteboardFloatingSurfaceClasses,
+            whiteboardRaisedShadowClasses
+          )}
+          data-testid="whiteboard-crop-bar"
+          onPointerDown={(e) => e.stopPropagation()}
+        >
+          <Button
+            hierarchy="tertiary-gray"
+            size="normal"
+            className="rounded-lg"
+            data-testid="whiteboard-crop-cancel"
+            onPress={() => engine.cancelCrop()}
+          >
+            {messages.whiteboard_crop_cancel()}
+          </Button>
+          <Button
+            hierarchy="primary-gray"
+            size="normal"
+            className="rounded-lg"
+            data-testid="whiteboard-crop-confirm"
+            onPress={() => engine.commitCrop(uiClock.now())}
+          >
+            {messages.whiteboard_crop_apply()}
+          </Button>
+        </div>
+      ) : null}
+
+      {/* Canvas dock (bottom center): items, fit, history, grid, background, zoom */}
+      {editorNode ? null : (
+        <CanvasDock>
+          {navItems.length > 0 ? (
+            <CanvasDockNavigator
+              items={navItems}
+              focusedIndex={focusedNavIndex}
+              label={boardTitle}
+              onFocusIndex={focusNodeAt}
+            />
+          ) : null}
+          <HudIconButton
+            label={messages.whiteboard_fit_view()}
+            icon={<FullScreenIcon />}
+            testId="whiteboard-fit-view"
+            onPress={handleFitView}
+          />
+          <HudDivider />
+          {showHistoryInDock ? (
+            <>
+              <HudIconButton
+                label={messages.whiteboard_undo()}
+                icon={<ArrowUndoIcon />}
+                shortcut={[modKey, "Z"]}
+                isDisabled={!engine.canUndo()}
+                testId="whiteboard-undo"
+                onPress={() => engine.undo(uiClock.now())}
+              />
+              <HudIconButton
+                label={messages.whiteboard_redo()}
+                icon={<ArrowRedoIcon />}
+                shortcut={[modKey, "⇧", "Z"]}
+                isDisabled={!engine.canRedo()}
+                testId="whiteboard-redo"
+                onPress={() => engine.redo(uiClock.now())}
+              />
+            </>
+          ) : null}
+          <HudIconButton
+            label={gridLabel}
+            icon={<DotGridIcon />}
+            shortcut="G"
+            active={canvasSettings.show_grid}
+            testId="whiteboard-grid-toggle"
+            onPress={() => engine.setShowGrid(!canvasSettings.show_grid, uiClock.now())}
+          />
+          <CanvasBackgroundPicker
+            background={canvasSettings.background}
+            theme={theme}
+            onChange={(bg) => engine.setCanvasBackground(bg, uiClock.now())}
+            onPreview={(bg) => engine.previewCanvasBackground(bg)}
+          />
+          <HudDivider />
+          <ZoomMenuButton
+            zoomPercent={zoomPercent}
+            labelRef={zoomLabelRef}
+            onZoomIn={() => handleZoomTo(nextZoomStop(engine.getCamera().zoom, 1))}
+            onZoomOut={() => handleZoomTo(nextZoomStop(engine.getCamera().zoom, -1))}
+            onZoomReset={() => handleZoomTo(1)}
+            onFit={handleFitView}
+          />
+        </CanvasDock>
+      )}
+    </div>
+  );
+}

@@ -51,32 +51,82 @@ pub fn station_hosted_id(station : String, thread : String) -> String {
   "station:" + station + ":" + thread
 }
 
-/// What `/v1/comma/stations/me` says this endpoint is bound with: the relays and which way goes first.
+/// Who the account is to its stations (`meSchema`'s `user`).
+#derive(Eq)
+pub struct StationsUser {
+  pub id : String
+  pub email : String
+  pub name : String
+}
+
+/// A workspace whose stations the account may see, and its role in it (`meSchema`'s `workspaces`).
+#derive(Eq)
+pub struct StationsWorkspace {
+  pub id : String
+  pub name : String
+  pub role : String
+}
+
+/// What `/v1/comma/stations/me` says (control.ts `meSchema`): who the account is to its stations and in which
+/// workspaces, the relays this endpoint is bound with and which way goes first ("" not said).
 pub struct StationsMe {
+  pub user : StationsUser
+  pub workspaces : Array[StationsWorkspace]
   pub relay_urls : Array[String]
   pub route_policy : String
 }
 
+// (`text.default("")`: "" where the key is not there; a null is not one)
+fn text_or_empty(v : json::Json, key : String, path : String) -> Result[String, DecodeError] {
+  if v.get(key) is None {
+    return Ok("")
+  }
+  req_str_bounded(v, key, path, 0, 4096)
+}
+
 pub fn decode_stations_me(v : json::Json, path : String) -> Result[StationsMe, DecodeError] {
   let _ = obj_of(v, path)?
-  let relays : Array[String] = []
+  let u = v.get("user").unwrap_or(json::Json::Null)
+  let at = path + ".user"
+  let _ = obj_of(u, at)?
+  let user = StationsUser::{
+    id: req_str_bounded(u, "id", at, 1, 0x7fffffff)?,
+    email: text_or_empty(u, "email", at)?,
+    name: if u.get("name") is Some(json::Json::Null) { "" } else { text_or_empty(u, "name", at)? },
+  }
+  let workspaces : Array[StationsWorkspace] = []
+  match v.get("workspaces") {
+    Some(json::Json::Array(xs)) if xs.length() <= 500 => {
+      for i, x in xs {
+        let at = path + ".workspaces[" + i.to_string() + "]"
+        let _ = obj_of(x, at)?
+        workspaces.push(StationsWorkspace::{
+          id: req_str_bounded(x, "id", at, 1, 0x7fffffff)?,
+          name: text_or_empty(x, "name", at)?,
+          role: req_str_bounded(x, "role", at, 0, 4096)?,
+        })
+      }
+    }
+    _ => return Err(DecodeError::new(path + ".workspaces", "expected at most 500 workspaces"))
+  }
+  let relay_urls : Array[String] = []
   match v.get("relay_urls") {
-    Some(json::Json::Array(xs)) => {
+    None => ()
+    Some(json::Json::Array(xs)) if xs.length() <= 32 => {
       for x in xs {
         match x {
-          json::Json::Str(s) => if relays.length() < 32 && s != "" { relays.push(s) }
-          _ => return Err(DecodeError::new(path + ".relay_urls", "expected strings"))
+          json::Json::Str(s) if s.contains("://") => relay_urls.push(s)
+          _ => return Err(DecodeError::new(path + ".relay_urls", "expected URLs"))
         }
       }
     }
-    None | Some(json::Json::Null) => ()
-    Some(_) => return Err(DecodeError::new(path + ".relay_urls", "expected array"))
+    Some(_) => return Err(DecodeError::new(path + ".relay_urls", "expected at most 32 URLs"))
   }
-  let policy = match v.get("route_policy") {
-    Some(json::Json::Str(s)) => s
-    _ => ""
+  let route_policy = match v.get("route_policy") {
+    None => ""
+    Some(_) => req_str_bounded(v, "route_policy", path, 0, 32)?
   }
-  Ok(StationsMe::{ relay_urls: relays, route_policy: policy })
+  Ok(StationsMe::{ user, workspaces, relay_urls, route_policy })
 }
 
 /// A member credential and when it expires (seconds since the epoch).
@@ -139,6 +189,72 @@ fn station_efforts(check : json::Json, out : Array[(String, String, Array[String
       out.push((rt, m, station_str_list(by_model.get(m), 16)))
     }
   }
+}
+
+///|
+/// The reasoning efforts `model` offers on `runtime` (taskRunOptions.ts `stationRunEfforts`): as the profile's check
+/// reported them (an empty list: none), the model named exactly or as another source spells it, else the runtime's
+/// standard levels (the station's `sessions/pool.ts`).
+pub fn station_run_efforts(runtime : String, model : Option[String], reported : Array[(String, String, Array[String])]) -> Array[String] {
+  if runtime == "" {
+    return []
+  }
+  match model {
+    Some(m) => {
+      for e in reported {
+        if e.0 == runtime && e.1 == m {
+          return e.2
+        }
+      }
+      let key = effort_model_key(m)
+      for e in reported {
+        if e.0 == runtime && effort_model_key(e.1) == key {
+          return e.2
+        }
+      }
+    }
+    None => ()
+  }
+  match runtime {
+    "agy" | "kiro" | "copilot" => ["low", "medium", "high"]
+    "hermes" | "cursor" => []
+    "dsh" => ["low", "medium", "high", "max"]
+    "pi" => ["minimal", "low", "medium", "high", "xhigh", "max"]
+    "codex" => ["minimal", "low", "medium", "high", "xhigh"]
+    _ => ["low", "medium", "high", "xhigh", "max"]
+  }
+}
+
+// (taskRunOptions.ts `normalizeModelKey`: unlike `model_key`, `-v1` goes without a `:0` and a release date stays)
+fn effort_model_key(spelled : String) -> String {
+  let id = ecma_string::to_lower_case(ecma_string::trim(spelled))
+  let at = id.index_of("[")
+  let context = if at >= 0 { id.slice(at, id.length()).to_string() } else { "" }
+  let base = if at >= 0 { id.slice(0, at).to_string() } else { id }
+  let slashed = base.split("/")
+  let mut m = slashed[slashed.length() - 1].to_string()
+  let version = m.index_of("@")
+  if version >= 0 {
+    m = m.slice(0, version).to_string()
+  }
+  while true {
+    let dot = m.index_of(".")
+    if dot <= 0 || dot == m.length() - 1 || !model_key_all(m.slice(0, dot).to_string(), fn(c : Int) -> Bool { c >= 97 && c <= 122 }) {
+      break
+    }
+    m = m.slice(dot + 1, m.length()).to_string()
+  }
+  let v = station_last_index(m, "-v")
+  if v >= 0 {
+    let tail = m.slice(v + 2, m.length()).to_string()
+    let colon = tail.index_of(":")
+    let major = if colon >= 0 { tail.slice(0, colon).to_string() } else { tail }
+    let minor = if colon >= 0 { tail.slice(colon + 1, tail.length()).to_string() } else { "0" }
+    if major != "" && minor != "" && model_key_all(major, model_key_digit) && model_key_all(minor, model_key_digit) {
+      m = m.slice(0, v).to_string()
+    }
+  }
+  m + context
 }
 
 fn uninstalled_runtimes_from_overview(v : json::Json) -> Array[String] {

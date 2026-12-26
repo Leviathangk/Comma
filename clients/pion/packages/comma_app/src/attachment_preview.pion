@@ -1,0 +1,945 @@
+// A file an Agent sent that opens beside the chat as a page, shown as a card with a picture of it (AttachmentPreviewCard.tsx,
+// OfficeCover.tsx, filePictures.ts): a document's own first lines, a PDF's first page, the top left cells of a workbook,
+// the picture an office file carries of its first page. A deck or a Word document whose picture is missing, or is the
+// blank one its maker puts in every file, shows the words of its first page. An office file of another kind with no
+// picture is its header alone, as a web page's file is.
+//
+// Each file is read once for all its cards (`CardStore`, one for each workspace shown), a document as its card is made, any
+// other as its card is first seen; a few at a time. Every read ends: in a picture, in there being none, or in a refusal,
+// which leaves the picture's place blank (opening the file says why) and is asked again by the next card of it. A file no
+// card shows any more is read no further. What was made of the files is kept as Electron keeps it: `card_words_max`
+// documents, `card_pictures_max` pictures, `card_covers_max` covers, never one still shown. A PDF is held whole while it
+// is open: past `card_pdf_bytes_max` of them the ones out of sight are closed, and read again as their cards come back.
+
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "flate"
+import "hostapi"
+import "pixels"
+import "signals"
+import "ui"
+import "view"
+
+// (what a document's picture reads of it (`headBytes`))
+let card_head_bytes : Int = 1536
+
+let card_words_max : Int = 64
+
+let card_pictures_max : Int = 32
+
+let card_covers_max : Int = 4
+
+// (the largest file a card reads whole (`officeCoverMaxBytes`): a card is drawn without being asked for, so it reads less
+// than the preview does. A PDF is one of them, as no host opens one by its parts)
+let card_page_bytes_max : Int = 16777216
+
+// (the PDFs kept open, together: each is held whole)
+let card_pdf_bytes_max : Int = 33554432
+
+let card_sheet_bytes_max : Int = 8388608
+
+// (a ZIP's directory, a picture saved in one: filePictures.ts)
+let card_directory_max : Int64 = 1048576L
+
+let card_thumbnail_max : Int = 4194304
+
+// (the files read at once: the model keeps the last few parts read, and each reader waits for one)
+let card_reads_max : Int = 4
+
+// (what is known of a file's picture)
+enum CardPicture {
+  // Not read, or refused.
+  CardUnread
+  // A document's first lines.
+  CardWords(String)
+  // A picture, by its key in the host's images.
+  CardImage(String)
+  CardPdfPage(ui::Pdf)
+  CardCover(OfficeSaid)
+  // Read: there is nothing to draw.
+  CardBlank
+}
+
+struct CardFile {
+  key : String
+  name : String
+  kind : comma_app_state::FileCard
+  mut picture : CardPicture
+  // Goes up as its picture comes.
+  told : signals::Signal[Int]
+  // The cards of it there are, and those in sight.
+  mut held : Int
+  mut seen : Int
+  // Closed out of sight: its card in sight again asks for it.
+  mut closed : Bool
+  mut job : Option[CardJob]
+  // How many bytes its picture keeps (an open PDF's).
+  mut bytes : Int
+}
+
+struct CardJob {
+  hub : FeedSpanHub
+  asks : Array[FeedSpanAsk]
+  // The file's first bytes and its size.
+  mut head : Bytes
+  mut size : Int64
+  // Its picture came, it was refused, or no card wants it.
+  mut over : Bool
+  gone : AtomicInt
+  // A PDF being opened.
+  mut opening : () -> Unit
+}
+
+struct CardStore {
+  m : comma_app_state::AppModel
+  generation : Int
+  files : Map[String, CardFile]
+  hubs : Map[String, FeedSpanHub]
+  waiting : Array[CardFile]
+  mut reading : Int
+  // The files with a picture, the longest known first.
+  kept : Array[CardFile]
+}
+
+let card_stores : signals::Ref[Option[CardStore]] = signals::ref_new(None)
+
+// (the files of the workspace `m` shows; another's are let go of)
+fn card_store(m : comma_app_state::AppModel) -> CardStore {
+  let generation = signals::untracked(fn() { m.more.workspace_generation.get() })
+  match card_stores.v {
+    Some(s) => {
+      if physical_equal(s.m, m) && s.generation == generation {
+        return s
+      }
+      // (its reads end here: the model keeps one read of a file's part for all who ask it, so one of these let go of
+      // later would take it from a card of the new workspace that waits for the same part)
+      card_stores.v = None
+      s.waiting.clear()
+      for id in s.files.keys() {
+        match s.files.get(id) {
+          Some(f) => match f.job { Some(j) => s.ends(f, j, None); None => () }
+          None => ()
+        }
+      }
+      for f in s.kept.copy() {
+        if f.held == 0 {
+          s.forget(f)
+        }
+      }
+    }
+    None => ()
+  }
+  let s = CardStore::{ m, generation, files: Map::new(), hubs: Map::new(), waiting: [], reading: 0, kept: [] }
+  card_stores.v = Some(s)
+  s
+}
+
+fn CardStore::current(self : CardStore) -> Bool {
+  match card_stores.v {
+    Some(s) => physical_equal(s, self)
+    None => false
+  }
+}
+
+// (a card of the file is made)
+fn CardStore::take(self : CardStore, key : String, name : String, kind : comma_app_state::FileCard) -> CardFile {
+  // (a file named otherwise is another: its name says how it is read)
+  let id = key + "\n" + name
+  let f = match self.files.get(id) {
+    Some(f) => f
+    None => {
+      let f = CardFile::{ key: id, name, kind, picture: CardPicture::CardUnread, told: signals::signal(0), held: 0, seen: 0, closed: false, job: None, bytes: 0 }
+      self.files.set(id, f)
+      f
+    }
+  }
+  f.held = f.held + 1
+  f
+}
+
+// (a card of the file is gone)
+fn CardStore::leave(self : CardStore, f : CardFile) -> Unit {
+  f.held = f.held - 1
+  if f.held > 0 {
+    return
+  }
+  match f.job {
+    Some(j) => self.ends(f, j, None)
+    None => {
+      for i, w in self.waiting {
+        if physical_equal(w, f) {
+          let _ = self.waiting.remove(i)
+          break
+        }
+      }
+    }
+  }
+  if f.picture is CardPicture::CardUnread {
+    self.files.remove(f.key)
+  } else if self.current() {
+    self.trims()
+  } else {
+    self.forget(f)
+  }
+}
+
+// (one more card of it in sight, or one fewer (`by` below 0))
+fn CardStore::sights(self : CardStore, f : CardFile, by : Int) -> Unit {
+  f.seen = f.seen + by
+  if f.seen == 0 && f.bytes > 0 && self.current() {
+    self.trims()
+  } else if by > 0 && f.closed {
+    self.wants(f)
+  }
+}
+
+// (its picture is let go of)
+fn CardStore::forget(self : CardStore, f : CardFile) -> Unit {
+  match f.picture {
+    CardPicture::CardImage(src) => ui::forget_image(src)
+    CardPicture::CardPdfPage(pdf) => pdf.close()
+    _ => ()
+  }
+  f.picture = CardPicture::CardUnread
+  f.bytes = 0
+  if f.held > 0 {
+    // (its cards are there still)
+    f.closed = true
+    f.told.set(signals::untracked(fn() { f.told.get() }) + 1)
+  } else {
+    self.files.remove(f.key)
+  }
+  for i, k in self.kept {
+    if physical_equal(k, f) {
+      let _ = self.kept.remove(i)
+      break
+    }
+  }
+}
+
+// (which of the kept it counts among)
+fn CardFile::shelf(self : CardFile) -> Int {
+  match self.picture {
+    CardPicture::CardWords(_) => 0
+    CardPicture::CardCover(_) => 2
+    _ => 1
+  }
+}
+
+// (no more kept than there is room for; one a card shows stays, but for a PDF none of whose cards is in sight)
+fn CardStore::trims(self : CardStore) -> Unit {
+  let most = [card_words_max, card_pictures_max, card_covers_max]
+  let count = [0, 0, 0]
+  let mut bytes = 0
+  for f in self.kept {
+    count[f.shelf()] = count[f.shelf()] + 1
+    bytes = bytes + f.bytes
+  }
+  for f in self.kept.copy() {
+    let s = f.shelf()
+    if f.held == 0 && count[s] > most[s] || f.seen == 0 && f.bytes > 0 && bytes > card_pdf_bytes_max {
+      count[s] = count[s] - 1
+      bytes = bytes - f.bytes
+      self.forget(f)
+    }
+  }
+}
+
+// (the file is wanted: read, or in its turn)
+fn CardStore::wants(self : CardStore, f : CardFile) -> Unit {
+  // (a store no longer the shown workspace's reads no more)
+  if !self.current() || f.held == 0 || f.job is Some(_) || !(f.picture is CardPicture::CardUnread) {
+    return
+  }
+  for w in self.waiting {
+    if physical_equal(w, f) {
+      return
+    }
+  }
+  self.waiting.push(f)
+  self.goes_on()
+}
+
+fn CardStore::goes_on(self : CardStore) -> Unit {
+  while self.reading < card_reads_max && self.waiting.length() > 0 {
+    let f = self.waiting.remove(0)
+    self.reading = self.reading + 1
+    // (the media's own key, before its name)
+    f.closed = false
+    let hub = span_hub_taken(self.hubs, self.m, f.key.slice(0, f.key.index_of("\n")))
+    let j = CardJob::{ hub, asks: [], head: Bytes::new(0), size: 0L, over: false, gone: AtomicInt::new(0), opening: fn() { () } }
+    f.job = Some(j)
+    self.reads(f, j)
+  }
+}
+
+// (the read is over, once: with a picture, or with none for a refusal or no card)
+fn CardStore::ends(self : CardStore, f : CardFile, j : CardJob, picture : Option[CardPicture]) -> Unit {
+  if j.over {
+    return
+  }
+  j.over = true
+  j.gone.store(1)
+  (j.opening)()
+  while j.asks.length() > 0 {
+    let n = j.asks.length()
+    j.hub.stop(self.m, j.asks[0])
+    if j.asks.length() == n {
+      let _ = j.asks.remove(0)
+    }
+  }
+  span_hub_left(self.hubs, j.hub)
+  f.job = None
+  self.reading = self.reading - 1
+  match picture {
+    Some(p) => {
+      f.picture = p
+      self.kept.push(f)
+      f.told.set(signals::untracked(fn() { f.told.get() }) + 1)
+      self.trims()
+    }
+    None => ()
+  }
+  self.goes_on()
+}
+
+// (`len` bytes from `at`, or to the file's end where that is before; `then` told them and the file's size. A refusal, or
+// fewer than there are, ends the read)
+fn CardStore::part(self : CardStore, f : CardFile, j : CardJob, at : Int64, len : Int, then : (Bytes, Int64) -> Unit) -> Unit {
+  if j.over {
+    return
+  }
+  let id = j.hub.next_id
+  j.hub.next_id = id + 1
+  let chunks : Array[Bytes] = []
+  let got = signals::ref_new(0)
+  let ask = FeedSpanAsk::{
+    id,
+    at,
+    left: len,
+    waiting: -1L,
+    req_len: 0,
+    stopped: false,
+    answer: fn(bytes : Bytes, total : Double, more : Bool) {
+      if j.over {
+        return
+      }
+      chunks.push(bytes)
+      got.v = got.v + bytes.length()
+      if more {
+        return
+      }
+      let size = total.to_int64()
+      let there = if size - at < len.to_int64() { size - at } else { len.to_int64() }
+      if size < 0L || got.v.to_int64() < there {
+        self.ends(f, j, None)
+      } else {
+        then(if chunks.length() == 1 { chunks[0] } else { joined_bytes(chunks, got.v) }, size)
+      }
+    },
+    refused: fn() { () },
+    on_done: fn() {
+      for i, x in j.asks {
+        if x.id == id {
+          let _ = j.asks.remove(i)
+          break
+        }
+      }
+    },
+  }
+  j.hub.asks.push(ask)
+  j.asks.push(ask)
+  j.hub.ask(self.m, ask)
+}
+
+fn joined_bytes(chunks : Array[Bytes], n : Int) -> Bytes {
+  let out = Bytes::new(n)
+  let mut at = 0
+  for c in chunks {
+    c.blit_to(out, 0, at, c.length())
+    at = at + c.length()
+  }
+  out
+}
+
+// (all of the file, its first bytes read already)
+fn CardStore::whole(self : CardStore, f : CardFile, j : CardJob, then : (Bytes) -> Unit) -> Unit {
+  let had = j.head.length()
+  let rest = j.size.to_int() - had
+  if rest <= 0 {
+    then(j.head)
+    return
+  }
+  self.part(f, j, had.to_int64(), rest, fn(b : Bytes, _size : Int64) { then(joined_bytes([j.head, b], had + b.length())) })
+}
+
+fn CardStore::reads(self : CardStore, f : CardFile, j : CardJob) -> Unit {
+  if f.kind == comma_app_state::FileCard::CardDocument {
+    self.part(f, j, 0L, card_head_bytes, fn(b : Bytes, size : Int64) {
+      self.ends(f, j, Some(CardPicture::CardWords(document_card_words(b, b.length().to_int64() >= size))))
+    })
+    return
+  }
+  // (its first bytes say what it is and how long)
+  self.part(f, j, 0L, 4, fn(b : Bytes, size : Int64) {
+    j.head = b
+    j.size = size
+    match f.kind {
+      comma_app_state::FileCard::CardPdf =>
+        if size > card_page_bytes_max.to_int64() {
+          self.ends(f, j, Some(CardPicture::CardBlank))
+        } else {
+          self.whole(f, j, fn(data : Bytes) { self.opens_pdf(f, j, data) })
+        }
+      comma_app_state::FileCard::CardSheet =>
+        self.covers(f, j, card_sheet_bytes_max, fn() { self.thumbnail(f, j, fn(p : Option[Bytes]) { self.shows(f, j, p, CardPicture::CardBlank) }) })
+      comma_app_state::FileCard::CardDeck | comma_app_state::FileCard::CardWord =>
+        // (its picture is what it looks like; the words of its first page stand in for a missing or blank one)
+        self.thumbnail(f, j, fn(p : Option[Bytes]) {
+          match p {
+            Some(b) if !blank_picture(b) => self.shows(f, j, p, CardPicture::CardBlank)
+            _ => self.covers(f, j, card_page_bytes_max, fn() { self.shows(f, j, p, CardPicture::CardBlank) })
+          }
+        })
+      _ => self.thumbnail(f, j, fn(p : Option[Bytes]) { self.shows(f, j, p, CardPicture::CardBlank) })
+    }
+  })
+}
+
+fn CardStore::shows(self : CardStore, f : CardFile, j : CardJob, picture : Option[Bytes], none : CardPicture) -> Unit {
+  if j.over {
+    return
+  }
+  match picture {
+    Some(b) => {
+      let src = "mem:comma-card/\{self.generation}/" + f.key
+      ui::add_image(src, b)
+      self.ends(f, j, Some(CardPicture::CardImage(src)))
+    }
+    None => self.ends(f, j, Some(none))
+  }
+}
+
+fn CardStore::opens_pdf(self : CardStore, f : CardFile, j : CardJob, data : Bytes) -> Unit {
+  let pdf = ui::Pdf::open(data)
+  let taken = signals::ref_new(false)
+  let w = signals::ref_new(signals::Watch::none())
+  j.opening = fn() {
+    w.v.stop()
+    if !taken.v {
+      pdf.close()
+    }
+  }
+  let look = fn() -> Unit {
+    if j.over {
+      return
+    }
+    match w.v.read(fn() { pdf.state() }) {
+      ui::PdfState::Loading => ()
+      ui::PdfState::Ready if pdf.pages > 0 => {
+        taken.v = true
+        f.bytes = data.length()
+        signals::untracked(fn() { self.ends(f, j, Some(CardPicture::CardPdfPage(pdf))) })
+      }
+      _ => signals::untracked(fn() { self.ends(f, j, None) })
+    }
+  }
+  w.v = signals::watch(look)
+  look()
+}
+
+// (the first page drawn from the file's own parts, read whole and off this thread where the host can; `none` where it is
+// too large, no such package, or has nothing to draw)
+fn CardStore::covers(self : CardStore, f : CardFile, j : CardJob, most : Int, none : () -> Unit) -> Unit {
+  let l = lower_ascii(f.name)
+  if !is_zip(j.head) || j.size > most.to_int64() || l.ends_with(".xlsb") || l.ends_with(".ods") {
+    none()
+    return
+  }
+  self.whole(f, j, fn(data : Bytes) {
+    let ask = OfficeAsk::{ name: f.name, data: data.to_string(), gone: j.gone, cover: true }
+    let told = fn(said : OfficeSaid) {
+      if j.over {
+        return
+      }
+      match said {
+        OfficeSaid::UnreadSaid(_) => none()
+        _ => self.ends(f, j, Some(CardPicture::CardCover(said)))
+      }
+    }
+    match office_reader.v {
+      Some(read) => read(ask, told)
+      None => told(ask.read())
+    }
+  })
+}
+
+fn is_zip(b : Bytes) -> Bool {
+  b.length() >= 4 && le32(b, 0) == 0x04034B50L
+}
+
+// (the picture an office file carries of its first page (`officeThumbnail`): its directory, then the one entry; `then`
+// None where it has none)
+fn CardStore::thumbnail(self : CardStore, f : CardFile, j : CardJob, then : (Option[Bytes]) -> Unit) -> Unit {
+  if !is_zip(j.head) {
+    then(None)
+    return
+  }
+  let zip = ZipReader::new(j.size)
+  let step : signals::Ref[(ZipStep) -> Unit] = signals::ref_new(fn(_s : ZipStep) { () })
+  step.v = fn(s : ZipStep) {
+    match s {
+      ZipStep::ZipReads(at, len) if len <= card_directory_max => self.part(f, j, at, len.to_int(), fn(b : Bytes, _size : Int64) { (step.v)(zip.next(b)) })
+      ZipStep::ZipListed(_, cd) =>
+        match thumbnail_entry(cd) {
+          Some((at, packed, method)) => self.part(f, j, at, 30, fn(h : Bytes, _size : Int64) {
+            if h.length() < 30 {
+              then(None)
+              return
+            }
+            // (the entry's own header says where its bytes start)
+            self.part(f, j, at + (30 + le16(h, 26) + le16(h, 28)).to_int64(), packed, fn(b : Bytes, _size : Int64) {
+              then(if b.length() < packed { None } else { thumbnail_picture(b, method) })
+            })
+          })
+          None => then(None)
+        }
+      _ => then(None)
+    }
+  }
+  (step.v)(zip.next(Bytes::new(0)))
+}
+
+// (where the apps that save office files put the picture of the first page)
+fn is_thumbnail_name(name : String) -> Bool {
+  match lower_ascii(name) {
+    "docprops/thumbnail.jpeg" | "docprops/thumbnail.jpg" | "docprops/thumbnail.png" => true
+    "quicklook/thumbnail.jpeg" | "quicklook/thumbnail.jpg" | "quicklook/thumbnail.png" => true
+    "preview.jpeg" | "preview.jpg" | "thumbnails/thumbnail.png" => true
+    _ => false
+  }
+}
+
+// (the first such entry of a ZIP's directory: where its own header is, how many bytes it is packed in, and how)
+fn thumbnail_entry(cd : Bytes) -> Option[(Int64, Int, Int)] {
+  let mut at = 0
+  while at + 46 <= cd.length() {
+    if le32(cd, at) != 0x02014B50L {
+      return None
+    }
+    let name = le16(cd, at + 28)
+    if at + 46 + name > cd.length() {
+      return None
+    }
+    if is_thumbnail_name(cd.slice(at + 46, at + 46 + name).to_string()) {
+      let method = le16(cd, at + 10)
+      let packed = le32(cd, at + 20)
+      if le16(cd, at + 8) % 2 == 1 || method != 0 && method != 8 || packed <= 0L || packed > card_thumbnail_max.to_int64() {
+        return None
+      }
+      return Some((le32(cd, at + 42), packed.to_int(), method))
+    }
+    at = at + 46 + name + le16(cd, at + 30) + le16(cd, at + 32)
+  }
+  None
+}
+
+// (its bytes, where they are a picture's)
+fn thumbnail_picture(b : Bytes, method : Int) -> Option[Bytes] {
+  let bytes = if method == 0 {
+    b
+  } else {
+    match flate::deflate_decompress_prefix_slice(b, 0, b.length(), card_thumbnail_max) {
+      // (all of it: no more is left past the most a card takes)
+      Ok((out, false)) => out
+      _ => return None
+    }
+  }
+  match picture_sides(bytes) {
+    Some((w, h)) if w > 0 && h > 0 => Some(bytes)
+    _ => None
+  }
+}
+
+// (a picture all of one colour, as python-pptx and python-docx put in every file they make: only a small one is looked
+// at, a page drawn is never so small a file)
+fn blank_picture(b : Bytes) -> Bool {
+  if b.length() > 65536 {
+    return false
+  }
+  match picture_sides(b) {
+    Some((w, h)) => if w > 1024 || h > 1024 { return false }
+    None => return false
+  }
+  match decoded_pixels(b) {
+    Some((w, h, px)) => {
+      for i in 0..<(w * h) {
+        for k in 0..<3 {
+          let d = px[i * 4 + k].to_int() - px[k].to_int()
+          if d > 3 || d < -3 {
+            return false
+          }
+        }
+      }
+      true
+    }
+    None => false
+  }
+}
+
+///|
+/// The start of a document as its card shows it (`documentHead`): whole lines only (`whole`: these are all of it), without
+/// its front matter and its pictures.
+pub fn document_card_words(b : Bytes, whole : Bool) -> String {
+  let mut end = b.length()
+  if !whole {
+    while end > 0 && b[end - 1].to_int() != 0x0A {
+      end = end - 1
+    }
+    end = if end > 0 { end - 1 } else { 0 }
+  }
+  without_pictures(comma_app_state::document_parts(decode_text_bytes(b.slice(0, end))).1)
+}
+
+// (`writtenPicture`: Markdown's own `![…](…)`, or a paragraph of HTML with one `img` or `video` alone in it)
+fn without_pictures(s : String) -> String {
+  let sb = StringBuilder()
+  let mut from = 0
+  let mut i = 0
+  while i < s.length() {
+    let end = if s.code_unit_at(i) == 0x21 { written_picture_end(s, i) } else if s.code_unit_at(i) == 0x3C { html_picture_end(s, i) } else { -1 }
+    if end > i {
+      sb.write_string(s.slice(from, i))
+      from = end
+      i = end
+    } else {
+      i = i + 1
+    }
+  }
+  sb.write_string(s.slice(from, s.length()))
+  sb.to_string()
+}
+
+// (past the next `c` from `i`; -1 for none)
+fn past(s : String, i : Int, c : Int) -> Int {
+  let mut k = i
+  while k < s.length() {
+    if s.code_unit_at(k) == c {
+      return k + 1
+    }
+    k = k + 1
+  }
+  -1
+}
+
+fn written_picture_end(s : String, i : Int) -> Int {
+  if unit_at(s, i + 1) != 0x5B {
+    return -1
+  }
+  let k = past(s, i + 2, 0x5D)
+  if k < 0 || unit_at(s, k) != 0x28 { -1 } else { past(s, k + 1, 0x29) }
+}
+
+fn past_space(s : String, i : Int) -> Int {
+  let mut k = i
+  while unit_at(s, k) == 0x20 || unit_at(s, k) == 0x09 || unit_at(s, k) == 0x0A || unit_at(s, k) == 0x0D {
+    k = k + 1
+  }
+  k
+}
+
+// (past `word` where `s` has it at `i`; -1 where not)
+fn past_word(s : String, i : Int, word : String) -> Int {
+  if i >= 0 && i + word.length() <= s.length() && s.slice(i, i + word.length()) == word { i + word.length() } else { -1 }
+}
+
+fn html_picture_end(s : String, i : Int) -> Int {
+  let mut k = past_word(s, i, "<p>")
+  if k < 0 {
+    k = past_word(s, i, "<p align=\"")
+    if k < 0 {
+      return -1
+    }
+    let from = k
+    while unit_at(s, k) >= 0x61 && unit_at(s, k) <= 0x7A {
+      k = k + 1
+    }
+    k = if k == from { -1 } else { past_word(s, k, "\">") }
+    if k < 0 {
+      return -1
+    }
+  }
+  k = past_space(s, k)
+  let image = past_word(s, k, "<img")
+  k = if image >= 0 { image } else { past_word(s, k, "<video") }
+  let c = unit_at(s, k)
+  // (`\b`: the tag's whole name)
+  if k < 0 || c >= 0x30 && c <= 0x39 || c >= 0x41 && c <= 0x5A || c >= 0x61 && c <= 0x7A || c == 0x5F {
+    return -1
+  }
+  k = past(s, k, 0x3E)
+  if k < 0 {
+    return -1
+  }
+  let closed = past_word(s, k, "</video>")
+  past_word(s, past_space(s, if closed >= 0 { closed } else { k }), "</p>")
+}
+
+// ---- Drawn
+
+///|
+/// The card of the file `name` (its media key `key`) an Agent sent, in `parent` (AttachmentPreviewCard): its type, name and
+/// Open, then its picture; pressed, previewed in the Chat Sidebar.
+pub fn attachment_preview_node(parent : view::View, m : comma_app_state::AppModel, key : String, name : String, mime : String, size : Int64, kind : comma_app_state::FileCard) -> Unit {
+  let open = fn() { preview_in_sidebar(m, key) }
+  let label = msg("common_open") + " " + name
+  let type_ = file_type_label(name, mime)
+  let facts = if size > 0L { type_ + " · " + comma_app_state::attachment_size_label(size) } else { type_ }
+  let act = fn(head : view::View) -> () -> Bool {
+    match file_open_in(m, key, name, false) {
+      Some(o) => file_open_in_node(head, o, primary=(label, open))
+      None => preview_card_action(head, fn() { label }, fn() { msg("common_open") }, open)
+    }
+  }
+  let card = preview_card_node(parent, open, fn() { name }, fn() { facts }, act, fn(card : view::View) -> Unit {
+    // (a web page has no picture: its header alone)
+    if kind == comma_app_state::FileCard::CardPage {
+      return
+    }
+    let store = card_store(m)
+    let f = store.take(key, name, kind)
+    let here = signals::ref_new(false)
+    let _ = card.owns(fn() {
+      if here.v {
+        here.v = false
+        store.sights(f, -1)
+      }
+      store.leave(f)
+    })
+    if kind == comma_app_state::FileCard::CardDocument {
+      let _ = card.at_moment(0.0, fn() { store.wants(f) })
+    } else {
+      // (a card far up a long transcript draws nothing until the reader comes to it)
+      let seen = signals::ref_new(false)
+      let _ = card.on_visibility(fn(visible : Bool, _part : Option[(Double, Double, Double, Double)]) {
+        if visible != here.v {
+          here.v = visible
+          store.sights(f, if visible { 1 } else { -1 })
+        }
+        if visible && !seen.v {
+          seen.v = true
+          store.wants(f)
+        }
+      })
+    }
+    let before = signals::untracked(fn() { f.told.get() })
+    card.show(fn() { let _ = f.told.get(); kind != comma_app_state::FileCard::CardOffice || f.picture is CardPicture::CardImage(_) }, at_once=true, fn(slot : view::View) -> Unit {
+      card_picture_node(slot, f, before)
+    })
+  }, icon=fn(at : view::View) { let _ = file_type_icon_node(at, name, mime~, size=comma_tokens::space_3xl) })
+  let _ = card.width(view::Live::Is(Some(comma_tokens::width_sm))).max_width(view::Live::Is(Some(comma_tokens::width_sm)), within=true).shrink(view::Live::Is(1.0))
+}
+
+// (`.chat-panel-preview-card-picture`: as wide as the card, as tall as a slide of that width (16:9), on bg-primary; read
+// by none, pressed as its card is. `before`: what had come of the file as its card was made; a picture come since comes in)
+fn card_picture_node(parent : view::View, f : CardFile, before : Int) -> Unit {
+  let _ = parent.by_room(fn(pic : view::View, room : view::Room) -> Unit {
+    let tall = fn() { room.width() * 9.0 / 16.0 }
+    let _ = pic
+    .height(view::Live::By(fn() { Some(tall()) }))
+    .clips(view::Live::Is(true))
+    .ground(view::Live::By(fn() { comma_ui::colors().bg_primary }))
+    // (`inert`: neither the pointer nor Tab stops in it)
+    .presses(view::Live::Is(false))
+    .hides(view::Live::Is(true))
+    let _ = pic.box(fn(all : view::View) -> Unit {
+      let _ = all.over(view::Live::Is(true)).clips(view::Live::Is(true))
+      if f.kind == comma_app_state::FileCard::CardDocument {
+        // (`data-fades`: what runs past the foot fades into the card's ground over `spacing-6xl`)
+        let _ = all.fades(view::Live::Is((0.0, 0.0, 0.0, comma_tokens::space_6xl)), smooth=false)
+      }
+      all.switch_by(fn() { f.told.get() }, fn(slot : view::View, at : Int) -> Unit {
+        let _ = slot.over(view::Live::Is(true))
+        if at != before {
+          // (`data-arrived`: in by its opacity over `state-change`)
+          let here = signals::signal(false)
+          let shown = comma_ui::eased_by(slot, fn() { here.get() }, comma_tokens::ms_state_change, comma_ui::css_ease)
+          let _ = slot.alpha(view::Live::By(fn() { shown.shown(slot) }))
+          let _ = slot.at_moment(0.0, fn() { here.set(true) })
+        }
+        let wide = fn() { room.width() }
+        match f.picture {
+          // (a PDF always has a first page: its place is tinted while it is drawn)
+          CardPicture::CardUnread => if f.kind == comma_app_state::FileCard::CardPdf { let _ = slot.ground(view::Live::By(fn() { comma_ui::colors().bg_secondary })) }
+          CardPicture::CardWords(words) => if words != "" { document_card_node(slot, f.name, words, wide) }
+          CardPicture::CardImage(src) => { let _ = slot.image(view::Live::Is(Some((src, "", 0)))).image_covers_at(view::Live::Is(Some((0.5, 0.0)))).image_fades(view::Live::Is(false)) }
+          CardPicture::CardPdfPage(pdf) => pdf_card_node(slot, pdf, wide, tall)
+          CardPicture::CardCover(OfficeSaid::CoverSaid(sheet)) => sheet_card_node(slot, sheet, wide)
+          CardPicture::CardCover(said) => page_card_node(slot, said.doc(), wide, tall)
+          CardPicture::CardBlank => ()
+        }
+      })
+    })
+    preview_card_line(pic)
+  })
+}
+
+// (`node` laid out at `1 / k` of the width there is and drawn `k` as big, from its top left corner)
+fn drawn_smaller(parent : view::View, width : () -> Double, k : () -> Double, make : (view::View) -> Unit) -> Unit {
+  let _ = parent.box(fn(page : view::View) -> Unit {
+    let _ = page
+    .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+    .width(view::Live::By(fn() { Some(width()) }))
+    .scale(view::Live::By(k), about=view::Pivot::At(0.0, 0.0))
+    make(page)
+  })
+}
+
+// (`.comma-document-thumbnail`: the top of its page, `padding: 2xl 3xl 0`, `zoom: 0.875`)
+fn document_card_node(slot : view::View, name : String, words : String, wide : () -> Double) -> Unit {
+  drawn_smaller(slot, fn() { wide() / 0.875 }, fn() { 0.875 }, fn(page : view::View) {
+    let _ = page.padding(view::Live::Is((comma_tokens::space_3xl, comma_tokens::space_2xl, comma_tokens::space_3xl, 0.0)))
+    let e = doc_editing_made("", words, "", fn(_m : String) { () }, true)
+    e.name = name
+    document_canvas_node(page, None, e)
+  })
+}
+
+// (a PDF's first page filling the picture from its top, what is taller running off it (`object-fit: cover`))
+fn pdf_card_node(slot : view::View, pdf : ui::Pdf, wide : () -> Double, tall : () -> Double) -> Unit {
+  let (pw, ph) = if pdf.sizes.length() > 0 && pdf.sizes[0].0 > 0.0 && pdf.sizes[0].1 > 0.0 { pdf.sizes[0] } else { (1.0, 1.0) }
+  let k = fn() { let (a, b) = (wide() / pw, tall() / ph); if a > b { a } else { b } }
+  let _ = slot.box(fn(page : view::View) -> Unit {
+    let _ = page
+    .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+    .offset(view::Live::By(fn() { ((wide() - pw * k()) / 2.0, 0.0) }))
+    .width(view::Live::By(fn() { Some(pw * k()) }))
+    .height(view::Live::By(fn() { Some(ph * k()) }))
+    .ground(view::Live::Is(comma_tokens::palette_base_white))
+    .image(view::Live::Is(Some((pdf.page_src(0), "", 0))))
+  })
+}
+
+// (a Word document's first page fitted to the card, or the words of a deck's, for want of a picture of it: a slide is the
+// sidebar's own)
+fn page_card_node(slot : view::View, doc : OfficeDoc, wide : () -> Double, tall : () -> Double) -> Unit {
+  match doc {
+    OfficeDoc::WordDoc(file) => docx_card_node(slot, file, wide, tall)
+    OfficeDoc::SlideDoc(slides) => if slides.length() > 0 {
+      let _ = slot.padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_lg, comma_tokens::space_xl, comma_tokens::space_lg))).gap(view::Live::Is(comma_tokens::space_sm))
+      slide_words_node(slot, slides[0])
+    }
+    _ => ()
+  }
+}
+
+// (each column as wide as the file has it, and as its widest value (`width: max-content`); a merged cell wider than the
+// columns it spans widens them all by their share)
+fn sheet_widths(sheet : SheetCover) -> Array[Double] {
+  let role = comma_tokens::type_mini
+  let wide = fn(words : String, tabular : Bool) -> Double {
+    let w = if words == "" { 0.0 } else { ui::measure_text_width(words, role.size, weight=comma_tokens::weight_regular, tracking=role.size * role.tracking, style_bits=if tabular { hostapi::style_tabular } else { 0 }) }
+    w + 2.0 * comma_tokens::space_md + comma_tokens::border_width_0_5
+  }
+  let out : Array[Double] = []
+  for c in sheet.columns {
+    out.push(c.1.max(wide(c.0, true)))
+  }
+  for merged in [false, true] {
+    for r in sheet.rows {
+      for c in r.1 {
+        if (c.across > 1) != merged || c.at + c.across > out.length() || c.across < 1 {
+          continue
+        }
+        let mut had = 0.0
+        for k in c.at..<(c.at + c.across) {
+          had = had + out[k]
+        }
+        let want = wide(c.words, c.number)
+        if want > had {
+          for k in c.at..<(c.at + c.across) {
+            out[k] = out[k] * want / had
+          }
+        }
+      }
+    }
+  }
+  out
+}
+
+// (a sheet's cells at their own size, cut at the card's edges (`.comma-sheet`): the letters over them and the numbers
+// beside them on bg-secondary, a 0.5 line after each cell and under it; what the columns leave is one empty cell more)
+fn sheet_card_node(slot : view::View, sheet : SheetCover, wide : () -> Double) -> Unit {
+  let line = comma_tokens::border_width_0_5
+  let row_h = comma_tokens::type_mini.line + 2.0 * comma_tokens::space_sm + line
+  let lefts : Array[Double] = []
+  let mut x = comma_tokens::space_5xl
+  for w in sheet_widths(sheet) {
+    lefts.push(x)
+    x = x + w
+  }
+  lefts.push(x)
+  let end = x
+  // (no more made than the widest card shows)
+  let rows_most = (comma_tokens::width_sm * 9.0 / 16.0 / row_h).floor().to_int()
+  let secondary = fn() { comma_ui::colors().border_secondary }
+  let primary = fn() { comma_ui::colors().border_primary }
+  let cell = fn(x : Double, y : Double, w : () -> Double, h : Double, words : String, along : view::Along, ink : () -> Int64, ground : () -> Int64, right : Option[() -> Int64], foot : () -> Int64) -> Unit {
+    let _ = slot.box(fn(c : view::View) -> Unit {
+      let _ = c
+      .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+      .offset(view::Live::Is((x, y)))
+      .width(view::Live::By(fn() { Some(w()) }))
+      .height(view::Live::Is(Some(h)))
+      .clips(view::Live::Is(true))
+      .ground(view::Live::By(ground))
+      .lies_along(view::Live::Is(view::Lies::End))
+      .lines_up(view::Live::Is(Some(along)))
+      .padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_md + (if right is Some(_) { line } else { 0.0 }), comma_tokens::space_sm + line)))
+      if words != "" {
+        let _ = words_node(c, fn() { words }, comma_tokens::type_mini, ink, max_lines=1, tabular=along != view::Along::Start).max_width(view::Live::Is(None), within=true).min_width(view::Live::Is(Some(0.0)))
+      }
+      let _ = c.box(fn(l : view::View) -> Unit {
+        let _ = l.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0))).height(view::Live::Is(Some(line))).ground(view::Live::By(foot))
+      })
+      match right {
+        Some(edge) => {
+          let _ = c.box(fn(l : view::View) -> Unit {
+            let _ = l.over(view::Live::Is(true), edges=(None, Some(0.0), Some(0.0), Some(0.0))).width(view::Live::Is(Some(line))).ground(view::Live::By(edge))
+          })
+        }
+        None => ()
+      }
+    })
+  }
+  let faint = fn() { comma_ui::colors().text_quaternary }
+  let head = fn() { comma_ui::colors().bg_secondary }
+  let body = fn() { comma_ui::colors().bg_primary }
+  let rest = fn() { if wide() > end { wide() - end } else { 0.0 } }
+  cell(0.0, 0.0, fn() { comma_tokens::space_5xl }, row_h, "", view::Along::End, faint, head, Some(primary), primary)
+  for i, c in sheet.columns {
+    if lefts[i] < comma_tokens::width_sm {
+      let w = lefts[i + 1] - lefts[i]
+      cell(lefts[i], 0.0, fn() { w }, row_h, c.0, view::Along::Middle, faint, head, Some(secondary), primary)
+    }
+  }
+  cell(end, 0.0, rest, row_h, "", view::Along::Start, faint, head, None, primary)
+  for k, r in sheet.rows {
+    if k >= rows_most {
+      break
+    }
+    let y = row_h * (k + 1).to_double()
+    cell(0.0, y, fn() { comma_tokens::space_5xl }, row_h, r.0, view::Along::End, faint, head, Some(primary), secondary)
+    for c in r.1 {
+      if lefts[c.at] >= comma_tokens::width_sm {
+        continue
+      }
+      let to = if c.at + c.across < lefts.length() { c.at + c.across } else { lefts.length() - 1 }
+      let w = lefts[to] - lefts[c.at]
+      let ink = fn() { let k = comma_ui::colors(); if c.link { k.markdown_text_link } else { k.text_primary } }
+      cell(lefts[c.at], y, fn() { w }, row_h * c.down.to_double(), c.words, if c.number { view::Along::End } else { view::Along::Start }, ink, body, Some(secondary), secondary)
+    }
+    cell(end, y, rest, row_h, "", view::Along::Start, faint, body, None, secondary)
+  }
+}

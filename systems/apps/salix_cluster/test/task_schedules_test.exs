@@ -707,6 +707,61 @@ defmodule SalixCluster.TaskSchedulesTest do
     refute_received {:station_invite, _invitation}
   end
 
+  test "preset uses the bound station but opens without a Worker command or setup guidance",
+       %{tenant_id: tenant, group_id: group, router: router} do
+    previous = SystemsRuntime.get_env(:salix_agent, :agent_management_ports)
+    loops = SystemsRuntime.get_env(:salix_im, :task_loops_mod)
+    SystemsRuntime.put_env(:salix_agent, :agent_management_ports, ChoosingPorts)
+    SystemsRuntime.put_env(:salix_im, :task_loops_mod, SalixAgent.Loops)
+
+    on_exit(fn ->
+      restore(:salix_agent, :agent_management_ports, previous)
+      restore(:salix_im, :task_loops_mod, loops)
+    end)
+
+    {device, _} = connect_station_run!(tenant, group)
+    station = %{"kind" => "station", "device_id" => device}
+
+    bound =
+      SalixAgent.TestSupport.create_control_agent_in_group!(tenant, group, %{
+        "name" => "Station Worker",
+        "role" => "worker",
+        "station_binding" => %{
+          "runs_on" => station,
+          "model" => %{"kind" => "runtime", "provider" => "codex"}
+        }
+      })
+
+    worker = bound["agent_id"]
+
+    {:ok, _} =
+      SalixStore.CasRecord.update(Keys.ctl_group(group), &Map.put(&1, "task_agent_id", worker))
+
+    attrs = %{
+      "content" => "Reflection",
+      "client_request_id" => "cft-preset-loop-2h:" <> group,
+      "loop" => %{"cadence" => %{"every_minutes" => 120}},
+      "conversation_metadata" => %{
+        "proactive_reflection" => %{"preset" => true, "cadence" => "2h"}
+      }
+    }
+
+    assert {:ok, %{"conversation_id" => id, "worker_agent_id" => ^worker}} =
+             Salix.Control.create_preset_reflection_task(%{
+               "group_id" => group,
+               "router_id" => router["agent_id"],
+               "task" => attrs
+             })
+
+    on_exit(fn -> SalixAgent.Loops.delete_task_loops(group, id) end)
+    assert_received {:station_invite, %{device_id: ^device, conversation_id: ^id}}
+    assert {:ok, %{"status" => "pending"}} = SalixIM.TaskLoop.get(group, id)
+    assert {:ok, [opening]} = Conversations.list_group_conversation_messages(group, id, limit: 10)
+    assert opening["delivery_filter"]["participant_ids"] == []
+    refute opening["task_loop_request"]
+    refute_received {:agent_delivery, ^worker, _, _}
+  end
+
   test "a product's Task runs on the Group's Task agent, at the place and model it names",
        %{tenant_id: tenant_id, group_id: group_id, router: router} do
     previous = SystemsRuntime.get_env(:salix_agent, :agent_management_ports)

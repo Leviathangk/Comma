@@ -115,6 +115,14 @@ test "a picture picked for the account is sent, its middle; what is no picture i
   }
   pick(pixels::png(96, 64, FixedArray::make(96 * 64 * 4, b'\xFF')))
   debug_assert(d.posted("PUT", "/v1/comma/me/avatar") == 1, "sent once")
+  // (a GIF, which the server does not keep: its picture as one it does)
+  let gif = [0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 1, 0, 1, 0, 0x80, 0, 0, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0x2C, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 0x44, 1, 0, 0x3B]
+  let bytes = Bytes::new(gif.length())
+  for i, b in gif {
+    bytes[i] = b.to_byte()
+  }
+  pick(bytes)
+  debug_assert(d.posted("PUT", "/v1/comma/me/avatar") == 2, "a GIF is sent too")
   d.done()
 }
 
@@ -190,5 +198,97 @@ test "Permissions, from Settings: what a phone could allow, each said as not use
   d.t.back()
   d.rest()
   debug_assert(d.phone.top_now() == "settings:", d.phone.top_now())
+  d.done()
+}
+
+///| A Claude plan in Settings' models, with what is left of its windows (period, the model it is of, percent; -1 unknown).
+fn plan_row(windows : Array[(String, String, Int)], status~ : String = "active", source~ : String = "claude", subscription~ : Bool = true, disabled~ : Bool = false) -> comma_app_state::ProfileRow {
+  let rows : Array[comma_app_state::QuotaRow] = []
+  for w in windows { rows.push(comma_app_state::QuotaRow::{ period: w.0, model: w.1, percent: w.2, reset_at: "" }) }
+  comma_app_state::ProfileRow::{ ..comma_app_state::profile_row_empty, id: "p1", name: "Studio plan", source, provider: "Claude", subscription, status, disabled, windows: rows }
+}
+
+test "a model account says its quota is used up when a window it meters has nothing left, never when it is full or not known" {
+  let d = drive("models")
+  let used = comma_app::msg("settings_providers_problem_quota")
+  let connected = comma_app::msg("settings_providers_connected")
+  for way in [
+    ("full", plan_row([("5h", "", 100), ("week", "", 100)]), connected),
+    ("some left", plan_row([("5h", "", 1), ("week", "", 62)]), connected),
+    ("the 5-hour window empty", plan_row([("5h", "", 0), ("week", "", 62)]), used),
+    ("the week empty", plan_row([("5h", "", 100), ("week", "", 0)]), used),
+    ("a Claude model's week empty", plan_row([("5h", "", 80), ("week", "fable", 0)]), used),
+    ("not known", plan_row([("5h", "", -1), ("week", "", -1)]), connected),
+    ("a window no row meters", plan_row([("5h", "", 80), ("month", "", 0), ("5h", "fable", 0)]), connected),
+    ("one model's week of a plan that is not Claude's", plan_row([("5h", "", 80), ("week", "fable", 0)], source="codex"), connected),
+    ("no windows", plan_row([]), connected),
+    ("an API key", plan_row([("5h", "", 0)], subscription=false), connected),
+    ("empty, being checked", plan_row([("5h", "", 0)], status="checking"), used),
+    ("full, being checked", plan_row([("5h", "", 100)], status="checking"), comma_app::msg("settings_providers_checking")),
+    ("empty, its sign-in lapsed", plan_row([("5h", "", 0)], status="expired"), comma_app::msg("settings_providers_failed")),
+    ("empty, turned off", plan_row([("5h", "", 0)], disabled=true), comma_app::msg("settings_providers_off")),
+  ] {
+    let (what, row, words) = way
+    let feed = d.b.model.settings_feed.untracked()
+    let _ = d.b.model.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..feed, models: Some(comma_app_state::ModelsView::{ ..comma_app_state::models_view_empty, listed: true, profiles: [row] }) })))
+    d.rest()
+    d.must_see("Studio plan")
+    let said : Array[String] = []
+    for w in [used, connected, comma_app::msg("settings_providers_checking"), comma_app::msg("settings_providers_failed"), comma_app::msg("settings_providers_off")] {
+      for x in d.t.drawn() {
+        if x.alpha > 0.5 && x.words == w { said.push(w) }
+      }
+    }
+    debug_assert(said == [words], what + ": " + said.join(" | "))
+  }
+  d.done()
+}
+
+test "a model account with no name goes by its provider" {
+  let d = drive("models")
+  let feed = d.b.model.settings_feed.untracked()
+  let row = comma_app_state::ProfileRow::{ ..plan_row([]), name: "", provider: "Anthropic" }
+  let _ = d.b.model.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..feed, models: Some(comma_app_state::ModelsView::{ ..comma_app_state::models_view_empty, listed: true, profiles: [row] }) })))
+  d.rest()
+  d.must_see("Anthropic")
+  d.done()
+}
+
+test "the Router's and the Worker's models: those an account serves and the catalog still lists, and the one chosen there" {
+  let d = drive("models")
+  let model = fn(id : String, name : String, serving : Array[String], listed : Bool) { comma_app_state::PickModel::{ id, name, family: "", vendor: "anthropic", efforts: [], serving, listed } }
+  let models = [
+    model("new", "Opus Now", ["p1"], true),
+    model("old-r", "Opus Router Old", ["p1"], false),
+    model("old-w", "Opus Worker Old", [], false),
+    model("none", "Opus Unserved", [], true),
+  ]
+  let feed = d.b.model.settings_feed.untracked()
+  let _ = d.b.model.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..feed, models: Some(comma_app_state::ModelsView::{ ..comma_app_state::models_view_empty, listed: true, router: ("old-r", "", "", false), task: ("old-w", "", "", false), profiles: [plan_row([])], models }) })))
+  d.rest()
+  let builtin = comma_app::msg("settings_providers_builtin")
+  for way in [("Comma", "Opus Router Old"), (comma_app::msg("settings_providers_worker"), "Opus Worker Old")] {
+    let (row, chosen) = way
+    d.tap(row)
+    let offered = d.names(view::Role::MenuItem)
+    debug_assert(offered == [builtin, "Opus Now", chosen].join(" | "), row + ": " + offered)
+    d.t.back()
+    d.rest()
+  }
+  d.done()
+}
+
+test "the Router's models: families in catalog order, the newest of each first" {
+  let d = drive("models")
+  let model = fn(id : String, name : String, family : String) { comma_app_state::PickModel::{ id, name, family, vendor: "anthropic", efforts: [], serving: ["p1"], listed: true } }
+  let models = [model("o4", "Opus 4", "Opus"), model("s4", "Sonnet 4", "Sonnet"), model("o5", "Opus 5", "Opus"), model("s5", "Sonnet 5", "Sonnet")]
+  let feed = d.b.model.settings_feed.untracked()
+  let _ = d.b.model.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..feed, models: Some(comma_app_state::ModelsView::{ ..comma_app_state::models_view_empty, listed: true, profiles: [plan_row([])], models }) })))
+  d.rest()
+  d.tap("Comma")
+  let offered = d.names(view::Role::MenuItem)
+  debug_assert(offered == [comma_app::msg("settings_providers_builtin"), "Opus 5", "Opus 4", "Sonnet 5", "Sonnet 4"].join(" | "), offered)
+  d.t.back()
+  d.rest()
   d.done()
 }

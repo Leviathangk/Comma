@@ -1,0 +1,266 @@
+// The page menu under the Chat Sidebar browser's More actions as a person uses it (SitePermissionMenuApp.tsx in the
+// window of site-permission-menu-window.ts): what stands in it and in which order, its place and sizes, a device's page
+// of it by the pointer and by the keys, what is kept as it is chosen, the page loaded again, the system's settings, a
+// page that may use neither, and what closes it. (its rows' look: comma_ui's menus)
+
+import "comma_app_state"
+import "comma_i18n"
+import "ui"
+import "view"
+
+// (the menu of a page at `url`, opened: `system` whether the host can show the system's settings, `can` whether they open)
+struct PageMenu {
+  t : ui::Tester
+  host : ScriptedBrowser
+  fx : Array[comma_app_state::Effect]
+  tab : Int
+  system : Array[String]
+}
+
+fn page_menu(url : String, system~ : Bool = true, can~ : Bool = true, imports~ : Bool = true, h~ : Double = 900.0, zh~ : Bool = false) -> PageMenu {
+  let host = bg_host()
+  let asked : Array[String] = []
+  if imports {
+    let _ = scripted_importer(auto_profiles=Some([]))
+  }
+  match browser_view() {
+    Some(port) => set_browser_view(Some(BrowserPort::{ ..port, imports, system_settings: if system { Some(fn(kind : String) -> Bool { asked.push(kind); can }) } else { None } }))
+    None => ()
+  }
+  host.keep(SiteNow::{ origin: "https://meet.example.com", microphone: "allow", camera: "ask" })
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let fx = effects_of(m)
+  rs_page(m, url)
+  let t = page(m, h~)
+  if zh {
+    set_locale(comma_i18n::Locale::ZhCn)
+  }
+  t.run_for(400.0)
+  let p = PageMenu::{ t, host, fx, tab: bg_tab(m).id, system: asked }
+  p.opens()
+  p
+}
+
+fn PageMenu::button(self : PageMenu) -> (Double, Double, Double, Double) {
+  self.t.get(view::Role::Button, label=msg("browser_more_actions")).rect
+}
+
+fn PageMenu::opens(self : PageMenu) -> Unit {
+  self.t.click(view::Role::Button, label=msg("browser_more_actions"))
+  self.t.run_for(400.0)
+}
+
+fn PageMenu::here(self : PageMenu, named~ : String = "Site permissions") -> Bool {
+  self.t.query(view::Role::Menu, label=named) is Some(_)
+}
+
+// (every row now, from the top: its words, `*` the one chosen, `-` a rule before it)
+fn PageMenu::rows(self : PageMenu) -> Array[String] {
+  let at : Array[(Double, String)] = []
+  for role in [view::Role::MenuItem, view::Role::MenuItemRadio] {
+    for n in self.t.all(role) {
+      at.push((n.rect.1, n.label + (if n.check == Some(view::Check::On) { "*" } else { "" })))
+    }
+  }
+  for i in 1..<at.length() {
+    let mut k = i
+    while k > 0 && at[k].0 < at[k - 1].0 {
+      let up = at[k]
+      at[k] = at[k - 1]
+      at[k - 1] = up
+      k = k - 1
+    }
+  }
+  let rules : Array[Double] = []
+  for r in self.t.all(view::Role::Separator) { rules.push(r.rect.1) }
+  let out : Array[String] = []
+  let mut above = 0.0
+  for r in at {
+    let mut ruled = false
+    for y in rules { if y > above && y < r.0 && above > 0.0 { ruled = true } }
+    out.push((if ruled { "- " } else { "" }) + r.1)
+    above = r.0
+  }
+  out
+}
+
+fn PageMenu::press(self : PageMenu, label : String, radio~ : Bool = false) -> Unit {
+  self.t.click(if radio { view::Role::MenuItemRadio } else { view::Role::MenuItem }, label~)
+  self.t.run_for(300.0)
+}
+
+fn PageMenu::key(self : PageMenu, code : Int) -> Unit {
+  self.t.key(code)
+  self.t.run_for(300.0)
+}
+
+fn PageMenu::on(self : PageMenu) -> String {
+  match self.t.focused() { Some(n) => n.label; None => "" }
+}
+
+fn PageMenu::done(self : PageMenu) -> Unit {
+  self.t.dispose()
+  set_browser_import(None)
+  set_browser_view(None)
+}
+
+test "browser M-28: the page menu holds Electron's rows in its order, under the site's origin and what a change needs" {
+  let p = page_menu("https://meet.example.com/abc")
+  debug_assert(p.here(), "read out as Site permissions")
+  debug_assert(p.rows() == ["Microphone Allow", "Camera Ask", "- Reset permissions", "Reload this page", "- System microphone settings…", "System camera settings…", "- Import sign-ins", "Open in default browser", "Send screenshot to Agent"], "in order: \{p.rows().join(" | ")}")
+  debug_assert(shows(p.t, "This site") && shows(p.t, "https://meet.example.com") && shows(p.t, "Reload open tabs to apply permission changes."), "whose they are, and when a change holds")
+  p.done()
+  let p = page_menu("https://meet.example.com/abc", zh=true)
+  debug_assert(p.rows() == ["麦克风 允许", "摄像头 询问", "- 重置权限", "重新加载此页面", "- 系统麦克风设置…", "系统摄像头设置…", "- 导入登录状态", "在默认浏览器中打开", "截图发给 Agent"], "in Chinese: \{p.rows().join(" | ")}")
+  debug_assert(shows(p.t, "此网站") && shows(p.t, "权限更改后，请重新加载已打开的标签页。"), "and over them")
+  p.press("麦克风 允许")
+  debug_assert(p.rows() == ["返回", "- 询问", "允许*", "阻止"], "a device's page: \{p.rows().join(" | ")}")
+  set_locale(comma_i18n::Locale::En)
+  p.done()
+}
+
+test "browser M-28: a page not over HTTPS has only what hands it on; a host with no system settings or no import offers neither" {
+  let p = page_menu("http://example.com/")
+  debug_assert(p.rows() == ["Import sign-ins", "Open in default browser", "Send screenshot to Agent"], "no site, no permissions, no rule: \{p.rows().join(" | ")}")
+  debug_assert(!shows(p.t, "This site") && !shows(p.t, "Reload open tabs to apply permission changes.") && p.t.query(view::Role::Separator, within=p.t.get(view::Role::Menu, label="Site permissions")) is None, "nothing over them")
+  p.done()
+  let p = page_menu("https://meet.example.com/", system=false, imports=false)
+  debug_assert(p.rows() == ["Microphone Allow", "Camera Ask", "- Reset permissions", "Reload this page", "- Open in default browser", "Send screenshot to Agent"], "\{p.rows().join(" | ")}")
+  p.done()
+}
+
+test "browser M-28: the menu is 328 wide under its button's end, 28 a row, its words over the rows in line with theirs" {
+  let p = page_menu("https://meet.example.com/abc")
+  let (bx, by, bw, bh) = p.button()
+  let row = p.t.get(view::Role::MenuItem, label="Microphone Allow").rect
+  let last = p.t.get(view::Role::MenuItem, label="Send screenshot to Agent").rect
+  // (a row is `px-sm` in from the menu's edge: 328 - 2 x 6)
+  debug_assert((row.2 - 316.0).abs() < 0.5 && (row.0 + row.2 + 6.0 - (bx + bw)).abs() < 0.5, "its end the button's: \{row.0} \{row.2} \{bx + bw}")
+  debug_assert((row.3 - 28.0).abs() < 0.01 && (last.3 - 28.0).abs() < 0.01, "min-h-7: \{row.3}")
+  // (4 under the button, `py-sm`, the head's `pt-sm`, 18 + 20 + 16 of words, its `pb-xs`)
+  debug_assert((row.1 - (by + bh + 4.0 + 6.0 + 6.0 + 54.0 + 4.0)).abs() < 0.6, "4 under it, the words between: \{row.1} \{by + bh}")
+  let mut lines = 0
+  for d in p.t.drawn() {
+    if d.words == "This site" || d.words == "https://meet.example.com" || d.words == "Microphone" {
+      lines = lines + 1
+      debug_assert((d.x - (row.0 + 8.0)).abs() < 0.6, "\{d.words} in line with the rows' words: \{d.x} \{row.0}")
+    }
+  }
+  debug_assert(lines >= 3, "all three drawn: \{lines}")
+  // (what is kept ends before the 16 of the mark that says it leads on)
+  for d in p.t.drawn() {
+    if d.words == "Allow" {
+      debug_assert(d.x + d.w <= row.0 + row.2 - 8.0 - 16.0 && d.x + d.w > row.0 + row.2 - 40.0, "room for its chevron: \{d.x + d.w} \{row.0 + row.2}")
+    }
+  }
+  p.done()
+}
+
+test "browser M-28: a short window holds the menu to its room; the rows scroll under the site's words, which stay" {
+  let p = page_menu("https://meet.example.com/abc", h=320.0)
+  let origin = fn() -> Double { for d in p.t.drawn() { if d.words == "https://meet.example.com" { return d.y } }; -1.0 }
+  let first = fn() { p.t.get(view::Role::MenuItem, label="Microphone Allow").rect }
+  let (x, y, w, h) = first()
+  let (was, at) = (origin(), y)
+  debug_assert(was > 0.0, "the origin shows")
+  p.t.wheel(x + w * 0.5, y + h * 0.5, 600.0)
+  p.t.run_for(400.0)
+  let last = p.t.get(view::Role::MenuItem, label="Send screenshot to Agent").rect
+  debug_assert(first().1 < at - 20.0 && last.1 + last.3 <= 320.0, "scrolled to its last row, in the window: \{first().1} \{at} \{last.1}")
+  debug_assert((origin() - was).abs() < 0.01, "the origin where it was: \{origin()}")
+  p.done()
+}
+
+test "browser P1-294, P1-298, M-28: a device's page shows the host's choice; one chosen is kept at once, the menu itself back with it" {
+  let p = page_menu("https://meet.example.com/abc")
+  debug_assert(p.t.query(view::Role::Status, label="Reload open tabs to apply permission changes.") is None, "nothing changed: not announced")
+  p.press("Microphone Allow")
+  debug_assert(p.here(named="Microphone") && p.rows() == ["Back", "- Ask", "Allow*", "Block"], "Back, then one of three: \{p.rows().join(" | ")}")
+  debug_assert(shows(p.t, "https://meet.example.com"), "the site still named over them")
+  p.press("Back")
+  debug_assert(p.here() && p.rows()[0] == "Microphone Allow" && p.host.sets.length() == 0, "back, nothing changed")
+  p.press("Microphone Allow")
+  p.press("Block", radio=true)
+  debug_assert(p.host.sets == [("https://meet.example.com/abc", "microphone", "block")], "kept, once, no ask waiting")
+  debug_assert(p.here() && p.rows()[0] == "Microphone Block" && p.rows()[1] == "Camera Ask", "the menu again, as kept: \{p.rows().join(" | ")}")
+  debug_assert(p.t.query(view::Role::Status, label="Reload open tabs to apply permission changes.") is Some(_), "and what it needs said")
+  p.press("Camera Ask")
+  debug_assert(p.here(named="Camera") && p.rows() == ["Back", "- Ask*", "Allow", "Block"], "the camera's own: \{p.rows().join(" | ")}")
+  debug_assert(p.on() == "Ask", "gone to by the pointer, the keys on its choice too: \{p.on()}")
+  p.press("Allow", radio=true)
+  debug_assert(p.host.site("https://meet.example.com") == SiteNow::{ origin: "https://meet.example.com", microphone: "block", camera: "allow" }, "both kept")
+  p.press("Reset permissions")
+  debug_assert(p.host.resets == ["https://meet.example.com/abc"] && p.here() && p.rows()[0] == "Microphone Ask" && p.rows()[1] == "Camera Ask", "both asked again, the menu open")
+  // (opened again: as the host keeps it, on the menu itself, nothing announced)
+  p.press("Camera Ask")
+  p.key(ui::key_escape)
+  debug_assert(!p.here(named="Camera") && !p.here(), "Escape closes all of it from a device's page")
+  p.host.keep(SiteNow::{ origin: "https://meet.example.com", microphone: "block", camera: "ask" })
+  p.opens()
+  debug_assert(p.here() && p.rows()[0] == "Microphone Block" && p.t.query(view::Role::Status, label="Reload open tabs to apply permission changes.") is None, "the menu itself, read again: \{p.rows().join(" | ")}")
+  p.done()
+}
+
+test "browser M-28: by the keys a device's page opens on its choice, Back and a choice return to the first row" {
+  let p = page_menu("https://meet.example.com/abc")
+  p.key(ui::key_escape)
+  debug_assert(!p.here() && p.on() == "More actions", "closed by the keys: they are on its button: \{p.on()}")
+  p.key(ui::key_enter)
+  debug_assert(p.here() && p.on() == "Microphone Allow", "opened by them: on its first row: \{p.on()}")
+  p.key(ui::key_enter)
+  debug_assert(p.here(named="Microphone") && p.on() == "Allow", "on what is chosen: \{p.on()}")
+  p.key(ui::key_code_up)
+  p.key(ui::key_code_up)
+  debug_assert(p.on() == "Back", "Back over the choices: \{p.on()}")
+  p.key(ui::key_enter)
+  debug_assert(p.here() && p.on() == "Microphone Allow", "the first row again: \{p.on()}")
+  p.key(ui::key_code_down)
+  p.key(ui::key_enter)
+  debug_assert(p.here(named="Camera") && p.on() == "Ask", "\{p.on()}")
+  p.key(ui::key_code_down)
+  p.key(ui::key_code_down)
+  p.key(ui::key_enter)
+  debug_assert(p.host.sets == [("https://meet.example.com/abc", "camera", "block")] && p.here() && p.on() == "Microphone Allow", "chosen by the keys: \{p.on()}")
+  // (a row that changes the others keeps the keys)
+  p.key(ui::key_code_down)
+  p.key(ui::key_code_down)
+  p.key(ui::key_enter)
+  debug_assert(p.host.resets.length() == 1 && p.on() == "Reset permissions" && p.rows()[0] == "Microphone Ask", "reset, the keys where they were: \{p.on()}")
+  p.done()
+}
+
+test "browser M-28: Reload loads the page again and closes the menu; the system's settings leave it open and say when they could not open" {
+  let p = page_menu("https://meet.example.com/abc")
+  p.press("System camera settings…")
+  p.press("System microphone settings…")
+  debug_assert(p.system == ["camera", "microphone"] && p.here() && p.t.query(view::Role::Alert, label="Could not open System Settings.") is None, "each its own, the menu open")
+  p.press("Reload this page")
+  debug_assert(p.host.steps == [(p.tab, BrowserGo::GoReload)] && !p.here(), "loaded again, the menu closed")
+  p.done()
+  let p = page_menu("https://meet.example.com/abc", can=false)
+  p.press("System microphone settings…")
+  debug_assert(p.here() && p.t.query(view::Role::Alert, label="Could not open System Settings.") is Some(_) && shows(p.t, "Could not open System Settings."), "said under the rows")
+  p.press("Reset permissions")
+  debug_assert(p.t.query(view::Role::Alert, label="Could not open System Settings.") is None, "gone with the next thing done")
+  p.press("System microphone settings…")
+  p.key(ui::key_escape)
+  p.opens()
+  debug_assert(p.t.query(view::Role::Alert, label="Could not open System Settings.") is None, "and as it opens again")
+  p.done()
+}
+
+test "browser M-28: a page that begins to load, or goes to another site, closes the menu; one that ends loading does not" {
+  let p = page_menu("https://meet.example.com/abc")
+  p.host.says(p.tab, BrowserNow::{ ..bg_at("https://meet.example.com/abc"), loading: true, progress: 0.4 })
+  p.t.run_for(300.0)
+  debug_assert(!p.here(), "a load begun")
+  p.opens()
+  debug_assert(p.here(), "opened while it loads")
+  p.host.says(p.tab, bg_at("https://meet.example.com/abc#in"))
+  p.t.run_for(300.0)
+  debug_assert(p.here(), "its end, and a move within the page, leave it")
+  p.host.says(p.tab, bg_at("https://other.example/"))
+  p.t.run_for(300.0)
+  debug_assert(!p.here(), "another site")
+  p.done()
+}

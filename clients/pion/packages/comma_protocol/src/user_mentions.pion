@@ -1,0 +1,135 @@
+// What a person's message names, where it is written in its wire text (packages/core mentionSerialization.ts
+// `modelMentionMatches`, `requestMentionMatches`, `shareMentionMatches`, `slackMentionMatches`, and the composer's
+// `skillMentionMatches`), as UserMessageMentions.tsx `userMessageMentionNodes` gathers it: what a bubble draws as an
+// icon and a name.
+
+///|
+/// What a mention names.
+#derive(Eq)
+pub enum UserMentionKind {
+  // A model of the catalog (`comma:model/<id>`).
+  NamedModel
+  // A person asked for a Task through a grant of theirs (`comma:request/<grant>`).
+  NamedRequest
+  // One of People a Task is shared with (`comma:share/<user>`).
+  NamedShare
+  // A Slack channel, a person in it or a direct message (Slack's own address).
+  NamedSlack
+  // A `/word`: a tool or a skill where the workspace has one of that id, else a word as any other.
+  NamedSkill
+}
+
+///|
+/// A mention in a text: where it is written (`from` until `to`), what it names and by which id ("" for Slack's), and
+/// the name it shows by (a skill's as written, its `/` with it).
+#derive(Eq)
+pub struct UserMention {
+  pub from : Int
+  pub to : Int
+  pub kind : UserMentionKind
+  pub id : String
+  pub label : String
+}
+
+fn mention_alnum(c : Int) -> Bool {
+  (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || (c >= 0x30 && c <= 0x39)
+}
+
+// (an id of at most `most` characters from `at`: a letter or a digit, then those `more` takes too; where it ends, -1 none)
+fn mention_id_end(text : String, at : Int, most : Int, more : (Int) -> Bool) -> Int {
+  let n = text.length()
+  if at >= n || !mention_alnum(text.code_unit_at(at)) {
+    return -1
+  }
+  let mut i = at + 1
+  while i < n && (mention_alnum(text.code_unit_at(i)) || more(text.code_unit_at(i))) {
+    i += 1
+    if i - at > most {
+      return -1
+    }
+  }
+  i
+}
+
+// (`?effort=<level>` from `at`, 1 to 32 of `[a-z_]`: where it ends, `at` itself where there is none)
+fn mention_effort_end(text : String, at : Int) -> Int {
+  let head = "?effort="
+  if !starts_with_at(text, at, head) {
+    return at
+  }
+  let from = at + head.length()
+  let mut i = from
+  while i < text.length() && ((text.code_unit_at(i) >= 0x61 && text.code_unit_at(i) <= 0x7A) || text.code_unit_at(i) == 0x5F) {
+    i += 1
+  }
+  if i == from || i - from > 32 { at } else { i }
+}
+
+// (`[label](comma:<kind>/<id>)` written at `at`)
+fn comma_mention_at(text : String, at : Int) -> Option[UserMention] {
+  let (label, target) = match read_slack_link(text, at, "[", "](comma:") { Some(r) => r; None => return None }
+  let (kind, id_at) = if starts_with_at(text, target, "model/") {
+    (UserMentionKind::NamedModel, target + 6)
+  } else if starts_with_at(text, target, "request/") {
+    (UserMentionKind::NamedRequest, target + 8)
+  } else if starts_with_at(text, target, "share/") {
+    (UserMentionKind::NamedShare, target + 6)
+  } else {
+    return None
+  }
+  let model = kind == UserMentionKind::NamedModel
+  let id_end = mention_id_end(text, id_at, if model { 256 } else { 128 }, fn(c : Int) {
+    // (`[._:/@+-]` in a model's, `[_-]` in a person's)
+    c == 0x5F || c == 0x2D || (model && (c == 0x2E || c == 0x3A || c == 0x2F || c == 0x40 || c == 0x2B))
+  })
+  if id_end < 0 {
+    return None
+  }
+  let end = if model { mention_effort_end(text, id_end) } else { id_end }
+  if end >= text.length() || text.code_unit_at(end) != 0x29 {
+    return None
+  }
+  Some(UserMention::{ from: at, to: end + 1, kind, id: text.slice(id_at, id_end).to_string(), label })
+}
+
+///|
+/// The mentions of `text` in their order: models, people and Slack's places, and each `/word` not within one of them.
+pub fn user_mentions(text : String) -> Array[UserMention] {
+  let out : Array[UserMention] = []
+  let words = skill_mention_matches(text)
+  let mut next = 0
+  // (the `/words` that end by `before`, and those reaching into what starts there left out)
+  let take_words = fn(before : Int) {
+    while next < words.length() && words[next].0 < before {
+      let (from, to, id) = words[next]
+      if to <= before {
+        out.push(UserMention::{ from, to, kind: UserMentionKind::NamedSkill, id, label: text.slice(from, to).to_string() })
+      }
+      next += 1
+    }
+  }
+  let mut i = 0
+  while i < text.length() {
+    if text.code_unit_at(i) == 0x5B {
+      let hit = match parse_slack_mention_at(text, i) {
+        Some(s) => Some(UserMention::{ from: i, to: s.end, kind: UserMentionKind::NamedSlack, id: "", label: s.label() })
+        None => comma_mention_at(text, i)
+      }
+      match hit {
+        Some(m) => {
+          take_words(m.from)
+          while next < words.length() && words[next].0 < m.to {
+            next += 1
+          }
+          out.push(m)
+          i = m.to
+          continue
+        }
+        None => ()
+      }
+    }
+    i += 1
+  }
+  take_words(text.length())
+  out
+}

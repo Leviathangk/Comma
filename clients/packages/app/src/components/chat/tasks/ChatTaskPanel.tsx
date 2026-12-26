@@ -152,6 +152,8 @@ export const ChatTaskPanel = memo(function ChatTaskPanel({
   onArchive,
   onDismiss,
   onDismissAll,
+  onDismissAllCards,
+  onDismissCard,
   onOpen,
   onReveal,
   onRevealCard,
@@ -161,6 +163,8 @@ export const ChatTaskPanel = memo(function ChatTaskPanel({
   defaultOpenPopover?: ChatDockPopoverKind | null | undefined;
   items: readonly ChatCreatedTask[];
   onDismissAll?: ((tasks: readonly ChatCreatedTask[]) => void) | undefined;
+  onDismissAllCards?: ((cards: readonly ChatAttentionCard[]) => void) | undefined;
+  onDismissCard?: ((card: ChatAttentionCard) => void) | undefined;
   onRevealCard?: ((card: ChatAttentionCard) => void) | undefined;
 }) {
   const messages = useCommaMessages();
@@ -183,6 +187,13 @@ export const ChatTaskPanel = memo(function ChatTaskPanel({
   const activeTasks = useMemo(
     () => items.filter((task) => isActiveTask(task)),
     [items]
+  );
+  const dismissibleCards = useMemo(
+    () =>
+      onDismissCard || onDismissAllCards
+        ? attentionCards.filter((card) => card.dismissible === true)
+        : NO_ATTENTION_CARDS,
+    [attentionCards, onDismissAllCards, onDismissCard]
   );
 
   // Tasks this panel has already shown. A row outside it is arriving; a row
@@ -290,21 +301,55 @@ export const ChatTaskPanel = memo(function ChatTaskPanel({
   );
 
   const handleDismissAll = useCallback(() => {
-    if (attentionTasks.length === 0) return;
-    if (onDismissAll) {
-      onDismissAll(attentionTasks);
-    } else {
-      for (const task of attentionTasks) onDismiss(task);
+    if (dismissibleCards.length === 0 && attentionTasks.length === 0) return;
+    if (dismissibleCards.length > 0) {
+      if (onDismissAllCards) {
+        onDismissAllCards(dismissibleCards);
+      } else if (onDismissCard) {
+        for (const card of dismissibleCards) onDismissCard(card);
+      }
     }
-    if (attentionCards.length <= 1) {
+    if (attentionTasks.length > 0) {
+      if (onDismissAll) {
+        onDismissAll(attentionTasks);
+      } else {
+        for (const task of attentionTasks) onDismiss(task);
+      }
+    }
+    if (attentionCount - dismissibleCards.length - attentionTasks.length <= 1) {
       setOpenPopover(null);
     }
-  }, [attentionCards.length, attentionTasks, onDismiss, onDismissAll]);
+  }, [
+    attentionCount,
+    attentionTasks,
+    dismissibleCards,
+    onDismiss,
+    onDismissAll,
+    onDismissAllCards,
+    onDismissCard,
+  ]);
 
   if (attentionCount === 0 && activeCount === 0) return null;
 
   const restAttentionCount = Math.max(0, attentionCount - 1);
   const formattedAttentionCount = formatNumber(attentionCount, locale);
+  const dismissibleCount = dismissibleCards.length + attentionTasks.length;
+  const dismissAllLabel =
+    dismissibleCards.length > 0
+      ? messages.chat_question_dismiss_all()
+      : messages.chat_task_dismiss_all();
+  const dismissAllAria =
+    dismissibleCards.length > 0 && attentionTasks.length > 0
+      ? messages.chat_dock_dismiss_all_aria({
+          formattedCount: formatNumber(dismissibleCount, locale),
+        })
+      : dismissibleCards.length > 0
+        ? messages.chat_question_dismiss_all_aria({
+            formattedCount: formatNumber(dismissibleCards.length, locale),
+          })
+        : messages.chat_task_dismiss_all_aria({
+            formattedCount: formatNumber(attentionTasks.length, locale),
+          });
   const hasBothActiveGroups = inProgressTasks.length > 0 && loopTasks.length > 0;
   // In-progress Tasks and Loops are counted apart: a Loop waiting for its next
   // run is not something in progress.
@@ -374,17 +419,15 @@ export const ChatTaskPanel = memo(function ChatTaskPanel({
               </span>
             </div>
             <div className="comma-chat-dock-popover-actions">
-              {attentionTasks.length > 1 ? (
+              {dismissibleCount > 1 ? (
                 <AriaButton
-                  aria-label={messages.chat_task_dismiss_all_aria({
-                    formattedCount: formatNumber(attentionTasks.length, locale),
-                  })}
+                  aria-label={dismissAllAria}
                   className="comma-chat-dock-popover-dismiss-all"
                   data-no-press-feedback
                   data-testid="chat-dock-attention-dismiss-all"
                   onPress={handleDismissAll}
                 >
-                  {messages.chat_task_dismiss_all()}
+                  {dismissAllLabel}
                 </AriaButton>
               ) : null}
               <AriaButton
@@ -411,7 +454,11 @@ export const ChatTaskPanel = memo(function ChatTaskPanel({
               >
                 {attentionCards.map((card) => (
                   <li key={card.id}>
-                    <ChatAttentionCardRow card={card} onReveal={handleRevealCard} />
+                    <ChatAttentionCardRow
+                      card={card}
+                      onDismiss={onDismissCard}
+                      onReveal={handleRevealCard}
+                    />
                   </li>
                 ))}
               </ul>
@@ -569,6 +616,19 @@ export const ChatTaskPanel = memo(function ChatTaskPanel({
               <div className="comma-chat-dock-focus-actions">
                 {focusCard.expiresAt !== null ? (
                   <DockCountdown expiresAt={focusCard.expiresAt} />
+                ) : null}
+                {focusCard.dismissible && onDismissCard ? (
+                  <AriaButton
+                    aria-label={messages.chat_question_dismiss_aria({
+                      title: focusCard.title,
+                    })}
+                    className="comma-chat-dock-focus-dismiss"
+                    data-no-press-feedback
+                    data-testid={`chat-dock-card-dismiss-${focusCard.id}`}
+                    onPress={() => onDismissCard(focusCard)}
+                  >
+                    {messages.chat_question_dismiss()}
+                  </AriaButton>
                 ) : null}
                 {/* The whole bubble is the button; this only names its action. */}
                 <span aria-hidden className="comma-chat-dock-cta">
@@ -817,30 +877,73 @@ const FocusTaskBubble = memo(function FocusTaskBubble({
 
 const ChatAttentionCardRow = memo(function ChatAttentionCardRow({
   card,
+  onDismiss,
   onReveal,
 }: {
   card: ChatAttentionCard;
+  onDismiss?: ((card: ChatAttentionCard) => void) | undefined;
   onReveal: (card: ChatAttentionCard) => void;
 }) {
-  return (
-    <AriaButton
-      className="comma-chat-dock-card-row"
-      data-no-press-feedback
-      data-testid={`chat-dock-card-row-${card.id}`}
-      onPress={() => onReveal(card)}
-    >
-      <span aria-hidden className="comma-chat-task-item-icon">
-        {cardKindIcon(card.kind)}
-      </span>
-      <span aria-hidden className="comma-chat-dock-dot" />
-      <span className="comma-chat-task-item-title">{card.title}</span>
-      <span className="comma-chat-dock-kicker">{card.kindLabel}</span>
-      {card.expiresAt !== null ? (
-        <span className="comma-chat-dock-card-trailing">
-          <DockCountdown expiresAt={card.expiresAt} />
+  const messages = useCommaMessages();
+  const canDismiss = card.dismissible === true && onDismiss !== undefined;
+
+  if (!canDismiss) {
+    return (
+      <AriaButton
+        className="comma-chat-dock-card-row"
+        data-no-press-feedback
+        data-testid={`chat-dock-card-row-${card.id}`}
+        onPress={() => onReveal(card)}
+      >
+        <span aria-hidden className="comma-chat-task-item-icon">
+          {cardKindIcon(card.kind)}
         </span>
-      ) : null}
-    </AriaButton>
+        <span aria-hidden className="comma-chat-dock-dot" />
+        <span className="comma-chat-task-item-title">{card.title}</span>
+        <span className="comma-chat-dock-kicker">{card.kindLabel}</span>
+        {card.expiresAt !== null ? (
+          <span className="comma-chat-dock-card-trailing">
+            <DockCountdown expiresAt={card.expiresAt} />
+          </span>
+        ) : null}
+      </AriaButton>
+    );
+  }
+
+  return (
+    <div
+      className="comma-chat-task-item comma-chat-dock-card-item"
+      data-testid={`chat-dock-card-item-${card.id}`}
+    >
+      <AriaButton
+        className="comma-chat-task-item-row comma-chat-dock-card-row-btn"
+        data-no-press-feedback
+        data-testid={`chat-dock-card-row-${card.id}`}
+        onPress={() => onReveal(card)}
+      >
+        <span aria-hidden className="comma-chat-task-item-icon">
+          {cardKindIcon(card.kind)}
+        </span>
+        <span aria-hidden className="comma-chat-dock-dot" />
+        <span className="comma-chat-task-item-title">{card.title}</span>
+        <span className="comma-chat-dock-kicker">{card.kindLabel}</span>
+        {card.expiresAt !== null ? (
+          <span className="comma-chat-dock-card-trailing">
+            <DockCountdown expiresAt={card.expiresAt} />
+          </span>
+        ) : null}
+      </AriaButton>
+      <div className="comma-chat-task-item-actions">
+        <AriaButton
+          aria-label={messages.chat_question_dismiss_aria({ title: card.title })}
+          className="comma-chat-task-item-action comma-chat-task-item-dismiss"
+          data-testid={`chat-dock-card-row-dismiss-${card.id}`}
+          onPress={() => onDismiss(card)}
+        >
+          {messages.chat_question_dismiss()}
+        </AriaButton>
+      </div>
+    </div>
   );
 });
 
